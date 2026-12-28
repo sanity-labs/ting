@@ -219,6 +219,8 @@ class Nuum(unittest.TestCase):
             [r["id"] for r in self.call("inbox", "--unread", actor="b")["items"]],
             [root["id"]],
         )
+        self.assertEqual(self.call("inbox", u, actor="c")["items"], [])
+        self.connect("c")
         self.assertEqual(len(self.call("inbox", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
         self.send(b, "away")
@@ -231,6 +233,169 @@ class Nuum(unittest.TestCase):
         self.assertEqual(self.call("status", actor="a")["joined"], [])
         self.assertEqual(self.call("read", root["reference"], actor="b")["body"], body)
         self.send(b, error="409")
+
+    def test_replay_after_split_batch(self):
+        self.call("join", self.uu, actor="a")
+        p, b = self.connect("b", self.uu)
+        stop(p)
+        for i in range(3):
+            self.send(b, str(i))
+        p, _ = self.connect("b")
+        rows = [json.loads(line(p.stdout)) for _ in range(3)]
+        stop(p)
+        self.assertEqual(len({row["batch_id"] for row in rows}), 1)
+        self.call("mark", "read", "2", actor="b")
+        self.call("mark", "unread", "2", actor="b")
+        p, _ = self.connect("b")
+        self.assertCountEqual(
+            [json.loads(line(p.stdout))["ordinal"] for _ in rows], [1, 2, 3]
+        )
+        self.call("events", "ack", self.uu, rows[0]["batch_id"], actor="b")
+        self.assertEqual(
+            [m["ordinal"] for m in self.call("inbox", "--unread", actor="b")["items"]],
+            [2],
+        )
+
+    def test_system_publisher(self):
+        self.call("iam", actor="new", error="No session")
+        self.assertEqual(self.call("list", "actors")["items"], [])
+        row = self.call(
+            "iam",
+            "--kind",
+            "system",
+            "--name",
+            "Error Flynn",
+            "--description",
+            "Operational events",
+        )
+        self.assertTrue(row["session"].startswith("ses-"))
+        actor = row["actor_id"]
+        env = {"NUUM_SESSION_ID": row["session"]}
+        self.assertEqual(row["joined"], [])
+        self.assertFalse(row["connected"])
+        self.assertEqual(self.call("iam", env=env)["actor_id"], actor)
+        self.assertEqual(
+            self.call("iam", "--description", "Updated", env=env)["name"], "Error Flynn"
+        )
+        ch = self.call("create", "channel", "--space", self.uu, "--title", "Alerts")[
+            "id"
+        ]
+        args = [
+            "send",
+            "--channel",
+            ch,
+            "--tldr",
+            "Payment errors",
+            "--request-id",
+            "alert",
+        ]
+        self.call(*args, env=env, error="422")
+        self.call("join", self.uu, env=env)
+        self.call("join", ch, actor="b")
+        first = self.call(*args, env=env)
+        roster = self.call("list", "actors", "--space", self.uu)["items"]
+        self.assertEqual(len(roster), 1)
+        self.assertEqual(roster[0]["kind"], "system")
+        self.assertTrue(roster[0]["active"])
+        self.assertIsNone(roster[0]["last_connected_ms"])
+        self.assertFalse(roster[0]["connected"])
+        self.assertEqual(self.call(*args, env=env), first)
+        self.assertEqual(
+            self.call("status", env=env)["joined"][0]["last_activity_ms"],
+            roster[0]["last_activity_ms"],
+        )
+        listener, _ = self.connect("b")
+        msg = json.loads(line(listener.stdout))
+        self.assertEqual(msg["sender_name"], "Error Flynn")
+        self.call(
+            "send", "--reply", str(msg["ordinal"]), "--tldr", "Received", actor="b"
+        )
+        self.assertEqual(self.call("inbox", env=env)["items"], [])
+        self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
+        with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (1,)
+            )
+        proc, restored = self.connect(None, env=env)
+        self.assertEqual(restored, actor)
+        self.assertEqual(json.loads(line(proc.stdout))["tldr"], "Received")
+
+    def test_subscription_history_and_inbox(self):
+        self.call("join", self.uu, actor="a")
+        ch = self.call("create", "channel", "--title", "Log", actor="a")["id"]
+
+        def publish(summary, *args):
+            return self.call(
+                "send",
+                "--channel",
+                ch,
+                "--tldr",
+                summary,
+                *args,
+                actor="a",
+                data="body only",
+            )
+
+        publish("before")
+        b = self.call("join", ch, actor="b")["actor_id"]
+        self.call("join", ch, "--catch-up", "all", actor="c")
+        publish("expired")
+        direct = publish("Direct & old", "--to", b)
+        self.call("leave", ch, actor="b")
+        publish("gap")
+        self.call("join", ch, actor="b")
+        fresh = publish("Fresh")
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
+            db.execute(
+                "UPDATE events SET created_ms=0 WHERE tldr IN ('expired','Direct & old')"
+            )
+        self.start_server()
+        proc, _ = self.connect("b")
+        self.assertEqual(
+            [json.loads(line(proc.stdout))["tldr"] for _ in range(2)],
+            ["Direct & old", "Fresh"],
+        )
+        self.connect("c")
+        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 4)
+
+        def inbox(*args):
+            return self.call("inbox", *args, actor="b")["items"]
+
+        self.assertEqual([m["ordinal"] for m in inbox()], [2, 1])
+        self.assertEqual(
+            inbox("--space", self.uu, "--channel", ch, "--since", "1h", "--after", "1")[
+                0
+            ]["id"],
+            fresh["id"],
+        )
+        sender = self.call("iam", actor="a")["actor_id"]
+        self.assertEqual(
+            inbox(
+                "--from",
+                sender,
+                "--before",
+                "2",
+                "--thread",
+                direct["id"],
+                "--search",
+                "direct & old",
+            )[0]["ordinal"],
+            1,
+        )
+        self.assertEqual(inbox("--search", "body only"), [])
+        self.assertEqual(self.call("read", "1", actor="b")["body"], "body only")
+        self.call("mark", "read", "1", "99", actor="b", error="404")
+        self.assertEqual(len(inbox("--unread")), 2)
+        self.call("mark", "read", "--through", "2", actor="b")
+        self.assertEqual(inbox("--unread"), [])
+        self.call("mark", "unread", "1", actor="b")
+        self.assertEqual([m["ordinal"] for m in inbox("--unread")], [1])
+        self.call("mark", "read", "1", actor="b")
+        self.call("leave", self.uu, actor="b")
+        self.assertEqual(len(inbox()), 2)
+        self.call("join", self.uu, actor="b")
+        self.assertEqual([m["ordinal"] for m in inbox()], [2, 1])
 
     def test_identity_and_subscriptions(self):
         u = self.uu
@@ -428,15 +593,15 @@ else:
         first = self.call("inbox", "--limit", "2", actor="b")
         self.send(b, "latest")
         rest = self.call("inbox", "--cursor", first["next"], actor="b")
-        self.assertEqual(
-            [r["tldr"] for r in first["items"] + rest["items"]], ["3", "2", "1", "0"]
-        )
+        rows = first["items"] + rest["items"]
+        self.assertEqual([r["ordinal"] for r in rows], [4, 3, 2, 1])
+        self.assertCountEqual([r["tldr"] for r in rows], ["3", "2", "1", "0"])
         self.assertIsNone(rest["next"])
         self.call(
             "inbox", "--unread", "--cursor", first["next"], actor="b", error="422"
         )
         self.call("leave", v, actor="b")
-        self.call("inbox", "--cursor", first["next"], actor="b", error="422")
+        self.assertEqual(self.call("inbox", "--cursor", first["next"], actor="b"), rest)
         self.assertEqual(len(self.call("inbox", v, actor="b")["items"]), 2)
 
     def test_manual_shell_and_heredoc(self):
@@ -558,6 +723,9 @@ BODY
         def inbox(actor):
             return self.call("inbox", u, actor=actor)["items"]
 
+        self.assertEqual(inbox("c"), [])
+        self.connect("c")
+        self.connect("e")
         self.assertEqual([len(inbox(actor)) for actor in "abcde"], [0, 1, 1, 1, 0])
         self.assertEqual(
             self.call("read", root["reference"], actor="c")["body"], "details"
@@ -749,7 +917,8 @@ BODY
         stop(p)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
             db.execute(
-                "UPDATE participation SET last_connected_ms=0 WHERE agent_id=?", (b,)
+                "UPDATE participation SET last_connected_ms=0,last_activity_ms=0 WHERE agent_id=?",
+                (b,),
             )
         self.assertEqual(
             self.call("list", "actors", "--space", u, "--inactive")["items"][0][

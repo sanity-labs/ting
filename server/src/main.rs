@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod catalog;
 mod messages;
+mod router;
 mod sessions;
 mod workers;
 
@@ -45,6 +46,7 @@ struct Args {
 struct App {
     registry: Arc<Mutex<Connection>>,
     workers: workers::Pool,
+    routers: workers::Pool,
     admin: [u8; 32],
     changes: watch::Sender<u64>,
 }
@@ -158,12 +160,13 @@ async fn main() -> anyhow::Result<()> {
         directories.mode(0o700);
     }
     directories.create(args.data_dir.join("nuums"))?;
+    directories.create(args.data_dir.join("actors"))?;
     let lock = fs::File::create(args.data_dir.join("server.lock"))?;
     lock.try_lock()
         .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(version <= 2, "This server cannot open a newer registry");
+    anyhow::ensure!(version <= 3, "This server cannot open a newer registry");
     if version == 1 {
         db.execute_batch(
             "BEGIN;
@@ -172,6 +175,9 @@ async fn main() -> anyhow::Result<()> {
             PRAGMA user_version=2;
             COMMIT;",
         )?;
+    }
+    if matches!(version, 1 | 2) {
+        db.execute_batch(include_str!("upgrade_registry.sql"))?;
     }
     db.execute_batch(include_str!("registry.sql"))?;
     let pool = workers::Pool::new(
@@ -188,9 +194,14 @@ async fn main() -> anyhow::Result<()> {
     let app = App {
         registry: Arc::new(Mutex::new(db)),
         workers: pool,
+        routers: workers::Pool::actors(
+            args.data_dir.join("actors"),
+            Duration::from_secs(args.idle_seconds.max(1)),
+        ),
         admin: hash(&token),
         changes: watch::channel(0).0,
     };
+    router::upgrade(&app).map_err(|e| anyhow::anyhow!("Cannot upgrade inboxes: {e:?}"))?;
     let router = Router::new()
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(args.max_request_bytes))

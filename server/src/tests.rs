@@ -83,7 +83,7 @@ fn roster_clock_is_per_nuum() {
     .unwrap();
     let t = now();
     db.execute(
-        "INSERT INTO participation VALUES ('uu12345','iam-abcde',?1),('uuabc12','iam-abcde',?2)",
+        "INSERT INTO participation VALUES ('uu12345','iam-abcde',?1,?1),('uuabc12','iam-abcde',?2,?2)",
         params![t - sessions::WEEK, t],
     )
     .unwrap();

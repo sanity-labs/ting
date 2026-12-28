@@ -30,7 +30,7 @@ struct Cli {
 #[derive(Args)]
 struct Profile {
     /// Actor type for this identity
-    #[arg(long,value_parser=["agent","human"])]
+    #[arg(long,value_parser=["agent","human","system"])]
     kind: Option<String>,
     #[arg(long)]
     name: Option<String>,
@@ -206,6 +206,9 @@ enum Cmd {
     /// Join a space or channel, even when offline
     Join {
         id: String,
+        /// Channel backlog window for indirect messages (default 7d, or all)
+        #[arg(long)]
+        catch_up: Option<String>,
         #[command(flatten)]
         profile: Profile,
     },
@@ -213,8 +216,9 @@ enum Cmd {
     Leave { id: String },
     /// Show the current identity and subscriptions
     Status,
-    #[command(subcommand)]
-    /// Update your global display name or description
+    /// Inspect your identity or set its name, description or kind without connecting
+    Iam(Profile),
+    #[command(subcommand, hide = true)]
     Profile(Edit),
     /// Send to actors, a channel, or both. Redirect stdin for a long body.
     Send {
@@ -233,13 +237,41 @@ enum Cmd {
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Browse your inbox across joined spaces, in one space or for one channel
+    /// Browse deliveries in descending inbox order
     Inbox {
+        #[arg(hide=true,conflicts_with_all=["space","channel"])]
         id: Option<String>,
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        /// Search TLDR text
+        #[arg(long)]
+        search: Option<String>,
+        /// Limit by message age, e.g. 2h or 3d
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long)]
+        after: Option<u64>,
         #[arg(long)]
         unread: bool,
     },
-    /// Read a space, channel or qualified message
+    /// Mark inbox ordinals read or unread
+    Mark {
+        #[arg(value_parser=["read","unread"])]
+        state: String,
+        #[arg(required_unless_present = "through")]
+        ordinals: Vec<u64>,
+        #[arg(long, conflicts_with = "ordinals")]
+        through: Option<u64>,
+    },
+    /// Read a space, channel, inbox ordinal or qualified message
     Read { reference: String },
     /// Pull a batch or mark it read with events ack SPACE BATCH
     #[command(
@@ -396,11 +428,15 @@ fn display(v: &Value) {
             "inactive"
         };
         println!(
-            "{}  {}  {}  {state}  {}  last seen {}",
+            "{}  {}  {}  {state}  {}  last active {}  last connected {}",
             text(&v["actor_id"]),
             text(&v["kind"]),
             safe(&v["name"]),
             safe(&v["description"]),
+            v["last_activity_ms"]
+                .as_i64()
+                .map(|n| format!("{n} ms"))
+                .unwrap_or_else(|| "never".into()),
             v["last_connected_ms"]
                 .as_i64()
                 .map(|n| format!("{n} ms"))
@@ -415,7 +451,7 @@ fn main() -> Result<()> {
     let admin = matches!(cli.cmd, Cmd::Token(_));
     let needs_identity = match &cli.cmd {
         Cmd::Create(Create::Channel { space, .. }) => space.is_none(),
-        Cmd::Read { reference } => reference.contains('.'),
+        Cmd::Read { reference } => reference.contains('.') || reference.parse::<u64>().is_ok(),
         Cmd::Token(_)
         | Cmd::Create(_)
         | Cmd::List { .. }
@@ -427,6 +463,18 @@ fn main() -> Result<()> {
     let get = |path: &str| client.call("GET", path, Value::Null);
     let post = |path: &str, b: Value| client.call("POST", path, b);
     let delete = |path: &str| client.call("DELETE", path, Value::Null);
+    let resolve = |key: String| -> Result<String> {
+        if let Ok(n) = key.parse::<u64>() {
+            let row = get(&format!("inbox/{n}"))?;
+            Ok(row["reference"]
+                .as_str()
+                .context("Expected message reference")?
+                .to_owned())
+        } else {
+            Ok(key)
+        }
+    };
+    let identity = matches!(cli.cmd, Cmd::Iam(_));
     let mut out = match cli.cmd {
         Cmd::Token(cmd) => match cmd {
             Token::Mint { label } => post("admin/tokens", json!({"label":label})),
@@ -465,11 +513,28 @@ fn main() -> Result<()> {
             profile,
             deliver,
         } => return delivery::connect(client, spaces, profile.body(), deliver, cli.json),
-        Cmd::Join { id: n, profile } => {
-            client.call("PUT", &format!("{}/join", resource(&n)?), profile.body())
+        Cmd::Join {
+            id: n,
+            profile,
+            catch_up,
+        } => {
+            let mut body = profile.body();
+            if let Some(age) = catch_up {
+                ensure!(n.starts_with("ch-"), "--catch-up requires a channel");
+                body["catch_up"] = json!(age);
+            }
+            client.call("PUT", &format!("{}/join", resource(&n)?), body)
         }
         Cmd::Leave { id: n } => delete(&format!("{}/join", resource(&n)?)),
         Cmd::Status => get("status"),
+        Cmd::Iam(p) => {
+            let body = p.body();
+            if body == json!({}) {
+                get("status")
+            } else {
+                post("iam", body)
+            }
+        }
         Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
         Cmd::Send {
             space: n,
@@ -490,6 +555,7 @@ fn main() -> Result<()> {
             }
             let mut b = json!({"tldr":tldr});
             let target = if let Some(r) = reply {
+                let r = resolve(r)?;
                 let (uu, _) = qualified(&r)?;
                 b["reply_to"] = json!(r);
                 space_path(uu)?
@@ -517,17 +583,55 @@ fn main() -> Result<()> {
                     format!("Send failed. Retry the same message with --request-id {key}")
                 })
         }
-        Cmd::Inbox { id: n, unread } => {
-            let prefix = n
+        Cmd::Inbox {
+            id,
+            space,
+            channel,
+            from,
+            thread,
+            search,
+            since,
+            before,
+            after,
+            unread,
+        } => {
+            let prefix = id
                 .map(|s| resource(&s).map(|x| x + "/"))
                 .transpose()?
                 .unwrap_or_default();
-            get(&format!("{prefix}inbox?unread={unread}"))
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in [
+                ("space", space),
+                ("channel", channel),
+                ("from", from),
+                ("thread", thread),
+                ("search", search),
+                ("since", since),
+                ("before", before.map(|n| n.to_string())),
+                ("after", after.map(|n| n.to_string())),
+            ] {
+                if let Some(s) = v {
+                    query.append_pair(k, &s);
+                }
+            }
+            get(&format!("{prefix}inbox?unread={unread}&{}", query.finish()))
         }
-        Cmd::Read { reference } if !reference.contains('.') => get(&resource(&reference)?),
+        Cmd::Mark {
+            state,
+            ordinals,
+            through,
+        } => post(
+            "inbox/mark",
+            json!({"read":state=="read","ordinals":ordinals,"through":through}),
+        ),
         Cmd::Read { reference } => {
-            let (uu, mid) = qualified(&reference)?;
-            get(&format!("{}/messages/{mid}", space_path(uu)?))
+            let reference = resolve(reference)?;
+            if !reference.contains('.') {
+                get(&resource(&reference)?)
+            } else {
+                let (uu, mid) = qualified(&reference)?;
+                get(&format!("{}/messages/{mid}", space_path(uu)?))
+            }
         }
         Cmd::Events {
             space: n,
@@ -551,7 +655,17 @@ fn main() -> Result<()> {
         if let Some(session) = out["session"].as_str() {
             eprintln!("NUUM_SESSION_ID={session}")
         }
-        display(&out)
+        if identity {
+            println!(
+                "{} ({}, {})\n{}",
+                safe(&out["name"]),
+                text(&out["actor_id"]),
+                text(&out["kind"]),
+                safe(&out["description"])
+            );
+        } else {
+            display(&out)
+        }
     }
     Ok(())
 }

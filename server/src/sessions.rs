@@ -24,8 +24,8 @@ fn kind(req: &Call) -> Result<Option<&str>> {
     match req.body.get("kind") {
         None => Ok(None),
         Some(v) => match v.as_str() {
-            Some(s @ ("agent" | "human")) => Ok(Some(s)),
-            _ => Err(invalid("Actor kind must be agent or human")),
+            Some(s @ ("agent" | "human" | "system")) => Ok(Some(s)),
+            _ => Err(invalid("Actor kind must be agent, human or system")),
         },
     }
 }
@@ -80,11 +80,11 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
         return Err(Error(
             404,
             "no_session",
-            "No session. Run nuum join or nuum connect first.".into(),
+            "No session. Run nuum iam --name NAME, nuum join or nuum connect first.".into(),
         ));
     }
     let (name, desc) = profile(req)?;
-    let handle = secret();
+    let handle = format!("ses-{}", secret());
     let name = name.map(str::to_string).unwrap_or_else(generated);
     let (h, ext) = if manual {
         ("manual", handle.as_str())
@@ -136,10 +136,10 @@ pub fn joined(db: &Connection, a: &str) -> Result<Vec<String>> {
 }
 pub fn active(db: &Connection, uu: &str, a: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM participation
-               WHERE nuum_id=? AND agent_id=? AND last_connected_ms>?)";
+               WHERE nuum_id=? AND agent_id=? AND last_activity_ms>?)";
     Ok(db.query_row(sql, params![uu, a, now() - WEEK], |r| r.get(0))?)
 }
-fn connected(db: &Connection, a: &str) -> Result<bool> {
+pub fn connected(db: &Connection, a: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM leases WHERE agent_id=? AND expires>?)",
         params![a, now()],
@@ -160,10 +160,14 @@ pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<()> {
     Ok(())
 }
 fn touch(db: &Connection, a: &str, only: Option<&str>) -> Result<()> {
-    db.execute("INSERT INTO participation SELECT nuum_id,agent_id,? FROM joined_nuums
+    db.execute(
+        "INSERT INTO participation SELECT nuum_id,agent_id,?1,?1 FROM joined_nuums
         WHERE agent_id=? AND (?3 IS NULL OR nuum_id=?3)
-        ON CONFLICT(nuum_id,agent_id) DO UPDATE SET last_connected_ms=max(last_connected_ms,excluded.last_connected_ms)",
-        params![now(),a,only])?;
+        ON CONFLICT(nuum_id,agent_id) DO UPDATE SET
+        last_connected_ms=max(coalesce(last_connected_ms,0),excluded.last_connected_ms),
+        last_activity_ms=max(last_activity_ms,excluded.last_activity_ms)",
+        params![now(), a, only],
+    )?;
     Ok(())
 }
 fn add(db: &Connection, a: &str, uu: &str) -> Result<()> {
@@ -187,7 +191,7 @@ fn snapshot(db: &Connection, a: &str) -> Result {
         }))
     })?;
     result["connected"] = json!(!result["route"].is_null());
-    let sql = "SELECT n.id,n.title,p.last_connected_ms FROM joined_nuums j
+    let sql = "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms FROM joined_nuums j
              JOIN nuums n ON n.id=j.nuum_id
              LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.nuum_id=j.nuum_id
              WHERE j.agent_id=? ORDER BY n.id";
@@ -198,19 +202,20 @@ fn snapshot(db: &Connection, a: &str) -> Result {
                 "id": r.get::<_,String>(0)?,
                 "title": r.get::<_,String>(1)?,
                 "cores": [],
-                "last_connected_ms": r.get::<_,Option<i64>>(2)?
+                "last_connected_ms": r.get::<_,Option<i64>>(2)?,
+                "last_activity_ms":r.get::<_,Option<i64>>(3)?
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut q = db.prepare(
-        "SELECT c.id,c.title FROM channels c JOIN channel_joins j ON j.channel_id=c.id
+        "SELECT c.id,c.title,j.catch_up_ms FROM channels c JOIN channel_joins j ON j.channel_id=c.id
         WHERE c.space_id=? AND j.agent_id=? AND c.state='live' ORDER BY c.id",
     )?;
     for space in &mut joined {
         let channels = q
             .query_map(params![space["id"].as_str(), a], |r| {
                 Ok(json!({
-                    "id":r.get::<_,String>(0)?, "title":r.get::<_,String>(1)?
+                    "id":r.get::<_,String>(0)?, "title":r.get::<_,String>(1)?,"catch_up_ms":r.get::<_,Option<i64>>(2)?
                 }))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -218,6 +223,22 @@ fn snapshot(db: &Connection, a: &str) -> Result {
     }
     result["joined"] = Value::Array(joined);
     Ok(result)
+}
+
+fn subscription(
+    db: &Connection,
+    space: &str,
+    actor: &str,
+    ch: &str,
+    joined: bool,
+    horizon: Option<i64>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO pending_subscriptions(id,space,actor,channel,joined,catch_up_ms,created_ms)
+        VALUES(?,?,?,?,?,?,?)",
+        params![id("evt-", 16), space, actor, ch, joined, horizon, now()],
+    )?;
+    Ok(())
 }
 
 pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
@@ -229,7 +250,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         op,
         ("POST", ["connect"]) | ("PUT", ["spaces" | "channels", _, "join"])
     );
-    let (a, handle) = resolve(&db, req, create)?;
+    let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let (name, desc) = profile(req)?;
     let kind = kind(req)?;
     if create {
@@ -237,14 +258,15 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             AND description=coalesce(?,description) AND kind=coalesce(?,kind) FROM agents WHERE agent_id=?";
         let same: bool = db.query_row(check, params![name, desc, kind, a], |r| r.get(0))?;
         if !same {
-            return Err(conflict("Profile already set. Use nuum profile set."));
+            return Err(conflict("Profile already set. Use nuum iam."));
         }
     }
+    let mut flush = None;
     let mut generation = None;
     let mut notify = true;
     match op {
         ("GET", ["status"]) => return snapshot(&db, &a),
-        ("PATCH", ["me"]) => {
+        ("POST", ["iam"]) | ("PATCH", ["me"]) => {
             if name.is_none() && desc.is_none() && kind.is_none() {
                 return Err(invalid("Supply a name, description or kind"));
             }
@@ -255,20 +277,43 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         ("PUT", ["channels", ch, "join"]) => {
             let space = catalog::owner(&db, ch, true)?;
             add(&db, &a, &space)?;
+            let policy = req
+                .body
+                .get("catch_up")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| invalid("Expected catch_up duration"))
+                })
+                .transpose()?;
+            let horizon = match policy {
+                Some("all") => None,
+                Some(d) => Some(router::duration(d)?),
+                None => Some(WEEK),
+            };
             db.execute(
-                "INSERT OR IGNORE INTO channel_joins(channel_id,agent_id) VALUES(?,?)",
-                params![ch, a],
+                "INSERT INTO channel_joins VALUES(?1,?2,?3)
+                ON CONFLICT(channel_id,agent_id) DO UPDATE SET catch_up_ms=?3
+                WHERE ?4 AND catch_up_ms IS NOT ?3",
+                params![ch, a, horizon, policy.is_some()],
             )?;
+            if db.changes() != 0 {
+                subscription(&db, &space, &a, ch, true, horizon)?;
+            }
             if connected(&db, &a)? {
                 touch(&db, &a, Some(&space))?
             }
+            flush = Some(space);
         }
         ("DELETE", ["channels", ch, "join"]) => {
-            catalog::owner(&db, ch, false)?;
-            db.execute(
+            let space = catalog::owner(&db, ch, false)?;
+            if db.execute(
                 "DELETE FROM channel_joins WHERE channel_id=? AND agent_id=?",
                 params![ch, a],
-            )?;
+            )? != 0
+            {
+                subscription(&db, &space, &a, ch, false, None)?;
+            }
+            flush = Some(space);
         }
         ("PUT", ["spaces", uu, "join"]) => {
             add(&db, &a, uu)?;
@@ -345,6 +390,13 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         out["lease"] = json!(g)
     }
     db.commit()?;
+    drop(guard);
+    if let Some(space) = flush {
+        let state = app.clone();
+        let n = space.clone();
+        app.workers
+            .run(&space, move |db| router::flush(&state, db, &n))?;
+    }
     if notify {
         app.wake()
     }
@@ -374,7 +426,7 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
     if !matches!(filter, "active" | "all" | "inactive" | "connected") {
         return Err(invalid("Invalid actor filter"));
     }
-    let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),
+    let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),max(p.last_activity_ms),
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_nuums j WHERE j.agent_id=a.agent_id AND j.nuum_id=?2)))
         FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.nuum_id=?2)
@@ -386,8 +438,9 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
     let mut rows = vec![];
     while let Some(row) = r.next()? {
         let last: Option<i64> = row.get(4)?;
-        let online: bool = row.get(5)?;
-        let active = last.is_some_and(|ts| ts > t - WEEK);
+        let activity: Option<i64> = row.get(5)?;
+        let online: bool = row.get(6)?;
+        let active = activity.is_some_and(|ts| ts > t - WEEK);
         if match filter {
             "all" => true,
             "inactive" => !active,
@@ -398,7 +451,7 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
             rows.push(json!({
                 "id":id,"actor_id":id,"agent_id":id,"name":row.get::<_,String>(1)?,
                 "description":row.get::<_,String>(2)?,"kind":row.get::<_,String>(3)?,
-                "last_connected_ms":last,"connected":online,"active":active
+                "last_connected_ms":last,"last_activity_ms":activity,"connected":online,"active":active
             }));
         }
     }

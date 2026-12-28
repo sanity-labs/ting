@@ -158,10 +158,15 @@ pub fn archive(app: &App, req: &Call, kind: &str, id: &str) -> Result {
     };
     // Serialize the fence after already admitted sends in this space.
     let (state, token, id) = (app.clone(), req.token.clone(), id.to_owned());
-    app.workers.run(&space, move |_| {
+    let uu = space.clone();
+    app.workers.run(&space, move |db| {
         let mut guard = state.db()?;
         let tx = guard.transaction()?;
         auth::user(&tx, &token)?;
+        tx.execute("INSERT INTO pending_subscriptions(id,space,actor,channel,joined,created_ms)
+            SELECT 'evt-'||lower(hex(randomblob(12))),space_id,agent_id,channel_id,0,?
+            FROM channel_joins JOIN channels ON id=channel_id WHERE space_id=? AND (? IS NULL OR channel_id=?)",
+            params![now(),uu,channel.then_some(&id),id])?;
         if channel {
             tx.execute("UPDATE channels SET state='archived' WHERE id=?", [&id])?;
             tx.execute("DELETE FROM channel_joins WHERE channel_id=?", [&id])?;
@@ -179,6 +184,8 @@ pub fn archive(app: &App, req: &Call, kind: &str, id: &str) -> Result {
             )?;
         }
         tx.commit()?;
+        drop(guard);
+        router::flush(&state,db,&uu)?;
         state.wake();
         Ok(json!({"id":id,"state":"archived"}))
     })

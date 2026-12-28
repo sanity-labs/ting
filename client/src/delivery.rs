@@ -26,6 +26,9 @@ pub fn summary(v: &Value) -> String {
         safe(&v["sender"]),
         safe(&v["reference"])
     );
+    if let Some(n) = v["ordinal"].as_i64() {
+        s += &format!("  (#{n})");
+    }
     if let Some(to) = v["to"]
         .as_array()
         .filter(|t| t.len() > 1 || (!t.is_empty() && v["channel"].is_string()))

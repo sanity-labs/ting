@@ -156,7 +156,7 @@ fn dispatch(app: &App, req: &Call) -> Result {
                 drop(db);
                 return catalog::archive(app, req, kind, id);
             }
-            (_, ["connect" | "status" | "me" | "connection"])
+            (_, ["connect" | "status" | "iam" | "me" | "connection"])
             | (_, ["connection", "renew"])
             | (_, ["spaces" | "channels", _, "join"]) => {
                 drop(db);
@@ -172,15 +172,17 @@ fn dispatch(app: &App, req: &Call) -> Result {
             messages::send(app, req, &space, &a, Some(ch))
         }
         ("GET", ["spaces", uu, "messages", mid]) => messages::read(app, req, uu, &a, mid),
-        ("GET", ["spaces", uu, "inbox"]) => messages::inbox(app, req, &a, Some(uu), None),
+        ("GET", ["spaces", uu, "inbox"]) => router::inbox(app, req, &a, Some(uu), None),
         ("GET", ["channels", ch, "inbox"]) => {
             let space = catalog::owner(&*app.db()?, ch, false)?;
-            messages::inbox(app, req, &a, Some(&space), Some(ch))
+            router::inbox(app, req, &a, Some(&space), Some(ch))
         }
-        ("GET", ["inbox"]) => messages::inbox(app, req, &a, None, None),
-        ("GET", ["spaces", uu, "events"]) => messages::pull(app, req, &a, uu),
-        ("GET", ["connection", "events"]) => messages::poll(app, req, &a),
-        ("POST", ["spaces", uu, "events", batch, "ack"]) => messages::ack(app, req, &a, uu, batch),
+        ("POST", ["inbox", "mark"]) => router::mark(app, req, &a),
+        ("GET", ["inbox", ordinal]) => router::lookup(app, req, &a, ordinal),
+        ("GET", ["inbox"]) => router::inbox(app, req, &a, None, None),
+        ("GET", ["spaces", uu, "events"]) => router::pull(app, req, &a, uu),
+        ("GET", ["connection", "events"]) => router::poll(app, req, &a),
+        ("POST", ["spaces", uu, "events", batch, "ack"]) => router::ack(app, req, &a, uu, batch),
         _ => Err(missing()),
     }
 }

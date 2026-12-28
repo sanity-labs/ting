@@ -9,6 +9,7 @@ type Queue = mpsc::SyncSender<Job>;
 pub struct Pool {
     dir: PathBuf,
     idle: Duration,
+    actors: bool,
     queues: Arc<Mutex<HashMap<String, Queue>>>,
 }
 impl Pool {
@@ -16,11 +17,21 @@ impl Pool {
         Self {
             dir,
             idle,
+            actors: false,
             queues: Default::default(),
         }
     }
+    pub fn actors(dir: PathBuf, idle: Duration) -> Self {
+        Self {
+            actors: true,
+            ..Self::new(dir, idle)
+        }
+    }
+    pub fn exists(&self, id: &str) -> Result<bool> {
+        self.path(id)?.try_exists().map_err(|_| unavailable())
+    }
     fn path(&self, uu: &str) -> Result<PathBuf> {
-        if !valid(uu, "uu", 5) {
+        if !valid(uu, if self.actors { "iam-" } else { "uu" }, 5) {
             return Err(missing());
         }
         Ok(self.dir.join(format!("{uu}.sqlite")))
@@ -99,7 +110,7 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !matches!(version, 1 | 2)
+    if !matches!(version, 1..=3)
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
@@ -112,9 +123,27 @@ fn verify(db: &Connection, uu: &str) -> Result<()> {
             PRAGMA user_version=2;
             COMMIT;")?;
     }
+    if version < 3 {
+        db.execute_batch(include_str!("nuum.sql"))?;
+        db.execute_batch(include_str!("upgrade_space.sql"))?;
+    }
     Ok(())
 }
 fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
+    if uu.starts_with("iam-") {
+        let db = Connection::open(path)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            db.execute_batch(include_str!("actor.sql"))?;
+            db.execute("INSERT INTO identity VALUES(?)", [uu])?;
+            db.execute_batch("COMMIT")?;
+        } else if version != 1
+            || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+        {
+            return Err(unavailable());
+        }
+        return Ok(db);
+    }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     verify(&db, uu)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;

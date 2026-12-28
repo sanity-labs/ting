@@ -1,25 +1,24 @@
 PRAGMA foreign_keys=ON;
 PRAGMA journal_mode=WAL;
 BEGIN;
-CREATE TABLE identity(id TEXT PRIMARY KEY) STRICT;
-CREATE TABLE messages(
- id TEXT PRIMARY KEY, sender TEXT NOT NULL, created_ms INTEGER NOT NULL,
- thread_id TEXT NOT NULL REFERENCES messages(id), parent TEXT REFERENCES messages(id),
- tldr TEXT NOT NULL, body TEXT, has_body INTEGER NOT NULL, channel_id TEXT
+CREATE TABLE IF NOT EXISTS identity(id TEXT PRIMARY KEY) STRICT;
+CREATE TABLE events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+ type TEXT NOT NULL, actor_id TEXT NOT NULL, created_ms INTEGER NOT NULL,
+ resource_id TEXT, channel_id TEXT, thread_id TEXT REFERENCES events(id),
+ reply_to TEXT REFERENCES events(id), tldr TEXT, catch_up_ms INTEGER,
+ CHECK(type != 'message' OR (thread_id IS NOT NULL AND tldr IS NOT NULL))
 ) STRICT;
-CREATE INDEX thread_messages ON messages(thread_id);
-CREATE TABLE recipients(
- message_id TEXT REFERENCES messages(id), agent_id TEXT NOT NULL,
+CREATE INDEX subscription_history ON events(actor_id,channel_id,seq)
+ WHERE type IN ('subscription.joined','subscription.left');
+CREATE INDEX event_threads ON events(thread_id) WHERE thread_id IS NOT NULL;
+CREATE TABLE event_bodies(
+ event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL
+) STRICT;
+-- Only legacy imports have frozen channel recipients (direct=0).
+CREATE TABLE event_recipients(
+ event_seq INTEGER REFERENCES events(seq), actor_id TEXT NOT NULL,
  direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0,1)),
- PRIMARY KEY(message_id,agent_id)
+ PRIMARY KEY(event_seq,actor_id)
 ) STRICT;
-CREATE TABLE inbox_events(
- agent_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
- source_ref TEXT NOT NULL, created_ms INTEGER NOT NULL, summary TEXT NOT NULL,
- batch_id TEXT, read_at_ms INTEGER,
- PRIMARY KEY(agent_id,seq), UNIQUE(agent_id,kind,source_ref)
-) STRICT;
-CREATE INDEX inbox_time ON inbox_events(agent_id,created_ms DESC,seq DESC);
-CREATE INDEX inbox_unread ON inbox_events(agent_id,seq) WHERE read_at_ms IS NULL;
-CREATE INDEX inbox_batches ON inbox_events(agent_id,batch_id);
-PRAGMA user_version=2;
+PRAGMA user_version=3;
