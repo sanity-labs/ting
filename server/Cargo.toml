@@ -11,11 +11,14 @@ clap.workspace=true
 serde.workspace=true
 serde_json.workspace=true
 rand.workspace=true
+base64.workspace=true
+chrono.workspace=true
 axum="0.8"
 tokio={version="1",features=["rt-multi-thread","macros","net","sync","time","signal"]}
 rusqlite={version="0.37",features=["bundled"]}
 sha2="0.10"
 subtle="2"
+ring="0.17"
 
 [dev-dependencies]
 tempfile="3"

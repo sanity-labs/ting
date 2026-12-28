@@ -1,5 +1,7 @@
 """Run against the two compiled binaries, using only disposable loopback data."""
 
+import base64
+import http.client
 import json
 import os
 import secrets
@@ -7,6 +9,7 @@ import select
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -145,6 +148,451 @@ class Nuum(unittest.TestCase):
             "send", self.uu, "--to", recipient, "--tldr", summary, actor="a", **kw
         )
 
+    def http(
+        self, method, path, body=None, *, token=None, identity=None, code=200, **headers
+    ):
+        headers["Authorization"] = "Bearer " + (token or self.env["NUUM_TOKEN"])
+        if identity:
+            headers["X-Nuum-Identity"] = identity
+        conn = http.client.HTTPConnection(
+            self.env["NUUM_URL"].split("//")[1], timeout=6
+        )
+        try:
+            conn.request(
+                method,
+                "/v1/" + path,
+                json.dumps(body) if body is not None else None,
+                headers,
+            )
+            response = conn.getresponse()
+            value = json.load(response)
+            self.assertEqual(
+                response.status,
+                code,
+                (path, value.get("message") if isinstance(value, dict) else value),
+            )
+            return value
+        finally:
+            conn.close()
+
+    def restrict(self, **manifest):
+        return self.http("POST", "tokens/restrict", manifest)["token"]
+
+    def test_restricted_management(self):
+        empty = self.restrict()
+        self.assertEqual(self.http("GET", "spaces", token=empty)["items"], [])
+        self.assertEqual(self.http("GET", "actors", token=empty)["items"], [])
+        self.http("POST", "connect", {"instance": "test"}, token=empty, code=403)
+        self.http("GET", "inbox", token=empty, code=403)
+        self.http("POST", "spaces", {"title": "no"}, token=empty, code=403)
+        self.http("POST", "tokens/restrict", {}, token=empty, code=403)
+        self.http(
+            "POST", "tokens/restrict", {}, token=self.env["NUUM_ADMIN_TOKEN"], code=401
+        )
+        for bad in [
+            {"iam": "*"},
+            {"actions": ["unsupported"]},
+            {"channels": ["bad"]},
+            {"users": "subscribed"},
+            {"spaces": "channel"},
+            {"identity": None},
+            {"manage": {"everything": True}},
+            {"manage": [True]},
+            {"expires": "2000-01-01T00:00:00Z"},
+        ]:
+            self.http("POST", "tokens/restrict", bad, code=422)
+        manager = self.restrict(manage={"spaces": True})
+        space = self.http("POST", "spaces", {"title": "Managed"}, token=manager)["id"]
+        self.assertEqual(len(self.http("GET", "spaces", token=manager)["items"]), 2)
+        self.http("GET", f"spaces/{space}/actors", token=manager, code=403)
+        self.http(
+            "POST", "channels", {"title": "No", "space": space}, token=manager, code=403
+        )
+        self.http("PUT", f"spaces/{space}/join", {}, token=manager, code=403)
+        self.http(
+            "GET", f"spaces/{space}/messages/msg-123456789012", token=manager, code=403
+        )
+        cm = self.restrict(manage={"channels": True}, spaces=[space])
+        self.http(
+            "POST", "channels", {"space": self.uu, "title": "No"}, token=cm, code=403
+        )
+        ch = self.http(
+            "POST", "channels", {"space": space, "title": "Managed"}, token=cm
+        )["id"]
+        self.http("POST", f"channels/{ch}/archive", {}, token=cm)
+        self.http("POST", f"spaces/{space}/archive", {}, token=manager)
+        self.assertEqual(self.call("list", "actors")["items"], [])
+        auto = self.restrict(
+            identity="app:new",
+            spaces="subscribed",
+            channels="subscribed",
+            manage={"spaces": True, "channels": True, "subscriptions": True},
+        )
+        space = self.http("POST", "spaces", {"title": "Auto"}, token=auto)["id"]
+        ch = self.http(
+            "POST", "channels", {"space": space, "title": "Auto"}, token=auto
+        )["id"]
+        joined = self.http("GET", "status", token=auto)["joined"]
+        self.assertEqual(joined[0]["channels"][0]["id"], ch)
+        self.http("PUT", f"spaces/{self.uu}/join", {}, token=auto, code=403)
+
+    def test_identity_grants(self):
+        identity = "cottn:agent:1234"
+        token = self.restrict(
+            identity=identity, name="Luca", description="Monitor", spaces=[self.uu]
+        )
+        self.http("GET", "status", token=token, code=404)
+        self.http(
+            "POST", "connect", {"spaces": [], "instance": "test"}, token=token, code=403
+        )
+        self.http(
+            "POST",
+            "connect",
+            {"name": "Other", "instance": "test"},
+            token=token,
+            code=403,
+        )
+        self.http("GET", "status", token=token, identity="codex:a", code=403)
+        self.http("POST", "iam", {"name": "Other"}, token=token, code=403)
+        self.assertEqual(self.call("list", "actors")["items"], [])
+        env = {"NUUM_TOKEN": token}
+        actor = self.call("iam", "--kind", "system", actor="a", env=env)
+        self.assertEqual((actor["name"], actor["description"]), ("Luca", "Monitor"))
+        self.assertEqual(
+            self.call("iam", env={**env, "OPENCODE_SESSION_ID": "other"})["actor_id"],
+            actor["actor_id"],
+        )
+        self.call("iam", "--identity", "other", env=env, error="403")
+        self.call("join", self.uu, env=env, error="403")
+        self.call("iam", "--name", "bad", env=env, error="403")
+        self.http("PATCH", "me", {"description": "bad"}, token=token, code=403)
+        self.http(
+            "POST",
+            "iam",
+            {"name": "bad"},
+            token=self.restrict(identity=identity),
+            code=403,
+        )
+        self.call("join", self.uu, "--identity", identity)
+        self.assertEqual(self.call("status", env=env)["joined"][0]["id"], self.uu)
+        self.call("leave", self.uu, env=env, error="403")
+        self.call("iam", "--name", "New", "--identity", identity)
+        self.http("GET", "status", token=token, code=409)
+        self.assertEqual(self.call("iam", "--identity", identity)["name"], "New")
+        legacy = {"X-Nuum-Harness": "codex", "X-Nuum-External": "legacy"}
+        old = self.http("PUT", f"spaces/{self.uu}/join", {}, **legacy)
+        self.assertEqual(
+            self.call("iam", "--identity", "codex:legacy")["actor_id"], old["actor_id"]
+        )
+        self.http("GET", "status", identity="other", code=422, **legacy)
+
+    def test_managed_subscriptions_and_direct_grants(self):
+        u = self.uu
+        ch = self.call("create", "channel", "--title", "Managed", "--space", u)["id"]
+        self.call("join", ch, actor="a")
+        b = self.http(
+            "POST", "connect", {"instance": "b", "spaces": [u]}, identity="app:b"
+        )["actor_id"]
+        c = self.http(
+            "POST", "connect", {"instance": "c", "spaces": [u]}, identity="app:c"
+        )["actor_id"]
+        role = {
+            "identity": "codex:a",
+            "spaces": "subscribed",
+            "channels": "subscribed",
+            "users": [b],
+        }
+        limited = self.restrict(**role)
+        self.send(b, env={"NUUM_TOKEN": limited}, error="403")
+        granted = self.restrict(**role, actions=["message.send"])
+        env = {"NUUM_TOKEN": granted}
+        self.send(b, env=env)
+        self.send(c, env=env, error="403")
+        self.call("send", "--channel", ch, "--tldr", "yes", env=env)
+        self.call("leave", ch, actor="a")
+        self.call("send", "--channel", ch, "--tldr", "no", env=env, error="403")
+        self.assertEqual(self.call("list", "channels", env=env)["items"], [])
+        self.call("leave", u, actor="a")
+        self.assertEqual(self.call("list", "spaces", env=env)["items"], [])
+        self.send(b, env=env, error="403")
+        self.call("join", ch, actor="a")
+        self.assertEqual(self.call("list", "channels", env=env)["items"][0]["id"], ch)
+
+    def test_restricted_routing_and_copies(self):
+        u = self.uu
+        other = self.call("create", "space", "--title", "Hidden")["id"]
+
+        def channel(title):
+            return self.call("create", "channel", "--space", u, "--title", title)["id"]
+
+        visible, hidden = channel("Visible"), channel("Hidden")
+        self.call("join", visible, "--name", "Original", actor="a")
+        self.call("join", hidden, actor="a")
+        for resource in [visible, hidden, other]:
+            b = self.call("join", resource, actor="b")["actor_id"]
+        a = self.call("iam", actor="a")["actor_id"]
+        token = self.restrict(
+            identity="codex:b",
+            spaces=[u],
+            channels=[visible],
+            users="channel",
+            actions=["message.send"],
+            manage={"subscriptions": True},
+        )
+        env = {"NUUM_TOKEN": token}
+        self.assertEqual(len(self.call("list", "channels", env=env)["items"]), 1)
+        self.assertEqual(len(self.call("status", env=env)["joined"]), 1)
+        self.call("read", hidden, env=env, error="403")
+        self.call("list", "actors", "--channel", hidden, env=env, error="403")
+
+        def publish(ch):
+            return self.call(
+                "send", "--channel", ch, "--tldr", ch, actor="a", data="Body " + ch
+            )["reference"]
+
+        skipped = publish(hidden)
+        ref = publish(visible)
+        lease = self.http(
+            "POST", "connect", {"instance": "b", "spaces": [u]}, token=token
+        )["lease"]
+        self.assertEqual(len(self.call("status", actor="b")["joined"]), 2)
+        batch = self.http(
+            "GET", "connection/events", token=token, **{"X-Nuum-Lease": lease}
+        )
+        self.assertEqual([x["reference"] for x in batch["events"]], [ref])
+        self.assertNotIn("body_id", json.dumps(batch))
+        self.assertNotIn("body", batch["events"][0])
+        self.call("read", skipped, env=env, error="403")
+        self.call("send", "--reply", "1", "--tldr", "allowed", env=env)
+        no_users = {
+            "NUUM_TOKEN": self.restrict(
+                identity="codex:b", spaces="*", channels="*", actions="*"
+            )
+        }
+        self.call("send", "--reply", "1", "--tldr", "denied", env=no_users, error="403")
+        self.call(
+            "send",
+            "--channel",
+            visible,
+            "--to",
+            a,
+            "--tldr",
+            "denied",
+            env=no_users,
+            error="403",
+        )
+        self.call("send", "--channel", visible, "--tldr", "allowed", env=no_users)
+        self.call("send", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
+        self.call("leave", visible, actor="a")
+        self.call("iam", "--name", "Renamed", actor="a")
+        self.call("send", "--reply", "1", "--tldr", "denied", env=env, error="403")
+        self.assertEqual(
+            [x["id"] for x in self.call("list", "actors", env=env)["items"]], [b]
+        )
+        self.call("leave", visible, actor="b")
+        narrow = {"NUUM_TOKEN": self.restrict(identity="codex:b")}
+        for key in ["1", ref]:
+            copy = self.call("read", key, env=narrow)
+            self.assertEqual(
+                (copy["sender_name"], copy["body"]), ("Original", "Body " + visible)
+            )
+            self.assertNotIn("body_id", copy)
+        self.call("mark", "read", "--through", "1", env=narrow)
+        self.http("DELETE", "connection", token=token, **{"X-Nuum-Lease": lease})
+        self.http("POST", "connect", {"instance": "full"}, identity="codex:b")
+        items = self.call("inbox", "--unread", actor="b")["items"]
+        self.assertEqual([row["reference"] for row in items], [skipped])
+        self.http(
+            "POST",
+            f"spaces/{u}/messages",
+            {"body_id": "x", "tldr": "x", "to": [a]},
+            identity="codex:b",
+            code=422,
+        )
+        with sqlite3.connect(Path(self.tmp) / "actors" / (b + ".sqlite")) as db:
+            body_id = db.execute(
+                "SELECT body_id FROM inbox WHERE ordinal=1"
+            ).fetchone()[0]
+            self.assertEqual(len(body_id), 64)
+        with sqlite3.connect(Path(self.tmp) / "nuums" / (u + ".sqlite")) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT body FROM event_bodies WHERE body_id=?", (body_id,)
+                ).fetchone()[0],
+                "Body " + visible,
+            )
+        for action in ["join", "leave"]:
+            event = self.call(action, visible, "--body", "control body", actor="b")[
+                "event"
+            ]
+            self.assertEqual(
+                self.call("read", event, actor="b")["body"], "control body"
+            )
+            self.call("read", event, actor="a", error="404")
+
+    def test_upgrade_identity_and_copies(self):
+        u = self.uu
+        sender = self.call("join", u, "--name", "Old name", actor="a")["actor_id"]
+        manual = self.call("join", u)
+        self.assertEqual(manual["identity"], manual["session"])
+        recipient = manual["actor_id"]
+        identity = manual["identity"]
+        self.http("POST", "connect", {"instance": "fixture"}, identity=identity)
+        self.send(recipient, data="original body")
+        self.http("GET", "inbox", identity=identity)
+        self.http("POST", "inbox/mark", {"read": True, "through": 1}, identity=identity)
+        token = self.restrict(identity=identity)
+        stop(self.server)
+        # Restore the on-disk shapes and binding fields used by v3.
+        root = Path(self.tmp)
+        with sqlite3.connect(root / "registry.sqlite") as db:
+            db.executescript("""
+                DROP INDEX by_identity;
+                ALTER TABLE agents DROP COLUMN identity;
+                UPDATE agents SET harness='codex',external_id='a' WHERE external_id='codex:a';
+                ALTER TABLE pending_subscriptions DROP COLUMN body;
+                DROP TABLE legacy_actors;
+                PRAGMA user_version=3;
+            """)
+        with sqlite3.connect(root / "nuums" / (u + ".sqlite")) as db:
+            db.executescript("""
+                ALTER TABLE event_bodies RENAME TO tmp_bodies;
+                CREATE TABLE event_bodies(event_seq INTEGER PRIMARY KEY REFERENCES events(seq),body TEXT NOT NULL) STRICT;
+                INSERT INTO event_bodies SELECT event_seq,body FROM tmp_bodies;
+                DROP TABLE tmp_bodies;
+                PRAGMA user_version=3;
+            """)
+        with sqlite3.connect(root / "actors" / (recipient + ".sqlite")) as db:
+            db.executescript("""
+                DROP INDEX inbox_reference;
+                ALTER TABLE inbox DROP COLUMN body_id;
+                UPDATE inbox SET envelope=json_remove(envelope,'$.sender_name');
+                PRAGMA user_version=1;
+            """)
+        self.start_server()
+        self.assertEqual(self.call("iam", "--identity", "codex:a")["actor_id"], sender)
+        self.assertEqual(self.call("iam", "--session", identity)["actor_id"], recipient)
+        self.call("iam", "--name", "New name", actor="a")
+        env = {"NUUM_TOKEN": token}
+        item = self.call("inbox", env=env)["items"][0]
+        self.assertEqual((item["ordinal"], item["sender_name"]), (1, "Old name"))
+        self.assertIsNotNone(item["read_at_ms"])
+        self.assertEqual(self.call("read", "1", env=env)["body"], "original body")
+        stop(self.server)
+        self.env["NUUM_ADMIN_TOKEN"] = secrets.token_hex(32)
+        self.start_server()
+        self.http("GET", "status", token=token, code=401)
+        self.assertEqual(
+            self.call("read", "1", "--identity", identity)["sender_name"], "Old name"
+        )
+
+    def test_expiry_during_wait(self):
+        result = subprocess.run(
+            [BIN / "nuum", "restricted", "--identity", "app:wait", "--expires", "1s"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        token = result.stdout.strip()
+        lease = self.http("POST", "connect", {"instance": "test"}, token=token)["lease"]
+        headers = {"X-Nuum-Lease": lease}
+        self.http("GET", "connection/events?wait=10", token=token, code=401, **headers)
+        self.assertFalse(self.http("GET", "status", identity="app:wait")["connected"])
+
+    def test_restricted_wrapper(self):
+        parent = dict(
+            self.env,
+            NUUM_IDENTITY="stale",
+            NUUM_SESSION_ID="old",
+            CODEX_THREAD_ID="current",
+        )
+
+        def run(*args, data=""):
+            return subprocess.run(
+                [BIN / "nuum", "restricted", *args],
+                env=parent,
+                check=False,
+                input=data,
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+
+        p = run(data='{"identity":"*","spaces":"*"}')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("nuum_"))
+        self.assertEqual(
+            self.http("GET", "spaces", token=p.stdout.strip())["items"][0]["id"],
+            self.uu,
+        )
+        child = """import os,sys
+assert os.environ["NUUM_IDENTITY"]=="app:agent"
+assert "NUUM_ADMIN_TOKEN" not in os.environ and "NUUM_SESSION_ID" not in os.environ
+assert os.environ["CODEX_THREAD_ID"]=="current"
+assert os.environ["NUUM_TOKEN"].startswith("nuum_")
+assert sys.argv[1:]==["one two","--json","$HOME"]
+assert sys.stdin.read()=="child data"
+sys.exit(17)"""
+        p = run(
+            "--identity",
+            "app:agent",
+            "--space",
+            self.uu,
+            "--users",
+            "*",
+            "--channel",
+            "subscribed",
+            "--action",
+            "message.send",
+            "--expires",
+            "24h",
+            "--",
+            sys.executable,
+            "-c",
+            child,
+            "one two",
+            "--json",
+            "$HOME",
+            data="child data",
+        )
+        self.assertEqual(p.returncode, 17, p.stderr)
+        self.assertEqual(p.stdout + p.stderr, "")
+        self.assertNotEqual(run("--manifest", "{}", "--identity", "*").returncode, 0)
+        self.assertNotEqual(run("--manifest", '{"users":[],"users":"*"}').returncode, 0)
+        p = run("--manifest", '{"bad":true}', "--", sys.executable, "-c", "print(1)")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, "")
+
+    def test_restricted_revocation(self):
+        token = self.restrict(identity="app:b", spaces="*")
+        altered = json.loads(base64.urlsafe_b64decode(token[5:] + "=="))
+        altered["c"][0]["i"] = '{"identity":"*"}'
+        fake = "nuum_" + base64.urlsafe_b64encode(
+            json.dumps(altered).encode()
+        ).decode().rstrip("=")
+        self.http("GET", "spaces", token=fake, code=401)
+        lease = self.http("POST", "connect", {"instance": "test"}, token=token)["lease"]
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(
+                self.http,
+                "GET",
+                "connection/events?wait=10",
+                token=token,
+                code=401,
+                **{"X-Nuum-Lease": lease},
+            )
+            time.sleep(0.1)
+            self.call("token", "revoke", self.token["id"])
+            waiting.result(timeout=3)
+        self.http("GET", "status", token=token, code=401)
+        self.env["NUUM_TOKEN"] = self.call("token", "mint", "--label", "new")["token"]
+        self.assertFalse(self.http("GET", "status", identity="app:b")["connected"])
+        token = self.restrict(identity="app:b")
+        self.call("token", "revoke-all")
+        self.http("GET", "status", token=token, code=401)
+
     def test_delivery_replies_and_replay(self):
         u = self.uu
         _, a = self.connect("a", u, "--name", "Luca")
@@ -257,7 +705,7 @@ class Nuum(unittest.TestCase):
         )
 
     def test_system_publisher(self):
-        self.call("iam", actor="new", error="No session")
+        self.call("iam", actor="new", error="No identity")
         self.assertEqual(self.call("list", "actors")["items"], [])
         row = self.call(
             "iam",
@@ -400,7 +848,7 @@ class Nuum(unittest.TestCase):
     def test_identity_and_subscriptions(self):
         u = self.uu
         v = self.call("create", "space", "--title", "Other")["id"]
-        self.call("status", actor="a", error="No session")
+        self.call("status", actor="a", error="No identity")
         self.call(
             "status",
             actor="a",

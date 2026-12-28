@@ -75,17 +75,32 @@ impl Drop for Wait {
 
 pub struct Call {
     pub method: String,
-    path: String,
+    pub path: String,
     pub token: String,
+    pub auth: restricted::Grant,
+    pub identity: String,
     pub session: String,
-    pub harness: String,
-    pub external: String,
     pub lease: String,
     pub key: String,
     pub body: Value,
     query: BTreeMap<String, String>,
 }
 impl Call {
+    #[cfg(test)]
+    pub fn test(app: &App) -> Self {
+        Self {
+            method: String::new(),
+            path: String::new(),
+            token: String::new(),
+            auth: restricted::Grant::parse(app, "", false).unwrap(),
+            identity: String::new(),
+            session: String::new(),
+            lease: String::new(),
+            key: String::new(),
+            body: json!({}),
+            query: BTreeMap::new(),
+        }
+    }
     pub fn param(&self, k: &str) -> Option<&str> {
         self.query.get(k).map(String::as_str)
     }
@@ -153,13 +168,67 @@ pub async fn handle(
         .strip_prefix("/v1/")
         .ok_or_else(missing)?
         .to_owned();
+    if path == "tokens/restrict" && !bytes.is_empty() {
+        // Typed deserialization detects duplicate fields before the JSON
+        // object used for signing has a chance to collapse them.
+        serde_json::from_slice::<policy::Policy>(&bytes)
+            .map_err(|_| invalid("Unknown, duplicate or malformed restriction"))?;
+    }
+    let auth = restricted::Grant::parse(&app, &token, path.starts_with("admin/"))?;
+    for key in [
+        "authorization",
+        "x-nuum-identity",
+        "x-nuum-session",
+        "x-nuum-harness",
+        "x-nuum-external",
+    ] {
+        if headers.get_all(key).iter().count() > 1
+            || headers
+                .get(key)
+                .is_some_and(|s| s.to_str().is_err() || s.is_empty())
+        {
+            return Err(invalid("Invalid or duplicate selector header"));
+        }
+    }
+    let mut identity = header("x-nuum-identity");
+    let session = header("x-nuum-session");
+    let harness = header("x-nuum-harness");
+    let external = header("x-nuum-external");
+    if !identity.is_empty() {
+        policy::identity(&identity)?
+    }
+    if !harness.is_empty() || !external.is_empty() {
+        if !identity.is_empty()
+            || !session.is_empty()
+            || !matches!(harness.as_str(), "codex" | "claude" | "opencode")
+        {
+            return Err(invalid("Ambiguous identity or unknown harness"));
+        }
+        check_text(&external, 512, "conversation ID")?;
+        identity = format!("{harness}:{external}");
+    }
+    if !session.is_empty() && !identity.is_empty() {
+        return Err(invalid("Conflicting identity selectors"));
+    }
+    if let Some(fixed) = auth.policy.identity.as_deref().filter(|s| *s != "*") {
+        policy::require(
+            (identity.is_empty() || identity == fixed) && (session.is_empty() || session == fixed),
+        )?;
+        identity = fixed.to_owned();
+    }
+    if auth.policy.identity.is_none() {
+        policy::require(identity.is_empty() && session.is_empty())?
+    }
+    if body.get("body_id").is_some() {
+        return Err(invalid("Body IDs are private"));
+    }
     let req = Arc::new(Call {
+        auth,
+        identity,
         method: method.to_string(),
         path,
         token,
-        session: header("x-nuum-session"),
-        harness: header("x-nuum-harness"),
-        external: header("x-nuum-external"),
+        session,
         lease: header("x-nuum-lease"),
         key: header("idempotency-key"),
         body,
@@ -174,7 +243,10 @@ pub async fn handle(
     } else {
         0
     };
-    let until = Instant::now() + Duration::from_secs(wait);
+    let mut until = Instant::now() + Duration::from_secs(wait);
+    if let Some(expiry) = req.auth.expires {
+        until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
+    }
     loop {
         // Bound active SQLite work, never the number of sleeping listeners.
         let permit = app
@@ -196,6 +268,9 @@ pub async fn handle(
             return Ok(Json(result));
         };
         if Instant::now() >= until || timeout_at(until, listener.signal.notified()).await.is_err() {
+            if req.auth.expires.is_some_and(|t| now() >= t) {
+                return Err(auth::denied());
+            }
             return Ok(Json(Value::Null));
         }
     }
@@ -213,10 +288,13 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
     let op = (req.method.as_str(), path.as_slice());
     let a = {
         let db = app.db()?;
-        auth::user(&db, &req.token)?;
+        let parent = auth::user(&db, req)?;
         match op {
+            ("POST", ["tokens", "restrict"]) => return restricted::issue(app, req, &parent),
             ("GET", [kind @ ("spaces" | "channels")]) => return catalog::list(&db, req, kind),
-            ("GET", [kind @ ("spaces" | "channels"), id]) => return catalog::read(&db, kind, id),
+            ("GET", [kind @ ("spaces" | "channels"), id]) => {
+                return catalog::read(&db, req, kind, id);
+            }
             ("PATCH", [kind @ ("spaces" | "channels"), id]) => {
                 return catalog::update(&db, req, kind, id);
             }
@@ -253,7 +331,9 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
             let space = catalog::owner(&*app.db()?, ch, false)?;
             messages::send(app, req, &space, &a, Some(ch))
         }
-        ("GET", ["spaces", uu, "messages", mid]) => messages::read(app, req, uu, &a, mid),
+        ("GET", ["spaces", uu, "messages" | "events", mid]) => {
+            messages::read(app, req, uu, &a, mid)
+        }
         ("GET", ["spaces", uu, "inbox"]) => router::inbox(app, req, &a, Some(uu), None),
         ("GET", ["channels", ch, "inbox"]) => {
             let space = catalog::owner(&*app.db()?, ch, false)?;

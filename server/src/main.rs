@@ -2,6 +2,8 @@ mod api;
 mod auth;
 mod catalog;
 mod messages;
+mod policy;
+mod restricted;
 mod router;
 mod sessions;
 mod workers;
@@ -167,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(version <= 3, "This server cannot open a newer registry");
+    anyhow::ensure!(version <= 4, "This server cannot open a newer registry");
     if version == 1 {
         db.execute_batch(
             "BEGIN;
@@ -179,6 +181,17 @@ async fn main() -> anyhow::Result<()> {
     }
     if matches!(version, 1 | 2) {
         db.execute_batch(include_str!("upgrade_registry.sql"))?;
+    }
+    if version != 0 && version < 4 {
+        db.execute_batch("BEGIN;
+          ALTER TABLE agents ADD COLUMN identity TEXT GENERATED ALWAYS AS
+            (CASE harness WHEN 'manual' THEN session_id WHEN 'identity' THEN external_id ELSE harness||':'||external_id END) VIRTUAL;
+          CREATE UNIQUE INDEX by_identity ON agents(scope_id,identity);
+          ALTER TABLE pending_subscriptions ADD COLUMN body TEXT;
+          CREATE TABLE legacy_actors(actor TEXT PRIMARY KEY) STRICT;
+          INSERT INTO legacy_actors SELECT agent_id FROM agents;
+          PRAGMA user_version=4;
+          COMMIT;")?;
     }
     db.execute_batch(include_str!("registry.sql"))?;
     let idle = Duration::from_secs(args.idle_seconds.max(1));

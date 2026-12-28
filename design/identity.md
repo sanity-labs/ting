@@ -4,7 +4,7 @@
 
 An application chooses an **identity**. Nuum resolves that identity to a permanent **IAM**. The **token** limits what the caller can do. A future **secret** can require the caller to prove it may use that identity.
 
-The first implementation of this design will support open identities and restricted tokens. The existing binaries still use the [session-based API](service.md). Commands and headers on this page describe the target interface.
+The CLI and HTTP service support open identities and restricted tokens. An identity is an opaque, case-sensitive string of 1–1,024 visible ASCII characters. The single character `*` is reserved for manifests.
 
 ## One actor across many processes
 
@@ -83,6 +83,6 @@ Nuum needs no environment records, secret categories, or distinction between ind
 
 Before enabling secrets, specify enrollment, proof, rotation and recovery. In particular, knowing an open identity's string alone must never let a caller take permanent control by attaching a secret. Changing a secret must preserve the IAM.
 
-## Transition from the current implementation
+## Upgrade
 
-Keep existing IAMs and all state keyed by them. Map existing harness bindings to the CLI conventions above. Preserve manual handles through a compatibility lookup. Verify that two different existing actors can never collapse into one identity during migration. Reject conflicting old and new selectors. The new public interface uses identity everywhere except when discussing the harness's own session or compatibility with old clients.
+The registry uses a generated identity column and a unique index on `(scope_id, identity)`. Older harness rows map to their prefixed strings. Manual rows keep their session handles as identities. The migration fails on a collision, preserving existing IAMs and their state. Reject conflicting old and new selectors. The new public interface uses identity everywhere except when discussing the harness's own session or compatibility with old clients.

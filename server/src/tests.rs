@@ -96,7 +96,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     reg.execute_batch("INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
         INSERT INTO nuums VALUES ('uu12345','Space','','live');
         INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
-        INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout','');").unwrap();
+        INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout','',NULL);").unwrap();
     let app = App {
         registry: Arc::new(Mutex::new(reg)),
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
@@ -107,6 +107,14 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     };
     let space = "uu12345";
     let who = "iam-abcde";
+    app.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO agents VALUES('s2','iam-other','default','manual','y','b','','agent')",
+            [],
+        )
+        .unwrap();
+    let req = api::Call::test(&app);
     app.workers.initialize(space).unwrap();
     app.workers
         .run(space, |log| {
@@ -133,7 +141,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     app.routers
         .run(who, |actor| {
             for _ in 0..2 {
-                router::spool::route(&app, actor, who, space)?;
+                router::spool::route(&app, actor, who, space, &req)?;
             }
             let actual = actor
                 .prepare("SELECT source_seq FROM inbox ORDER BY ordinal")?

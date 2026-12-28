@@ -31,10 +31,10 @@ fn actor<T>(
     job: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
     let result = app.routers.run(a, move |db| {
-        auth::user(&*app.db()?, &req.token)?;
+        auth::user(&*app.db()?, req)?;
         job(db)
     })?;
-    auth::user(&*app.db()?, &req.token)?;
+    auth::user(&*app.db()?, req)?;
     Ok(result)
 }
 
@@ -53,6 +53,26 @@ fn events(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+pub fn copy(app: &App, a: &str, space: &str, id: &str) -> Result<Option<messages::Event>> {
+    if !app.routers.exists(a)? {
+        return Ok(None);
+    }
+    app.routers.run(a, |db| {
+        let mut q = db.prepare_cached(
+            "SELECT envelope,body_id FROM inbox WHERE space=? AND envelope->>'id'=?",
+        )?;
+        let mut rows = q.query(params![space, id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let value = serde_json::from_str(&row.get::<_, String>(0)?).map_err(|_| unavailable())?;
+        Ok(Some(messages::Event {
+            value,
+            body_id: row.get(1)?,
+        }))
+    })
+}
+
 fn ordinal(s: &str) -> Result<i64> {
     s.parse()
         .ok()
@@ -64,10 +84,12 @@ pub fn lookup(app: &App, req: &Call, a: &str, key: &str) -> Result {
     if !app.routers.exists(a)? {
         return Err(missing());
     }
-    actor(app, req, a, move |db| {
+    let mut row = actor(app, req, a, move |db| {
         let mut q = db.prepare(&format!("SELECT {COLS} FROM inbox WHERE ordinal=?"))?;
         events(q.query([ord])?)?.pop().ok_or_else(missing)
-    })
+    })?;
+    messages::recipients(app, req, a, std::slice::from_mut(&mut row))?;
+    Ok(row)
 }
 pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<&str>) -> Result {
     let channel = channel.or(req.param("channel"));
@@ -121,7 +143,7 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
     let mut rows = actor(app, req, a, move |db| {
         for n in live {
             if space.as_ref().is_none_or(|s| s == &n) {
-                spool::route(app, db, a, &n)?
+                spool::route(app, db, a, &n, req)?
             }
         }
         let sql = format!(
@@ -157,7 +179,7 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
     } else {
         None
     };
-    messages::names(app, &mut rows)?;
+    messages::recipients(app, req, a, &mut rows)?;
     Ok(json!({"items":rows,"next":next}))
 }
 
@@ -243,7 +265,7 @@ fn batch(
         }
     }
     let mut rows = actor(app, req, a, move |db| {
-        spool::route(app, db, a, uu)?;
+        spool::route(app, db, a, uu, req)?;
         let tx = db.transaction()?;
         let first_sql = "SELECT batch_id FROM inbox WHERE space=?1 AND read_at_ms IS NULL
             AND ordinal>?2 AND (?3 IS NULL OR offered_to IS NOT ?3) ORDER BY ordinal LIMIT 1";
@@ -284,7 +306,7 @@ fn batch(
         Ok(out)
     })?;
     sessions::target(&*app.db()?, uu, true)?;
-    messages::names(app, &mut rows)?;
+    messages::recipients(app, req, a, &mut rows)?;
     Ok(rows)
 }
 fn package(rows: Vec<Value>) -> Value {
@@ -301,7 +323,7 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
     // both operations complete between two long polls.
     let targets = {
         let db = app.db()?;
-        let tid = auth::user(&db, &req.token)?;
+        let tid = auth::user(&db, req)?;
         sessions::lease(&db, a, &tid, req)?;
         let mut q = db.prepare_cached(
             "SELECT j.nuum_id,j.epoch,coalesce(o.seq,0),coalesce(v.revision,0) FROM joined_nuums j
@@ -310,15 +332,19 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
             WHERE j.agent_id=? AND o.checked IS NOT coalesce(v.revision,0)
             ORDER BY j.nuum_id<=l.last_nuum,j.nuum_id",
         )?;
-        q.query_map([a], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        let policy = req.access(&db, Some(a))?;
+        let mut targets = q
+            .query_map([a], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        targets.retain(|(space, ..)| policy.spaces.allows(space));
+        targets
     };
     for (uu, epoch, after, revision) in targets {
         let tag = hex(&hash(&format!("{}:{}", req.lease, epoch)));
@@ -333,7 +359,7 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
         let seq = rows.first().and_then(|last| last["ordinal"].as_i64());
         let checked = seq.is_none().then_some(revision);
         let db = app.db()?;
-        let tid = auth::user(&db, &req.token)?;
+        let tid = auth::user(&db, req)?;
         sessions::lease(&db, a, &tid, req)?;
         let changed = db.execute(
             "INSERT OR REPLACE INTO offered SELECT agent_id,nuum_id,epoch,?,? FROM joined_nuums

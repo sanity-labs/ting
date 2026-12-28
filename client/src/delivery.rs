@@ -260,9 +260,10 @@ pub fn connect(
                     .and_then(|m| m.remove("lease"))
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .context("Missing lease")?;
-                if let Some(handle) = state.as_object_mut().and_then(|m| m.remove("session")) {
-                    client.session = text(&handle).to_owned();
-                    eprintln!("NUUM_SESSION_ID={}", client.session);
+                if let Some(identity) = state.as_object_mut().and_then(|m| m.remove("identity")) {
+                    state.as_object_mut().unwrap().remove("session");
+                    client.identity = text(&identity).to_owned();
+                    eprintln!("NUUM_IDENTITY={}", client.identity);
                 }
                 if structured {
                     eprintln!("{state}")

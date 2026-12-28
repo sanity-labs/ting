@@ -1,10 +1,22 @@
 use super::*;
 use subtle::ConstantTimeEq;
 
-fn denied() -> Error {
+pub fn denied() -> Error {
     Error(401, "unauthorized", "Invalid or revoked credential".into())
 }
-pub fn user(db: &Connection, bearer: &str) -> Result<String> {
+pub fn user(db: &Connection, req: &api::Call) -> Result<String> {
+    let bearer = &req.token;
+    if let Some(parent) = &req.auth.parent {
+        if req.auth.expires.is_some_and(|t| now() >= t) {
+            return Err(denied());
+        }
+        let ok:bool=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM tokens WHERE id=? AND revoked_ms IS NULL AND generation=(SELECT generation FROM scope))")?
+            .query_row([parent],|r|r.get(0))?;
+        if !ok {
+            return Err(denied());
+        }
+        return Ok(parent.clone());
+    }
     let (id, secret) = bearer.split_once('.').ok_or_else(denied)?;
     let digest: Vec<u8> = db
         .prepare_cached(
@@ -22,7 +34,7 @@ pub fn user(db: &Connection, bearer: &str) -> Result<String> {
 pub fn admin(app: &App, req: &api::Call, path: &[&str]) -> Result {
     let mut db = app.db()?;
     if !bool::from(hash(&req.token).ct_eq(&app.admin)) {
-        if user(&db, &req.token).is_ok() {
+        if user(&db, req).is_ok() {
             return Err(Error(403, "forbidden", "Requires the admin key".into()));
         }
         return Err(denied());

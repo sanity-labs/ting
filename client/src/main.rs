@@ -1,5 +1,6 @@
 mod delivery;
 mod http;
+mod restricted;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -16,7 +17,10 @@ use std::io::{self, IsTerminal, Read};
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long, global = true, conflicts_with = "harness")]
+    /// Acting identity, or the identity grant for restricted
+    #[arg(long, global = true, conflicts_with = "session")]
+    identity: Option<String>,
+    #[arg(long, global = true, conflicts_with = "harness", hide = true)]
     session: Option<String>,
     #[arg(long,global=true,value_parser=["claude","codex","opencode"])]
     harness: Option<String>,
@@ -84,7 +88,7 @@ impl Details {
 enum Create {
     Space(Details),
     Channel {
-        /// Defaults to the session's only joined space
+        /// Defaults to the identity's only joined space
         #[arg(long)]
         space: Option<String>,
         #[command(flatten)]
@@ -177,6 +181,8 @@ enum Cmd {
     /// Manage credentials with NUUM_ADMIN_TOKEN
     #[command(subcommand)]
     Token(Token),
+    /// Issue a restricted credential or run a child with it
+    Restricted(Box<restricted::Options>),
     /// Create a space or a channel
     #[command(subcommand)]
     Create(Create),
@@ -209,11 +215,19 @@ enum Cmd {
         /// Channel backlog window for indirect messages (default 7d, or all)
         #[arg(long)]
         catch_up: Option<String>,
+        /// Optional text on the channel subscription event
+        #[arg(long)]
+        body: Option<String>,
         #[command(flatten)]
         profile: Profile,
     },
     /// Leave a space or channel and keep unread events
-    Leave { id: String },
+    Leave {
+        id: String,
+        /// Optional text on the channel subscription event
+        #[arg(long)]
+        body: Option<String>,
+    },
     /// Show the current identity and subscriptions
     Status,
     /// Inspect your identity or set its name, description or kind without connecting
@@ -383,7 +397,10 @@ fn display(v: &Value) {
             eprintln!("More with --cursor {next}")
         }
     } else if v["joined"].is_array() {
-        println!("{}", status(v))
+        println!("{}", status(v));
+        if let Some(event) = v["event"].as_str() {
+            println!("Event        {event}")
+        }
     } else if let Some(token) = v["token"].as_str() {
         println!("{token}")
     } else if let Some(events) = v["events"].as_array() {
@@ -392,7 +409,7 @@ fn display(v: &Value) {
         }
     } else if v["tldr"].is_string() {
         println!("{}", delivery::summary(v));
-        if v["seq"].is_number() {
+        if v.get("read_at_ms").is_some() {
             println!(
                 "  {}",
                 if v["read_at_ms"].is_null() {
@@ -402,6 +419,11 @@ fn display(v: &Value) {
                 }
             )
         }
+        if let Some(body) = v["body"].as_str() {
+            println!("\n{body}")
+        }
+    } else if v["type"].is_string() && v["reference"].is_string() {
+        println!("{}  {}", safe(&v["reference"]), safe(&v["type"]));
         if let Some(body) = v["body"].as_str() {
             println!("\n{body}")
         }
@@ -453,6 +475,7 @@ fn main() -> Result<()> {
         Cmd::Create(Create::Channel { space, .. }) => space.is_none(),
         Cmd::Read { reference } => reference.contains('.') || reference.parse::<u64>().is_ok(),
         Cmd::Token(_)
+        | Cmd::Restricted(_)
         | Cmd::Create(_)
         | Cmd::List { .. }
         | Cmd::Archive { .. }
@@ -476,6 +499,7 @@ fn main() -> Result<()> {
     };
     let identity = matches!(cli.cmd, Cmd::Iam(_));
     let mut out = match cli.cmd {
+        Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {
             Token::Mint { label } => post("admin/tokens", json!({"label":label})),
             Token::List => get("admin/tokens"),
@@ -517,15 +541,23 @@ fn main() -> Result<()> {
             id: n,
             profile,
             catch_up,
+            body: note,
         } => {
             let mut body = profile.body();
+            if let Some(note) = note {
+                body["body"] = json!(note)
+            }
             if let Some(age) = catch_up {
                 ensure!(n.starts_with("ch-"), "--catch-up requires a channel");
                 body["catch_up"] = json!(age);
             }
             client.call("PUT", &format!("{}/join", resource(&n)?), body)
         }
-        Cmd::Leave { id: n } => delete(&format!("{}/join", resource(&n)?)),
+        Cmd::Leave { id: n, body } => client.call(
+            "DELETE",
+            &format!("{}/join", resource(&n)?),
+            body.map_or(Value::Null, |v| json!({"body":v})),
+        ),
         Cmd::Status => get("status"),
         Cmd::Iam(p) => {
             let body = p.body();
@@ -630,7 +662,7 @@ fn main() -> Result<()> {
                 get(&resource(&reference)?)
             } else {
                 let (uu, mid) = qualified(&reference)?;
-                get(&format!("{}/messages/{mid}", space_path(uu)?))
+                get(&format!("{}/events/{mid}", space_path(uu)?))
             }
         }
         Cmd::Events {
@@ -647,13 +679,16 @@ fn main() -> Result<()> {
         },
     }?;
     if out["joined"].is_array() {
-        out["identity_source"] = json!(client.source)
+        out["identity_source"] = json!(client.source);
+        if !client.harness.is_empty() {
+            out["harness"] = json!(client.harness)
+        }
     }
     if cli.json {
         println!("{out}")
     } else {
-        if let Some(session) = out["session"].as_str() {
-            eprintln!("NUUM_SESSION_ID={session}")
+        if let Some(identity) = out["identity"].as_str() {
+            eprintln!("NUUM_IDENTITY={identity}")
         }
         if identity {
             println!(

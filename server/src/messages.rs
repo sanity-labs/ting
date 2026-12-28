@@ -13,18 +13,17 @@ struct SendInput {
     body: Option<String>,
 }
 
-fn reserve(app: &App, req: &Call, uu: &str, a: &str, input: &SendInput) -> Result<String> {
-    check_text(&req.key, 160, "Idempotency-Key")?;
+fn digest(input: &SendInput) -> [u8; 32] {
     // Keep the existing request digest for DMs created before channels.
     let canonical = if let Some(ch) = &input.channel {
         json!([input.to, input.reply_to, input.tldr, input.body, ch])
     } else {
         json!([input.to, input.reply_to, input.tldr, input.body])
     };
-    let digest = hash(&canonical.to_string());
-    let db = app.db()?;
-    auth::user(&db, &req.token)?;
-    sessions::target(&db, uu, false)?;
+    hash(&canonical.to_string())
+}
+
+fn reserve(db: &Connection, req: &Call, uu: &str, a: &str, digest: [u8; 32]) -> Result<String> {
     let existing = db
         .query_row(
             "SELECT id,digest FROM reservations WHERE nuum_id=? AND sender=? AND request_key=?",
@@ -38,7 +37,7 @@ fn reserve(app: &App, req: &Call, uu: &str, a: &str, input: &SendInput) -> Resul
         }
         return Ok(mid);
     }
-    sessions::target(&db, uu, true)?;
+    sessions::target(db, uu, true)?;
     loop {
         let mid = id("msg-", 12);
         if db.execute(
@@ -155,7 +154,18 @@ fn published(state: &App, space: &str, sender: &str, ts: i64) -> Result<()> {
     Ok(())
 }
 
+fn authorize(reg: &Connection, req: &Call, uu: &str, a: &str, address: &Address) -> Result<()> {
+    auth::user(reg, req)?;
+    let policy = req.access(reg, Some(a))?;
+    policy.resource(uu, address.channel.as_deref())?;
+    for user in &address.direct {
+        policy::require(policy.user(reg, Some(uu), user)?)?;
+    }
+    Ok(())
+}
+
 pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> Result {
+    policy::require(req.auth.policy.actions.allows("message.send"))?;
     let mut input: SendInput = serde_json::from_value(req.body.clone())
         .map_err(|_| invalid("Expected to, channel or reply_to, a TLDR and optional body"))?;
     if let Some(ch) = channel {
@@ -182,44 +192,50 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
         (None, true) if req.body.get("reply_to").is_none() => None,
         _ => return Err(invalid("Choose to and/or channel, or reply_to by itself")),
     };
-    let mid = reserve(app, req, uu, a, &input)?;
+    check_text(&req.key, 160, "Idempotency-Key")?;
+    {
+        let reg = app.db()?;
+        req.access(&reg, Some(a))?
+            .resource(uu, input.channel.as_deref())?;
+        sessions::target(&reg, uu, false)?;
+    }
+    let digest = digest(&input);
     app.workers.run(uu, move |db| {
         router::flush(app, db, uu)?;
         let tx = db.transaction()?;
-        let lookup = "SELECT thread_id,channel_id,created_ms FROM events WHERE id=?";
-        let existing = tx
-            .query_row(lookup, [&mid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .optional()?;
+        let mut address = match &parent {
+            Some(p) => reply_address(&tx, p, a)?,
+            None => Address {
+                thread: String::new(),
+                channel: input.channel,
+                direct: input.to.unwrap_or_default().into_iter().collect(),
+            },
+        };
+        // Authorize the final expanded address before claiming the request key.
+        let mid = {
+            let reg = app.db()?;
+            authorize(&reg, req, uu, a, &address)?;
+            reserve(&reg, req, uu, a, digest)?
+        };
+        if parent.is_none() {
+            address.thread = mid.clone();
+        }
         let response = |thread: &str, ch: &Option<String>| {
             json!({
                 "id":mid,"reference":reference(uu,&mid),"thread_id":thread,
                 "reply_to":input.reply_to,"channel":ch
             })
         };
-        if let Some((thread, ch, ts)) = existing {
-            auth::user(&*app.db()?, &req.token)?;
-            published(app, uu, a, ts)?;
-            return Ok(response(&thread, &ch));
-        }
-        let address = match &parent {
-            Some(p) => reply_address(&tx, p, a)?,
-            None => Address {
-                thread: mid.clone(),
-                channel: input.channel,
-                direct: input.to.unwrap_or_default().into_iter().collect(),
-            },
-        };
+        if let Some(ts) = tx
+            .query_row("SELECT created_ms FROM events WHERE id=?", [&mid], |r| {
+                r.get(0)
+            })
+            .optional()?
         {
-            let reg = app.db()?;
-            auth::user(&reg, &req.token)?;
-            validate(&reg, uu, a, &address)?;
+            published(app, uu, a, ts)?;
+            return Ok(response(&address.thread, &address.channel));
         }
+        validate(&*app.db()?, uu, a, &address)?;
         let ts = now();
         let insert =
             "INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,channel_id)
@@ -238,7 +254,10 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
         )?;
         let seq = tx.last_insert_rowid();
         if let Some(body) = input.body {
-            tx.execute("INSERT INTO event_bodies VALUES(?,?)", params![seq, body])?;
+            tx.execute(
+                "INSERT INTO event_bodies(event_seq,body) VALUES(?,?)",
+                params![seq, body],
+            )?;
         }
         for actor in &address.direct {
             tx.execute(
@@ -255,73 +274,105 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
     })
 }
 
-// Recheck authorization after acquiring the space lock, and again
-// before returning data to a potentially revoked caller.
-fn local<T>(
-    app: &App,
-    req: &Call,
-    uu: &str,
-    live: bool,
-    work: impl FnOnce(&mut Connection, &str) -> Result<T>,
-) -> Result<T> {
-    {
-        let db = app.db()?;
-        sessions::target(&db, uu, live)?;
-    }
-    let data = app.workers.run(uu, move |db| {
-        {
-            let reg = app.db()?;
-            auth::user(&reg, &req.token)?;
-            sessions::target(&reg, uu, live)?;
-        }
-        work(db, uu)
-    })?;
-    let reg = app.db()?;
-    auth::user(&reg, &req.token)?;
-    sessions::target(&reg, uu, live)?;
-    Ok(data)
+// A body reference stays separate from the JSON returned to clients.
+pub struct Event {
+    pub value: Value,
+    pub body_id: Option<String>,
 }
 
-pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result {
+pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
-    let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,EXISTS(SELECT 1 FROM event_bodies WHERE event_seq=seq),channel_id FROM events WHERE id=?";
+    let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,channel_id,type
+      FROM events LEFT JOIN event_bodies ON event_seq=seq WHERE id=?";
     Ok(db.prepare_cached(sql)?.query_row([mid], |r| {
         let parent: Option<String> = r.get(3)?;
-        Ok(json!({
-            "id":mid,"type":"message","space":uu,"reference":reference(uu,mid),"to":to,
+        let body_id: Option<String> = r.get(5)?;
+        let value = json!({
+            "id":mid,"type":r.get::<_,String>(7)?,"space":uu,"reference":reference(uu,mid),"to":to,
             "sender":r.get::<_,String>(0)?,"created_ms":r.get::<_,i64>(1)?,
-            "thread_id":r.get::<_,String>(2)?,"reply_to":parent.map(|p|reference(uu,&p)),
-            "tldr":r.get::<_,String>(4)?,"has_body":r.get::<_,bool>(5)?,
+            "thread_id":r.get::<_,Option<String>>(2)?,"reply_to":parent.map(|p|reference(uu,&p)),
+            "tldr":r.get::<_,Option<String>>(4)?,"has_body":body_id.is_some(),
             "channel":r.get::<_,Option<String>>(6)?
-        }))
+        });
+        Ok(Event { value, body_id })
     })?)
 }
-pub fn names(app: &App, rows: &mut [Value]) -> Result<()> {
+
+pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
+    let name: String = reg
+        .prepare_cached("SELECT display_name FROM agents WHERE agent_id=?")?
+        .query_row([v["sender"].as_str().ok_or_else(unavailable)?], |r| {
+            r.get(0)
+        })?;
+    v["sender_name"] = json!(name);
+    Ok(())
+}
+
+pub fn recipients(app: &App, req: &Call, a: &str, rows: &mut [Value]) -> Result<()> {
+    if req.auth.policy.users == policy::Selector::All {
+        return Ok(());
+    }
     let db = app.db()?;
-    let mut stmt = db.prepare_cached("SELECT display_name FROM agents WHERE agent_id=?")?;
-    for v in rows {
-        if let Some(sender) = v["sender"].as_str() {
-            let name: String = stmt.query_row([sender], |r| r.get(0))?;
-            v["sender_name"] = json!(name);
+    let access = req.access(&db, Some(a))?;
+    for row in rows {
+        let mut visible = vec![];
+        if let Some(to) = row["to"].as_array() {
+            for item in to {
+                let user = item.as_str().ok_or_else(unavailable)?;
+                if user == a || access.user(&db, row["space"].as_str(), user)? {
+                    visible.push(item.clone());
+                }
+            }
+            row["to"] = json!(visible);
         }
     }
     Ok(())
 }
+
+fn source(reg: &Connection, req: &Call, a: &str, uu: &str, v: &Value) -> Result<()> {
+    let access = req.access(reg, Some(a))?;
+    access.resource(uu, v["channel"].as_str())?;
+    let sender = v["sender"].as_str().ok_or_else(unavailable)?;
+    policy::require(sender == a || access.user(reg, Some(uu), sender)?)
+}
+
 pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
-    let (mid, a) = (mid.to_owned(), a.to_owned());
-    let mut msg = local(app, req, uu, false, move |db, n| {
-        participant(db, &mid, &a)?;
-        let mut msg = envelope(db, n, &mid)?;
-        msg["body"] = json!(
-            db.query_row(
-                "SELECT body FROM event_bodies WHERE event_seq=(SELECT seq FROM events WHERE id=?)",
-                [mid],
-                |r| r.get::<_, String>(0)
-            )
-            .optional()?
-        );
-        Ok(msg)
+    sessions::target(&*app.db()?, uu, false)?;
+    let copy = router::copy(app, a, uu, mid)?;
+    let from_inbox = copy.is_some();
+    let mut msg = app.workers.run(uu, |db| {
+        let mut event = match copy {
+            Some(copy) => copy,
+            None => {
+                let mut event = envelope(db, uu, mid)?;
+                if event.value["type"] == "message" {
+                    participant(db, mid, a)?;
+                } else if event.value["sender"] != a {
+                    return Err(missing());
+                }
+                let reg = app.db()?;
+                auth::user(&reg, req)?;
+                source(&reg, req, a, uu, &event.value)?;
+                attribute(&reg, &mut event.value)?;
+                event
+            }
+        };
+        event.value["body"] = match event.body_id {
+            Some(id) => json!(
+                db.prepare_cached("SELECT body FROM event_bodies WHERE body_id=?")?
+                    .query_row([id], |r| r.get::<_, String>(0))?
+            ),
+            None => Value::Null,
+        };
+        Ok(event.value)
     })?;
-    names(app, std::slice::from_mut(&mut msg))?;
+    {
+        let reg = app.db()?;
+        auth::user(&reg, req)?;
+        if !from_inbox {
+            source(&reg, req, a, uu, &msg)?
+        }
+    }
+    recipients(app, req, a, std::slice::from_mut(&mut msg))?;
     Ok(msg)
 }

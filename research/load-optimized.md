@@ -43,6 +43,16 @@ The reference is the original single run at `65d9506`. Initial limits allow 25% 
 
 The first check used the server at `6611b23` and Node 26.14.0. Individual workload times were 8.49, 8.45 and 8.42 seconds. Keep the reference fixed when repeating the test. If the workload changes, give it a new scenario name and measure a new reference.
 
+## Identity and restricted-token checks
+
+After adding identity grants and event body references, the three release runs on the same M4 took 8.81, 8.77 and 8.95 seconds. The median was 8.81 s (+3.4% over the fixed reference), push p95 was 44.1 ms, p99 was 52.5 ms and sampled RSS was 253.5 MiB. No HTTP 503s occurred.
+
+```sh
+node tests/load.mjs --spaces 1 --push --restricted
+```
+
+This variant issues one restricted token per actor during setup. Each token fixes an identity, a space and a channel and grants subscription management, user addressing and message sending. The measured rounds include verification on every request. A single run took 8.79 s with 43.2 ms push p95, 54.2 ms p99 and 254.5 MiB sampled RSS. It verified all 14,500 deliveries and had zero HTTP 503s. A single sample cannot establish a performance difference between credential types.
+
 ## Larger message volume
 
 ```sh

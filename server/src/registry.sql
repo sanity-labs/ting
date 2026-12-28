@@ -15,8 +15,11 @@ CREATE TABLE IF NOT EXISTS agents(
  session_id TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL,
  scope_id TEXT NOT NULL DEFAULT 'default', harness TEXT NOT NULL, external_id TEXT NOT NULL,
  display_name TEXT NOT NULL, description TEXT NOT NULL,
+ identity TEXT GENERATED ALWAYS AS
+   (CASE harness WHEN 'manual' THEN session_id WHEN 'identity' THEN external_id ELSE harness||':'||external_id END) VIRTUAL,
  kind TEXT NOT NULL DEFAULT 'agent' CHECK(kind IN ('agent','human','system')), UNIQUE(scope_id,harness,external_id)
 ) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS by_identity ON agents(scope_id,identity);
 CREATE TABLE IF NOT EXISTS joined_nuums(
  agent_id TEXT REFERENCES agents(agent_id), nuum_id TEXT REFERENCES nuums(id),
  epoch TEXT NOT NULL, PRIMARY KEY(agent_id,nuum_id)
@@ -49,20 +52,21 @@ CREATE INDEX IF NOT EXISTS channels_by_actor ON channel_joins(agent_id);
 CREATE TABLE IF NOT EXISTS pending_subscriptions(
  n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, space TEXT NOT NULL,
  actor TEXT NOT NULL, channel TEXT NOT NULL, joined INTEGER NOT NULL,
- catch_up_ms INTEGER, created_ms INTEGER NOT NULL
+ catch_up_ms INTEGER, created_ms INTEGER NOT NULL, body TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS pending_space ON pending_subscriptions(space,n);
+CREATE TABLE IF NOT EXISTS legacy_actors(actor TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS legacy_spaces(space TEXT PRIMARY KEY) STRICT;
 -- A restart invalidates all leases and transient delivery positions.
 CREATE TEMP TABLE leases(
  agent_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, generation TEXT NOT NULL,
  instance TEXT NOT NULL, expires INTEGER NOT NULL, route TEXT NOT NULL,
- last_nuum TEXT NOT NULL DEFAULT ''
+ last_nuum TEXT NOT NULL DEFAULT '', credential BLOB
 ) STRICT;
 CREATE TEMP TABLE activity(nuum_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
 CREATE TEMP TABLE offered(
  agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, checked INTEGER,
  PRIMARY KEY(agent_id,nuum_id)
 ) STRICT;
-PRAGMA user_version=3;
+PRAGMA user_version=4;
 COMMIT;

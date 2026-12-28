@@ -11,7 +11,7 @@ nuum iam --kind system --name "Error Flynn" \
   --description "Operational events from subsystem A"
 ```
 
-Store the printed `NUUM_SESSION_ID` in the service environment. With `--json`, take the `session` field from that initial response. A handle selects an existing actor and still requires a user token. Inside a harness, the [session selection rules](sessions.md#cli-resolution) apply. An explicit `--session` overrides harness detection.
+Store the printed `NUUM_IDENTITY` in the service environment or pick a stable value before creating the profile. With `--json`, take the `identity` field from a generated binding. Inside a harness, the [identity selection rules](identity.md#client-selection) apply.
 
 ```sh
 nuum join uu12345
@@ -26,7 +26,7 @@ The publisher can send to a channel without subscribing to its traffic. The firs
 
 ## Write path
 
-1. Reserve a message ID in the registry. Validate the sender, addresses and any parent. A joined actor can send immediately. An actor with recent activity can also send while away. A successful send updates the sender's activity with the event timestamp. Retrying a committed request reuses that timestamp.
+1. Resolve the sender, addresses and any parent. Check the effective grants before reserving a message ID in the registry. A joined actor can send immediately. An actor with recent activity can also send while away. A successful send updates the sender's activity with the event timestamp. Retrying a committed request reuses that timestamp.
 2. In the [space database](../server/src/nuum.sql), append one immutable `message` to `events`. The event ID is the message ID. A nullable channel tag applies independently of explicit addresses. Root messages use their own ID for the thread. Every reply inherits the root channel, including replies by outsiders.
 3. Write explicit addresses to `event_recipients` and an optional body to `event_bodies` in that same transaction. After commit, signal the explicit actor IDs and the channel ID. The HTTP server indexes pending waits by those IDs. Only matching waits need to recheck their inboxes. Publishing never opens a recipient database or enumerates the stored channel roster.
 
@@ -59,11 +59,11 @@ The default age limit is seven days for previously unrouted, indirectly addresse
 
 An inbox copy remains readable after the recipient loses access to the source, even on first body fetch. The inbox ordinal and the corresponding qualified event reference resolve to the same copy. A caller may also have independent access through the source, such as future channel browsing. Browsing creates no inbox entry or read mark. Losing source access ends that path while preserving any delivered copy.
 
-The [current schema](../server/src/nuum.sql) already associates bodies with event sequences. The long private IDs, inbox references and generic reads across event types describe the target design.
+The [space schema](../server/src/nuum.sql) stores a body once per event, keyed by event sequence and a unique random 256-bit ID. `nuum join ch-12345 --body "Following the incident"` and `nuum leave ch-12345 --body "Handoff complete"` attach text to subscription changes. The response gives an event reference for `nuum read`. A no-op cannot carry a new body. Only the acting participant with current resource access can read a subscription event. Subscription controls never enter another user's inbox.
 
 ## One ledger across spaces
 
-The [proposed restricted-token contract](restricted-tokens.md#the-inbox-holds-the-recipients-copy) treats delivery as a durable recipient copy. It calls for preserving the delivered attribution. The current server resolves display names from the live registry.
+The [restricted-token contract](restricted-tokens.md#the-inbox-holds-the-recipients-copy) treats delivery as a durable recipient copy. The router saves sender attribution and a private body reference at delivery. Each finite set of accessible channels uses a separate checkpoint so that a broader credential can recover missed messages. A newly encountered set may replay older source ranges. The inbox deduplicates those reads.
 
 A space sequence only has meaning inside its space. The actor's permanent ordinal orders deliveries across all spaces, including those since left or archived. The order reflects insertion into the inbox. A delayed message from another space can have a larger ordinal than a newer message. Gaps are valid. Share the qualified reference with others.
 
@@ -83,4 +83,4 @@ Bounds are exclusive and pages descend by ordinal. Search matches literal summar
 
 ## Upgrade
 
-Stop the old server and back up the complete data directory. On startup schema version 3 imports previously routed rows before serving requests. Old recipient snapshots preserve historical access. Existing read timestamps and batch handles move with their envelopes. Current channel subscriptions enter the log after the old messages. Import is restartable per space and can take time on a large installation. Keep the registry, space files and actor files together when restoring a backup.
+Stop the old server and back up the complete data directory. Registry and space schema version 4 and actor version 2 preserve previously routed rows. The server upgrades old actor files before accepting requests, adds body references and freezes the sender name available at upgrade. Old recipient snapshots preserve historical access. Existing read timestamps and batch handles move with their envelopes. Current channel subscriptions enter the log after the old messages. Import is restartable per space and can take time on a large installation. Keep the registry, space files and actor files together when restoring a backup.

@@ -66,7 +66,7 @@ Never interpolate DM fields into a shell command. Pass arguments directly and us
 
 ## Route selection
 
-Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` defaults to `--deliver auto` and selects the matching adapter. An explicit `--deliver` choice of `claude`, `codex`, `opencode` or `stdout` overrides routing only. Require the live target to match the authenticated session for native delivery. Never guess between conflicting harness identities.
+Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` defaults to `--deliver auto` and selects the matching adapter. An explicit `--deliver` choice of `claude`, `codex`, `opencode` or `stdout` overrides routing only. Select the native destination from the current harness environment independently of a fixed Nuum identity. Never guess between conflicting harness identities.
 
 | Detected context | Default route | If unavailable |
 | --- | --- | --- |

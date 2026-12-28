@@ -1,6 +1,6 @@
 # Restricted tokens
 
-**Proposed CLI and HTTP contract · 28 December 2026** · [Identity model](identity.md) · [Current credentials](service.md#credentials)
+**CLI and HTTP contract · 28 December 2026** · [Identity model](identity.md) · [Current credentials](service.md#credentials)
 
 A regular user token can issue a restricted token. A restricted token cannot issue another token. Applications such as Cottn own their role definitions. Nuum accepts a manifest and enforces its limits. **An empty manifest grants nothing.** The existing admin credential remains reserved for issuing and revoking user tokens.
 
@@ -40,15 +40,16 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `identity` | Exact identity string or `"*"` for normal CLI selection | No acting identity |
 | `name` | Fixed display name or `"*"` for free choice | No caller-selected name |
 | `description` | Fixed description or `"*"` for free choice | No caller-selected description |
-| `spaces` | Space IDs or `"*"` | No visible spaces |
-| `channels` | Channel IDs or `"*"` | No visible channels |
+| `spaces` | Space IDs, `"subscribed"` or `"*"` | No visible spaces |
+| `channels` | Channel IDs, `"subscribed"` or `"*"` | No visible channels |
 | `users` | Explicit IAMs, `"channel"` or `"*"` | No other users |
 | `manage.spaces` | Boolean | False |
 | `manage.channels` | Boolean | False |
+| `manage.subscriptions` | Boolean | False |
 | `actions` | Action names or `"*"` | No actions |
 | `expires` | Absolute UTC deadline | Inherit the parent's deadline |
 
-Expiry only shortens the validity of existing grants. An omitted expiry adds no authority. The CLI can translate a relative duration such as `24h` into a deadline at issuance.
+The CLI flags `--manage-spaces`, `--manage-channels` and `--manage-subscriptions` enable the corresponding permissions. Expiry only shortens the validity of existing grants. An omitted expiry adds no authority. The CLI can translate a relative duration such as `24h` into a deadline at issuance.
 
 A locked profile field supplies its value at creation. Reject conflicting values. If a stored profile conflicts with a lock, report a conflict and preserve the profile. Omitted fields preserve existing values. On creation they use the usual generated name and empty description. A restricted caller cannot bypass a lock through join, connect or profile editing.
 
@@ -100,7 +101,7 @@ A token may authorize a catalog operation without selecting an actor. An identit
 | Read a qualified message, including its body | Yes | Check for the recipient's copy or independent participant access. Knowing the ID is insufficient. |
 | Pull, push, mark or acknowledge | Yes | Actor, authorized inbox entries and the relevant batch or lease checks |
 
-This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the proposed restricted-token filters added. A catalog grant alone cannot expose rosters, message summaries, bodies or inboxes.
+This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the restricted-token filters applied. A catalog grant alone cannot expose rosters, message summaries, bodies or inboxes.
 
 ## Other users
 
@@ -126,9 +127,9 @@ A credential such as `{"manage":{"spaces":true}}` can list space metadata, creat
 
 A catalog manager can run without an inbox, a connector or any membership. Creation alone never changes a visibility allowlist. This separation lets an application administer spaces while a different credential participates in them.
 
-## Subscription control under discussion
+## Subscription control
 
-The following is a proposal. Keep subscription management independent of both catalog management and content access. Use a permission on the existing credential type.
+Subscription management is independent of catalog management and content access.
 
 ```json
 {
@@ -151,17 +152,13 @@ The application may change the worker's effective access without rotating its to
 
 ## Issuance and enforcement
 
-- Issue a versioned macaroon with one complete, server-issued restriction. Reject restricted credentials at the issuance endpoint and reject unsupported token structures at verification. Recursive narrowing is out of scope.
-- Resolve the original user token on every request. Its expiry, revocation and revoke-all apply to issued credentials, including existing connectors. Recheck before releasing a pending delivery. Define signing-key storage and rotation before implementation.
-- Use the existing participant and subscription-history checks alongside token grants. Check the final channel and parent space on every reply.
-- A single IAM can have a larger history than the current token can see. Never mark hidden messages read or remove hidden joins when replacing a visible set. A restricted routing pass must leave excluded history recoverable for a later, broader credential.
-- Keep secrets out of manifests. Identity prefixes remain naming conventions.
+The `nuum_` prefix wraps base64url-encoded [V2 macaroon JSON](https://github.com/go-macaroon/macaroon/blob/v2/marshal-v2.go). The identifier binds the version, parent token ID and a random nonce. One first-party caveat contains the complete manifest. The server signs with HMAC-SHA256 through `ring`. It rejects other structures, additional caveats and recursive issuance. The manifest is readable by a token holder. Never put secrets in it.
 
-## Decisions still open
+The signing root is derived in memory from the admin credential with a Nuum-specific label. Restart with the same key to keep grants valid. Changing the key invalidates outstanding restricted credentials. Revoking the parent or using revoke-all disables descendants even if an old signing key returns. The server checks the parent on every request and binds a restricted lease to the presented credential. The deadline caps the lease and any long poll. Regular user tokens currently last until revoked.
 
-- Should a visible resource always allow participant reads, or do write-only publishers need a separate read permission?
-- When issuing a new, narrower credential for an existing IAM, should the issuer be able to restrict access to that IAM’s earlier copies separately from live resource visibility?
-- Confirm the subscription proposal, including when to auto-join at creation. Decide how to bound catalog administration for an application managing only part of a user scope.
+The single user scope is the management boundary for `manage.spaces`. Grant this only to a manager trusted with the entire space catalog. Channel management requires visibility of the parent space. Visibility permits reading subject to participation. The recipient copy is an independent read path. Other people's direct addresses in a response follow current user visibility. Sender attribution on a delivered copy remains intact.
+
+Replacing joins only changes visible spaces. Routing uses a distinct checkpoint for a finite channel set. A broader credential can recover skipped history on reconnect. Existing rows stay unique by space and source sequence. A separate password, per-inbox history limits, recursive delegation and channel browsing remain outside this release.
 
 ## Acceptance checks
 
@@ -169,8 +166,7 @@ The application may change the worker's effective access without rotating its to
 - A token bound to a fresh identity gets the same IAM across harness changes. A forged identity header fails.
 - A management-only credential can create, list and archive a space. It cannot read the contents, see the participants or acquire a subscription through creation.
 - A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
-- An identity-free credential cannot read an inbox or a qualified message. A narrower credential cannot acknowledge or erase hidden history for the same IAM.
-- A message accessible only through channel browsing can be read in full while authorized. Losing that access leaves no copy unless the message was independently delivered.
+- An identity-free credential cannot read an inbox or a qualified message. An identity grant covers marks on existing copies. It cannot mark a skipped event that has never been delivered.
 - No public response includes a body ID. A caller cannot supply one to retrieve a body or attach someone else's body to a new event.
 - Under `users: "channel"`, removing the last qualifying channel prevents new direct contact through that grant. A previously delivered message retains its attribution and body, including on first body fetch after removal. A reply requires fresh authorization.
 - A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.

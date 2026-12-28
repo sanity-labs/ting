@@ -13,7 +13,8 @@ CREATE INDEX subscription_history ON events(actor_id,channel_id,seq)
  WHERE type IN ('subscription.joined','subscription.left');
 CREATE INDEX event_threads ON events(thread_id) WHERE thread_id IS NOT NULL;
 CREATE TABLE event_bodies(
- event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL
+ event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL,
+ body_id TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(32))))
 ) STRICT;
 -- Only legacy imports have frozen channel recipients (direct=0).
 CREATE TABLE event_recipients(
@@ -21,4 +22,4 @@ CREATE TABLE event_recipients(
  direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0,1)),
  PRIMARY KEY(event_seq,actor_id)
 ) STRICT;
-PRAGMA user_version=3;
+PRAGMA user_version=4;

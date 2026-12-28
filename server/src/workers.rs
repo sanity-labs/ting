@@ -99,7 +99,7 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !matches!(version, 1..=3)
+    if !matches!(version, 1..=4)
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
@@ -115,6 +115,19 @@ fn verify(db: &Connection, uu: &str) -> Result<()> {
     if version < 3 {
         db.execute_batch(include_str!("nuum.sql"))?;
         db.execute_batch(include_str!("upgrade_space.sql"))?;
+    } else if version == 3 {
+        db.execute_batch(
+            "BEGIN;
+            ALTER TABLE event_bodies RENAME TO old_bodies;
+            CREATE TABLE event_bodies(
+                event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL,
+                body_id TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(32))))
+            ) STRICT;
+            INSERT INTO event_bodies(event_seq,body) SELECT event_seq,body FROM old_bodies;
+            DROP TABLE old_bodies;
+            PRAGMA user_version=4;
+            COMMIT;",
+        )?;
     }
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS by_recipient ON event_recipients(actor_id,event_seq);
@@ -130,10 +143,19 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
             db.execute_batch(include_str!("actor.sql"))?;
             db.execute("INSERT INTO identity VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
-        } else if version != 1
+        } else if !matches!(version, 1 | 2)
             || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
         {
             return Err(unavailable());
+        }
+        if version == 1 {
+            db.execute_batch(
+                "BEGIN;
+            ALTER TABLE inbox ADD COLUMN body_id TEXT;
+            CREATE INDEX inbox_reference ON inbox(space,envelope->>'id');
+            PRAGMA user_version=2;
+            COMMIT;",
+            )?;
         }
         return Ok(db);
     }

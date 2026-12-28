@@ -6,6 +6,7 @@ pub struct Client {
     http: ureq::Agent,
     base: String,
     token: String,
+    pub identity: String,
     pub session: String,
     pub harness: String,
     pub external: String,
@@ -19,7 +20,7 @@ fn env_value(key: &str) -> Option<String> {
 fn header(s: &str) -> Result<()> {
     ensure!(
         s.bytes().all(|b| b.is_ascii_graphic()),
-        "Invalid credential or session selector"
+        "Invalid credential or identity selector"
     );
     Ok(())
 }
@@ -71,6 +72,7 @@ impl Client {
                 .build(),
             token,
             base,
+            identity: String::new(),
             session: String::new(),
             external: String::new(),
             harness: String::new(),
@@ -78,14 +80,26 @@ impl Client {
             lease: String::new(),
             page,
         };
-        if !identity {
+        if admin || matches!(cli.cmd, Cmd::Restricted(_)) {
             return Ok(client);
         }
+        // An unverified hint only suppresses ambient defaults. The server
+        // authenticates the credential and enforces the actual selector.
+        let grant = restricted::identity_hint(&client.token);
+        if !identity && grant.is_none() && cli.identity.is_none() {
+            return Ok(client);
+        }
+        let explicit = cli.identity.clone().or_else(|| env_value("NUUM_IDENTITY"));
+        if cli.session.is_some() && explicit.is_some() {
+            bail!("Conflicting identity selectors")
+        }
+        let auto = explicit.is_none() && grant.as_deref().is_none_or(|v| v == "*");
+        let delivering = matches!(cli.cmd,Cmd::Connect{ref deliver,..} if deliver!="stdout");
         if let Some(session) = &cli.session {
             ensure!(!session.is_empty(), "Empty session handle");
             client.session = session.clone();
             client.source = "--session".into()
-        } else {
+        } else if auto || delivering || cli.harness.is_some() {
             for (h, key) in [
                 ("claude", "CLAUDE_CODE_SESSION_ID"),
                 ("codex", "CODEX_THREAD_ID"),
@@ -107,31 +121,55 @@ impl Client {
             }
             if client.harness.is_empty() {
                 ensure!(cli.harness.is_none(), "Selected harness has no session ID");
-                if let Some(s) = env_value("NUUM_SESSION_ID") {
+                if auto && let Some(s) = env_value("NUUM_SESSION_ID") {
                     client.session = s;
                     client.source = "NUUM_SESSION_ID".into()
                 }
             }
         }
+        if let Some(s) = explicit {
+            ensure!(!s.is_empty(), "Empty identity");
+            client.identity = s;
+            client.source = if cli.identity.is_some() {
+                "--identity"
+            } else {
+                "NUUM_IDENTITY"
+            }
+            .into();
+        } else if !auto {
+            client.source = "NUUM_TOKEN".into();
+        } else if !client.harness.is_empty() {
+            client.identity = format!("{}:{}", client.harness, client.external);
+        }
+        header(&client.identity)?;
         header(&client.session)?;
         header(&client.external)?;
         Ok(client)
     }
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        self.request(method, path, &body, None)
+        let body = (!body.is_null()).then(|| body.to_string());
+        self.request(method, path, body.as_deref(), None)
     }
     pub fn send(&self, path: &str, body: Value, key: &str) -> Result<Value> {
-        self.request("POST", path, &body, Some(key))
+        self.request("POST", path, Some(&body.to_string()), Some(key))
     }
-    fn request(&self, method: &str, path: &str, body: &Value, key: Option<&str>) -> Result<Value> {
+    pub fn restrict(&self, manifest: &str) -> Result<Value> {
+        self.request("POST", "tokens/restrict", Some(manifest), None)
+    }
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Value> {
         let mut req = self
             .http
             .request(method, &format!("{}/v1/{path}", self.base))
             .set("Authorization", &format!("Bearer {}", self.token));
         for (name, value) in [
             ("X-Nuum-Session", &self.session),
-            ("X-Nuum-Harness", &self.harness),
-            ("X-Nuum-External", &self.external),
+            ("X-Nuum-Identity", &self.identity),
             ("X-Nuum-Lease", &self.lease),
         ] {
             if !value.is_empty() {
@@ -144,10 +182,11 @@ impl Client {
         for (name, v) in &self.page {
             req = req.query(name, v)
         }
-        let result = if body.is_null() {
-            req.call()
-        } else {
-            req.send_json(body)
+        let result = match body {
+            Some(json) => req
+                .set("Content-Type", "application/json")
+                .send_string(json),
+            None => req.call(),
         };
         match result {
             Ok(response) => {

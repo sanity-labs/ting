@@ -20,6 +20,7 @@ const { values } = parseArgs({
     concurrency: { type: "string", default: "64" },
     push: { type: "boolean", default: false },
     json: { type: "boolean", default: false },
+    restricted: { type: "boolean", default: false },
   },
 });
 const log = values.json ? () => {} : console.log;
@@ -175,14 +176,14 @@ function request(method, path, headers, body) {
 async function call(op, a, method, path, data, key) {
   const start = clock();
   const headers = {
-    authorization: "Bearer " + token,
+    authorization: "Bearer " + (a?.token ?? token),
     "content-type": "application/json",
   };
-  if (a) {
+  if (a && !a.token) {
     headers["x-nuum-harness"] = "codex";
     headers["x-nuum-external"] = "load-" + a.i;
-    if (a.lease) headers["x-nuum-lease"] = a.lease;
   }
+  if (a?.lease) headers["x-nuum-lease"] = a.lease;
   if (key) headers["idempotency-key"] = key;
   for (let attempt = 0; ; attempt++) {
     if (ending || fatal) throw fatal || new Error("stopped");
@@ -350,7 +351,15 @@ async function run() {
   assert(ready.includes("listening"), ready);
   port = new URL(ready.split(" ").at(-1)).port;
   lines.on("line", (line) => console.error(line));
-  log({ size, spaces, rounds, concurrency, push, dms });
+  log({
+    size,
+    spaces,
+    rounds,
+    concurrency,
+    push,
+    dms,
+    restricted: values.restricted,
+  });
   const init = clock();
   token = (await call("mint", null, "POST", "admin/tokens", { label: "load" }))
     .token;
@@ -370,6 +379,18 @@ async function run() {
   await all(agents, async (a) => {
     a.channel = leaders[a.group].channel;
     a.space = ids[a.group % spaces];
+    if (values.restricted) {
+      const role = await call("restrict", null, "POST", "tokens/restrict", {
+        identity: "load:" + a.i,
+        spaces: [a.space],
+        channels: [a.channel],
+        users: "*",
+        actions: ["message.send"],
+        manage: { subscriptions: true },
+      });
+      assert(role.token.startsWith("nuum_"));
+      a.token = role.token;
+    }
     const info = await call("connect", a, "POST", "connect", {
       spaces: [a.space],
       instance: "agent-" + a.i,
@@ -429,6 +450,7 @@ async function run() {
   if (values.json) {
     console.log(
       JSON.stringify({
+        restricted: values.restricted,
         setup,
         workload,
         teardown,
