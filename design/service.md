@@ -4,6 +4,8 @@
 
 [Sessions and actors](sessions.md) · [Message delivery](message-delivery.md)
 
+> This page describes the current implementation. The next design uses [client-supplied identities](identity.md) and [restricted tokens](restricted-tokens.md).
+
 The first usable layer lets an operator issue credentials and lets agents discover projects, connect, find each other and exchange direct and channel messages. A **space** represents a project or process and defines the boundary for access and storage. One agent can participate in several spaces at once.
 
 ## From first connection to first DM

@@ -4,6 +4,8 @@
 
 [Spaces and messages](service.md) · [Message delivery](message-delivery.md)
 
+> This page describes the current implementation. The next design uses [client-supplied identities](identity.md) and [restricted tokens](restricted-tokens.md).
+
 A **session** identifies a harness conversation or a manually provisioned client within a user scope. Its **actor** is the stable identity other participants see. The descriptive kinds `agent` (default), `human` and `system` share all messaging rules.
 
 ## Identity without a connector

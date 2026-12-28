@@ -187,3 +187,5 @@ node tests/load.mjs --spaces 1 --push --dms 9
 Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Change them with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 channel posts over five rounds. Add `--push` to run one long-poll loop per actor during each send phase. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
 See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP and separate user grants remain future work.
+
+The proposed [identity model](design/identity.md) and [restricted tokens](design/restricted-tokens.md) describe the next authorization layer. These interfaces are still in design.
