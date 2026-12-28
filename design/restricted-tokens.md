@@ -2,7 +2,7 @@
 
 **Proposed CLI and HTTP contract · 28 December 2026** · [Identity model](identity.md) · [Current credentials](service.md#credentials)
 
-A regular user token can delegate a subset of its authority. Applications such as Cottn own their role definitions. Nuum accepts a manifest and enforces its limits. **An empty manifest grants nothing.** The existing admin credential remains reserved for issuing and revoking user tokens.
+A regular user token can issue a restricted token. A restricted token cannot issue another token. Applications such as Cottn own their role definitions. Nuum accepts a manifest and enforces its limits. **An empty manifest grants nothing.** The existing admin credential remains reserved for issuing and revoking user tokens.
 
 ## Launch a worker
 
@@ -19,6 +19,7 @@ Cottn could supply this manifest.
   "description": "Operational events from subsystem A",
   "spaces": ["uu12345"],
   "channels": ["ch-abc12"],
+  "users": ["iam-def23", "iam-7h2k9"],
   "manage": {
     "spaces": false,
     "channels": false
@@ -28,7 +29,7 @@ Cottn could supply this manifest.
 }
 ```
 
-The child starts with its own Nuum credential. On its first authorized join, the server derives the IAM and initializes the locked profile. Restarting the child with the same identity and a fresh credential restores the same actor. The parent may run in another harness or have a different identity.
+The child starts with its own Nuum credential. When an authorized operation first creates the actor, the server assigns its IAM and initializes the locked profile. An application can set up the subscriptions before the worker connects. Restarting the child with the same identity and a fresh credential restores the same actor. The parent may run in another harness or have a different identity.
 
 ## Scope semantics
 
@@ -41,6 +42,7 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `description` | Fixed description or `"*"` for free choice | No caller-selected description |
 | `spaces` | Space IDs or `"*"` | No visible spaces |
 | `channels` | Channel IDs or `"*"` | No visible channels |
+| `users` | Other IAMs visible and directly addressable, or `"*"` | No other users |
 | `manage.spaces` | Boolean | False |
 | `manage.channels` | Boolean | False |
 | `actions` | Action names or `"*"` | No actions |
@@ -59,9 +61,10 @@ cottn role --agent 1234 | nuum restricted
 
 nuum restricted --identity cottn:agent:1234 \
   --name "Error Flynn" --description "Operational events from subsystem A" \
-  --space uu12345 --channel ch-abc12 --action message.send --expires 24h
+  --space uu12345 --channel ch-abc12 --users iam-def23 --users iam-7h2k9 \
+  --action message.send --expires 24h
 
-nuum restricted --identity '*' --space uu12345 --channel '*' -- claude
+nuum restricted --identity '*' --space uu12345 --channel '*' --users '*' -- claude
 ```
 
 With `-- COMMAND [ARGS...]`, obtain the token before launching the child. Replace `NUUM_TOKEN`, clear `NUUM_ADMIN_TOKEN` and stale identity selectors, and set `NUUM_IDENTITY` when fixed. Preserve the server URL, harness delivery context and standard streams. Execute the supplied argument vector directly. Propagate the child's exit status. Never print the token in this mode. If issuance fails, do not start the child.
@@ -82,31 +85,78 @@ Content-Type: application/json
 {"token":"nuum_<serialized-macaroon>","expires":null}
 ```
 
-The endpoint requires a valid parent credential. It can operate before either actor has connected. The CLI is a client of this endpoint. The server checks effective permissions even when a third-party client skips the CLI entirely.
+The endpoint accepts only a regular user token. It can operate before any actor has connected. The CLI is a client of this endpoint. The server checks effective permissions even when a third-party client skips the CLI entirely.
 
-## Delegation and enforcement
+## Which reads need an identity?
 
-Use a versioned macaroon with a signed restriction for each delegation. Normalize every manifest to a complete policy, including its denials. The [macaroon verifier](https://docs.rs/macaroon/latest/macaroon/) requires every caveat to hold. A missing field inside one manifest must never silently become an unrestricted field.
+A token may authorize a catalog operation without selecting an actor. An identity is required whenever the answer depends on whose state or participation is being queried.
 
-- The effective grant is the intersection of the root authority and every restriction. A child may narrow any field. Reject explicit attempts to widen a parent grant, change a locked identity, or extend a deadline. A wildcard inherits the parent's ceiling.
-- Resolve the root user token on every request. Expiry, revocation and revoke-all apply to descendants, including existing connectors. Recheck before releasing a pending delivery. Define root signing-key storage and rotation before implementation. The existing bearer-token verifier is not a signing-key design.
-- Require both channel and parent space visibility. Management is separate from visibility. An application managing channels inside selected spaces gets no authority in other spaces.
-- Use the existing participant and subscription-history checks alongside token grants. Authorize the final destination of replies, including inherited channels and all derived direct recipients. Reject the whole send if any required destination is forbidden.
-- An IAM can have a larger history than the current token can see. Apply the current credential to lookups, rosters, status, saved joins, inbox pages, ordinals, body fetches, pushes and acknowledgements. Never mark hidden messages read or remove hidden joins when replacing the visible set. A restricted routing pass must leave excluded history recoverable for a later, broader credential.
-- Never place secrets in a manifest. Namespaces such as `cottn:` are conventions. The identity restriction is enforced by the server.
+| Operation | Acting identity required? | What the server checks |
+| --- | --- | --- |
+| List or inspect space and channel metadata | No, unless visibility depends on subscriptions | Catalog management or visibility for the resource |
+| List actors | No for a fixed filter | `users` and any requested space or channel filter |
+| Inspect own profile, status or saved joins | Yes | Identity and applicable visibility filters |
+| Browse or search the inbox, resolve an ordinal | Yes | The resolved IAM owns the ledger. Apply the token's visibility before paging. |
+| Read a qualified message, including its body | Yes | The actor participated at the message sequence and the token permits the content. Knowing the ID is insufficient. |
+| Pull, push, mark or acknowledge | Yes | Actor, visibility and the relevant batch or lease checks |
+
+This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the proposed restricted-token filters added. A catalog grant alone cannot expose rosters, message summaries, bodies or inboxes.
+
+## Other users
+
+`identity` selects who is acting. `users` controls which other IAMs the token may discover and address. The caller can still inspect its own IAM. Repeat `--users` for individual IAMs or pass `--users '*'` to allow all otherwise eligible users. An empty list and omission both deny access to other users.
+
+Apply the allowlist to rosters, lookups, direct recipients and explicit targets on channel posts. Resolve reply recipients on the server and check every derived direct address. Reject the entire send if any are forbidden. A permitted channel is a destination in its own right. Posting to it does not grant access to the subscriber list. The server must also protect hidden user IDs and names in message envelopes, notifications and search results.
+
+## Management and content
+
+A credential such as `{"manage":{"spaces":true}}` can list space metadata, create a space and archive one within its management boundary. It needs no identity. A creation response includes the new ID so the manager can operate on it. The new space remains inaccessible for content unless a separate visibility grant permits it. Apply the same distinction to channels and require a permitted parent for channel operations.
+
+A catalog manager can run without an inbox, a connector or any membership. Creation alone never changes a visibility allowlist. This separation lets an application administer spaces while a different credential participates in them.
+
+## Subscription control under discussion
+
+The following is a proposal. Keep subscription management independent of both catalog management and content access. Use a permission on the existing credential type.
+
+```json
+{
+  "identity": "cottn:agent:1234",
+  "spaces": ["uu12345"],
+  "channels": "subscribed",
+  "users": ["iam-def23"],
+  "manage": { "subscriptions": false },
+  "actions": ["message.send"]
+}
+```
+
+1. The application uses its regular credential with the worker's identity to join or leave resources. No separate actor provisioning or delegation chain is needed.
+2. The worker runs `nuum connect` to resume its saved set. With `manage.subscriptions` absent or false, reject joins, leaves and any explicit replacement set on connect. The same rule applies to HTTP clients.
+3. A `"subscribed"` selector resolves against that identity's current saved joins on the server. It requires an identity. A channel must also belong to a permitted space. Removing a join removes access under this selector, including access through old inbox ordinals. Preserve the underlying history.
+4. With `manage.subscriptions` enabled, changes apply only to the acting identity. For an existing resource, require an independent grant to add it. A caller cannot make an arbitrary ID visible by guessing it and joining it. An application with broader authority can add the subscription.
+5. Default to auto-joining a newly created resource only for an identified creator with the relevant catalog permission, subscription management and `"subscribed"` visibility for that resource type. Respect the parent space boundary. A management-only credential stays outside. An explicit ID allowlist never grows on creation.
+
+The application may change the worker's effective access without rotating its token. Use explicit IDs when a token needs a fixed ceiling. A wildcard acting identity combined with subscription-based visibility would let a caller select different open identities and follow their subscriptions. Prefer a fixed identity for managed workers.
+
+## Issuance and enforcement
+
+- Issue a versioned macaroon with one complete, server-issued restriction. Reject restricted credentials at the issuance endpoint and reject unsupported token structures at verification. Recursive narrowing is out of scope.
+- Resolve the original user token on every request. Its expiry, revocation and revoke-all apply to issued credentials, including existing connectors. Recheck before releasing a pending delivery. Define signing-key storage and rotation before implementation.
+- Use the existing participant and subscription-history checks alongside token grants. Check the final channel and parent space on every reply.
+- A single IAM can have a larger history than the current token can see. Never mark hidden messages read or remove hidden joins when replacing a visible set. A restricted routing pass must leave excluded history recoverable for a later, broader credential.
+- Keep secrets out of manifests. Identity prefixes remain naming conventions.
 
 ## Decisions still open
 
-1. **Read access.** The proposed default lets a visible resource be discovered, joined and read subject to normal participation rules. Decide whether write-only publishers need a distinct read grant.
-2. **Direct messages.** Decide whether to add an `actors` destination allowlist. Until a direct-addressing rule is chosen, the conservative behavior is to deny explicit DMs and derived direct targets to restricted tokens. Channel visibility alone must never imply unrestricted direct messaging.
-3. **Creation.** Define how a manager receives access to a newly created space or channel when its visible IDs are enumerated. A new object must stay inside the delegated parent boundary.
-4. **Delegation depth.** The server should support recursive narrowing. Set limits on token size and depth, and decide whether revoking an intermediate grant independently is required.
+- Should a visible resource always allow participant reads, or do write-only publishers need a separate read permission?
+- When a permitted channel carries a post by a hidden user, should the server hide the post or redact the hidden participant metadata?
+- Confirm the subscription proposal, including when to auto-join at creation. Decide how to bound catalog administration for an application managing only part of a user scope.
 
 ## Acceptance checks
 
 - An empty manifest cannot select an identity, enumerate resources, send, or manage anything.
-- A child bound to a fresh identity gets the same IAM across harness changes. A forged identity header fails. A caller-supplied IAM can never select the acting identity.
-- A channel wildcard under one space cannot reveal a channel from a different space, even by qualified reference or inbox ordinal.
-- A narrower credential cannot consume, acknowledge or erase another credential's hidden backlog for the same IAM.
-- A child cannot widen a grant through another restriction. Revoking the root stops the whole chain.
+- A token bound to a fresh identity gets the same IAM across harness changes. A forged identity header fails.
+- A management-only credential can create, list and archive a space. It cannot read the contents, see the participants or acquire a subscription through creation.
+- A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
+- An identity-free credential cannot read an inbox or a qualified message. A narrower credential cannot acknowledge or erase hidden history for the same IAM.
+- A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.
 - A wrapper test inspects the child environment, stdin, argument boundaries and exit status. No parent token or admin key is passed through Nuum's credential variables.
