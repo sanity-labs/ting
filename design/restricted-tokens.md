@@ -42,7 +42,7 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `description` | Fixed description or `"*"` for free choice | No caller-selected description |
 | `spaces` | Space IDs or `"*"` | No visible spaces |
 | `channels` | Channel IDs or `"*"` | No visible channels |
-| `users` | Other IAMs visible and directly addressable, or `"*"` | No other users |
+| `users` | Explicit IAMs, `"channel"` or `"*"` | No other users |
 | `manage.spaces` | Boolean | False |
 | `manage.channels` | Boolean | False |
 | `actions` | Action names or `"*"` | No actions |
@@ -96,17 +96,29 @@ A token may authorize a catalog operation without selecting an actor. An identit
 | List or inspect space and channel metadata | No, unless visibility depends on subscriptions | Catalog management or visibility for the resource |
 | List actors | No for a fixed filter | `users` and any requested space or channel filter |
 | Inspect own profile, status or saved joins | Yes | Identity and applicable visibility filters |
-| Browse or search the inbox, resolve an ordinal | Yes | The resolved IAM owns the ledger. Apply the token's visibility before paging. |
-| Read a qualified message, including its body | Yes | The actor participated at the message sequence and the token permits the content. Knowing the ID is insufficient. |
-| Pull, push, mark or acknowledge | Yes | Actor, visibility and the relevant batch or lease checks |
+| Browse or search the inbox, resolve an ordinal | Yes | The resolved IAM owns the copy. Preserve its recorded attribution. |
+| Read a qualified message, including its body | Yes | Check for the recipient's copy or independent participant access. Knowing the ID is insufficient. |
+| Pull, push, mark or acknowledge | Yes | Actor, authorized inbox entries and the relevant batch or lease checks |
 
 This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the proposed restricted-token filters added. A catalog grant alone cannot expose rosters, message summaries, bodies or inboxes.
 
 ## Other users
 
-`identity` selects who is acting. `users` controls which other IAMs the token may discover and address. The caller can still inspect its own IAM. Repeat `--users` for individual IAMs or pass `--users '*'` to allow all otherwise eligible users. An empty list and omission both deny access to other users.
+`identity` selects who is acting. `users` controls which other IAMs the token may discover and address. The caller can still inspect its own IAM. Repeat `--users` for individual IAMs or pass `--users '*'` to allow all otherwise eligible users. Omitting `users` or giving an empty list denies discovery and direct addressing of other users.
 
-Apply the allowlist to rosters, lookups, direct recipients and explicit targets on channel posts. Resolve reply recipients on the server and check every derived direct address. Reject the entire send if any are forbidden. A permitted channel is a destination in its own right. Posting to it does not grant access to the subscriber list. The server must also protect hidden user IDs and names in message envelopes, notifications and search results.
+With `--users channel` (JSON `"users": "channel"`), another actor is eligible if it holds a subscription to at least one channel the caller can access in the space of the operation. The caller need not have joined that channel. An offline subscriber still counts. Losing the last qualifying channel ends this route to discovery and direct addressing. Normal recipient eligibility and `message.send` still apply.
+
+Apply the allowlist to rosters, lookups, direct recipients and explicit targets on channel posts. Resolve reply recipients on the server and check every derived direct address. Reject the entire send if any are forbidden. A permitted channel is a destination in its own right. Posting to it does not grant access to the subscriber list.
+
+## The inbox holds the recipient's copy
+
+An authorized delivery gives the receiving IAM a durable copy. Leaving the channel, losing access to the space or losing visibility of the sender later does not retract it. Preserve the delivered attribution in inbox listings, search results and subsequent reads. Record the sender IAM and display name at delivery so later profile edits leave the copy unchanged.
+
+A copy includes the right to fetch the original body later, even if the recipient only saw the TLDR before leaving. Store the body once in the immutable space log. An inbox entry can reference it by space and source sequence. Resolve an ordinal and a qualified message ID against the same recipient entitlement. A reference to a parent or thread grants no additional messages.
+
+For example, Bea receives Luca's message as item 421. Their only shared channel later disappears. Bea can still run `nuum read 421`, see Luca's original attribution and mark the item read. The copy grants no access to Luca's current profile, the channel roster or later posts. `nuum send --reply 421` is a new send. Recheck the current channel and all derived recipients.
+
+The copy belongs to the IAM. Access still requires a valid credential authorized to use that inbox. Revocation ends use of that credential. The [routing rules](routing.md#routing-and-recovery) still govern messages awaiting initial delivery.
 
 ## Management and content
 
@@ -123,7 +135,7 @@ The following is a proposal. Keep subscription management independent of both ca
   "identity": "cottn:agent:1234",
   "spaces": ["uu12345"],
   "channels": "subscribed",
-  "users": ["iam-def23"],
+  "users": "channel",
   "manage": { "subscriptions": false },
   "actions": ["message.send"]
 }
@@ -131,7 +143,7 @@ The following is a proposal. Keep subscription management independent of both ca
 
 1. The application uses its regular credential with the worker's identity to join or leave resources. No separate actor provisioning or delegation chain is needed.
 2. The worker runs `nuum connect` to resume its saved set. With `manage.subscriptions` absent or false, reject joins, leaves and any explicit replacement set on connect. The same rule applies to HTTP clients.
-3. A `"subscribed"` selector resolves against that identity's current saved joins on the server. It requires an identity. A channel must also belong to a permitted space. Removing a join removes access under this selector, including access through old inbox ordinals. Preserve the underlying history.
+3. A `"subscribed"` selector resolves against that identity's current saved joins on the server. It requires an identity. A channel must also belong to a permitted space. Removing a join ends live access through this selector. The [recipient’s existing copies](#the-inbox-holds-the-recipients-copy) remain readable.
 4. With `manage.subscriptions` enabled, changes apply only to the acting identity. For an existing resource, require an independent grant to add it. A caller cannot make an arbitrary ID visible by guessing it and joining it. An application with broader authority can add the subscription.
 5. Default to auto-joining a newly created resource only for an identified creator with the relevant catalog permission, subscription management and `"subscribed"` visibility for that resource type. Respect the parent space boundary. A management-only credential stays outside. An explicit ID allowlist never grows on creation.
 
@@ -148,7 +160,7 @@ The application may change the worker's effective access without rotating its to
 ## Decisions still open
 
 - Should a visible resource always allow participant reads, or do write-only publishers need a separate read permission?
-- When a permitted channel carries a post by a hidden user, should the server hide the post or redact the hidden participant metadata?
+- When issuing a new, narrower credential for an existing IAM, should the issuer be able to restrict access to that IAM’s earlier copies separately from live resource visibility?
 - Confirm the subscription proposal, including when to auto-join at creation. Decide how to bound catalog administration for an application managing only part of a user scope.
 
 ## Acceptance checks
@@ -158,5 +170,6 @@ The application may change the worker's effective access without rotating its to
 - A management-only credential can create, list and archive a space. It cannot read the contents, see the participants or acquire a subscription through creation.
 - A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
 - An identity-free credential cannot read an inbox or a qualified message. A narrower credential cannot acknowledge or erase hidden history for the same IAM.
+- Under `users: "channel"`, removing the last qualifying channel prevents new direct contact through that grant. A previously delivered message retains its attribution and body, including on first body fetch after removal. A reply requires fresh authorization.
 - A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.
 - A wrapper test inspects the child environment, stdin, argument boundaries and exit status. No parent token or admin key is passed through Nuum's credential variables.

@@ -51,6 +51,8 @@ The default age limit is seven days for previously unrouted, indirectly addresse
 
 ## One ledger across spaces
 
+The [proposed restricted-token contract](restricted-tokens.md#the-inbox-holds-the-recipients-copy) treats delivery as a durable recipient copy. It calls for preserving the delivered attribution. The current server resolves display names from the live registry.
+
 A space sequence only has meaning inside its space. The actor's permanent ordinal orders deliveries across all spaces, including those since left or archived. The order reflects insertion into the inbox. A delayed message from another space can have a larger ordinal than a newer message. Gaps are valid. Share the qualified reference with others.
 
 ```sh
