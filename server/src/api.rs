@@ -290,6 +290,12 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         let db = app.db()?;
         let parent = auth::user(&db, req)?;
         match op {
+            ("GET", ["skills"]) => return Ok(nuum_skills::index()),
+            ("GET", ["skills", name]) => {
+                return nuum_skills::Topic::find(name)
+                    .map(nuum_skills::Topic::document)
+                    .ok_or_else(missing);
+            }
             ("POST", ["tokens", "restrict"]) => return restricted::issue(app, req, &parent),
             ("GET", [kind @ ("spaces" | "channels")]) => return catalog::list(&db, req, kind),
             ("GET", [kind @ ("spaces" | "channels"), id]) => {

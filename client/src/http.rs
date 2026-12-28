@@ -58,11 +58,16 @@ impl Client {
         let base =
             endpoint(&env_value("NUUM_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
         let mut page = vec![];
-        if let Some(c) = &cli.cursor {
-            page.push(("cursor".into(), c.clone()))
-        }
-        if let Some(n) = cli.limit {
-            page.push(("limit".into(), n.to_string()))
+        if let Cmd::List { page: options, .. }
+        | Cmd::Inbox { page: options, .. }
+        | Cmd::Token(Token::List(options)) = &cli.cmd
+        {
+            if let Some(c) = &options.cursor {
+                page.push(("cursor".into(), c.clone()))
+            }
+            if let Some(n) = options.limit {
+                page.push(("limit".into(), n.to_string()))
+            }
         }
         let mut client = Self {
             http: ureq::AgentBuilder::new()

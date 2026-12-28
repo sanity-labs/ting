@@ -14,7 +14,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use nuum_skills::Audience;
 use rand::{Rng, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -31,17 +32,44 @@ use tokio::sync::Semaphore;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Nuum single-scope server. Set NUUM_ADMIN_TOKEN before startup."
+    about = "Serve Nuum on loopback. Set NUUM_ADMIN_TOKEN before startup.",
+    args_conflicts_with_subcommands = true,
+    after_help = "Run nuumd skill admin for setup and token rotation."
 )]
-struct Args {
+struct Cli {
+    /// Loopback address and port
     #[arg(long, default_value = "127.0.0.1:7744")]
     listen: SocketAddr,
+    /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
+    /// Close idle database connections after this many seconds
     #[arg(long, default_value_t = 60)]
     idle_seconds: u64,
-    #[arg(long,default_value_t=32*1024*1024)]
+    /// Maximum HTTP request body size including JSON encoding
+    #[arg(long, default_value_t = 32 * 1024 * 1024)]
     max_request_bytes: usize,
+    #[command(subcommand)]
+    command: Option<Local>,
+}
+
+#[derive(Subcommand)]
+enum Local {
+    /// List or read built-in guides offline
+    #[command(
+        mut_subcommands = |cmd| Audience::Server.help(cmd),
+        subcommand_value_name = "TOPIC",
+        subcommand_help_heading = "Topics"
+    )]
+    Skill {
+        /// Print JSON including the topic URI
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        topic: Option<nuum_skills::Topic>,
+    },
+    /// Serve built-in guides as read-only MCP resources over stdio
+    Mcp,
 }
 
 #[derive(Clone)]
@@ -143,9 +171,17 @@ fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Ve
         .collect::<rusqlite::Result<_>>()?)
 }
 
+fn main() -> anyhow::Result<()> {
+    let args = Cli::parse();
+    match args.command {
+        Some(Local::Skill { topic, json }) => Ok(Audience::Server.show(topic, json)?),
+        Some(Local::Mcp) => Ok(nuum_skills::serve(Audience::Server)?),
+        None => serve(args),
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+async fn serve(args: Cli) -> anyhow::Result<()> {
     let token = std::env::var("NUUM_ADMIN_TOKEN").unwrap_or_default();
     anyhow::ensure!(
         !token.trim().is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
@@ -237,3 +273,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/cli.rs"]
+mod cli_tests;

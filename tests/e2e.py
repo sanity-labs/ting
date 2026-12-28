@@ -41,6 +41,132 @@ def line(stream):
     return raw.decode().strip()
 
 
+def local(binary, *args, data=""):
+    return subprocess.run(
+        [BIN / binary, *args],
+        env=ENV,
+        input=data,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    ).stdout
+
+
+class Guides(unittest.TestCase):
+    def test_offline_discovery(self):
+        shown = set()
+        for binary, first, hidden in [
+            ("nuum", "start", "admin"),
+            ("nuumd", "admin", "send"),
+        ]:
+            index = json.loads(local(binary, "skill", "--json"))
+            self.assertEqual(index["items"][0]["topic"], first)
+            short = local(binary, "skill")
+            help_text = local(binary, "skill", "--help")
+            self.assertIn(index["intro"], short)
+            for item in index["items"]:
+                shown.add(item["topic"])
+                self.assertIn(item["title"], short)
+                self.assertIn(item["title"], help_text)
+            other = json.loads(local(binary, "skill", hidden, "--json"))
+            self.assertNotIn(other["title"], short)
+            self.assertNotIn(other["title"], help_text)
+            self.assertIn(other["title"], local(binary, "skill", hidden, "--help"))
+        self.assertEqual(shown, {f.stem for f in (ROOT / "skills/topics").glob("*.md")})
+
+    def test_stateless_resources(self):
+        def request(n, method, version="2026-07-28"):
+            params = {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "test",
+                        "version": "1",
+                    },
+                }
+            }
+            if method == "resources/read":
+                params["uri"] = "nuum://skills/send"
+            return (
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": n, "method": method, "params": params}
+                )
+                + "\n"
+            )
+
+        data = (
+            request(1, "resources/read")
+            + request(2, "server/discover")
+            + request(3, "resources/list", "unknown")
+            + request(4, "resources/list")
+        )
+        for binary in ("nuum", "nuumd"):
+            doc, discovery, wrong, items = map(
+                json.loads, local(binary, "mcp", data=data).splitlines()
+            )
+            self.assertEqual(
+                doc["result"]["contents"][0]["text"], local(binary, "skill", "send")
+            )
+            self.assertIn("2026-07-28", discovery["result"]["supportedVersions"])
+            self.assertEqual(wrong["error"]["code"], -32022)
+            for response in [doc, discovery, items]:
+                self.assertEqual(response["result"]["resultType"], "complete")
+                self.assertGreaterEqual(response["result"]["ttlMs"], 0)
+                self.assertEqual(response["result"]["cacheScope"], "public")
+
+    def test_stdio_resources(self):
+        for binary in ("nuum", "nuumd"):
+            index = json.loads(local(binary, "skill", "--json"))
+            uri = index["items"][0]["uri"]
+            requests = [
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                },
+                {"method": "notifications/initialized"},
+                {"id": 2, "method": "resources/list"},
+                {"id": "read", "method": "resources/read", "params": {"uri": uri}},
+                {
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": {"uri": "nuum://skills/unknown"},
+                },
+                {"id": 5, "method": "tools/call"},
+                {"id": 6, "method": "ping"},
+            ]
+            data = "".join(json.dumps({"jsonrpc": "2.0", **r}) + "\n" for r in requests)
+            lines = local(binary, "mcp", data=data).splitlines()
+            self.assertEqual(len(lines), 6)
+            init, resources, doc, missing, tools, ping = map(json.loads, lines)
+            self.assertEqual(init["result"]["capabilities"], {"resources": {}})
+            self.assertEqual(init["result"]["instructions"], index["intro"])
+            self.assertEqual(
+                [r["uri"] for r in resources["result"]["resources"]],
+                [i["uri"] for i in index["items"]],
+            )
+            self.assertEqual(doc["id"], "read")
+            self.assertEqual(
+                doc["result"]["contents"],
+                [
+                    {
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": local(binary, "skill", index["items"][0]["topic"]),
+                    }
+                ],
+            )
+            self.assertEqual(missing["error"]["code"], -32002)
+            self.assertEqual(tools["error"]["code"], -32601)
+            self.assertEqual(ping["result"], {})
+
+
 class Unreachable(unittest.TestCase):
     def test_unreachable_server(self):
         # Reserve a port without listening so no other process can answer.
@@ -177,6 +303,25 @@ class Nuum(unittest.TestCase):
 
     def restrict(self, **manifest):
         return self.http("POST", "tokens/restrict", manifest)["token"]
+
+    def test_skill_catalog(self):
+        self.http("GET", "skills", token="bogus", code=401)
+        self.http("GET", "skills/missing", code=404)
+        index = self.http("GET", "skills", token=self.restrict())
+        self.assertCountEqual(
+            [item["topic"] for item in index["items"]],
+            [path.stem for path in (ROOT / "skills/topics").glob("*.md")],
+        )
+        for item in index["items"]:
+            slug = item["topic"]
+            source = (ROOT / "skills/topics" / (slug + ".md")).read_text()
+            document = self.http("GET", "skills/" + slug)
+            self.assertEqual(document, {**item, "markdown": source})
+            for binary in ("nuum", "nuumd"):
+                self.assertEqual(local(binary, "skill", slug), source)
+                self.assertEqual(
+                    json.loads(local(binary, "skill", slug, "--json")), document
+                )
 
     def test_restricted_management(self):
         empty = self.restrict()

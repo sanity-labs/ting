@@ -716,12 +716,22 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "nuum-skills",
  "rand",
  "serde",
  "serde_json",
+ "shlex",
  "ureq",
  "url",
  "wait-timeout",
+]
+
+[[package]]
+name = "nuum-skills"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde_json",
 ]
 
 [[package]]
@@ -733,12 +743,14 @@ dependencies = [
  "base64",
  "chrono",
  "clap",
+ "nuum-skills",
  "rand",
  "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "subtle",
  "tempfile",
  "tokio",

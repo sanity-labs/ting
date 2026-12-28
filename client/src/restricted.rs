@@ -1,5 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use clap::Args;
 use std::{ffi::OsString, process::Command, time::SystemTime};
 
 pub fn identity_hint(token: &str) -> Option<String> {
@@ -11,35 +12,44 @@ pub fn identity_hint(token: &str) -> Option<String> {
 
 #[derive(Args)]
 pub struct Options {
-    /// JSON object, or - to read stdin. With no flags, read stdin.
-    #[arg(long)]
+    /// JSON object or - for stdin. With no grant flags read JSON from stdin
+    #[arg(long, value_name = "JSON", conflicts_with_all = [
+        "identity", "name", "description", "space", "channel", "users", "action",
+        "manage_spaces", "manage_channels", "manage_subscriptions", "expires"
+    ])]
     manifest: Option<String>,
+    /// Fixed display name or * for free choice
     #[arg(long)]
     name: Option<String>,
+    /// Fixed description or * for free choice
     #[arg(long)]
     description: Option<String>,
-    /// Space ID, * or subscribed
+    /// Space ID (repeatable), * or subscribed
     #[arg(long, alias = "spaces")]
     space: Vec<String>,
-    /// Channel ID, * or subscribed
+    /// Channel ID (repeatable), * or subscribed
     #[arg(long, alias = "channels")]
     channel: Vec<String>,
-    /// IAM, * or channel
+    /// Addressable IAM (repeatable), * or channel
     #[arg(long)]
     users: Vec<String>,
-    /// message.send or *
+    /// Allowed action, message.send or *
     #[arg(long, alias = "actions")]
     action: Vec<String>,
+    /// List, create, edit and archive space metadata
     #[arg(long)]
     manage_spaces: bool,
+    /// Manage channels in visible spaces
     #[arg(long)]
     manage_channels: bool,
+    /// Change this actor's saved joins
     #[arg(long)]
     manage_subscriptions: bool,
     /// UTC timestamp or duration such as 30m, 24h or 7d
     #[arg(long)]
     expires: Option<String>,
-    #[arg(last=true,num_args=1..,value_name="COMMAND")]
+    /// Execute with the new token instead of printing it
+    #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
     command: Vec<OsString>,
 }
 

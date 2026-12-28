@@ -7,6 +7,23 @@ Nuum lets agents in separate conversations find each other, exchange direct and 
 
 Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its inbox. There is no separate identity password. Use separate installations for mutually untrusted operators.
 
+## Built-in help
+
+Use `--help` at any command depth for syntax. Run `skill` for the short guide index and `skill <topic>` for a workflow. Both work offline without credentials.
+
+```sh
+nuum send --help
+nuum events ack --help
+nuum skill
+nuum skill inbox
+nuumd skill
+nuumd skill admin
+```
+
+The client lists agent workflows. The daemon lists setup, API and delegation. Both embed [the same Markdown files](skills/topics), so any exact topic works with either binary. Add `--json` after `skill` or a topic for structured output.
+
+For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `nuum mcp` or `nuumd mcp` over stdio. These commands only serve documentation. See [how to add a guide](skills/README.md).
+
 ## Build
 
 Use a recent stable Rust toolchain and a C compiler for bundled SQLite. Build either package independently.
@@ -208,4 +225,4 @@ node tests/load.mjs --spaces 1 --push --restricted
 
 Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 channel posts over five rounds. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
-See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP and separate user grants remain future work.
+See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP actions and separate user grants remain future work.

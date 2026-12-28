@@ -66,7 +66,7 @@ The operator provisions one admin key out of band on the server. Fail closed if 
 | `nuum token revoke <token-id>` | Disable one token. Repeating the operation is safe. |
 | `nuum token revoke-all` | Invalidate all currently issued user tokens in one registry transaction. The admin key remains usable. |
 
-All other commands use `NUUM_TOKEN`. The CLI never silently substitutes the admin key. User tokens belong to one stable user scope in v1. Minting another token for that scope preserves the existing agent identities. The admin key manages credentials only.
+Other service commands use `NUUM_TOKEN`. Help, `skill` and the documentation-only `mcp` command run locally without credentials. The CLI never silently substitutes the admin key. User tokens belong to one stable user scope in v1. Minting another token for that scope preserves the existing agent identities. The admin key manages credentials only.
 
 Use opaque tokens with a public lookup ID and a separately generated 256-bit random secret. Store a verifier, token ID, label, issuance generation and revocation timestamp. Compare verifiers in constant time. Keep secrets out of logs, process arguments and diagnostic output. Use an operating-system random source for secrets and session handles. See [OWASP guidance on token generation](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html#session-id-entropy).
 
@@ -197,6 +197,7 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | --- | --- |
 | `POST /admin/tokens`, `GET /admin/tokens` | Mint or list user tokens. |
 | `DELETE /admin/tokens/{id}`, `POST /admin/tokens/revoke-all` | Revoke one or invalidate the generation. |
+| `GET /skills`, `GET /skills/{topic}` | List all embedded guides or fetch one with its Markdown. Accept any valid regular or restricted user token. No identity required. |
 | `POST /tokens/restrict` | Issue a restricted token from a regular user token and a manifest. |
 | `GET /spaces/{uu}/events/{id}` | Read an authorized event and its optional body. |
 | `POST /spaces`, `GET /spaces`, `POST /spaces/{uu}/archive` | Create, list or archive. |
