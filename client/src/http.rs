@@ -42,7 +42,7 @@ fn endpoint(raw: &str) -> Result<String> {
             && url.fragment().is_none(),
         "Use a server URL without credentials, query or fragment"
     );
-    Ok(format!("{}/v1/", url.as_str().trim_end_matches('/')))
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 impl Client {
@@ -126,7 +126,7 @@ impl Client {
     fn request(&self, method: &str, path: &str, body: &Value, key: Option<&str>) -> Result<Value> {
         let mut req = self
             .http
-            .request(method, &format!("{}{path}", self.base))
+            .request(method, &format!("{}/v1/{path}", self.base))
             .set("Authorization", &format!("Bearer {}", self.token));
         for (name, value) in [
             ("X-Nuum-Session", &self.session),
@@ -172,7 +172,23 @@ impl Client {
                 }
                 .into())
             }
-            Err(ureq::Error::Transport(t)) => Err(anyhow::anyhow!("Cannot reach nuumd: {t}")),
+            Err(ureq::Error::Transport(error)) => {
+                use std::error::Error;
+                let cause = error.source().and_then(|e| e.downcast_ref::<io::Error>());
+                let hint = match cause.map(io::Error::kind) {
+                    Some(io::ErrorKind::PermissionDenied) => {
+                        "Network access denied. Check your sandbox or firewall permissions."
+                    }
+                    Some(io::ErrorKind::TimedOut) => {
+                        "Connection timed out. Check NUUM_URL and network access."
+                    }
+                    _ if error.kind() == ureq::ErrorKind::Dns => {
+                        "Host lookup failed. Check the hostname in NUUM_URL."
+                    }
+                    _ => "Check NUUM_URL and make sure nuumd is running.",
+                };
+                bail!("Cannot reach Nuum at {}. {hint}", self.base)
+            }
         }
     }
 }

@@ -38,6 +38,35 @@ def line(stream):
     return raw.decode().strip()
 
 
+class Unreachable(unittest.TestCase):
+    def test_unreachable_server(self):
+        # Reserve a port without listening so no other process can answer.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+            env = dict(ENV, NUUM_URL=url, NUUM_TOKEN="test-credential")
+            for command in ("list", "connect"):
+                with self.subTest(command=command):
+                    result = subprocess.run(
+                        [BIN / "nuum", "--json", command],
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=7,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(f"Cannot reach Nuum at {url}.", result.stderr)
+                    self.assertIn("NUUM_URL", result.stderr)
+                    # A bound, non-listening port can time out or refuse the connection.
+                    self.assertRegex(
+                        result.stderr, r"nuumd is running|Connection timed out"
+                    )
+                    self.assertNotIn("test-credential", result.stderr)
+                    self.assertNotIn("Retrying", result.stderr)
+
+
 class Nuum(unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
         self.server = subprocess.Popen(
