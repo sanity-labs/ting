@@ -4,8 +4,74 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, Method, Uri},
 };
-use std::collections::BTreeMap;
-use tokio::time::{Instant, timeout_at};
+use std::collections::{BTreeMap, HashMap};
+use tokio::{
+    sync::Notify,
+    time::{Instant, timeout_at},
+};
+
+// Only pending long polls need registrations. One permit coalesces a burst,
+// including a send racing the initial check. Dropping a cancelled HTTP
+// request unregisters it from every topic.
+#[derive(Clone, Default)]
+pub struct Waits(Arc<Mutex<HashMap<String, Vec<Arc<Notify>>>>>);
+struct Wait {
+    waits: Waits,
+    topics: Vec<String>,
+    signal: Arc<Notify>,
+}
+impl Waits {
+    fn listen(&self, db: &Connection, a: &str) -> Result<Wait> {
+        let mut topics = strings(
+            db,
+            "SELECT j.channel_id FROM channel_joins j
+            JOIN channels c ON c.id=j.channel_id JOIN joined_nuums s ON s.nuum_id=c.space_id
+            AND s.agent_id=j.agent_id WHERE j.agent_id=?",
+            [a],
+        )?;
+        topics.push(a.into());
+        let signal = Arc::new(Notify::new());
+        let mut map = self.0.lock().map_err(|_| unavailable())?;
+        for key in &topics {
+            map.entry(key.clone()).or_default().push(signal.clone());
+        }
+        Ok(Wait {
+            waits: self.clone(),
+            topics,
+            signal,
+        })
+    }
+    pub fn wake(&self, key: &str) {
+        if let Ok(map) = self.0.lock()
+            && let Some(list) = map.get(key)
+        {
+            for signal in list {
+                signal.notify_one()
+            }
+        }
+    }
+    pub fn all(&self) {
+        if let Ok(map) = self.0.lock() {
+            for signal in map.values().flatten() {
+                signal.notify_one()
+            }
+        }
+    }
+}
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.waits.0.lock() {
+            for key in &self.topics {
+                if let Some(list) = map.get_mut(key) {
+                    list.retain(|s| !Arc::ptr_eq(s, &self.signal));
+                    if list.is_empty() {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub struct Call {
     pub method: String,
@@ -109,23 +175,33 @@ pub async fn handle(
         0
     };
     let until = Instant::now() + Duration::from_secs(wait);
-    let mut changes = app.changes.subscribe();
     loop {
-        changes.borrow_and_update();
-        let (a, q) = (app.clone(), req.clone());
-        let result = tokio::task::spawn_blocking(move || dispatch(&a, &q))
+        // Bound active SQLite work, never the number of sleeping listeners.
+        let permit = app
+            .dispatch
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(|_| unavailable())??;
-        if wait == 0 || !result.is_null() {
+            .map_err(|_| unavailable())?;
+        let (a, q) = (app.clone(), req.clone());
+        let (result, listener) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut listener = None;
+            let result = dispatch(&a, &q, wait != 0, &mut listener)?;
+            Ok::<_, Error>((result, listener))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let Some(listener) = listener.filter(|_| result.is_null()) else {
             return Ok(Json(result));
-        }
-        if timeout_at(until, changes.changed()).await.is_err() {
+        };
+        if Instant::now() >= until || timeout_at(until, listener.signal.notified()).await.is_err() {
             return Ok(Json(Value::Null));
         }
     }
 }
 
-fn dispatch(app: &App, req: &Call) -> Result {
+fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> Result {
     let mut path = req.path.split('/').collect::<Vec<_>>();
     // Preserve the v1 transport spelling for existing deployments.
     if path.first() == Some(&"nuums") {
@@ -162,7 +238,13 @@ fn dispatch(app: &App, req: &Call) -> Result {
                 drop(db);
                 return sessions::change(app, req, &path);
             }
-            _ => sessions::resolve(&db, req, false)?.0,
+            _ => {
+                let a = sessions::resolve(&db, req, false)?.0;
+                if wait {
+                    *listener = Some(app.waits.listen(&db, &a)?);
+                }
+                a
+            }
         }
     };
     match op {
@@ -184,5 +266,42 @@ fn dispatch(app: &App, req: &Call) -> Result {
         ("GET", ["connection", "events"]) => router::poll(app, req, &a),
         ("POST", ["spaces", uu, "events", batch, "ack"]) => router::ack(app, req, &a, uu, batch),
         _ => Err(missing()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn notifications_are_targeted_coalesced_and_cleaned_up() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("registry.sql")).unwrap();
+        db.execute_batch(
+            "
+            INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
+            INSERT INTO nuums VALUES ('uu12345','Space','','live');
+            INSERT INTO channels VALUES ('ch-abcde','uu12345','Channel','','live');
+            INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
+            INSERT INTO channel_joins(channel_id,agent_id) VALUES ('ch-abcde','iam-abcde');
+        ",
+        )
+        .unwrap();
+        let waits = Waits::default();
+        let a = waits.listen(&db, "iam-abcde").unwrap();
+        let b = waits.listen(&db, "iam-other").unwrap();
+        // Both signal before the caller has even entered its async wait.
+        waits.wake("ch-abcde");
+        waits.wake("iam-abcde");
+        let ready = |w: &Wait| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::pin::pin!(w.signal.notified()).poll(&mut cx).is_ready()
+        };
+        assert!(ready(&a));
+        assert!(!ready(&a));
+        assert!(!ready(&b));
+        waits.wake("iam-other");
+        assert!(ready(&b));
+        drop((a, b));
+        assert!(waits.0.lock().unwrap().is_empty());
     }
 }

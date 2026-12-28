@@ -1,4 +1,4 @@
-mod spool;
+pub(crate) mod spool;
 use super::*;
 use api::Call;
 pub use spool::{flush, upgrade};
@@ -24,15 +24,14 @@ pub fn duration(input: &str) -> Result<i64> {
         .ok_or_else(err)
 }
 
-fn actor<T: Send + 'static>(
+fn actor<T>(
     app: &App,
     req: &Call,
     a: &str,
-    job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    job: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
-    let (state, token) = (app.clone(), req.token.clone());
     let result = app.routers.run(a, move |db| {
-        auth::user(&*state.db()?, &token)?;
+        auth::user(&*app.db()?, &req.token)?;
         job(db)
     })?;
     auth::user(&*app.db()?, &req.token)?;
@@ -119,18 +118,10 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
     if live.is_empty() && !app.routers.exists(a)? {
         return Ok(json!({"items":[],"next":null}));
     }
-    let state = app.clone();
-    let who = a.to_owned();
-    let (channel, from, thread, search) = (
-        channel.map(str::to_owned),
-        from.map(str::to_owned),
-        thread.map(str::to_owned),
-        search.map(str::to_owned),
-    );
     let mut rows = actor(app, req, a, move |db| {
         for n in live {
             if space.as_ref().is_none_or(|s| s == &n) {
-                spool::route(&state, db, &who, &n)?
+                spool::route(app, db, a, &n)?
             }
         }
         let sql = format!(
@@ -251,14 +242,13 @@ fn batch(
             return Ok(vec![]);
         }
     }
-    let (state, n, who) = (app.clone(), uu.to_owned(), a.to_owned());
     let mut rows = actor(app, req, a, move |db| {
-        spool::route(&state, db, &who, &n)?;
+        spool::route(app, db, a, uu)?;
         let tx = db.transaction()?;
         let first_sql = "SELECT batch_id FROM inbox WHERE space=?1 AND read_at_ms IS NULL
             AND ordinal>?2 AND (?3 IS NULL OR offered_to IS NOT ?3) ORDER BY ordinal LIMIT 1";
         let first = tx
-            .query_row(first_sql, params![n, after, offer], |r| {
+            .query_row(first_sql, params![uu, after, offer], |r| {
                 r.get::<_, Option<String>>(0)
             })
             .optional()?;
@@ -273,7 +263,7 @@ fn batch(
                 (SELECT ordinal FROM inbox WHERE space=?2 AND read_at_ms IS NULL AND ordinal>?3
                 AND batch_id IS NULL AND (?4 IS NULL OR offered_to IS NOT ?4)
                 ORDER BY ordinal LIMIT 4)";
-            tx.execute(assign, params![b, n, after, offer])?;
+            tx.execute(assign, params![b, uu, after, offer])?;
             b
         };
         let out = {
@@ -282,12 +272,12 @@ fn batch(
                 AND read_at_ms IS NULL ORDER BY ordinal"
             );
             let mut q = tx.prepare_cached(&sql)?;
-            events(q.query(params![n, bid])?)?
+            events(q.query(params![uu, bid])?)?
         };
         if let Some(tag) = offer {
             tx.execute(
                 "UPDATE inbox SET offered_to=? WHERE space=? AND batch_id=?",
-                params![tag, n, bid],
+                params![tag, uu, bid],
             )?;
         }
         tx.commit()?;
@@ -313,7 +303,7 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
         let db = app.db()?;
         let tid = auth::user(&db, &req.token)?;
         sessions::lease(&db, a, &tid, req)?;
-        let mut q = db.prepare(
+        let mut q = db.prepare_cached(
             "SELECT j.nuum_id,j.epoch,coalesce(o.seq,0),coalesce(v.revision,0) FROM joined_nuums j
             JOIN leases l USING(agent_id) LEFT JOIN offered o USING(agent_id,nuum_id,epoch)
             LEFT JOIN activity v USING(nuum_id)

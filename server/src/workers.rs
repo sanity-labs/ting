@@ -1,16 +1,20 @@
 use super::*;
 use rusqlite::OpenFlags;
-use std::{collections::HashMap, sync::mpsc, thread};
+use std::{collections::HashMap, time::Instant};
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
-type Queue = mpsc::SyncSender<Job>;
-
+// Request handlers already run on Tokio's blocking pool. Pin a connection
+// only for the duration of a job, with one independent lock per database.
+#[derive(Default)]
+struct Slot {
+    db: Option<Connection>,
+    last_use: Option<Instant>,
+}
 #[derive(Clone)]
 pub struct Pool {
     dir: PathBuf,
     idle: Duration,
     actors: bool,
-    queues: Arc<Mutex<HashMap<String, Queue>>>,
+    slots: Arc<Mutex<HashMap<String, Arc<Mutex<Slot>>>>>,
 }
 impl Pool {
     pub fn new(dir: PathBuf, idle: Duration) -> Self {
@@ -18,7 +22,7 @@ impl Pool {
             dir,
             idle,
             actors: false,
-            queues: Default::default(),
+            slots: Default::default(),
         }
     }
     pub fn actors(dir: PathBuf, idle: Duration) -> Self {
@@ -46,66 +50,51 @@ impl Pool {
         }
         verify(&db, uu)
     }
-    // Submission and the final empty-queue check use the same guard.
-    // Otherwise a job can be accepted just as an idle worker exits.
-    pub fn run<T: Send + 'static>(
-        &self,
-        uu: &str,
-        job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut qs = self.queues.lock().map_err(|_| unavailable())?;
-            if !qs.contains_key(uu) {
-                let path = self.path(uu)?;
-                let pool = self.clone();
-                let name = uu.to_owned();
-                let (send, recv) = mpsc::sync_channel::<Job>(64);
-                thread::Builder::new()
-                    .name(name.clone())
-                    .spawn(move || {
-                        let mut db = None;
-                        loop {
-                            let job = match recv.recv_timeout(pool.idle) {
-                                Ok(job) => job,
-                                Err(_) => {
-                                    let Ok(mut queues) = pool.queues.lock() else {
-                                        return;
-                                    };
-                                    match recv.try_recv() {
-                                        Ok(job) => job,
-                                        Err(_) => {
-                                            drop(db);
-                                            queues.remove(&name);
-                                            return;
-                                        }
-                                    }
-                                }
-                            };
-                            if db.is_none() {
-                                match open(&path, &name) {
-                                    Ok(conn) => db = Some(conn),
-                                    Err(e) => {
-                                        eprintln!("Cannot open {name}: {e:?}");
-                                        continue;
-                                    }
-                                }
-                            }
-                            if let Some(conn) = db.as_mut() {
-                                job(conn)
-                            }
-                        }
-                    })
-                    .map_err(|_| unavailable())?;
-                qs.insert(uu.into(), send);
+    // Lock order during service is actor -> space -> registry. No caller
+    // holding the registry lock may enter either pool.
+    pub fn run<T>(&self, id: &str, job: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let path = self.path(id)?;
+        let slot = self
+            .slots
+            .lock()
+            .map_err(|_| unavailable())?
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        let mut state = slot.lock().map_err(|_| unavailable())?;
+        let result = (|| {
+            if state.db.is_none() {
+                state.db = Some(open(&path, id).map_err(|err| {
+                    eprintln!("Cannot open {id}: {err:?}");
+                    unavailable()
+                })?);
             }
-            qs[uu]
-                .try_send(Box::new(move |db| {
-                    let _ = tx.send(job(db));
-                }))
-                .map_err(|_| unavailable())?;
-        }
-        rx.recv().map_err(|_| unavailable())?
+            job(state.db.as_mut().ok_or_else(unavailable)?)
+        })();
+        state.last_use = Some(Instant::now());
+        result
+    }
+
+    pub fn retire(&self) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        // Only the map owns an unpinned slot. Removing it under the map
+        // lock prevents a concurrent acquisition racing retirement.
+        let mut old = Vec::new();
+        slots.retain(|_, slot| {
+            if Arc::strong_count(slot) == 1
+                && slot
+                    .try_lock()
+                    .is_ok_and(|s| s.last_use.is_some_and(|t| t.elapsed() >= self.idle))
+            {
+                old.push(slot.clone());
+                return false;
+            }
+            true
+        });
+        drop(slots);
+        drop(old);
     }
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
@@ -127,6 +116,10 @@ fn verify(db: &Connection, uu: &str) -> Result<()> {
         db.execute_batch(include_str!("nuum.sql"))?;
         db.execute_batch(include_str!("upgrade_space.sql"))?;
     }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS by_recipient ON event_recipients(actor_id,event_seq);
+        CREATE INDEX IF NOT EXISTS channel_posts ON events(channel_id,seq) WHERE type='message';",
+    )?;
     Ok(())
 }
 fn open(path: &PathBuf, uu: &str) -> Result<Connection> {

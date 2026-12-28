@@ -7,12 +7,11 @@ fn denied() -> Error {
 pub fn user(db: &Connection, bearer: &str) -> Result<String> {
     let (id, secret) = bearer.split_once('.').ok_or_else(denied)?;
     let digest: Vec<u8> = db
-        .query_row(
+        .prepare_cached(
             "SELECT verifier FROM tokens WHERE id=? AND revoked_ms IS NULL
         AND generation=(SELECT generation FROM scope)",
-            [id],
-            |r| r.get(0),
-        )
+        )?
+        .query_row([id], |r| r.get(0))
         .optional()?
         .ok_or_else(denied)?;
     if !bool::from(digest.ct_eq(&hash(secret))) {

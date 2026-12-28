@@ -125,29 +125,10 @@ For an explicitly selected, trusted HTTP endpoint, use the same session check an
 
 ## Durable delivery and recovery
 
-Each space owns its inbox records. The following logical table supports every producer. Use `dm` for direct messages and `channel` for channel messages. Both use the qualified message reference as the source and the TLDR as the summary. Future producers supply a stable reference for each occurrence, even when several updates concern the same resource.
+Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has one [inbox](../server/src/actor.sql) across spaces. The [routing design](routing.md) describes subscription history, independent read marks and checkpoint recovery.
 
-```sql
-CREATE TABLE inbox_events (
-    agent_id      TEXT NOT NULL,
-    seq           INTEGER NOT NULL,
-    kind          TEXT NOT NULL,
-    source_ref    TEXT NOT NULL,
-    created_ms    INTEGER NOT NULL,
-    summary       TEXT NOT NULL,
-    batch_id      TEXT,
-    read_at_ms    INTEGER,
-    PRIMARY KEY (agent_id, seq),
-    UNIQUE (agent_id, kind, source_ref)
-) STRICT;
-
-CREATE INDEX inbox_unread ON inbox_events(agent_id, seq)
-    WHERE read_at_ms IS NULL;
-CREATE INDEX inbox_batches ON inbox_events(agent_id, batch_id);
-```
-
-1. **Commit locally.** The space worker inserts the source change and one event per distinct recipient in the same transaction. Allocate an increasing sequence per recipient across all kinds. Set the initial read mark to NULL. Enrich DM summaries with sender, `thread_id`, `reply_to` and availability metadata without querying body or file contents. Keep each event keyed to its own message so replies in one thread remain independently deliverable.
-2. **Wake after commit.** Signal waiters after commit. Register before the final pending check. Resume from durable rows after a missed signal, timeout or restart.
+1. **Commit locally.** Append the message and its explicit addresses in the space transaction. Store the optional body separately.
+2. **Wake after commit.** A long poll registers under its actor ID and subscribed channel IDs before checking for work. A message signals the direct targets and channel. Subscription changes wake the affected actor to refresh registrations. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router reads eligible events in sequence order and writes durable envelopes before offering delivery.
 3. **Prepare a batch.** Under the worker's write transaction, assign a fresh opaque handle to a bounded group of unread, unassigned rows for one agent. Freeze that membership before returning any summary. Concurrent pulls and pushes reuse existing handles for those events. Multiple batches can remain unread.
 4. **Route locally.** Only the current connector pushes. Verify the token, lease generation, current join, recipient and space state before releasing summaries. Revocation closes the affected connector. Archive removes only that space. On exhausted retries keep the batch available for explicit retrieval or reconnect.
 5. **Mark read.** Resolve the handle within the authorized space and agent. Reject unknown or foreign handles. In one transaction set `read_at_ms` to server time only for unread rows in that batch. Repeating an acknowledgement preserves the original timestamp. Acknowledgements can arrive in any order and never cover later arrivals.

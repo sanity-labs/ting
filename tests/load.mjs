@@ -15,6 +15,7 @@ const { values } = parseArgs({
   options: {
     agents: { type: "string", default: "1000" },
     spaces: { type: "string", default: "10" },
+    dms: { type: "string", default: "2" },
     rounds: { type: "string", default: "5" },
     concurrency: { type: "string", default: "64" },
     push: { type: "boolean", default: false },
@@ -27,6 +28,11 @@ const [size, spaces, rounds, concurrency] = [
   values.concurrency,
 ].map(Number);
 const push = values.push;
+const dms = Number(values.dms);
+assert(
+  Number.isSafeInteger(dms) && dms >= 1 && dms <= 99,
+  "Use 1–99 DMs per sender per round",
+);
 for (const n of [size, spaces, rounds, concurrency])
   assert(Number.isSafeInteger(n) && n > 0);
 const groupSize = 10;
@@ -220,7 +226,7 @@ async function poll(a) {
   maxPolls = Math.max(maxPolls, active);
   const start = clock();
   try {
-    while (a.seen.size < (a.i % groupSize === 0 ? 2 : 3)) {
+    while (a.seen.size < (a.i % groupSize === 0 ? dms : dms + 1)) {
       if (clock() - start > 60000)
         throw new Error("Timed out waiting for actor " + a.i);
       const batch = await call("poll", a, "GET", "connection/events?wait=1");
@@ -271,15 +277,16 @@ async function round(r) {
     return send(a, key, ch);
   };
   await all(agents, async (a) => {
-    a.one = await pub(a, "one-" + r + "-" + a.i);
+    a.sent = [await pub(a, "one-" + r + "-" + a.i)];
     if (a.i % groupSize === 0)
       a.post = await pub(a, "post-" + r + "-" + a.i, true);
-    a.two = await pub(a, "two-" + r + "-" + a.i);
+    for (let i = 1; i < dms; i++)
+      a.sent.push(await pub(a, i + "-" + r + "-" + a.i));
   });
   await listeners;
   await all(agents, async (a) => {
     const sender = prev(a);
-    const expected = new Set([sender.one.id, sender.two.id]);
+    const expected = new Set(sender.sent.map((m) => m.id));
     const leader = leaders[a.group];
     if (leader !== a) expected.add(leader.post.id);
     if (push) assert.deepEqual(a.seen, expected);
@@ -291,7 +298,7 @@ async function round(r) {
       "read",
       a,
       "GET",
-      "spaces/" + a.space + "/messages/" + sender.one.id,
+      "spaces/" + a.space + "/messages/" + sender.sent[0].id,
     );
     assert.equal(msg.body, "one-" + r + "-" + sender.i + " " + "x".repeat(512));
     const mark = await call("mark", a, "POST", "inbox/mark", {
@@ -337,7 +344,7 @@ async function run() {
   assert(ready.includes("listening"), ready);
   port = new URL(ready.split(" ").at(-1)).port;
   lines.on("line", (line) => console.error(line));
-  console.log({ size, spaces, rounds, concurrency, push });
+  console.log({ size, spaces, rounds, concurrency, push, dms });
   const init = clock();
   token = (await call("mint", null, "POST", "admin/tokens", { label: "load" }))
     .token;
@@ -382,8 +389,8 @@ async function run() {
     resources();
   }
   const seconds = (clock() - start) / 1000;
-  const messages = (2 * size + 2 * leaders.length) * rounds;
-  const delivered = (3 * size - leaders.length) * rounds;
+  const messages = (dms * size + 2 * leaders.length) * rounds;
+  const delivered = ((dms + 1) * size - leaders.length) * rounds;
   report("workload", start);
   console.log(
     "Across all workload phases:",

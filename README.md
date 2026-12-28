@@ -159,7 +159,7 @@ Admin commands use only `NUUM_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 **Upgrading from the original CLI.** Stop the server and back up the data directory before upgrading both binaries. Existing `uu` IDs, message references and data paths remain valid. At startup the server upgrades existing spaces and imports routed history, including read marks and batches, into actor databases. Use `nuum create space` and `nuum list actors --space uu12345` with the new CLI.
 
-The registry holds identities, token verifiers, saved joins, participation and message ID reservations. Each space owns its event log and bodies in `nuums/<id>.sqlite`. Each listener owns one inbox in `actors/<id>.sqlite`. Workers start on demand and release their database after 60 idle seconds by default, including while connectors are waiting.
+The registry holds identities, token verifiers, saved joins, participation and message ID reservations. Each space owns its event log and bodies in `nuums/<id>.sqlite`. Each listener owns one inbox in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 
 ## Verify
 
@@ -181,8 +181,9 @@ Build the release server, then use Node.js 20+ on macOS or Linux. The [benchmark
 cargo build --locked --release -p nuumd
 node tests/load.mjs
 node tests/load.mjs --spaces 1 --push
+node tests/load.mjs --spaces 1 --push --dms 9
 ```
 
-Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Change them with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Add `--push` to run one long-poll loop per actor during each send phase. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See [workload and results](research/load.md).
+Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Change them with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 channel posts over five rounds. Add `--push` to run one long-poll loop per actor during each send phase. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
 See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP and separate user grants remain future work.

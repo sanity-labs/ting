@@ -32,28 +32,25 @@ fn concurrent_cold_start_and_idle_retirement() {
                     db.execute_batch(
                         "CREATE TABLE IF NOT EXISTS seen (n INTEGER); INSERT INTO seen VALUES(1);",
                     )?;
-                    Ok(thread::current().id())
+                    Ok(())
                 })
                 .unwrap()
             })
         })
         .collect();
     gate.wait();
-    let workers: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
-    assert!(workers.iter().all(|w| *w == workers[0]));
-    for _ in 0..100 {
-        if !root.path().join("uu12345.sqlite-wal").exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+    for job in jobs {
+        job.join().unwrap();
     }
-    let (worker, count) = pool
+    thread::sleep(Duration::from_millis(40));
+    pool.retire();
+    assert!(!root.path().join("uu12345.sqlite-wal").exists());
+    let count = pool
         .run(uu, |db| {
             let n: i64 = db.query_row("SELECT count(*) FROM seen", [], |r| r.get(0))?;
-            Ok((thread::current().id(), n))
+            Ok(n)
         })
         .unwrap();
-    assert_ne!(workers[0], worker);
     assert_eq!(count, 8);
 }
 
@@ -89,4 +86,61 @@ fn roster_clock_is_per_nuum() {
     .unwrap();
     assert!(!sessions::active(&db, "uu12345", "iam-abcde").unwrap());
     assert!(sessions::active(&db, "uuabc12", "iam-abcde").unwrap());
+}
+
+#[test]
+fn indexed_catch_up_across_pages_and_subscription_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let reg = Connection::open_in_memory().unwrap();
+    reg.execute_batch(include_str!("registry.sql")).unwrap();
+    reg.execute_batch("INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
+        INSERT INTO nuums VALUES ('uu12345','Space','','live');
+        INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
+        INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout','');").unwrap();
+    let app = App {
+        registry: Arc::new(Mutex::new(reg)),
+        workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
+        routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
+        admin: [0; 32],
+        waits: Default::default(),
+        dispatch: Arc::new(Semaphore::new(1)),
+    };
+    let space = "uu12345";
+    let who = "iam-abcde";
+    app.workers.initialize(space).unwrap();
+    app.workers
+        .run(space, |log| {
+            log.execute_batch(
+                "
+            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,catch_up_ms) VALUES
+                (1,'join','subscription.joined','iam-abcde','ch-abcde',0,NULL),
+                (135,'policy','subscription.joined','iam-abcde','ch-abcde',0,1),
+                (139,'leave','subscription.left','iam-abcde','ch-abcde',0,NULL),
+                (9000,'rejoin','subscription.joined','iam-abcde','ch-abcde',0,NULL);
+            WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<140)
+            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,tldr,thread_id)
+                SELECT i,'msg-'||i,'message','iam-other','ch-abcde',0,'post','msg-'||i
+                FROM n WHERE i NOT IN (135,139);
+            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,tldr,thread_id)
+                VALUES(9001,'late','message','iam-other','ch-abcde',0,'late','late');
+            INSERT INTO event_recipients(event_seq,actor_id)
+                VALUES (2,'iam-abcde'),(137,'iam-abcde'),(140,'iam-abcde');
+        ",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    app.routers
+        .run(who, |actor| {
+            for _ in 0..2 {
+                router::spool::route(&app, actor, who, space)?;
+            }
+            let actual = actor
+                .prepare("SELECT source_seq FROM inbox ORDER BY ordinal")?
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(actual, (2..135).chain([137, 140, 9001]).collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
 }

@@ -115,152 +115,88 @@ pub fn upgrade(app: &App) -> Result<()> {
     Ok(())
 }
 
-enum Entry {
-    Joined(String, Option<i64>),
-    Left(String),
-    Post {
-        seq: i64,
-        id: String,
-        channel: Option<String>,
-        created: i64,
-        direct: bool,
-    },
-}
-struct Page {
-    end: i64,
-    high: i64,
-    entries: Vec<Entry>,
-}
+// Read only explicit deliveries and the actor's own subscription intervals.
+// The following control ends the interval even if it only changes the policy.
+// UNION deduplicates posts addressed both directly and through the channel.
+const ROUTE: &str = "
+WITH membership AS (
+    SELECT channel_id, seq, catch_up_ms, lead(seq,1,?3+1) OVER (
+        PARTITION BY channel_id ORDER BY seq
+    ) AS stop, type
+    FROM events
+    WHERE actor_id=?1 AND type IN ('subscription.joined','subscription.left')
+), eligible(seq) AS (
+    SELECT event_seq FROM event_recipients
+    WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
+    UNION
+    SELECT m.seq FROM membership s CROSS JOIN events m
+    WHERE s.type='subscription.joined' AND s.stop>?2 AND s.seq<?3
+        AND m.type='message' AND m.channel_id=s.channel_id
+        AND m.seq>max(?2,s.seq) AND m.seq<min(?3+1,s.stop)
+        AND m.actor_id!=?1 AND (s.catch_up_ms IS NULL OR m.created_ms>=?4-s.catch_up_ms)
+)
+SELECT seq, id FROM eligible JOIN events USING(seq) ORDER BY seq LIMIT 128";
 
-// Bound each read of the space log. Unrelated direct messages never cross
-// into the actor worker. The high water mark fixes a finite scan on busy spaces.
-fn page(db: &Connection, actor: &str, after: i64, high: Option<i64>) -> Result<Page> {
-    let high = match high {
-        Some(h) => h,
-        None => db.query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?,
-    };
-    let mut q = db.prepare_cached(
-        "SELECT seq,id,type,actor_id,channel_id,catch_up_ms,created_ms,
-        EXISTS(SELECT 1 FROM event_recipients WHERE event_seq=e.seq AND actor_id=?1)
-        FROM events e WHERE seq>?2 AND seq<=?3 ORDER BY seq LIMIT 128",
-    )?;
-    let mut rows = q.query(params![actor, after, high])?;
-    let mut entries = Vec::new();
-    let mut end = after;
-    while let Some(r) = rows.next()? {
-        end = r.get(0)?;
-        let own = r.get::<_, String>(3)? == actor;
-        match r.get::<_, String>(2)?.as_str() {
-            "subscription.joined" if own => entries.push(Entry::Joined(r.get(4)?, r.get(5)?)),
-            "subscription.left" if own => entries.push(Entry::Left(r.get(4)?)),
-            "message" if !own => {
-                let direct: bool = r.get(7)?;
-                let channel: Option<String> = r.get(4)?;
-                if direct || channel.is_some() {
-                    entries.push(Entry::Post {
-                        seq: end,
-                        id: r.get(1)?,
-                        channel,
-                        created: r.get(6)?,
-                        direct,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(Page { end, high, entries })
-}
-
-pub(super) fn route(app: &App, db: &mut Connection, who: &str, space: &str) -> Result<()> {
+pub(crate) fn route(app: &App, db: &mut Connection, who: &str, space: &str) -> Result<()> {
     let mut after = db
-        .query_row("SELECT seq FROM checkpoints WHERE space=?", [space], |r| {
-            r.get::<_, i64>(0)
-        })
+        .prepare_cached("SELECT seq FROM checkpoints WHERE space=?")?
+        .query_row([space], |r| r.get::<_, i64>(0))
         .optional()?
         .unwrap_or(0);
     let mut high = None;
     let at = now();
     loop {
-        let live: bool = app.db()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM joined_nuums JOIN leases USING(agent_id)
+        let live: bool = app
+            .db()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM joined_nuums JOIN leases USING(agent_id)
             WHERE agent_id=? AND nuum_id=? AND expires>?)",
-            params![who, space, now()],
-            |r| r.get(0),
-        )?;
+            )?
+            .query_row(params![who, space, now()], |r| r.get(0))?;
         if !live {
             return Ok(());
         }
-        let (n, a, state) = (space.to_owned(), who.to_owned(), app.clone());
-        let p = app.workers.run(space, move |db| {
-            flush(&state, db, &n)?;
-            page(db, &a, after, high)
+        let mut posts = Vec::new();
+        let end = app.workers.run(space, |log| {
+            let last = match high {
+                Some(n) => n,
+                None => log
+                    .prepare_cached("SELECT coalesce(max(seq),0) FROM events")?
+                    .query_row([], |r| r.get::<_, i64>(0))?,
+            };
+            high = Some(last);
+            if last <= after {
+                return Ok(after);
+            }
+            // Bound both the candidate range and the data copied out of the
+            // space. Release the space before writing the inbox.
+            let mut end = last.min(after.saturating_add(4096));
+            let mut q = log.prepare_cached(ROUTE)?;
+            let mut rows = q.query(params![who, after, end, at])?;
+            while let Some(row) = rows.next()? {
+                let seq = row.get(0)?;
+                posts.push(message(log, space, seq, &row.get::<_, String>(1)?)?);
+                if posts.len() == 128 {
+                    end = seq;
+                }
+            }
+            Ok(end)
         })?;
-        if p.end == after {
+        if end == after {
             return Ok(());
         }
         let tx = db.transaction()?;
-        let mut accepted = vec![];
-        for entry in p.entries {
-            match entry {
-                Entry::Joined(ch, age) => {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO subscriptions VALUES(?,?)",
-                        params![ch, age],
-                    )?;
-                }
-                Entry::Left(ch) => {
-                    tx.execute("DELETE FROM subscriptions WHERE channel=?", [ch])?;
-                }
-                Entry::Post {
-                    seq,
-                    id,
-                    channel,
-                    created,
-                    direct,
-                } => {
-                    if !direct {
-                        let Some(age) = tx
-                            .query_row(
-                                "SELECT catch_up_ms FROM subscriptions WHERE channel=?",
-                                [channel],
-                                |r| r.get::<_, Option<i64>>(0),
-                            )
-                            .optional()?
-                        else {
-                            continue;
-                        };
-                        if age.is_some_and(|ms| created < at - ms) {
-                            continue;
-                        }
-                    }
-                    accepted.push((seq, id));
-                }
-            }
-        }
-        // Materialize only accepted envelopes. The log is immutable. No
-        // runtime space job waits for a router, so this lock order is safe.
-        if !accepted.is_empty() {
-            let n = space.to_owned();
-            let posts = app.workers.run(space, move |db| {
-                accepted
-                    .into_iter()
-                    .map(|(seq, id)| message(db, &n, seq, &id))
-                    .collect::<Result<Vec<_>>>()
-            })?;
-            for post in posts {
-                append(&tx, &post, None, None)?;
-            }
+        for post in posts {
+            append(&tx, &post, None, None)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO checkpoints VALUES(?,?)",
-            params![space, p.end],
+            params![space, end],
         )?;
         tx.commit()?;
-        after = p.end;
-        if after >= p.high {
+        after = end;
+        if Some(end) == high {
             return Ok(());
         }
-        high = Some(p.high);
     }
 }

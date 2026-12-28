@@ -70,7 +70,8 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
         let lookup = "SELECT agent_id FROM agents
                       WHERE scope_id='default' AND harness=? AND external_id=?";
         if let Some(a) = db
-            .query_row(lookup, params![h, ext], |r| r.get(0))
+            .prepare_cached(lookup)?
+            .query_row(params![h, ext], |r| r.get(0))
             .optional()?
         {
             return Ok((a, None));
@@ -117,11 +118,9 @@ pub fn target(db: &Connection, uu: &str, write: bool) -> Result<()> {
     if !valid(uu, "uu", 5) {
         return Err(missing());
     }
-    let state: String = db.query_row(
-        "SELECT state FROM nuums WHERE id=? AND state!='creating'",
-        [uu],
-        |r| r.get(0),
-    )?;
+    let state: String = db
+        .prepare_cached("SELECT state FROM nuums WHERE id=? AND state!='creating'")?
+        .query_row([uu], |r| r.get(0))?;
     if write && state != "live" {
         return Err(conflict("Space is archived"));
     }
@@ -137,7 +136,9 @@ pub fn joined(db: &Connection, a: &str) -> Result<Vec<String>> {
 pub fn active(db: &Connection, uu: &str, a: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM participation
                WHERE nuum_id=? AND agent_id=? AND last_activity_ms>?)";
-    Ok(db.query_row(sql, params![uu, a, now() - WEEK], |r| r.get(0))?)
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![uu, a, now() - WEEK], |r| r.get(0))?)
 }
 pub fn connected(db: &Connection, a: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -149,7 +150,9 @@ pub fn connected(db: &Connection, a: &str) -> Result<bool> {
 pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<()> {
     let sql = "SELECT EXISTS(SELECT 1 FROM leases
         WHERE agent_id=? AND token_id=? AND generation=? AND expires>?)";
-    let ok: bool = db.query_row(sql, params![a, tid, req.lease, now()], |r| r.get(0))?;
+    let ok: bool = db
+        .prepare_cached(sql)?
+        .query_row(params![a, tid, req.lease, now()], |r| r.get(0))?;
     if !ok {
         return Err(Error(
             409,
@@ -392,13 +395,11 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     db.commit()?;
     drop(guard);
     if let Some(space) = flush {
-        let state = app.clone();
-        let n = space.clone();
         app.workers
-            .run(&space, move |db| router::flush(&state, db, &n))?;
+            .run(&space, |db| router::flush(app, db, &space))?;
     }
     if notify {
-        app.wake()
+        app.waits.wake(&a)
     }
     Ok(out)
 }

@@ -1,0 +1,52 @@
+# Routing performance with 1,000 agents
+
+The same single-space push workload went from 19.23 seconds to 8.52 seconds. The server returned zero HTTP 503s in all five final runs. Each run checked the exact expected recipients, message bodies, read marks and subscription gaps.
+
+## What changed
+
+- Long polls register by actor and subscribed channel before checking the inbox. A committed message signals matching waits. A burst can share a wake-up. The signal only tells the recipient to check for work.
+- SQLite uses direct recipient and channel indexes to find eligible messages. The actor's subscription history defines the channel intervals. The live path and restart recovery use the same query and checkpoint.
+- The server limits concurrent blocking dispatches to 32 and serializes access per database. Waiting HTTP tasks yield until a permit is free. A shared idle sweep closes unused connections. The benchmark uses the same HTTP transport and the same durable writes as before.
+
+The [first benchmark](load.md) tested a larger queue. This implementation removes the per-database job queues. The [routing design](../design/routing.md) describes how notifications and durable replay fit together.
+
+## Original workload
+
+The [driver](../tests/load.mjs) ran on the same Apple M4 host using release binaries, local HTTP, fresh databases and 64 concurrent foreground tasks. These are individual runs, including the original measurements from server version `0414cf4`. Each row covers 11,000 messages, 14,500 expected deliveries and five rounds of churn. Setup and teardown are timed separately. Push includes 1,000 independent polling loops during publication.
+
+| Scenario | Before → after, seconds | Before → after, p95 inbox ms | Before → after, p95 push ms | Before → after, HTTP 503s |
+| --- | ---: | ---: | ---: | ---: |
+| Inbox, ten spaces | 5.81 → 5.11 | 31.0 → 11.6 | — | 0 → 0 |
+| Inbox, one space | 13.64 → 5.46 | 126.5 → 13.8 | — | 0 → 0 |
+| Push, ten spaces | 17.62 → 7.65 | 19.7 → 7.6 | 294.8 → 33.6 | 5,597 → 0 |
+| Push, one space | 19.23 → 8.52 | 34.1 → 8.8 | 1,876.6 → 42.3 | 43,504 → 0 |
+
+| Scenario | Messages/s | p95 DM send ms | p95 body read ms | Sampled RSS MiB | Sampled threads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inbox, ten spaces | 2,155 | 14.7 | 10.3 | 203.2 | 51 |
+| Inbox, one space | 2,014 | 12.0 | 9.2 | 191.2 | 47 |
+| Push, ten spaces | 1,438 | 20.4 | 8.3 | 244.1 | 48 |
+| Push, one space | 1,291 | 23.3 | 8.4 | 231.9 | 48 |
+
+In the single-space push run the driver completed 54,901 logical operations, including 8,901 successful polls. Previously it completed 52,053 logical operations with 43,504 additional failed attempts. The new run used more successful polls as smaller batches arrived earlier. Server thread samples fell from 1,524 to 48. Samples are taken after warm-up and at round boundaries.
+
+## Larger message volume
+
+```sh
+cargo build --locked --release -p nuumd
+node tests/load.mjs --spaces 1 --push --dms 9
+```
+
+Nine DMs per sender per round gave 45,000 DMs plus 1,000 channel posts. The run verified all 49,500 expected deliveries, including the overlap between explicit and channel targets. It also performed 20,000 membership changes, 5,000 body reads and 5,000 read-mark operations.
+
+| Measurement | Result |
+| --- | ---: |
+| Workload elapsed | 19.21 s |
+| Messages/s across all phases | 2,395 |
+| Logical HTTP operations | 127,737 |
+| HTTP 503 responses | 0 |
+| DM send, p95 / p99 | 24.9 / 29.5 ms |
+| Push delivery, p95 / p99 | 41.3 / 51.9 ms |
+| Sampled RSS / threads | 272.7 MiB / 48 |
+
+These are short runs on one machine with channels of ten actors each. Long-lived subscriptions with extensive churn and channels with thousands of simultaneous subscribers remain unmeasured. The interval query still reads an actor's subscription changes. Under sustained overload, waiting for dispatch permits can increase latency and memory usage. The benchmark checks correctness and includes retry delays, but does not establish a maximum sustainable rate.

@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::sync::Semaphore;
 
 #[derive(Parser)]
 #[command(
@@ -48,14 +48,15 @@ struct App {
     workers: workers::Pool,
     routers: workers::Pool,
     admin: [u8; 32],
-    changes: watch::Sender<u64>,
+    waits: api::Waits,
+    dispatch: Arc<Semaphore>,
 }
 impl App {
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.registry.lock().map_err(|_| unavailable())
     }
     fn wake(&self) {
-        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        self.waits.all();
     }
 }
 
@@ -135,7 +136,7 @@ fn check_text(s: &str, max: usize, field: &str) -> Result<()> {
 }
 fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<String>> {
     Ok(db
-        .prepare(sql)?
+        .prepare_cached(sql)?
         .query_map(args, |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -180,10 +181,8 @@ async fn main() -> anyhow::Result<()> {
         db.execute_batch(include_str!("upgrade_registry.sql"))?;
     }
     db.execute_batch(include_str!("registry.sql"))?;
-    let pool = workers::Pool::new(
-        args.data_dir.join("nuums"),
-        Duration::from_secs(args.idle_seconds.max(1)),
-    );
+    let idle = Duration::from_secs(args.idle_seconds.max(1));
+    let pool = workers::Pool::new(args.data_dir.join("nuums"), idle);
     for uu in strings(&db, "SELECT id FROM nuums WHERE state='creating'", [])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
     {
@@ -194,14 +193,25 @@ async fn main() -> anyhow::Result<()> {
     let app = App {
         registry: Arc::new(Mutex::new(db)),
         workers: pool,
-        routers: workers::Pool::actors(
-            args.data_dir.join("actors"),
-            Duration::from_secs(args.idle_seconds.max(1)),
-        ),
+        routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
         admin: hash(&token),
-        changes: watch::channel(0).0,
+        waits: Default::default(),
+        dispatch: Arc::new(Semaphore::new(32)),
     };
     router::upgrade(&app).map_err(|e| anyhow::anyhow!("Cannot upgrade inboxes: {e:?}"))?;
+    let pools = [app.workers.clone(), app.routers.clone()];
+    // Keep the sweep delay small relative to short idle intervals.
+    let sweep = (idle / 10).min(Duration::from_secs(1));
+    std::thread::Builder::new()
+        .name("sqlite-idle".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(sweep);
+                for pool in &pools {
+                    pool.retire();
+                }
+            }
+        })?;
     let router = Router::new()
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(args.max_request_bytes))

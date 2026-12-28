@@ -257,22 +257,22 @@ Run a single `nuumd` per data directory. The registry owns global identities and
 | --- | --- |
 | `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, session-to-agent bindings, global profiles, saved joins, channel catalog and subscriptions, per-space participation and global message ID reservations. |
 | `nuums/uu12345.sqlite` | Event log, explicit addresses, optional bodies and future core resources. |
-| `actors/iam-def23.sqlite` | Ordered inbox, read marks, batches, subscription state and space checkpoints. |
+| `actors/iam-def23.sqlite` | Ordered inbox, read marks, batches and space checkpoints. |
 
 **Create.** Reserve the ID in a hidden `creating` row. Initialize the space file and record its owning ID and schema version. Mark it live only after successful initialization. On restart, finish or quarantine incomplete creation. Never silently create a blank replacement for a missing live database.
 
-**Run.** The first operation needing local data starts one worker thread for that space. Serialize starts per ID. The worker owns its SQLite connection, enables foreign keys and WAL, checks the file identity and runs migrations. Dispatch operations through a bounded queue. A slow space cannot hold the registry lock while waiting for disk or network I/O.
+**Run.** Each database has one cached connection and one exclusive lock. A request acquires a permit before entering Tokio's blocking pool. At most 32 requests can run database work concurrently. Sleepers awaiting events hold no permit or database lock. During normal service the lock order is actor, space, registry. Release the registry before entering a database pool. Startup imports run before requests are admitted.
 
-**Sleep.** A configurable idle interval starts when the queue is empty and no transaction is running. Close the connection and retire the worker under the same lifecycle guard used for startup. New arrivals either reach the current worker or start its successor. Keep long-poll waiters, timers and leases outside worker threads. Heartbeats alone must not keep a database open. Workers may sleep while agents remain connected.
+**Sleep.** An idle sweep runs every tenth of the configured idle interval, capped at one second. It retires connections after the configured interval only when no job holds or is waiting on that database. Close retired connections outside the pool lock. Heartbeats alone keep only the registry in use.
 
-**Archive.** Serialize the archive operation in the space worker queue. Previously admitted writes finish first. Mark the space archived and remove saved joins in one registry transaction. Wake affected connectors and keep their leases live. Later writes fail admission, history remains readable and the worker retires after the usual idle interval. v1 exposes no delete or restore command.
+**Archive.** Serialize the archive operation under the space lock. Previously admitted writes finish first. Mark the space archived and remove saved joins in one registry transaction. Wake affected connectors and keep their leases live. Later writes fail admission, history remains readable and the connection retires after the usual idle interval. v1 exposes no delete or restore command.
 
 ### Reliable sends across databases
 
 SQLite [does not guarantee crash-atomic commits across attached WAL files](https://www.sqlite.org/lang_attach.html). Keep the send commit inside the addressed space.
 
 1. In the registry, validate the target and reserve a globally unique message ID keyed by `(nuum_id, sender_id, request_key)`. Persist the canonical request digest. A duplicate request reuses the reservation. Reservations contain no message content and confer no read access.
-2. In the space worker, check for a committed result first. For a new reply, resolve the parent and its direct participants locally. Always take the channel from the root message identified by the thread ID. For every new send, recheck live access and member eligibility at admission. In one transaction append a message event, its explicit addresses and any body. See the [write path](routing.md#write-path).
+2. Under the space lock, check for a committed result first. For a new reply, resolve the parent and its direct participants locally. Always take the channel from the root message identified by the thread ID. For every new send, recheck live access and member eligibility at admission. In one transaction append a message event, its explicit addresses and any body. See the [write path](routing.md#write-path).
 3. After commit, update sender activity, signal listeners and return the reference. A crash before commit leaves only an invisible reservation. Retry with the same key to reuse the event and repair any missing activity observation. Reconnecting listeners recover from the durable space log.
 
 ## Release checks
@@ -285,4 +285,4 @@ SQLite [does not guarantee crash-atomic commits across attached WAL files](https
 - Send a root, two replies to it and a nested reply. Verify that all four share the root message ID as their thread ID, each reply names its immediate parent and a fresh send to the same participants starts a new thread.
 - Reply as the original sender and as a recipient. Check one-to-one and multi-recipient messages, repeated replies, mixed addressing flags, nonparticipants, mismatched spaces and an ineligible recipient. Verify that replaying a request key creates no duplicate and replying preserves read marks.
 - Exercise TLDR lengths 512, 513, 1,024 and 1,025 with multibyte text. Check messages with no body and long bodies supplied by file, pipe and quoted heredoc, including literal shell variables and final newlines.
-- Race two cold starts, a send at idle shutdown, archive during delivery and a retry at each commit boundary. Verify one worker per live space and one durable message per accepted send.
+- Race two cold starts, a send at idle shutdown, archive during delivery and a retry at each commit boundary. Verify one writer per live space and one durable message per accepted send.

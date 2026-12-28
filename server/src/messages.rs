@@ -151,7 +151,7 @@ fn published(state: &App, space: &str, sender: &str, ts: i64) -> Result<()> {
          ON CONFLICT(nuum_id) DO UPDATE SET revision=revision+1",
         [space],
     )?;
-    state.wake();
+
     Ok(())
 }
 
@@ -183,9 +183,8 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
         _ => return Err(invalid("Choose to and/or channel, or reply_to by itself")),
     };
     let mid = reserve(app, req, uu, a, &input)?;
-    let (state, token, n, a) = (app.clone(), req.token.clone(), uu.to_owned(), a.to_owned());
     app.workers.run(uu, move |db| {
-        router::flush(&state, db, &n)?;
+        router::flush(app, db, uu)?;
         let tx = db.transaction()?;
         let lookup = "SELECT thread_id,channel_id,created_ms FROM events WHERE id=?";
         let existing = tx
@@ -199,17 +198,17 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
             .optional()?;
         let response = |thread: &str, ch: &Option<String>| {
             json!({
-                "id":mid,"reference":reference(&n,&mid),"thread_id":thread,
+                "id":mid,"reference":reference(uu,&mid),"thread_id":thread,
                 "reply_to":input.reply_to,"channel":ch
             })
         };
         if let Some((thread, ch, ts)) = existing {
-            auth::user(&*state.db()?, &token)?;
-            published(&state, &n, &a, ts)?;
+            auth::user(&*app.db()?, &req.token)?;
+            published(app, uu, a, ts)?;
             return Ok(response(&thread, &ch));
         }
         let address = match &parent {
-            Some(p) => reply_address(&tx, p, &a)?,
+            Some(p) => reply_address(&tx, p, a)?,
             None => Address {
                 thread: mid.clone(),
                 channel: input.channel,
@@ -217,9 +216,9 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
             },
         };
         {
-            let reg = state.db()?;
-            auth::user(&reg, &token)?;
-            validate(&reg, &n, &a, &address)?;
+            let reg = app.db()?;
+            auth::user(&reg, &req.token)?;
+            validate(&reg, uu, a, &address)?;
         }
         let ts = now();
         let insert =
@@ -248,32 +247,34 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
             )?;
         }
         tx.commit()?;
-        published(&state, &n, &a, ts)?;
+        published(app, uu, a, ts)?;
+        for target in address.direct.iter().chain(address.channel.iter()) {
+            app.waits.wake(target);
+        }
         Ok(response(&address.thread, &address.channel))
     })
 }
 
-// Recheck authorization on the worker, after the bounded queue, and again
+// Recheck authorization after acquiring the space lock, and again
 // before returning data to a potentially revoked caller.
-fn local<T: Send + 'static>(
+fn local<T>(
     app: &App,
     req: &Call,
     uu: &str,
     live: bool,
-    work: impl FnOnce(&mut Connection, &str) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&mut Connection, &str) -> Result<T>,
 ) -> Result<T> {
     {
         let db = app.db()?;
         sessions::target(&db, uu, live)?;
     }
-    let (s, token, n) = (app.clone(), req.token.clone(), uu.to_owned());
     let data = app.workers.run(uu, move |db| {
         {
-            let reg = s.db()?;
-            auth::user(&reg, &token)?;
-            sessions::target(&reg, &n, live)?;
+            let reg = app.db()?;
+            auth::user(&reg, &req.token)?;
+            sessions::target(&reg, uu, live)?;
         }
-        work(db, &n)
+        work(db, uu)
     })?;
     let reg = app.db()?;
     auth::user(&reg, &req.token)?;
@@ -284,7 +285,7 @@ fn local<T: Send + 'static>(
 pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result {
     let to = direct_targets(db, mid)?;
     let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,EXISTS(SELECT 1 FROM event_bodies WHERE event_seq=seq),channel_id FROM events WHERE id=?";
-    Ok(db.query_row(sql, [mid], |r| {
+    Ok(db.prepare_cached(sql)?.query_row([mid], |r| {
         let parent: Option<String> = r.get(3)?;
         Ok(json!({
             "id":mid,"type":"message","space":uu,"reference":reference(uu,mid),"to":to,
