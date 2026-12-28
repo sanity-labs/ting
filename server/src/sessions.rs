@@ -20,6 +20,15 @@ fn generated() -> String {
         b.choose(&mut OsRng).unwrap()
     )
 }
+fn kind(req: &Call) -> Result<Option<&str>> {
+    match req.body.get("kind") {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s @ ("agent" | "human")) => Ok(Some(s)),
+            _ => Err(invalid("Actor kind must be agent or human")),
+        },
+    }
+}
 fn profile(req: &Call) -> Result<(Option<&str>, Option<&str>)> {
     let field = |name: &str| {
         req.body
@@ -85,11 +94,19 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
     loop {
         let a = id("iam-", 5);
         let insert =
-            "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description)
-                      VALUES(?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
+            "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,kind)
+                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
         if db.execute(
             insert,
-            params![handle, a, h, ext, name, desc.unwrap_or_default()],
+            params![
+                handle,
+                a,
+                h,
+                ext,
+                name,
+                desc.unwrap_or_default(),
+                kind(req)?.unwrap_or("agent")
+            ],
         )? == 1
         {
             return Ok((a, manual.then_some(handle)));
@@ -106,7 +123,7 @@ pub fn target(db: &Connection, uu: &str, write: bool) -> Result<()> {
         |r| r.get(0),
     )?;
     if write && state != "live" {
-        return Err(conflict("Nuum is archived"));
+        return Err(conflict("Space is archived"));
     }
     Ok(())
 }
@@ -159,10 +176,10 @@ fn add(db: &Connection, a: &str, uu: &str) -> Result<()> {
 }
 fn snapshot(db: &Connection, a: &str) -> Result {
     let profile = "SELECT display_name,description,harness,
-        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2) FROM agents WHERE agent_id=?1";
+        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind FROM agents WHERE agent_id=?1";
     let mut result = db.query_row(profile, params![a, now()], |r| {
         Ok(json!({
-            "agent_id": a,
+            "actor_id": a, "agent_id": a, "kind":r.get::<_,String>(4)?,
             "name": r.get::<_,String>(0)?,
             "description": r.get::<_,String>(1)?,
             "harness": r.get::<_,String>(2)?,
@@ -174,7 +191,7 @@ fn snapshot(db: &Connection, a: &str) -> Result {
              JOIN nuums n ON n.id=j.nuum_id
              LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.nuum_id=j.nuum_id
              WHERE j.agent_id=? ORDER BY n.id";
-    let joined = db
+    let mut joined: Vec<Value> = db
         .prepare(sql)?
         .query_map([a], |r| {
             Ok(json!({
@@ -185,6 +202,20 @@ fn snapshot(db: &Connection, a: &str) -> Result {
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut q = db.prepare(
+        "SELECT c.id,c.title FROM channels c JOIN channel_joins j ON j.channel_id=c.id
+        WHERE c.space_id=? AND j.agent_id=? AND c.state='live' ORDER BY c.id",
+    )?;
+    for space in &mut joined {
+        let channels = q
+            .query_map(params![space["id"].as_str(), a], |r| {
+                Ok(json!({
+                    "id":r.get::<_,String>(0)?, "title":r.get::<_,String>(1)?
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        space["channels"] = Value::Array(channels);
+    }
     result["joined"] = Value::Array(joined);
     Ok(result)
 }
@@ -194,13 +225,17 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let db = guard.transaction()?;
     let tid = auth::user(&db, &req.token)?;
     let op = (req.method.as_str(), path);
-    let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["nuums", _, "join"]));
+    let create = matches!(
+        op,
+        ("POST", ["connect"]) | ("PUT", ["spaces" | "channels", _, "join"])
+    );
     let (a, handle) = resolve(&db, req, create)?;
     let (name, desc) = profile(req)?;
+    let kind = kind(req)?;
     if create {
         let check = "SELECT display_name=coalesce(?,display_name)
-            AND description=coalesce(?,description) FROM agents WHERE agent_id=?";
-        let same: bool = db.query_row(check, params![name, desc, a], |r| r.get(0))?;
+            AND description=coalesce(?,description) AND kind=coalesce(?,kind) FROM agents WHERE agent_id=?";
+        let same: bool = db.query_row(check, params![name, desc, kind, a], |r| r.get(0))?;
         if !same {
             return Err(conflict("Profile already set. Use nuum profile set."));
         }
@@ -210,20 +245,38 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     match op {
         ("GET", ["status"]) => return snapshot(&db, &a),
         ("PATCH", ["me"]) => {
-            if name.is_none() && desc.is_none() {
-                return Err(invalid("Supply a name or description"));
+            if name.is_none() && desc.is_none() && kind.is_none() {
+                return Err(invalid("Supply a name, description or kind"));
             }
             let sql = "UPDATE agents SET display_name=coalesce(?,display_name),
-                       description=coalesce(?,description) WHERE agent_id=?";
-            db.execute(sql, params![name, desc, a])?;
+                       description=coalesce(?,description),kind=coalesce(?,kind) WHERE agent_id=?";
+            db.execute(sql, params![name, desc, kind, a])?;
         }
-        ("PUT", ["nuums", uu, "join"]) => {
+        ("PUT", ["channels", ch, "join"]) => {
+            let space = catalog::owner(&db, ch, true)?;
+            add(&db, &a, &space)?;
+            db.execute(
+                "INSERT OR IGNORE INTO channel_joins(channel_id,agent_id) VALUES(?,?)",
+                params![ch, a],
+            )?;
+            if connected(&db, &a)? {
+                touch(&db, &a, Some(&space))?
+            }
+        }
+        ("DELETE", ["channels", ch, "join"]) => {
+            catalog::owner(&db, ch, false)?;
+            db.execute(
+                "DELETE FROM channel_joins WHERE channel_id=? AND agent_id=?",
+                params![ch, a],
+            )?;
+        }
+        ("PUT", ["spaces", uu, "join"]) => {
             add(&db, &a, uu)?;
             if connected(&db, &a)? {
                 touch(&db, &a, Some(uu))?
             }
         }
-        ("DELETE", ["nuums", uu, "join"]) => {
+        ("DELETE", ["spaces", uu, "join"]) => {
             target(&db, uu, false)?;
             if connected(&db, &a)? {
                 touch(&db, &a, Some(uu))?
@@ -251,9 +304,12 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                     return Err(conflict("Already connected. Use nuum join or nuum leave."));
                 }
             }
-            if !live && let Some(list) = req.body.get("nuums") {
+            if req.body.get("spaces").is_some() && req.body.get("nuums").is_some() {
+                return Err(invalid("Supply only spaces"));
+            }
+            if !live && let Some(list) = req.body.get("spaces").or_else(|| req.body.get("nuums")) {
                 let targets: Vec<String> = serde_json::from_value(list.clone())
-                    .map_err(|_| invalid("Expected nuum ID array"))?;
+                    .map_err(|_| invalid("Expected space ID array"))?;
                 db.execute("DELETE FROM joined_nuums WHERE agent_id=?", [&a])?;
                 for uu in targets {
                     add(&db, &a, &uu)?
@@ -295,38 +351,56 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     Ok(out)
 }
 
-pub fn members(db: &Connection, req: &Call, uu: &str) -> Result {
-    target(db, uu, false)?;
-    let t = now();
-    let filter = req.param("filter").unwrap_or("active");
-    if !matches!(filter, "active" | "all" | "inactive" | "connected") {
-        return Err(invalid("Invalid member filter"));
+pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
+    let channel = req.param("channel");
+    let parent = channel
+        .map(|ch| catalog::owner(db, ch, false))
+        .transpose()?;
+    if let Some(uu) = space {
+        target(db, uu, false)?;
+        if parent.as_deref().is_some_and(|owner| owner != uu) {
+            return Err(invalid("Channel belongs to another space"));
+        }
     }
+    let space = space.or(parent.as_deref());
+    let t = now();
+    let filter = req
+        .param("filter")
+        .unwrap_or(if space.is_some() && channel.is_none() {
+            "active"
+        } else {
+            "all"
+        });
+    if !matches!(filter, "active" | "all" | "inactive" | "connected") {
+        return Err(invalid("Invalid actor filter"));
+    }
+    let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),
+        EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
+          (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_nuums j WHERE j.agent_id=a.agent_id AND j.nuum_id=?2)))
+        FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.nuum_id=?2)
+        WHERE (?2 IS NULL OR ?3 IS NOT NULL OR p.agent_id IS NOT NULL)
+          AND (?3 IS NULL OR EXISTS(SELECT 1 FROM channel_joins c WHERE c.channel_id=?3 AND c.agent_id=a.agent_id))
+        GROUP BY a.agent_id ORDER BY a.agent_id";
+    let mut q = db.prepare(sql)?;
+    let mut r = q.query(params![t, space, channel])?;
     let mut rows = vec![];
-    let mut q=db.prepare("SELECT a.agent_id,display_name,description,last_connected_ms,
-        EXISTS(SELECT 1 FROM leases l JOIN joined_nuums j ON l.agent_id=j.agent_id
-               WHERE l.agent_id=a.agent_id AND expires>? AND j.nuum_id=p.nuum_id)
-        FROM participation p JOIN agents a ON a.agent_id=p.agent_id WHERE p.nuum_id=? ORDER BY a.agent_id")?;
-    let mut r = q.query(params![t, uu])?;
     while let Some(row) = r.next()? {
-        let last: i64 = row.get(3)?;
-        let online: bool = row.get(4)?;
-        let active = last > t - WEEK;
+        let last: Option<i64> = row.get(4)?;
+        let online: bool = row.get(5)?;
+        let active = last.is_some_and(|ts| ts > t - WEEK);
         if match filter {
             "all" => true,
             "inactive" => !active,
             "connected" => online,
             _ => active,
         } {
+            let id: String = row.get(0)?;
             rows.push(json!({
-                "agent_id": row.get::<_,String>(0)?,
-                "name": row.get::<_,String>(1)?,
-                "description": row.get::<_,String>(2)?,
-                "last_connected_ms": last,
-                "connected": online,
-                "active": active
-            }))
+                "id":id,"actor_id":id,"agent_id":id,"name":row.get::<_,String>(1)?,
+                "description":row.get::<_,String>(2)?,"kind":row.get::<_,String>(3)?,
+                "last_connected_ms":last,"connected":online,"active":active
+            }));
         }
     }
-    req.page(uu, rows)
+    req.page("actors", rows)
 }

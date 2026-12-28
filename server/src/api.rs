@@ -126,7 +126,11 @@ pub async fn handle(
 }
 
 fn dispatch(app: &App, req: &Call) -> Result {
-    let path = req.path.split('/').collect::<Vec<_>>();
+    let mut path = req.path.split('/').collect::<Vec<_>>();
+    // Preserve the v1 transport spelling for existing deployments.
+    if path.first() == Some(&"nuums") {
+        path[0] = "spaces";
+    }
     if let ["admin", rest @ ..] = path.as_slice() {
         return auth::admin(app, req, rest);
     }
@@ -135,38 +139,26 @@ fn dispatch(app: &App, req: &Call) -> Result {
         let db = app.db()?;
         auth::user(&db, &req.token)?;
         match op {
-            ("GET", ["nuums"]) => {
-                let filter = req.param("filter").unwrap_or("live");
-                if !matches!(filter, "live" | "archived" | "all") {
-                    return Err(invalid("Invalid filter"));
-                }
-                let sql = "SELECT id,title,description,state FROM nuums
-                           WHERE state!='creating' AND (?1='all' OR state=?1) ORDER BY id";
-                let items = db
-                    .prepare(sql)?
-                    .query_map([filter], |row| {
-                        Ok(json!({
-                            "id": row.get::<_,String>(0)?,
-                            "title": row.get::<_,String>(1)?,
-                            "description": row.get::<_,String>(2)?,
-                            "state": row.get::<_,String>(3)?
-                        }))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                return req.page("nuums", items);
+            ("GET", [kind @ ("spaces" | "channels")]) => return catalog::list(&db, req, kind),
+            ("GET", [kind @ ("spaces" | "channels"), id]) => return catalog::read(&db, kind, id),
+            ("PATCH", [kind @ ("spaces" | "channels"), id]) => {
+                return catalog::update(&db, req, kind, id);
             }
-            ("GET", ["nuums", uu, "members"]) => return sessions::members(&db, req, uu),
-            ("POST", ["nuums"]) => {
-                drop(db);
-                return create(app, req);
+            ("GET", ["spaces", uu, "members" | "actors"]) => {
+                return sessions::actors(&db, req, Some(uu));
             }
-            ("POST", ["nuums", uu, "archive"]) => {
+            ("GET", ["actors"]) => return sessions::actors(&db, req, req.param("space")),
+            ("POST", [kind @ ("spaces" | "channels")]) => {
                 drop(db);
-                return archive(app, req, uu);
+                return catalog::create(app, req, kind);
+            }
+            ("POST", [kind @ ("spaces" | "channels"), id, "archive"]) => {
+                drop(db);
+                return catalog::archive(app, req, kind, id);
             }
             (_, ["connect" | "status" | "me" | "connection"])
             | (_, ["connection", "renew"])
-            | (_, ["nuums", _, "join"]) => {
+            | (_, ["spaces" | "channels", _, "join"]) => {
                 drop(db);
                 return sessions::change(app, req, &path);
             }
@@ -174,59 +166,21 @@ fn dispatch(app: &App, req: &Call) -> Result {
         }
     };
     match op {
-        ("POST", ["nuums", uu, "messages"]) => messages::send(app, req, uu, &a),
-        ("GET", ["nuums", uu, "messages", mid]) => messages::read(app, req, uu, &a, mid),
-        ("GET", ["nuums", uu, "inbox"]) => messages::inbox(app, req, &a, Some(uu)),
-        ("GET", ["inbox"]) => messages::inbox(app, req, &a, None),
-        ("GET", ["nuums", uu, "events"]) => messages::pull(app, req, &a, uu),
+        ("POST", ["spaces", uu, "messages"]) => messages::send(app, req, uu, &a, None),
+        ("POST", ["channels", ch, "messages"]) => {
+            let space = catalog::owner(&*app.db()?, ch, false)?;
+            messages::send(app, req, &space, &a, Some(ch))
+        }
+        ("GET", ["spaces", uu, "messages", mid]) => messages::read(app, req, uu, &a, mid),
+        ("GET", ["spaces", uu, "inbox"]) => messages::inbox(app, req, &a, Some(uu), None),
+        ("GET", ["channels", ch, "inbox"]) => {
+            let space = catalog::owner(&*app.db()?, ch, false)?;
+            messages::inbox(app, req, &a, Some(&space), Some(ch))
+        }
+        ("GET", ["inbox"]) => messages::inbox(app, req, &a, None, None),
+        ("GET", ["spaces", uu, "events"]) => messages::pull(app, req, &a, uu),
         ("GET", ["connection", "events"]) => messages::poll(app, req, &a),
-        ("POST", ["nuums", uu, "events", batch, "ack"]) => messages::ack(app, req, &a, uu, batch),
+        ("POST", ["spaces", uu, "events", batch, "ack"]) => messages::ack(app, req, &a, uu, batch),
         _ => Err(missing()),
     }
-}
-
-fn create(app: &App, req: &Call) -> Result {
-    let title = req.body["title"].as_str().unwrap_or_default();
-    check_text(title, 256, "title")?;
-    let desc = req.body["description"].as_str().unwrap_or_default();
-    if desc.len() > 4096 {
-        return Err(invalid("Description too long"));
-    }
-    let uu = {
-        let db = app.db()?;
-        auth::user(&db, &req.token)?;
-        loop {
-            let uu = id("uu", 5);
-            if db.execute(
-                "INSERT OR IGNORE INTO nuums VALUES(?,?,?,'creating')",
-                params![uu, title, desc],
-            )? == 1
-            {
-                break uu;
-            }
-        }
-    };
-    app.workers.initialize(&uu)?;
-    app.db()?
-        .execute("UPDATE nuums SET state='live' WHERE id=?", [&uu])?;
-    Ok(json!({"id":uu,"title":title,"description":desc,"state":"live"}))
-}
-fn archive(app: &App, req: &Call, uu: &str) -> Result {
-    {
-        let db = app.db()?;
-        auth::user(&db, &req.token)?;
-        sessions::target(&db, uu, false)?;
-    }
-    // Serializing the fence on the worker drains previously admitted writes.
-    let (state, req, n) = (app.clone(), req.token.clone(), uu.to_owned());
-    app.workers.run(uu, move |_| {
-        let mut guard = state.db()?;
-        let tx = guard.transaction()?;
-        auth::user(&tx, &req)?;
-        tx.execute("UPDATE nuums SET state='archived' WHERE id=?", [&n])?;
-        tx.execute("DELETE FROM joined_nuums WHERE nuum_id=?", [&n])?;
-        tx.commit()?;
-        state.wake();
-        Ok(json!({"id":n,"state":"archived"}))
-    })
 }

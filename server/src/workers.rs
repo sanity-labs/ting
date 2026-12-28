@@ -99,9 +99,18 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 1 || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+    if !matches!(version, 1 | 2)
+        || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
+    }
+    if version == 1 {
+        // All deliveries before channels were explicitly addressed.
+        db.execute_batch("BEGIN;
+            ALTER TABLE messages ADD COLUMN channel_id TEXT;
+            ALTER TABLE recipients ADD COLUMN direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0,1));
+            PRAGMA user_version=2;
+            COMMIT;")?;
     }
     Ok(())
 }

@@ -12,16 +12,24 @@ use wait_timeout::ChildExt;
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub fn summary(v: &Value) -> String {
-    let uu = text(&v["nuum"]);
+    let uu = text(&v["space"]);
     let reference = text(&v["reference"]);
+    let label = if v["channel"].is_string() {
+        format!("Channel {}", safe(&v["channel"]))
+    } else {
+        "DM".into()
+    };
     let mut s = format!(
-        "Nuum DM · {} · from {} ({})\nMessage  {}",
-        safe(&v["nuum"]),
+        "Nuum {label} · {} · from {} ({})\nMessage  {}",
+        safe(&v["space"]),
         safe(&v["sender_name"]),
         safe(&v["sender"]),
         safe(&v["reference"])
     );
-    if let Some(to) = v["to"].as_array().filter(|t| t.len() > 1) {
+    if let Some(to) = v["to"]
+        .as_array()
+        .filter(|t| t.len() > 1 || (!t.is_empty() && v["channel"].is_string()))
+    {
         s += &format!(
             "\nTo       {}",
             to.iter().map(safe).collect::<Vec<_>>().join(", ")
@@ -48,7 +56,7 @@ pub fn render(batch: &Value) -> String {
         .map(summary)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let uu = text(&batch["nuum"]);
+    let uu = text(&batch["space"]);
     let bid = text(&batch["batch_id"]);
     if part(uu).is_ok() && part(bid).is_ok() {
         out += &format!("\nMark read  nuum events ack {uu} {bid}")
@@ -194,7 +202,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
                 renewed = Instant::now();
                 if !state["joined"]
                     .as_array()
-                    .is_some_and(|rows| rows.iter().any(|r| r["id"] == batch["nuum"]))
+                    .is_some_and(|rows| rows.iter().any(|r| r["id"] == batch["space"]))
                 {
                     break;
                 }
@@ -205,7 +213,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
                 Err(e) => {
                     eprintln!(
                         "{route} delivery failed: {e}. Batch remains unread. Use nuum events {}",
-                        safe(&batch["nuum"])
+                        safe(&batch["space"])
                     );
                     if route == "stdout" {
                         return Ok(());
@@ -218,7 +226,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
 }
 pub fn connect(
     mut client: Client,
-    nuums: Vec<String>,
+    spaces: Vec<String>,
     mut body: Value,
     deliver: String,
     structured: bool,
@@ -235,8 +243,8 @@ pub fn connect(
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     body["instance"] = json!(key());
     body["route"] = json!(route);
-    if !nuums.is_empty() {
-        body["nuums"] = json!(nuums)
+    if !spaces.is_empty() {
+        body["spaces"] = json!(spaces)
     }
     let mut delay = 1;
     let mut started = false;

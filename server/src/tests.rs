@@ -77,7 +77,7 @@ fn roster_clock_is_per_nuum() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("registry.sql")).unwrap();
     db.execute_batch(
-        "INSERT INTO agents VALUES ('handle','iam-abcde','default','manual','ext','Alice','');
+        "INSERT INTO agents VALUES ('handle','iam-abcde','default','manual','ext','Alice','','agent');
         INSERT INTO nuums VALUES ('uu12345','One','','live'),('uuabc12','Two','','live');",
     )
     .unwrap();

@@ -96,7 +96,7 @@ class Nuum(unittest.TestCase):
         self.start_server()
         self.token = self.call("token", "mint", "--label", "agent")
         self.env["NUUM_TOKEN"] = self.token["token"]
-        self.uu = self.call("create", "--title", "Review")["id"]
+        self.uu = self.call("create", "space", "--title", "Review")["id"]
 
     def call(self, *args, actor=None, data="", error=None, env=None):
         settings = self.env.copy()
@@ -138,7 +138,7 @@ class Nuum(unittest.TestCase):
         status = json.loads(line(p.stderr))
         self.assertTrue(status["connected"])
         self.assertNotIn("lease", status)
-        return p, status["agent_id"]
+        return p, status["actor_id"]
 
     def send(self, recipient, summary="ping", **kw):
         return self.call(
@@ -152,7 +152,9 @@ class Nuum(unittest.TestCase):
         self.call("join", u, actor="b")
         third, c = self.connect("c", u)
         stop(third)
-        self.assertEqual(len(self.call("members", u, "--connected")["items"]), 2)
+        self.assertEqual(
+            len(self.call("list", "actors", "--space", u, "--connected")["items"]), 2
+        )
         args = [
             "send",
             u,
@@ -232,7 +234,7 @@ class Nuum(unittest.TestCase):
 
     def test_identity_and_subscriptions(self):
         u = self.uu
-        v = self.call("create", "--title", "Other")["id"]
+        v = self.call("create", "space", "--title", "Other")["id"]
         self.call("status", actor="a", error="No session")
         self.call(
             "status",
@@ -244,8 +246,10 @@ class Nuum(unittest.TestCase):
             joins = list(
                 pool.map(lambda x: self.call("join", x, actor="a"), [u, v, u, v])
             )
-        self.assertEqual(len({j["agent_id"] for j in joins}), 1)
-        self.assertEqual(self.call("members", u, "--all")["items"], [])
+        self.assertEqual(len({j["actor_id"] for j in joins}), 1)
+        self.assertEqual(
+            self.call("list", "actors", "--space", u, "--all")["items"], []
+        )
         self.call("connect", u, "uubad", actor="a", error="404")
         self.assertEqual(len(self.call("status", actor="a")["joined"]), 2)
         p, a = self.connect("a", u)
@@ -261,17 +265,21 @@ class Nuum(unittest.TestCase):
         stop(p)
         _, restored = self.connect("a")
         self.assertEqual(a, restored)
-        self.assertEqual(self.call("members", v)["items"][0]["name"], "Luca")
-        self.assertEqual(len(self.call("members", u, "--connected")["items"]), 0)
-        handle = self.call("join", u)["session"]
-        manual = self.call("status", "--session", handle, actor="a")
-        self.assertNotEqual(a, manual["agent_id"])
         self.assertEqual(
-            self.call("status", env={"NUUM_SESSION_ID": handle})["agent_id"],
-            manual["agent_id"],
+            self.call("list", "actors", "--space", v)["items"][0]["name"], "Luca"
         )
         self.assertEqual(
-            self.call("status", actor="a", env={"NUUM_SESSION_ID": handle})["agent_id"],
+            len(self.call("list", "actors", "--space", u, "--connected")["items"]), 0
+        )
+        handle = self.call("join", u)["session"]
+        manual = self.call("status", "--session", handle, actor="a")
+        self.assertNotEqual(a, manual["actor_id"])
+        self.assertEqual(
+            self.call("status", env={"NUUM_SESSION_ID": handle})["actor_id"],
+            manual["actor_id"],
+        )
+        self.assertEqual(
+            self.call("status", actor="a", env={"NUUM_SESSION_ID": handle})["actor_id"],
             a,
         )
 
@@ -385,7 +393,7 @@ else:
         wal = Path(self.tmp) / "nuums" / (self.uu + ".sqlite-wal")
         time.sleep(2.5)
         self.assertFalse(wal.exists())
-        self.assertEqual(self.call("status", actor="a")["agent_id"], a)
+        self.assertEqual(self.call("status", actor="a")["actor_id"], a)
         self.send(b, "wake up")
         self.assertEqual(json.loads(line(listener.stdout))["tldr"], "wake up")
 
@@ -411,8 +419,8 @@ else:
         self.assertEqual(len({r["id"] for r in results}), 1)
         self.assertEqual(len(self.call("inbox", actor="b")["items"]), 1)
 
-    def test_inbox_cursor_across_nuums(self):
-        v = self.call("create", "--title", "Second")["id"]
+    def test_inbox_cursor_across_spaces(self):
+        v = self.call("create", "space", "--title", "Second")["id"]
         self.connect("a", self.uu, v)
         _, b = self.connect("b", self.uu, v)
         for number, uu in enumerate([self.uu, v, v, self.uu]):
@@ -437,7 +445,7 @@ else:
         self.connect(None, env={"NUUM_SESSION_ID": first["session"]})
         listener, b = self.connect(None, env={"NUUM_SESSION_ID": second["session"]})
         env = dict(self.env, NUUM_SESSION_ID=first["session"], TOKEN="must not expand")
-        script = """"$1" members "$2" --connected
+        script = """"$1" list actors --space "$2" --connected
 "$1" send "$2" --to "$3" --tldr "Please check the release log" <<'BODY'
 Review the redacted findings in the release checklist.
 Flag any unexpanded $TOKEN placeholders.
@@ -457,6 +465,245 @@ BODY
         body = self.call("read", reference, "--session", second["session"])["body"]
         self.assertTrue(body.endswith("$TOKEN placeholders.\n"))
 
+    def test_catalog_and_actor_kinds(self):
+        space = self.uu
+        other = self.call("create", "space", "--title", "Other")["id"]
+        create = [
+            "create",
+            "channel",
+            "--title",
+            "coordination of leaked token invalidation",
+            "--description",
+            "jjj",
+        ]
+        self.call(*create, error="--space")
+        a = self.call("join", space, "--kind", "human", "--name", "Luca", actor="a")
+        channel = self.call(*create, actor="a")
+        ch = channel["id"]
+        self.assertRegex(ch, r"^ch-[a-z0-9]{5}$")
+        self.assertEqual(channel["space"], space)
+        self.assertEqual(self.call("read", ch), channel)
+        self.assertEqual(
+            self.call("update", ch, "--title", "New")["description"], "jjj"
+        )
+        self.assertEqual(self.call("read", ch)["title"], "New")
+        self.assertEqual(
+            self.call("update", space, "--title", "Renamed"), self.call("read", space)
+        )
+        self.call("join", other, actor="a")
+        self.call(*create, actor="a", error="--space")
+        second = self.call(*create, "--space", other)["id"]
+        self.assertEqual(
+            [x["id"] for x in self.call("list", "channels", "--space", other)["items"]],
+            [second],
+        )
+        self.call("join", ch, actor="a")
+        b = self.call("join", ch, actor="b")
+        self.assertEqual(b["joined"][0]["id"], space)
+        self.assertEqual(b["joined"][0]["channels"][0]["id"], ch)
+        actors = self.call("list", "actors")["items"]
+        self.assertEqual(
+            {x["id"]: x["kind"] for x in actors},
+            {a["actor_id"]: "human", b["actor_id"]: "agent"},
+        )
+        self.assertEqual(len(self.call("list", "actors", "--channel", ch)["items"]), 2)
+        self.call("leave", ch, actor="a")
+        self.assertEqual(len(self.call("list", "actors", "--channel", ch)["items"]), 1)
+        self.call("archive", space)
+        self.assertEqual(self.call("read", ch)["state"], "archived")
+        self.assertEqual(self.call("list", "channels")["items"][0]["id"], second)
+        self.assertEqual(
+            self.call("list", "spaces", "--archived")["items"][0]["id"], space
+        )
+        self.assertEqual(self.call("status", actor="b")["joined"], [])
+        self.call("join", ch, actor="b", error="409")
+        self.call("update", ch, "--title", "oops", error="409")
+
+    def test_channel_distribution_and_replies(self):
+        u = self.uu
+        self.connect("a", u)
+        ch = self.call("create", "channel", "--title", "Rotation", actor="a")["id"]
+        self.call("join", ch, actor="a")
+        listener, b = self.connect("b")
+        self.call("join", ch, actor="b")
+        self.call("join", ch, actor="b")
+        self.call("join", ch, actor="c")
+        direct, d = self.connect("d", u)
+        self.call("join", u, actor="e")
+        args = [
+            "send",
+            "--channel",
+            ch,
+            "--to",
+            d,
+            "--to",
+            b,
+            "--to",
+            b,
+            "--tldr",
+            "Rotate",
+            "--request-id",
+            "rotate",
+        ]
+        root = self.call(*args, data="details", actor="a")
+        self.assertEqual(root["channel"], ch)
+        for proc in [listener, direct]:
+            event = json.loads(line(proc.stdout))
+            self.assertEqual(event["kind"], "channel")
+            self.assertEqual(event["space"], u)
+            self.assertEqual(event["channel"], ch)
+            self.assertEqual(set(event["to"]), {d, b})
+            self.assertNotIn("body", event)
+
+        def inbox(actor):
+            return self.call("inbox", u, actor=actor)["items"]
+
+        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [0, 1, 1, 1, 0])
+        self.assertEqual(
+            self.call("read", root["reference"], actor="c")["body"], "details"
+        )
+        self.call("leave", ch, actor="c")
+        self.call("join", ch, actor="e")
+        self.call("read", root["reference"], actor="e", error="404")
+        self.assertEqual(root, self.call(*args, data="details", actor="a"))
+        self.assertEqual(inbox("e"), [])
+        reply = self.call(
+            "send", "--reply", root["reference"], "--tldr", "Done", actor="d"
+        )
+        self.assertEqual(reply["channel"], ch)
+        self.assertEqual(reply["thread_id"], root["id"])
+        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 2, 1, 1, 1])
+        self.assertEqual(
+            self.call("read", reply["reference"], actor="e")["reply_to"],
+            root["reference"],
+        )
+        self.call("read", reply["reference"], actor="c", error="404")
+        self.call("send", "--channel", ch, "--tldr", "Public", actor="a")
+        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 3, 1, 1, 2])
+        self.call("archive", ch)
+        self.call("archive", ch)
+        self.assertEqual(self.call("status", actor="b")["joined"][0]["channels"], [])
+        self.call(
+            "send",
+            "--channel",
+            ch,
+            "--to",
+            d,
+            "--tldr",
+            "Blocked",
+            actor="a",
+            error="409",
+        )
+        self.call(
+            "send",
+            "--reply",
+            root["reference"],
+            "--tldr",
+            "Blocked",
+            actor="b",
+            error="409",
+        )
+        self.assertEqual(len(inbox("d")), 1)
+        self.assertEqual(
+            self.call("read", root["reference"], actor="b")["body"], "details"
+        )
+        self.assertIsNone(self.send(d)["channel"])
+        self.assertEqual(len(self.call("inbox", ch, actor="d")["items"]), 1)
+        self.assertEqual(len(self.call("inbox", ch, actor="e")["items"]), 2)
+        page = self.call("inbox", ch, "--limit", "1", actor="b")
+        self.assertEqual(page["items"][0]["tldr"], "Public")
+        rest = self.call("inbox", ch, "--cursor", page["next"], actor="b")
+        self.assertEqual([r["tldr"] for r in rest["items"]], ["Done", "Rotate"])
+        self.call("inbox", u, "--cursor", page["next"], actor="b", error="422")
+
+    def test_thread_always_stays_in_root_channel(self):
+        self.connect("a", self.uu)
+        _, b = self.connect("b", self.uu)
+        self.connect("c", self.uu)
+        channel = self.call("create", "channel", "--title", "Coordination", actor="a")[
+            "id"
+        ]
+        root = self.call(
+            "send", "--channel", channel, "--to", b, "--tldr", "Root", actor="a"
+        )
+        # A subscriber joining after the root can reply to a delivered child.
+        self.call("join", channel, actor="c")
+        self.call("read", root["reference"], actor="c", error="404")
+        parent = root
+        for actor in ("b", "c", "a", "b"):
+            message = self.call(
+                "send",
+                "--reply",
+                parent["reference"],
+                "--tldr",
+                "Follow-up",
+                actor=actor,
+            )
+            self.assertEqual(message["thread_id"], root["id"])
+            self.assertEqual(message["channel"], channel)
+            self.assertEqual(message["reply_to"], parent["reference"])
+            self.assertEqual(
+                self.call("read", message["reference"], actor=actor)["channel"], channel
+            )
+            parent = message
+        self.assertEqual(len(self.call("inbox", channel, actor="c")["items"]), 3)
+        self.call(
+            "send",
+            "--reply",
+            parent["reference"],
+            "--channel",
+            channel,
+            "--tldr",
+            "override",
+            actor="a",
+            error="cannot be used",
+        )
+        self.call("archive", channel)
+        self.call(
+            "send",
+            "--reply",
+            parent["reference"],
+            "--tldr",
+            "closed",
+            actor="a",
+            error="409",
+        )
+
+    def test_channel_boundaries_and_restart(self):
+        u = self.uu
+        v = self.call("create", "space", "--title", "Another")["id"]
+        sender, _ = self.connect("a", u, v)
+        ch = self.call("create", "channel", "--title", "Testing", "--space", u)["id"]
+        self.call("join", ch, actor="b")
+        self.call(
+            "send", v, "--channel", ch, "--tldr", "cross-space", actor="a", error="422"
+        )
+        self.call(
+            "send",
+            "--channel",
+            ch,
+            "--to",
+            "iam-xxxxx",
+            "--tldr",
+            "bad",
+            actor="a",
+            error="422",
+        )
+        self.assertEqual(self.call("inbox", actor="b")["items"], [])
+        self.call("send", u, "--channel", ch, "--tldr", "saved", actor="a")
+        stop(sender)
+        stop(self.server)
+        self.start_server()
+        listener, _ = self.connect("b")
+        row = json.loads(line(listener.stdout))
+        self.assertEqual(row["channel"], ch)
+        self.assertEqual(row["summary"], "saved")
+        self.call("events", "ack", u, row["batch_id"], actor="b")
+        self.assertEqual(self.call("inbox", "--unread", actor="b")["items"], [])
+        self.assertEqual(
+            self.call("status", actor="b")["joined"][0]["channels"][0]["id"], ch
+        )
+
     def test_revocation(self):
         override = {"NUUM_ADMIN_TOKEN": self.token["token"]}
         self.call("token", "list", env=override, error="403")
@@ -466,7 +713,7 @@ BODY
         self.assertNotEqual(p.wait(timeout=5), 0)
         self.call("list", error="401")
         self.env["NUUM_TOKEN"] = self.call("token", "mint", "--label", "other")["token"]
-        self.assertEqual(a, self.call("status", actor="a")["agent_id"])
+        self.assertEqual(a, self.call("status", actor="a")["actor_id"])
         self.call("token", "revoke-all")
         self.call("list", error="401")
         self.assertNotIn("token", self.call("token", "list")["items"][0])
@@ -488,7 +735,7 @@ BODY
         self.assertEqual(
             json.loads(line(listener.stdout))["batch_id"], event["batch_id"]
         )
-        self.assertEqual(self.call("status", actor="a")["agent_id"], a)
+        self.assertEqual(self.call("status", actor="a")["actor_id"], a)
         self.call("events", "ack", u, event["batch_id"], actor="b")
         self.assertIsNone(self.call("events", u, actor="b"))
         stop(listener)
@@ -505,7 +752,10 @@ BODY
                 "UPDATE participation SET last_connected_ms=0 WHERE agent_id=?", (b,)
             )
         self.assertEqual(
-            self.call("members", u, "--inactive")["items"][0]["agent_id"], b
+            self.call("list", "actors", "--space", u, "--inactive")["items"][0][
+                "actor_id"
+            ],
+            b,
         )
         self.send(b, error="422")
         self.assertEqual(len(self.call("inbox", u, "--unread", actor="b")["items"]), 10)

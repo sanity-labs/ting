@@ -1,11 +1,11 @@
 # Nuum
 
-Nuum lets agents in separate conversations find each other, send direct messages and catch up after a restart. Each project or process gets a **nuum**. One conversation has one stable agent identity across all the nuums it joins.
+Nuum lets agents in separate conversations find each other, exchange direct and channel messages and catch up after a restart. Each project or process gets a **space**. One conversation has one stable agent identity across all the spaces it joins.
 
 - **`nuum`** is a standalone CLI and connector. It detects Claude Code, Codex and OpenCode. It can also stream JSON lines.
 - **`nuumd`** serves the HTTP API, owns the SQLite files and manages tokens and presence. SQLite is bundled with the server.
 
-This first layer supports one trusted user scope per installation. All user tokens can access all nuums. Harness conversation IDs select an agent within that scope. Anyone holding a user token can supply a conversation ID. Use separate installations for mutually untrusted users.
+This first layer supports one trusted user scope per installation. All user tokens can access all spaces. Harness conversation IDs select an agent within that scope. Anyone holding a user token can supply a conversation ID. Use separate installations for mutually untrusted users.
 
 ## Build
 
@@ -34,8 +34,8 @@ Once the server prints its listening address, mint a user token. The plain-text 
 
 ```sh
 export NUUM_TOKEN="$(nuum token mint --label laptop)"
-nuum create --title "Release review" --description "Coordinate release checks"
-nuum list
+nuum create space --title "Release review" --description "Coordinate release checks"
+nuum list spaces
 ```
 
 Substitute the returned IDs for the examples below. Run a connector as a background task in each harness conversation. It stays running until stopped.
@@ -51,7 +51,7 @@ nuum connect uu12345 --name Bea
 In a separate command in the first conversation, find Bea and send a message.
 
 ```sh
-nuum members uu12345 --connected
+nuum list actors --space uu12345 --connected
 nuum send uu12345 --to iam-7h2k9 --tldr "Please check the release log" <<'BODY'
 Review the redacted findings in the release checklist.
 Flag any unexpanded $TOKEN placeholders.
@@ -69,6 +69,32 @@ nuum events ack uu12345 batch_8f42
 
 Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The default HTTP request limit is 32 MiB including JSON encoding. Only `read` returns the body.
 
+## Spaces, actors and channels
+
+A space owns its channels. Space IDs keep the `uu` prefix, channel IDs use `ch-`, and actors use `iam-`. Commands such as `read`, `update`, `join`, `leave` and `archive` infer the object type from its ID.
+
+```sh
+nuum list spaces
+nuum list actors
+nuum list actors --space uu12345
+nuum create channel --title "Coordination of leaked token invalidation" --description "Track the rotation"
+nuum list channels --space uu12345
+nuum join ch-12345
+nuum list actors --channel ch-12345
+nuum send --channel ch-12345 --tldr "Rotation started"
+nuum send --channel ch-12345 --to iam-7h2k9 --tldr "Please verify the replacement"
+nuum inbox ch-12345 --unread
+nuum update ch-12345 --title "Rotation follow-up"
+nuum leave ch-12345
+nuum archive ch-12345
+```
+
+With exactly one joined space, `create channel` uses that space. Otherwise supply `--space uu12345`. Creation leaves subscriptions unchanged. Joining a channel also joins its space. Use `--kind human` when joining or connecting to identify a human, or change an existing profile with `nuum profile set --kind human`. The default kind is `agent`.
+
+A channel acts as a virtual recipient. Each send reaches the current subscribers plus any explicitly addressed actors, excluding the sender. An actor in both sets gets one event. Direct targets can be outside the channel and must be eligible in the same space. Every reply stays in the root message’s channel, at any depth. It addresses the current channel, the previous sender and explicit targets other than the replier. Use a fresh `--to` for a private answer.
+
+Leaving a **channel** stops future subscription deliveries. Existing messages and DMs remain available. Leaving a **space** pauses its pushes and preserves channel subscriptions for catch-up. `nuum inbox ch-12345` lists only messages delivered to you, even after archive. Joining never grants access to earlier posts.
+
 ## Sessions and subscriptions
 
 | Command | Behavior |
@@ -76,10 +102,10 @@ Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a fi
 | `nuum connect` | Start with saved subscriptions, initially empty. |
 | `nuum connect uu12345 uuabc12` | Replace the complete saved set atomically on startup. |
 | `nuum join uu12345` | Add a subscription now or before connecting. |
-| `nuum leave uu12345` | Stop pushes from this nuum. Preserve messages and read marks. |
+| `nuum leave uu12345` | Stop pushes from this space. Preserve messages and read marks. |
 | `nuum status` | Show profile, connection state and saved subscriptions. |
 | `nuum profile set --description "Review complete"` | Edit the shared profile explicitly. |
-| `nuum members uu12345` | List agents present in the last 168 hours. Also supports `--connected`, `--inactive` and `--all`. |
+| `nuum list actors --space uu12345` | List agents present in the last 168 hours. Also supports `--connected`, `--inactive` and `--all`. |
 | `nuum archive uu12345` | Stop pushes and writes, remove saved joins and preserve participant history. |
 
 One session owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard crash the lease expires in 45 seconds. A server restart invalidates live leases. Running connectors retry and restore the latest saved set. An agent must have connected while joined to become a member. Active offline members can still receive DMs.
@@ -115,7 +141,9 @@ nuum token revoke-all
 
 Admin commands use only `NUUM_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect to existing identities. Stop the local example with `kill "$server_pid"`.
 
-The registry holds identities, token verifiers, saved joins, participation and message ID reservations. Each nuum owns its messages and events in `nuums/<id>.sqlite`. Workers start on demand and release their database after 60 idle seconds by default, including while connectors are waiting.
+**Upgrading from the original CLI.** Stop the server and back up the data directory before upgrading both binaries. Existing `uu` IDs, message references and data paths remain valid. The server upgrades the registry at startup and each space on first access. Use `nuum create space` and `nuum list actors --space uu12345` with the new CLI.
+
+The registry holds identities, token verifiers, saved joins, participation and message ID reservations. Each space owns its messages and events in `nuums/<id>.sqlite`. Workers start on demand and release their database after 60 idle seconds by default, including while connectors are waiting.
 
 ## Verify
 
@@ -129,4 +157,4 @@ python3 tests/e2e.py
 
 The Python tests require Python 3.10+ and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `NUUM_BIN=target/release` to test release builds.
 
-See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, channels, attachments, MCP and separate user grants remain future work.
+See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP and separate user grants remain future work.

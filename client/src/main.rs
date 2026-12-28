@@ -29,6 +29,9 @@ struct Cli {
 }
 #[derive(Args)]
 struct Profile {
+    /// Actor type for this identity
+    #[arg(long,value_parser=["agent","human"])]
+    kind: Option<String>,
     #[arg(long)]
     name: Option<String>,
     #[arg(long)]
@@ -37,6 +40,9 @@ struct Profile {
 impl Profile {
     fn body(self) -> Value {
         let mut b = json!({});
+        if let Some(kind) = self.kind {
+            b["kind"] = json!(kind)
+        }
         if let Some(v) = self.name {
             b["name"] = json!(v)
         }
@@ -62,51 +68,62 @@ enum Token {
 enum Edit {
     Set(Profile),
 }
+#[derive(Args)]
+struct Details {
+    #[arg(long)]
+    title: String,
+    #[arg(long, default_value = "")]
+    description: String,
+}
+impl Details {
+    fn body(self) -> Value {
+        json!({"title":self.title,"description":self.description})
+    }
+}
 #[derive(Subcommand)]
-enum Cmd {
-    /// Manage credentials with NUUM_ADMIN_TOKEN
-    #[command(subcommand)]
-    Token(Token),
-    /// Create a nuum without joining it
-    Create {
+enum Create {
+    Space(Details),
+    Channel {
+        /// Defaults to the session's only joined space
         #[arg(long)]
-        title: String,
-        #[arg(long, default_value = "")]
-        description: String,
+        space: Option<String>,
+        #[command(flatten)]
+        details: Details,
     },
-    /// List accessible nuums
-    List {
-        #[arg(long, conflicts_with = "all")]
-        archived: bool,
+}
+#[derive(Args, Default)]
+struct Visibility {
+    #[arg(long, conflicts_with = "all")]
+    archived: bool,
+    #[arg(long)]
+    all: bool,
+}
+impl Visibility {
+    fn filter(&self) -> &str {
+        if self.all {
+            "all"
+        } else if self.archived {
+            "archived"
+        } else {
+            "live"
+        }
+    }
+}
+#[derive(Subcommand)]
+enum List {
+    Spaces(Visibility),
+    Channels {
         #[arg(long)]
-        all: bool,
-    },
-    /// Stop writes and preserve history
-    Archive { nuum: String },
-    /// Listen until stopped. An explicit list replaces saved joins.
-    Connect {
-        nuums: Vec<String>,
+        space: Option<String>,
         #[command(flatten)]
-        profile: Profile,
-        #[arg(long,default_value="auto",value_parser=["auto","stdout","claude","codex","opencode"])]
-        deliver: String,
+        visibility: Visibility,
     },
-    /// Add a subscription, even when offline
-    Join {
-        nuum: String,
-        #[command(flatten)]
-        profile: Profile,
-    },
-    /// Stop listening to one nuum and keep unread events
-    Leave { nuum: String },
-    /// Show the current identity and subscriptions
-    Status,
-    #[command(subcommand)]
-    /// Update your global display name or description
-    Profile(Edit),
-    /// List members active within the last seven days
-    Members {
-        nuum: String,
+    /// Show all actors, active space members or channel subscribers
+    Actors {
+        #[arg(long, conflicts_with = "channel")]
+        space: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
         #[arg(long,conflicts_with_all=["inactive","all"])]
         connected: bool,
         #[arg(long, conflicts_with = "all")]
@@ -114,11 +131,98 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Send a DM or reply to all other participants. Redirect stdin for a long body.
+}
+impl List {
+    fn path(self) -> Result<String> {
+        Ok(match self {
+            Self::Spaces(v) => format!("spaces?filter={}", v.filter()),
+            Self::Channels { space, visibility } => {
+                let mut path = format!("channels?filter={}", visibility.filter());
+                if let Some(id) = space {
+                    path += &format!("&space={}", part(&id)?)
+                }
+                path
+            }
+            Self::Actors {
+                space,
+                channel,
+                connected,
+                inactive,
+                all,
+            } => {
+                let filter = if connected {
+                    "connected"
+                } else if inactive {
+                    "inactive"
+                } else if all || space.is_none() {
+                    "all"
+                } else {
+                    "active"
+                };
+                let mut path = format!("actors?filter={filter}");
+                if let Some(id) = space {
+                    path += &format!("&space={}", part(&id)?)
+                }
+                if let Some(id) = channel {
+                    path += &format!("&channel={}", part(&id)?)
+                }
+                path
+            }
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Manage credentials with NUUM_ADMIN_TOKEN
+    #[command(subcommand)]
+    Token(Token),
+    /// Create a space or a channel
+    #[command(subcommand)]
+    Create(Create),
+    /// List spaces, channels or actors
+    List {
+        #[command(subcommand)]
+        kind: Option<List>,
+    },
+    /// Change a space or channel title or description
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Archive a space or channel and preserve existing messages
+    Archive { id: String },
+    /// Listen until stopped. An explicit list replaces saved joins.
+    Connect {
+        spaces: Vec<String>,
+        #[command(flatten)]
+        profile: Profile,
+        #[arg(long,default_value="auto",value_parser=["auto","stdout","claude","codex","opencode"])]
+        deliver: String,
+    },
+    /// Join a space or channel, even when offline
+    Join {
+        id: String,
+        #[command(flatten)]
+        profile: Profile,
+    },
+    /// Leave a space or channel and keep unread events
+    Leave { id: String },
+    /// Show the current identity and subscriptions
+    Status,
+    #[command(subcommand)]
+    /// Update your global display name or description
+    Profile(Edit),
+    /// Send to actors, a channel, or both. Redirect stdin for a long body.
     Send {
-        #[arg(required_unless_present = "reply", conflicts_with = "reply")]
-        nuum: Option<String>,
-        #[arg(long, required_unless_present = "reply", conflicts_with = "reply")]
+        #[arg(required_unless_present_any=["reply","channel"],conflicts_with="reply")]
+        space: Option<String>,
+        #[arg(long, conflicts_with = "reply")]
+        channel: Option<String>,
+        #[arg(long,required_unless_present_any=["reply","channel"],conflicts_with="reply")]
         to: Vec<String>,
         #[arg(long)]
         reply: Option<String>,
@@ -129,21 +233,21 @@ enum Cmd {
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Browse event summaries across saved joins or one nuum
+    /// Browse your inbox across joined spaces, in one space or for one channel
     Inbox {
-        nuum: Option<String>,
+        id: Option<String>,
         #[arg(long)]
         unread: bool,
     },
-    /// Read a qualified message and its body without acknowledging it
+    /// Read a space, channel or qualified message
     Read { reference: String },
-    /// Pull a batch or mark it read with events ack NUUM BATCH
+    /// Pull a batch or mark it read with events ack SPACE BATCH
     #[command(
-        override_usage = "nuum events <NUUM> [--wait <SECONDS>]\n       nuum events ack <NUUM> <BATCH>"
+        override_usage = "nuum events <SPACE> [--wait <SECONDS>]\n       nuum events ack <SPACE> <BATCH>"
     )]
     Events {
         #[arg(required = true)]
-        nuum: String,
+        space: String,
         #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u64).range(0..=30))]
         wait: u64,
         #[arg(num_args=0..=2)]
@@ -168,8 +272,17 @@ fn qualified(s: &str) -> Result<(&str, &str)> {
         .context("Expected uu12345.msg-123456789abc")?;
     Ok((part(uu)?, part(msg)?))
 }
-fn nuum(s: &str) -> Result<String> {
-    Ok(format!("nuums/{}", part(s)?))
+fn space_path(s: &str) -> Result<String> {
+    Ok(format!("spaces/{}", part(s)?))
+}
+fn resource(id: &str) -> Result<String> {
+    if id.starts_with("ch-") {
+        Ok(format!("channels/{}", part(id)?))
+    } else if id.starts_with("uu") {
+        space_path(id)
+    } else {
+        bail!("Expected a space ID (uu12345) or channel ID (ch-12345)")
+    }
 }
 fn body_input(body: Option<String>) -> Result<Option<String>> {
     if body.is_some() || io::stdin().is_terminal() {
@@ -205,7 +318,7 @@ fn status(v: &Value) -> String {
     let mut s = format!(
         "{state:<13}{} ({})\nDescription  {}",
         safe(&v["name"]),
-        text(&v["agent_id"]),
+        text(&v["actor_id"]),
         if desc.is_empty() { "(none)" } else { &desc }
     );
     if let Some(items) = v["joined"].as_array().filter(|a| !a.is_empty()) {
@@ -214,7 +327,12 @@ fn status(v: &Value) -> String {
                 "\nJoined       {}  {}\n  Cores      (none)",
                 text(&item["id"]),
                 safe(&item["title"])
-            )
+            );
+            if let Some(channels) = item["channels"].as_array() {
+                for ch in channels {
+                    s += &format!("\n  Channel    {}  {}", safe(&ch["id"]), safe(&ch["title"]))
+                }
+            }
         }
     } else {
         s += "\nJoined       (none)"
@@ -259,13 +377,17 @@ fn display(v: &Value) {
         println!("{}", text(&v["reference"]))
     } else if v["title"].is_string() {
         println!(
-            "{}  {}  {}  {}",
+            "{}{}  {}  {}  {}",
             text(&v["id"]),
+            v["space"]
+                .as_str()
+                .map(|s| format!("  {s}"))
+                .unwrap_or_default(),
             safe(&v["title"]),
             text(&v["state"]),
             safe(&v["description"])
         )
-    } else if v["agent_id"].is_string() {
+    } else if v["actor_id"].is_string() {
         let state = if v["connected"] == true {
             "connected"
         } else if v["active"] == true {
@@ -274,11 +396,15 @@ fn display(v: &Value) {
             "inactive"
         };
         println!(
-            "{}  {}  {state}  {}  last seen {} ms",
-            text(&v["agent_id"]),
+            "{}  {}  {}  {state}  {}  last seen {}",
+            text(&v["actor_id"]),
+            text(&v["kind"]),
             safe(&v["name"]),
             safe(&v["description"]),
             v["last_connected_ms"]
+                .as_i64()
+                .map(|n| format!("{n} ms"))
+                .unwrap_or_else(|| "never".to_owned())
         )
     } else {
         println!("{v}")
@@ -287,14 +413,16 @@ fn display(v: &Value) {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let admin = matches!(cli.cmd, Cmd::Token(_));
-    let needs_identity = !matches!(
-        cli.cmd,
+    let needs_identity = match &cli.cmd {
+        Cmd::Create(Create::Channel { space, .. }) => space.is_none(),
+        Cmd::Read { reference } => reference.contains('.'),
         Cmd::Token(_)
-            | Cmd::Create { .. }
-            | Cmd::List { .. }
-            | Cmd::Archive { .. }
-            | Cmd::Members { .. }
-    );
+        | Cmd::Create(_)
+        | Cmd::List { .. }
+        | Cmd::Archive { .. }
+        | Cmd::Update { .. } => false,
+        _ => true,
+    };
     let client = Client::new(&cli, admin, needs_identity)?;
     let get = |path: &str| client.call("GET", path, Value::Null);
     let post = |path: &str, b: Value| client.call("POST", path, b);
@@ -306,50 +434,46 @@ fn main() -> Result<()> {
             Token::Revoke { id } => delete(&format!("admin/tokens/{}", part(&id)?)),
             Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
         },
-        Cmd::Create { title, description } => {
-            post("nuums", json!({"title":title,"description":description}))
-        }
-        Cmd::List { archived, all } => get(&format!(
-            "nuums?filter={}",
-            if all {
-                "all"
-            } else if archived {
-                "archived"
-            } else {
-                "live"
+        Cmd::Create(Create::Space(details)) => post("spaces", details.body()),
+        Cmd::Create(Create::Channel { space, details }) => {
+            let mut body = details.body();
+            if let Some(id) = space {
+                body["space"] = json!(id)
             }
-        )),
-        Cmd::Archive { nuum: n } => post(&format!("{}/archive", nuum(&n)?), json!({})),
+            post("channels", body)
+        }
+        Cmd::List { kind } => get(&kind
+            .unwrap_or_else(|| List::Spaces(Visibility::default()))
+            .path()?),
+        Cmd::Archive { id } => post(&format!("{}/archive", resource(&id)?), json!({})),
+        Cmd::Update {
+            id,
+            title,
+            description,
+        } => {
+            let mut body = json!({});
+            if let Some(t) = title {
+                body["title"] = json!(t)
+            }
+            if let Some(d) = description {
+                body["description"] = json!(d)
+            }
+            client.call("PATCH", &resource(&id)?, body)
+        }
         Cmd::Connect {
-            nuums,
+            spaces,
             profile,
             deliver,
-        } => return delivery::connect(client, nuums, profile.body(), deliver, cli.json),
-        Cmd::Join { nuum: n, profile } => {
-            client.call("PUT", &format!("{}/join", nuum(&n)?), profile.body())
+        } => return delivery::connect(client, spaces, profile.body(), deliver, cli.json),
+        Cmd::Join { id: n, profile } => {
+            client.call("PUT", &format!("{}/join", resource(&n)?), profile.body())
         }
-        Cmd::Leave { nuum: n } => delete(&format!("{}/join", nuum(&n)?)),
+        Cmd::Leave { id: n } => delete(&format!("{}/join", resource(&n)?)),
         Cmd::Status => get("status"),
         Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
-        Cmd::Members {
-            nuum: n,
-            connected,
-            inactive,
-            all,
-        } => {
-            let filter = if all {
-                "all"
-            } else if connected {
-                "connected"
-            } else if inactive {
-                "inactive"
-            } else {
-                "active"
-            };
-            get(&format!("{}/members?filter={filter}", nuum(&n)?))
-        }
         Cmd::Send {
-            nuum: n,
+            space: n,
+            channel,
             to,
             reply,
             tldr,
@@ -368,10 +492,19 @@ fn main() -> Result<()> {
             let target = if let Some(r) = reply {
                 let (uu, _) = qualified(&r)?;
                 b["reply_to"] = json!(r);
-                nuum(uu)?
+                space_path(uu)?
             } else {
-                b["to"] = json!(to);
-                nuum(n.as_deref().context("Expected nuum ID")?)?
+                if !to.is_empty() {
+                    b["to"] = json!(to)
+                }
+                if let Some(ch) = &channel {
+                    ensure!(ch.starts_with("ch-"), "Expected channel ID ch-12345");
+                    b["channel"] = json!(ch)
+                }
+                match n {
+                    Some(uu) => space_path(&uu)?,
+                    None => resource(channel.as_deref().context("Expected space or channel")?)?,
+                }
             };
             if let Some(body) = body_input(body)? {
                 b["body"] = json!(body)
@@ -384,27 +517,29 @@ fn main() -> Result<()> {
                     format!("Send failed. Retry the same message with --request-id {key}")
                 })
         }
-        Cmd::Inbox { nuum: n, unread } => {
+        Cmd::Inbox { id: n, unread } => {
             let prefix = n
-                .map(|s| nuum(&s).map(|x| x + "/"))
+                .map(|s| resource(&s).map(|x| x + "/"))
                 .transpose()?
                 .unwrap_or_default();
             get(&format!("{prefix}inbox?unread={unread}"))
         }
+        Cmd::Read { reference } if !reference.contains('.') => get(&resource(&reference)?),
         Cmd::Read { reference } => {
             let (uu, mid) = qualified(&reference)?;
-            get(&format!("{}/messages/{mid}", nuum(uu)?))
+            get(&format!("{}/messages/{mid}", space_path(uu)?))
         }
         Cmd::Events {
-            nuum: n,
+            space: n,
             wait,
             args,
         } => match args.as_slice() {
-            [uu, b] if n == "ack" && wait == 0 => {
-                post(&format!("{}/events/{}/ack", nuum(uu)?, part(b)?), json!({}))
-            }
-            [] if n != "ack" => get(&format!("{}/events?wait={wait}", nuum(&n)?)),
-            _ => bail!("Use nuum events <nuum> [--wait 30] or nuum events ack <nuum> <batch>"),
+            [uu, b] if n == "ack" && wait == 0 => post(
+                &format!("{}/events/{}/ack", space_path(uu)?, part(b)?),
+                json!({}),
+            ),
+            [] if n != "ack" => get(&format!("{}/events?wait={wait}", space_path(&n)?)),
+            _ => bail!("Use nuum events <space> [--wait 30] or nuum events ack <space> <batch>"),
         },
     }?;
     if out["joined"].is_array() {

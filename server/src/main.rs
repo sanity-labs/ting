@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod catalog;
 mod messages;
 mod sessions;
 mod workers;
@@ -162,7 +163,16 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(version <= 1, "This server cannot open a newer registry");
+    anyhow::ensure!(version <= 2, "This server cannot open a newer registry");
+    if version == 1 {
+        db.execute_batch(
+            "BEGIN;
+            ALTER TABLE agents ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'
+                CHECK(kind IN ('agent','human'));
+            PRAGMA user_version=2;
+            COMMIT;",
+        )?;
+    }
     db.execute_batch(include_str!("registry.sql"))?;
     let pool = workers::Pool::new(
         args.data_dir.join("nuums"),

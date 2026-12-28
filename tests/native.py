@@ -31,7 +31,8 @@ def wait(name):
     raise TimeoutError(name)
 
 def send(name):
-    subprocess.run(["./nuum", "--session", cfg["session"], "send", cfg["uu"], "--to", agent,
+    address = ["--channel",cfg["channel"]] if cfg["channel"] else [cfg["uu"],"--to",agent]
+    subprocess.run(["./nuum", "--session", cfg["session"], "send", *address,
                     "--tldr", Path(name).read_text()], check=True, capture_output=True,
                    stdin=subprocess.DEVNULL, timeout=5)
 
@@ -49,11 +50,13 @@ with open("trace","w") as trace:
         for _ in range(100):
             output=subprocess.run(["./nuum","--json","status"],capture_output=True,timeout=3)
             if output.returncode==0 and json.loads(output.stdout)["connected"]:
-                agent=json.loads(output.stdout)["agent_id"]
+                agent=json.loads(output.stdout)["actor_id"]
                 break
             time.sleep(.05)
         else:
             raise RuntimeError("Connector failed")
+        if cfg["channel"]:
+            subprocess.run(["./nuum","join",cfg["channel"]], check=True, capture_output=True, timeout=5)
         Path("verified").touch()
         wait("ready")
         send("ready")
@@ -100,8 +103,11 @@ def test(mode, tmp):
             )
 
         env["NUUM_TOKEN"] = call("token", "mint", "--label", "native-test")["token"]
-        uu = call("create", "--title", "Test")["id"]
+        uu = call("create", "space", "--title", "Test")["id"]
         handle = call("join", uu)["session"]
+        channel = None
+        if mode in ("claude", "opencode-once"):
+            channel = call("create", "channel", "--space", uu, "--title", "Test")["id"]
         sender = subprocess.Popen(
             [BIN / "nuum", "--json", "--session", handle, "connect"],
             env=env,
@@ -115,6 +121,7 @@ def test(mode, tmp):
                     "mode": mode,
                     "uu": uu,
                     "session": handle,
+                    "channel": channel,
                     "token": env["NUUM_TOKEN"],
                     "url": env["NUUM_URL"],
                 }
