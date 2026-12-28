@@ -49,18 +49,17 @@ Notifications carry no message data. Registration precedes the durable check and
 
 The default age limit is seven days for previously unrouted, indirectly addressed posts. Use `nuum join ch-12345 --catch-up 2d` or `--catch-up all`. A repeated join without a policy preserves the existing one. Policy changes take effect at their position in the log. Always replay controls, even when older than the window. Retain routed history indefinitely. Qualified reads check participation at send time independently of routing.
 
-## Message reads and private body IDs
+## Event bodies
 
-**Design decision. If you can read the message, you can read its body.** The backend authorizes the message once. There is no separate body permission.
+**Every event type can carry an optional body. If you can read the event, you can read its body.** A message is one example. A future board event could summarize a decision and carry the full rationale. A subscription change can also have a body without becoming a message or triggering delivery.
 
-- **Inbox.** A delivery gives the receiving IAM a durable copy of the message. The recipient can fetch its body for the first time after leaving the space or channel. An inbox ordinal and the corresponding qualified message reference give the same result.
-- **Channel browsing (future).** A caller who can read a message through the channel can fetch the same body without receiving an inbox delivery. Browsing creates no inbox entry or read mark. Losing channel access ends this path. Any existing inbox copy remains readable.
+1. **Write.** Store the body once under a long, opaque, server-generated ID in the same transaction as the source event. An event without a body has no body ID.
+2. **Deliver.** Copy the ID into a private field on each inbox row. Lists and pushes expose only `has_body` for body availability. Retain the body while the source event or any delivered copy references it.
+3. **Read.** The client requests an event, for example `nuum read 421`. The backend authorizes the event, then uses its stored ID to retrieve the exact body without a separate permission check. Only an explicit event read returns body text. The public API neither accepts nor returns body IDs.
 
-Store an optional body once under a long, opaque, server-generated ID. Keep that ID on the source message and copy it into a private field on each inbox row at delivery. Retain the body for as long as any message copy references it. Messages without bodies have no body ID.
+An inbox copy remains readable after the recipient loses access to the source, even on first body fetch. The inbox ordinal and the corresponding qualified event reference resolve to the same copy. A caller may also have independent access through the source, such as future channel browsing. Browsing creates no inbox entry or read mark. Losing source access ends that path while preserving any delivered copy.
 
-The client requests a message, for example `nuum read 421`. The backend resolves an authorized message copy, takes its stored body ID and retrieves the exact body by ID. This internal lookup needs no further access check. The public API neither accepts nor returns body IDs. Lists and pushes expose only `has_body` for body availability. Only an explicit message read returns body text.
-
-The [current schema](../server/src/nuum.sql) stores bodies by event sequence. The long ID and private inbox field describe the target storage design.
+The [current schema](../server/src/nuum.sql) already associates bodies with event sequences. The long private IDs, inbox references and generic reads across event types describe the target design.
 
 ## One ledger across spaces
 

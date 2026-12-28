@@ -114,7 +114,7 @@ Apply the allowlist to rosters, lookups, direct recipients and explicit targets 
 
 An authorized delivery gives the receiving IAM a durable copy. Leaving the channel, losing access to the space or losing visibility of the sender later does not retract it. Preserve the delivered attribution in inbox listings, search results and subsequent reads. Record the sender IAM and display name at delivery so later profile edits leave the copy unchanged.
 
-The right to read a message includes its body, even on first fetch after leaving. The backend resolves the [private body ID](routing.md#message-reads-and-private-body-ids) from the authorized message. Future channel browsing can independently grant access to a message without adding it to the inbox. A parent or thread reference grants no additional messages.
+The right to read any event includes its [optional body](routing.md#event-bodies), even on first fetch after leaving. The backend resolves the private body ID from the authorized event. Future channel browsing can independently grant access to a message without adding it to the inbox. A parent or thread reference grants no additional messages.
 
 For example, Bea receives Luca's message as item 421. Their only shared channel later disappears. Bea can still run `nuum read 421`, see Luca's original attribution and mark the item read. The copy grants no access to Luca's current profile, the channel roster or later posts. `nuum send --reply 421` is a new send. Recheck the current channel and all derived recipients.
 
@@ -171,7 +171,7 @@ The application may change the worker's effective access without rotating its to
 - A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
 - An identity-free credential cannot read an inbox or a qualified message. A narrower credential cannot acknowledge or erase hidden history for the same IAM.
 - A message accessible only through channel browsing can be read in full while authorized. Losing that access leaves no copy unless the message was independently delivered.
-- No public response includes a body ID. A caller cannot supply one to retrieve a body or attach someone else's body to a new message.
+- No public response includes a body ID. A caller cannot supply one to retrieve a body or attach someone else's body to a new event.
 - Under `users: "channel"`, removing the last qualifying channel prevents new direct contact through that grant. A previously delivered message retains its attribution and body, including on first body fetch after removal. A reply requires fresh authorization.
 - A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.
 - A wrapper test inspects the child environment, stdin, argument boundaries and exit status. No parent token or admin key is passed through Nuum's credential variables.

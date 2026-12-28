@@ -6,7 +6,7 @@
 
 `nuum connect` runs the watcher and maintains presence. It replaces the earlier standalone `nuum watch` command in the first release. The local Rust client detects the delivery route. The [actor router](routing.md) stores each listener's deliveries in one SQLite file across spaces. No harness plugin is required.
 
-**Push the TLDR. Fetch the body on demand.** Each actor has one inbox shared by all subsystems. Explicit marks and batch acknowledgements control read state. Successful delivery, listing the inbox and fetching a body all leave the marks unchanged.
+**Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one inbox shared by all subsystems. Explicit marks and batch acknowledgements control read state. Successful delivery, listing the inbox and fetching a body all leave the marks unchanged.
 
 ## Recipient workflow
 
@@ -127,7 +127,7 @@ For an explicitly selected, trusted HTTP endpoint, use the same session check an
 
 Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has one [inbox](../server/src/actor.sql) across spaces. The [routing design](routing.md) describes subscription history, independent read marks and checkpoint recovery.
 
-1. **Commit locally.** Append the message and its explicit addresses in the space transaction. Store the optional body separately.
+1. **Commit locally.** Append the event, any explicit addresses and its optional body in one space transaction. Body availability has no effect on routing.
 2. **Wake after commit.** A long poll registers under its actor ID and subscribed channel IDs before checking for work. A message signals the direct targets and channel. Subscription changes wake the affected actor to refresh registrations. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router reads eligible events in sequence order and writes durable envelopes before offering delivery.
 3. **Prepare a batch.** Under the worker's write transaction, assign a fresh opaque handle to a bounded group of unread, unassigned rows for one agent. Freeze that membership before returning any summary. Concurrent pulls and pushes reuse existing handles for those events. Multiple batches can remain unread.
 4. **Route locally.** Only the current connector pushes. Verify the token, lease generation, current join, recipient and space state before releasing summaries. Revocation closes the affected connector. Archive removes only that space. On exhausted retries keep the batch available for explicit retrieval or reconnect.

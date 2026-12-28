@@ -123,7 +123,7 @@ A space has a nonblank title and a description. User commands take explicit spac
 
 ## Shared event inbox
 
-The [router](routing.md) consumes a single event log per space and writes one [inbox](message-delivery.md#catch-up-and-read-marks) per actor. A channel tag distinguishes channel posts from DMs. Both use event type `message`. The transport retains `kind` values `dm` and `channel` for display. Inbox filters and marks operate on the same permanent actor-local ordinals across spaces.
+Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [inbox](message-delivery.md#catch-up-and-read-marks) per actor. A channel tag distinguishes channel posts from DMs. Both use event type `message`. The transport retains `kind` values `dm` and `channel` for display. Inbox filters and marks operate on the same permanent actor-local ordinals across spaces.
 
 ## Channels
 
