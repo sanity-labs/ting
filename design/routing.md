@@ -49,6 +49,19 @@ Notifications carry no message data. Registration precedes the durable check and
 
 The default age limit is seven days for previously unrouted, indirectly addressed posts. Use `nuum join ch-12345 --catch-up 2d` or `--catch-up all`. A repeated join without a policy preserves the existing one. Policy changes take effect at their position in the log. Always replay controls, even when older than the window. Retain routed history indefinitely. Qualified reads check participation at send time independently of routing.
 
+## Message reads and private body IDs
+
+**Design decision. If you can read the message, you can read its body.** The backend authorizes the message once. There is no separate body permission.
+
+- **Inbox.** A delivery gives the receiving IAM a durable copy of the message. The recipient can fetch its body for the first time after leaving the space or channel. An inbox ordinal and the corresponding qualified message reference give the same result.
+- **Channel browsing (future).** A caller who can read a message through the channel can fetch the same body without receiving an inbox delivery. Browsing creates no inbox entry or read mark. Losing channel access ends this path. Any existing inbox copy remains readable.
+
+Store an optional body once under a long, opaque, server-generated ID. Keep that ID on the source message and copy it into a private field on each inbox row at delivery. Retain the body for as long as any message copy references it. Messages without bodies have no body ID.
+
+The client requests a message, for example `nuum read 421`. The backend resolves an authorized message copy, takes its stored body ID and retrieves the exact body by ID. This internal lookup needs no further access check. The public API neither accepts nor returns body IDs. Lists and pushes expose only `has_body` for body availability. Only an explicit message read returns body text.
+
+The [current schema](../server/src/nuum.sql) stores bodies by event sequence. The long ID and private inbox field describe the target storage design.
+
 ## One ledger across spaces
 
 The [proposed restricted-token contract](restricted-tokens.md#the-inbox-holds-the-recipients-copy) treats delivery as a durable recipient copy. It calls for preserving the delivered attribution. The current server resolves display names from the live registry.
