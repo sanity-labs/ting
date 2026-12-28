@@ -1,0 +1,431 @@
+// Run with Node >= 20 against a disposable local release server. No npm dependencies.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
+
+const { values } = parseArgs({
+  options: {
+    agents: { type: "string", default: "1000" },
+    spaces: { type: "string", default: "10" },
+    rounds: { type: "string", default: "5" },
+    concurrency: { type: "string", default: "64" },
+    push: { type: "boolean", default: false },
+  },
+});
+const [size, spaces, rounds, concurrency] = [
+  values.agents,
+  values.spaces,
+  values.rounds,
+  values.concurrency,
+].map(Number);
+const push = values.push;
+for (const n of [size, spaces, rounds, concurrency])
+  assert(Number.isSafeInteger(n) && n > 0);
+const groupSize = 10;
+assert(
+  size % groupSize === 0 && spaces <= size / groupSize,
+  "Use groups of 10 with at least one group per space",
+);
+const clock = () => performance.now();
+const launched = clock();
+const agents = Array.from({ length: size }, (_, i) => ({
+  i,
+  group: Math.floor(i / groupSize),
+}));
+const leaders = agents.filter((a) => a.i % groupSize === 0);
+const admin = randomBytes(32).toString("hex");
+const dir = mkdtempSync(join(tmpdir(), "nuum-load-"));
+const server = spawn(
+  resolve(process.env.NUUM_BIN || "target/release", "nuumd"),
+  ["--data-dir", dir, "--listen", "127.0.0.1:0"],
+  {
+    env: { PATH: process.env.PATH, NUUM_ADMIN_TOKEN: admin },
+    stdio: ["ignore", "ignore", "pipe"],
+  },
+);
+const lines = createInterface({ input: server.stderr });
+const httpPool = new http.Agent({
+  keepAlive: true,
+  maxFreeSockets: size + concurrency,
+});
+let port,
+  token = admin,
+  ending = false,
+  active = 0,
+  maxPolls = 0,
+  maxRSS = 0,
+  maxThreads = 0;
+let fatal,
+  samples = new Map(),
+  retries = new Map(),
+  retried = new Map();
+const pending = [];
+const record = (op, ms) => {
+  if (!samples.has(op)) samples.set(op, []);
+  samples.get(op).push(ms);
+};
+function report(label, start) {
+  const elapsed = (clock() - start) / 1000;
+  const count = [...samples].reduce(
+    (n, [k, v]) => n + (k === "delivery" ? 0 : v.length),
+    0,
+  );
+  const failures = [...retries.values()].reduce((a, b) => a + b, 0);
+  console.log(
+    label,
+    elapsed.toFixed(2) + "s",
+    count + " operations",
+    Math.round(count / elapsed) + " ops/s",
+    failures + " HTTP 503s",
+    Object.fromEntries(retries),
+    "operations retried",
+    Object.fromEntries(retried),
+  );
+  for (const [op, ms] of samples) {
+    ms.sort((a, b) => a - b);
+    const pct = (p) => ms[Math.ceil(p * ms.length) - 1].toFixed(1);
+    console.log(
+      op.padEnd(15),
+      ms.length,
+      "p50/p95/p99 ms",
+      pct(0.5),
+      pct(0.95),
+      pct(0.99),
+    );
+  }
+  samples = new Map();
+  retries = new Map();
+  retried = new Map();
+}
+function resources() {
+  const pid = String(server.pid);
+  const rss = Number(
+    execFileSync("ps", ["-p", pid, "-o", "rss="], { encoding: "utf8" }),
+  );
+  const flags = process.platform === "darwin" ? ["-M"] : ["-L"];
+  const threads =
+    execFileSync("ps", [...flags, "-p", pid], {
+      encoding: "utf8",
+      maxBuffer: 4 << 20,
+    })
+      .trim()
+      .split("\n").length - 1;
+  maxRSS = Math.max(maxRSS, rss / 1024);
+  maxThreads = Math.max(maxThreads, threads);
+}
+
+// Queue outside the latency timer. Each retry and its backoff count toward latency.
+let slots = concurrency;
+async function bounded(fn) {
+  if (slots) slots--;
+  else await new Promise((resolve) => pending.push(resolve));
+  try {
+    return await fn();
+  } finally {
+    if (pending.length) pending.shift()();
+    else slots++;
+  }
+}
+function request(method, path, headers, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/v1/" + path,
+        method,
+        headers,
+        agent: httpPool,
+        signal: AbortSignal.timeout(30000),
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("error", reject);
+        res.on("end", () => resolve([res.statusCode, raw]));
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+async function call(op, a, method, path, data, key) {
+  const start = clock();
+  const headers = {
+    authorization: "Bearer " + token,
+    "content-type": "application/json",
+  };
+  if (a) {
+    headers["x-nuum-harness"] = "codex";
+    headers["x-nuum-external"] = "load-" + a.i;
+    if (a.lease) headers["x-nuum-lease"] = a.lease;
+  }
+  if (key) headers["idempotency-key"] = key;
+  for (let attempt = 0; ; attempt++) {
+    if (ending || fatal) throw fatal || new Error("stopped");
+    const [status, raw] = await request(
+      method,
+      path,
+      headers,
+      JSON.stringify(data),
+    );
+    if (status === 503) {
+      if (!attempt) retried.set(op, (retried.get(op) || 0) + 1);
+      retries.set(op, (retries.get(op) || 0) + 1);
+      if (clock() - start < 15000) {
+        await sleep(Math.min(500, 10 * 2 ** attempt) * (0.5 + Math.random()));
+        continue;
+      }
+    }
+    if (status !== 200)
+      throw new Error(op + " HTTP " + status + " " + raw.slice(0, 160));
+    record(op, clock() - start);
+    return JSON.parse(raw);
+  }
+}
+const all = (list, fn) => Promise.all(list.map((a) => bounded(() => fn(a))));
+const next = (a) => agents[a.group * groupSize + ((a.i + 1) % groupSize)];
+const prev = (a) =>
+  agents[a.group * groupSize + ((a.i + groupSize - 1) % groupSize)];
+async function send(a, key, channel = false) {
+  const body = { tldr: key, body: key + " " + "x".repeat(512) };
+  // Also explicitly address a subscriber to test deduplication.
+  if (channel) body.channel = a.channel;
+  if (!key.startsWith("gap")) body.to = [next(a).id];
+  return call(
+    channel ? "channel" : "dm",
+    a,
+    "POST",
+    "spaces/" + a.space + "/messages",
+    body,
+    key,
+  );
+}
+async function poll(a) {
+  // Ramp the initial sockets to avoid overflowing the loopback accept backlog.
+  // All pollers are launched before publication starts.
+  await sleep(Math.floor(a.i / 50) * 10);
+  active++;
+  maxPolls = Math.max(maxPolls, active);
+  const start = clock();
+  try {
+    while (a.seen.size < (a.i % groupSize === 0 ? 2 : 3)) {
+      if (clock() - start > 60000)
+        throw new Error("Timed out waiting for actor " + a.i);
+      const batch = await call("poll", a, "GET", "connection/events?wait=1");
+      if (!batch) continue;
+      for (const e of batch.events) {
+        assert(
+          !a.seen.has(e.id) && !("body" in e),
+          "Duplicate push or leaked body",
+        );
+        a.seen.add(e.id);
+        assert(sentAt.has(e.tldr), "Unexpected message in push");
+        record("delivery", clock() - sentAt.get(e.tldr));
+      }
+    }
+  } finally {
+    active--;
+  }
+}
+const sentAt = new Map();
+async function round(r) {
+  const start = clock();
+  sentAt.clear();
+  await all(agents, async (a) => {
+    a.seen = new Set();
+    assert(
+      (
+        await call(
+          "join-channel",
+          a,
+          "PUT",
+          "channels/" + a.channel + "/join",
+          {},
+        )
+      ).connected,
+    );
+  });
+  // Keep senders independent of the pool of long-polling connections.
+  const listeners = push ? Promise.all(agents.map(poll)) : Promise.resolve();
+  listeners.catch((e) => {
+    fatal = e;
+  });
+  if (push) {
+    await sleep(200 + Math.floor((size - 1) / 50) * 10);
+    assert.equal(active, size, "Failed to start all pollers");
+  }
+  const pub = (a, key, ch) => {
+    sentAt.set(key, clock());
+    return send(a, key, ch);
+  };
+  await all(agents, async (a) => {
+    a.one = await pub(a, "one-" + r + "-" + a.i);
+    if (a.i % groupSize === 0)
+      a.post = await pub(a, "post-" + r + "-" + a.i, true);
+    a.two = await pub(a, "two-" + r + "-" + a.i);
+  });
+  await listeners;
+  await all(agents, async (a) => {
+    const sender = prev(a);
+    const expected = new Set([sender.one.id, sender.two.id]);
+    const leader = leaders[a.group];
+    if (leader !== a) expected.add(leader.post.id);
+    if (push) assert.deepEqual(a.seen, expected);
+    const inbox = await call("inbox", a, "GET", "inbox?unread=true");
+    assert.equal(inbox.items.length, expected.size);
+    assert.deepEqual(new Set(inbox.items.map((e) => e.id)), expected);
+    assert(inbox.items.every((e) => !("body" in e) && e.space === a.space));
+    const msg = await call(
+      "read",
+      a,
+      "GET",
+      "spaces/" + a.space + "/messages/" + sender.one.id,
+    );
+    assert.equal(msg.body, "one-" + r + "-" + sender.i + " " + "x".repeat(512));
+    const mark = await call("mark", a, "POST", "inbox/mark", {
+      read: true,
+      through: inbox.items[0].ordinal,
+    });
+    assert.equal(mark.marked, expected.size);
+    assert(inbox.items.every((e) => Number.isSafeInteger(e.ordinal)));
+    await call("leave-channel", a, "DELETE", "channels/" + a.channel + "/join");
+    const left = await call(
+      "leave-space",
+      a,
+      "DELETE",
+      "spaces/" + a.space + "/join",
+    );
+    assert.deepEqual(left.joined, []);
+  });
+  // No subscriber should see a post published in this interval.
+  await all(leaders, (a) => send(a, "gap-" + r + "-" + a.i, true));
+  await all(agents, async (a) => {
+    const status = await call(
+      "join-space",
+      a,
+      "PUT",
+      "spaces/" + a.space + "/join",
+      {},
+    );
+    assert.equal(status.joined[0].id, a.space);
+    assert.deepEqual(status.joined[0].channels, []);
+  });
+  console.log("round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
+}
+async function run() {
+  const [ready] = await Promise.race([
+    once(lines, "line"),
+    once(server, "error").then(([e]) => {
+      throw e;
+    }),
+    once(server, "exit").then(() => {
+      throw new Error("nuumd exited before listening");
+    }),
+  ]);
+  assert(ready.includes("listening"), ready);
+  port = new URL(ready.split(" ").at(-1)).port;
+  lines.on("line", (line) => console.error(line));
+  console.log({ size, spaces, rounds, concurrency, push });
+  const init = clock();
+  token = (await call("mint", null, "POST", "admin/tokens", { label: "load" }))
+    .token;
+  const ids = await all(
+    Array.from({ length: spaces }, (_, i) => i),
+    async (i) =>
+      (await call("space", null, "POST", "spaces", { title: "Space " + i })).id,
+  );
+  await all(leaders, async (a) => {
+    a.channel = (
+      await call("channel-init", null, "POST", "channels", {
+        title: "Group " + a.group,
+        space: ids[a.group % spaces],
+      })
+    ).id;
+  });
+  await all(agents, async (a) => {
+    a.channel = leaders[a.group].channel;
+    a.space = ids[a.group % spaces];
+    const info = await call("connect", a, "POST", "connect", {
+      spaces: [a.space],
+      instance: "agent-" + a.i,
+    });
+    a.id = info.actor_id;
+    a.lease = info.lease;
+    assert(info.connected);
+  });
+  assert.equal(new Set(agents.map((a) => a.id)).size, size);
+  await all(agents, (a) => call("warmup", a, "GET", "connection/events"));
+  resources();
+  report("setup", init);
+  const start = clock();
+  let renewAt = init + 10000;
+  for (let r = 0; r < rounds; r++) {
+    if (clock() > renewAt) {
+      await all(agents, (a) =>
+        call("renew", a, "POST", "connection/renew", {}),
+      );
+      renewAt = clock() + 10000;
+    }
+    await round(r);
+    resources();
+  }
+  const seconds = (clock() - start) / 1000;
+  const messages = (2 * size + 2 * leaders.length) * rounds;
+  const delivered = (3 * size - leaders.length) * rounds;
+  report("workload", start);
+  console.log(
+    "Across all workload phases:",
+    (messages / seconds).toFixed(1),
+    "messages/s",
+    (delivered / seconds).toFixed(1),
+    "deliveries/s",
+  );
+  const check = clock();
+  await all(agents, async (a) => {
+    const result = await call("verify", a, "GET", "inbox?unread=true");
+    assert.deepEqual(result.items, []);
+    const status = await call("disconnect", a, "DELETE", "connection");
+    assert.equal(status.connected, false);
+  });
+  report("teardown", check);
+  console.log(
+    "PASS",
+    messages,
+    "messages",
+    delivered,
+    "verified deliveries",
+    "peak sampled RSS MiB",
+    maxRSS.toFixed(1),
+    "threads",
+    maxThreads,
+    "max pollers",
+    maxPolls,
+  );
+}
+try {
+  await run();
+} catch (e) {
+  console.error(fatal || e);
+  report("incomplete", launched);
+  process.exitCode = 1;
+} finally {
+  ending = true;
+  httpPool.destroy();
+  if (server.pid && server.exitCode === null && server.signalCode === null) {
+    server.kill();
+    await once(server, "exit");
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
