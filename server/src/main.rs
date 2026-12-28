@@ -1,0 +1,195 @@
+mod api;
+mod auth;
+mod messages;
+mod sessions;
+mod workers;
+
+use axum::{
+    Json, Router,
+    extract::DefaultBodyLimit,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use clap::Parser;
+use rand::{Rng, rngs::OsRng};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::watch;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Nuum single-scope server. Set NUUM_ADMIN_TOKEN before startup."
+)]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:7744")]
+    listen: SocketAddr,
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+    #[arg(long, default_value_t = 60)]
+    idle_seconds: u64,
+    #[arg(long,default_value_t=32*1024*1024)]
+    max_request_bytes: usize,
+}
+
+#[derive(Clone)]
+struct App {
+    registry: Arc<Mutex<Connection>>,
+    workers: workers::Pool,
+    admin: [u8; 32],
+    changes: watch::Sender<u64>,
+}
+impl App {
+    fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.registry.lock().map_err(|_| unavailable())
+    }
+    fn wake(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+#[derive(Debug)]
+struct Error(u16, &'static str, String);
+type Result<T = Value> = std::result::Result<T, Error>;
+fn invalid(msg: impl Into<String>) -> Error {
+    Error(422, "invalid_input", msg.into())
+}
+fn conflict(msg: &str) -> Error {
+    Error(409, "conflict", msg.into())
+}
+fn missing() -> Error {
+    Error(404, "not_found", "Not found or inaccessible".into())
+}
+fn unavailable() -> Error {
+    Error(
+        503,
+        "unavailable",
+        "Storage unavailable. Retry shortly.".into(),
+    )
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+            return missing();
+        }
+        eprintln!("SQLite error: {e}");
+        unavailable()
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::from_u16(self.0).unwrap(),
+            Json(json!({"error":self.1,"message":self.2})),
+        )
+            .into_response()
+    }
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn hash(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn secret() -> String {
+    hex(&OsRng.r#gen::<[u8; 32]>())
+}
+fn id(prefix: &str, len: usize) -> String {
+    let mut s = prefix.to_owned();
+    for _ in 0..len {
+        s.push(b"abcdefghijklmnopqrstuvwxyz0123456789"[OsRng.gen_range(0..36)] as char)
+    }
+    s
+}
+fn valid(s: &str, prefix: &str, n: usize) -> bool {
+    s.strip_prefix(prefix).is_some_and(|v| {
+        v.len() == n
+            && v.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
+}
+fn check_text(s: &str, max: usize, field: &str) -> Result<()> {
+    if s.trim().is_empty() || s.chars().count() > max {
+        return Err(invalid(format!(
+            "{field} must be nonblank and at most {max} characters"
+        )));
+    }
+    Ok(())
+}
+fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<String>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(args, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let token = std::env::var("NUUM_ADMIN_TOKEN").unwrap_or_default();
+    anyhow::ensure!(
+        !token.trim().is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "Set NUUM_ADMIN_TOKEN to a random token without whitespace"
+    );
+    anyhow::ensure!(
+        args.listen.ip().is_loopback(),
+        "Bind to loopback and use a TLS reverse proxy for remote access"
+    );
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directories.mode(0o700);
+    }
+    directories.create(args.data_dir.join("nuums"))?;
+    let lock = fs::File::create(args.data_dir.join("server.lock"))?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
+    let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    anyhow::ensure!(version <= 1, "This server cannot open a newer registry");
+    db.execute_batch(include_str!("registry.sql"))?;
+    let pool = workers::Pool::new(
+        args.data_dir.join("nuums"),
+        Duration::from_secs(args.idle_seconds.max(1)),
+    );
+    for uu in strings(&db, "SELECT id FROM nuums WHERE state='creating'", [])
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    {
+        pool.initialize(&uu)
+            .map_err(|_| anyhow::anyhow!("Cannot recover {uu}"))?;
+        db.execute("UPDATE nuums SET state='live' WHERE id=?", [uu])?;
+    }
+    let app = App {
+        registry: Arc::new(Mutex::new(db)),
+        workers: pool,
+        admin: hash(&token),
+        changes: watch::channel(0).0,
+    };
+    let router = Router::new()
+        .fallback(api::handle)
+        .layer(DefaultBodyLimit::max(args.max_request_bytes))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    eprintln!("nuumd listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
