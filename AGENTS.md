@@ -1,0 +1,1 @@
+For changes to server authorization, storage, routing or delivery, run `node tests/benchmark.mjs` on an idle host and report the median workload time, push p95 and any HTTP 503s. See [the benchmark notes](research/load-optimized.md) for the Apple M4 reference and how to interpret results on other hardware.

@@ -30,6 +30,19 @@ The [driver](../tests/load.mjs) ran on the same Apple M4 host using release bina
 
 In the single-space push run the driver completed 54,901 logical operations, including 8,901 successful polls. Previously it completed 52,053 logical operations with 43,504 additional failed attempts. The new run used more successful polls as smaller batches arrived earlier. Server thread samples fell from 1,524 to 48. Samples are taken after warm-up and at round boundaries.
 
+## Tracking regressions
+
+Run `node tests/benchmark.mjs` on the same idle host before and after a server change. The [check](../tests/benchmark.mjs) pins the one-space push workload above, including two DMs per actor per round. It builds once and uses fresh databases for each of three runs. Only the five rounds count toward elapsed time. A 503 in any phase fails the check, including a successful retry during setup or teardown.
+
+The reference is the original single run at `65d9506`. Initial limits allow 25% variation in elapsed time and 50% in delivery p95. The check compares the median of the three elapsed times and the median of the three per-run p95s independently. The limits leave room for host noise. Investigate consistent increases in the recorded values even below these limits. On different hardware, compare the same revisions on that host before attributing a change to the code.
+
+| Apple M4 | Workload seconds | Push p95 ms | Push p99 ms | Sampled RSS MiB | Sampled threads | HTTP 503s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference | 8.52 | 42.3 | 61.3 | 231.9 | 48 | 0 |
+| First three-run check, median | 8.45 | 39.0 | 47.6 | 232.5 | 48 | 0 |
+
+The first check used the server at `6611b23` and Node 26.14.0. Individual workload times were 8.49, 8.45 and 8.42 seconds. Keep the reference fixed when repeating the test. If the workload changes, give it a new scenario name and measure a new reference.
+
 ## Larger message volume
 
 ```sh

@@ -19,8 +19,10 @@ const { values } = parseArgs({
     rounds: { type: "string", default: "5" },
     concurrency: { type: "string", default: "64" },
     push: { type: "boolean", default: false },
+    json: { type: "boolean", default: false },
   },
 });
+const log = values.json ? () => {} : console.log;
 const [size, spaces, rounds, concurrency] = [
   values.agents,
   values.spaces,
@@ -85,7 +87,7 @@ function report(label, start) {
     0,
   );
   const failures = [...retries.values()].reduce((a, b) => a + b, 0);
-  console.log(
+  log(
     label,
     elapsed.toFixed(2) + "s",
     count + " operations",
@@ -95,21 +97,25 @@ function report(label, start) {
     "operations retried",
     Object.fromEntries(retried),
   );
+  const operations = {};
   for (const [op, ms] of samples) {
     ms.sort((a, b) => a - b);
-    const pct = (p) => ms[Math.ceil(p * ms.length) - 1].toFixed(1);
-    console.log(
+    const pct = (p) => ms[Math.ceil(p * ms.length) - 1];
+    const [p50, p95, p99] = [0.5, 0.95, 0.99].map(pct);
+    operations[op] = { count: ms.length, p50, p95, p99 };
+    log(
       op.padEnd(15),
       ms.length,
       "p50/p95/p99 ms",
-      pct(0.5),
-      pct(0.95),
-      pct(0.99),
+      p50.toFixed(1),
+      p95.toFixed(1),
+      p99.toFixed(1),
     );
   }
   samples = new Map();
   retries = new Map();
   retried = new Map();
+  return { seconds: elapsed, http503: failures, operations };
 }
 function resources() {
   const pid = String(server.pid);
@@ -329,7 +335,7 @@ async function round(r) {
     assert.equal(status.joined[0].id, a.space);
     assert.deepEqual(status.joined[0].channels, []);
   });
-  console.log("round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
+  log("round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
 }
 async function run() {
   const [ready] = await Promise.race([
@@ -344,7 +350,7 @@ async function run() {
   assert(ready.includes("listening"), ready);
   port = new URL(ready.split(" ").at(-1)).port;
   lines.on("line", (line) => console.error(line));
-  console.log({ size, spaces, rounds, concurrency, push, dms });
+  log({ size, spaces, rounds, concurrency, push, dms });
   const init = clock();
   token = (await call("mint", null, "POST", "admin/tokens", { label: "load" }))
     .token;
@@ -375,7 +381,7 @@ async function run() {
   assert.equal(new Set(agents.map((a) => a.id)).size, size);
   await all(agents, (a) => call("warmup", a, "GET", "connection/events"));
   resources();
-  report("setup", init);
+  const setup = report("setup", init);
   const start = clock();
   let renewAt = init + 10000;
   for (let r = 0; r < rounds; r++) {
@@ -388,11 +394,11 @@ async function run() {
     await round(r);
     resources();
   }
-  const seconds = (clock() - start) / 1000;
   const messages = (dms * size + 2 * leaders.length) * rounds;
   const delivered = ((dms + 1) * size - leaders.length) * rounds;
-  report("workload", start);
-  console.log(
+  const workload = report("workload", start);
+  const { seconds } = workload;
+  log(
     "Across all workload phases:",
     (messages / seconds).toFixed(1),
     "messages/s",
@@ -406,8 +412,8 @@ async function run() {
     const status = await call("disconnect", a, "DELETE", "connection");
     assert.equal(status.connected, false);
   });
-  report("teardown", check);
-  console.log(
+  const teardown = report("teardown", check);
+  log(
     "PASS",
     messages,
     "messages",
@@ -420,6 +426,20 @@ async function run() {
     "max pollers",
     maxPolls,
   );
+  if (values.json) {
+    console.log(
+      JSON.stringify({
+        setup,
+        workload,
+        teardown,
+        messages,
+        delivered,
+        maxPolls,
+        maxThreads,
+        maxRssMiB: maxRSS,
+      }),
+    );
+  }
 }
 try {
   await run();
