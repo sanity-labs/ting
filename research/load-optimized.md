@@ -11,7 +11,20 @@ node tests/benchmark.mjs
 node tests/load.mjs --spaces 1 --push --subtrees
 ```
 
-The numbers below describe the original implementation and remain a historical comparison. See [routing](../design/routing.md) for the current storage and notification paths.
+### First tracked-resource results
+
+On Apple M4 at `d38d32f`, every run verified 11,000 messages and 14,500 deliveries across 1,000 actors in one space. The literal-path runs took 9.51, 9.08 and 8.91 seconds. These measurements establish a reference for the new workload. The automated check retains the earlier thresholds.
+
+| Tracking selector | Runs | Workload | Push p95 | Push p99 | HTTP 503s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Literal file path | 3, median | 9.08 s | 49.41 ms | 53.2 ms | 0 |
+| Subtree glob | 1 | 9.15 s | 49.7 ms | 59.6 ms | 0 |
+
+The subtree run uses 100 distinct patterns with ten actors each. It measures recursive matches with shared patterns. More distinct patterns or a broader match set can increase the cost.
+
+## Historical comparison
+
+The numbers below describe the original implementation. See [routing](../design/routing.md) for the current storage and notification paths.
 
 ## What changed
 
