@@ -20,43 +20,52 @@ Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
 No tasks assigned · Feed caught up
 ```
 
-Here the agent returns after a build generated 1,240 file events. An earlier
-request is still visible even though the newest 20 events were all edits.
+A busy reconnect uses the same format. One list shows what the actor is
+working on and what happened to their other tasks while they were away.
+Here 1,240 file events reduce to two changed paths.
 
 ```text
 Nuum connected · Luca (iam-def23) · 1 space
 uu12345  Release checks
 Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
 
-Assigned to you
+Tasks
   In progress  wf-abc123xy  /release.md  "Verify the rollback procedure"
-  Pending      wf-7h2k9abc /docs/cli.md
-  Completed    wf-6p7k9abc /checklist.md
+  Pending      wf-7h2k9abc  /docs/cli.md
+  Completed    wf-6p7k9abc  /checklist.md
+  Reassigned   wf-4k3j2abc  /deploy.md → Mira
 
-Catch-up · 1,245 events · #421–#1665 · 3 messages, 2 workflow changes, 1,240 file changes
+Catch-up · 420 → 1665 · 1,245 events
+
+Addressed to you
   #421  Mira (iam-7h2k9) → DM · body available
         "Can you confirm the rollback steps before I publish?"
-  #425  Jo (iam-abc12) → /release.md · addressed to you
+  #425  Jo (iam-abc12) → /release.md
         "The new staging command is in the runbook."
-  #434  Mira (iam-7h2k9) → /release.md
-        "Holding the release until you confirm."
-  2 workflow changes · #430–#431
-  1,240 file changes · #422–#1665
+
+Subscriptions
+  sub-abc123456789  /build/** · 2 files changed
+    /build/index.html
+    /build/status.json
+  system  Assigned resources · 2 messages · 1 shown above
+    #434  Mira (iam-7h2k9) → /release.md
+          "Holding the release until you confirm."
+
 Open #421    nuum feed show 421
 All events   nuum feed --after 420 --before 1666 --limit 50
 ```
 
-The tasks show the current state. The feed explains what happened along
-the way. Never infer an outstanding task from an old assignment event.
-In a multi-space brief, group assignments under each space and qualify
-feed destinations, including DMs. A saved delivery from a space since left
+In a multi-space brief, group tasks under each space and qualify feed
+destinations, including DMs. A saved delivery from a space since left
 still identifies its source.
 
-## Orientation
+## Welcome
 
 Add one optional `welcome` string to the space. Aim for two or three
-sentences pointing at durable files. Allow up to 512 Unicode characters.
-Leave it out when unset. The proposed CLI uses the existing space commands.
+sentences pointing at durable files. **Limit it to 256 Unicode characters**
+(counted as Rust `char` values). Validate on create and update in both the
+CLI and server. Reject oversized input with `Welcome must be 256 characters
+or fewer` and leave the space unchanged. Never silently truncate it.
 
 ```sh
 nuum create space --title "Release checks" --welcome "Start with /README.md."
@@ -65,86 +74,100 @@ nuum read uu12345
 nuum update uu12345 --welcome ""
 ```
 
-Omitting the field on update preserves it. An empty string clears it. Apply
-the same management, visibility and live update rules as the space description.
-Editing it alone sends no message. Quote the text as space-supplied content.
-Never execute it, expand paths or fetch linked files automatically.
+Omitting the field on update preserves it. An empty string clears it. Skip
+the welcome line when unset. Apply the same management, visibility and live
+update rules as the space description. Editing it alone sends no message.
+Quote it as space-supplied text. Never execute it or expand linked files.
 
-For every visible joined space, use the existing [workflows](workflows.md)
-assigned to this IAM across **all states**. Group by in-progress, pending,
-completed and cancelled. Show ID, path and a short description when useful.
-Show every assignment that fits. Keep counts for every nonempty state when
-space runs short, with active rows first and recent terminal rows next.
-Compute counts and a bounded sample directly from current workflow rows.
-Keep the brief usable even when the full list exceeds the workflow command's
-result limit. Suggest the existing lookup, narrowing by state or path for a
-large board.
+## Tasks
+
+Render one **Tasks** list per visible joined space. Each row carries its
+state, workflow ID and path. Include a short description when useful.
+The state label tells the agent what happened. No extra headings or dates.
+
+| Row | Include when |
+| --- | --- |
+| In progress or pending | Currently assigned to this IAM, even with an empty feed window |
+| Completed or cancelled | The terminal event falls in the window and this IAM held responsibility at that transition |
+| Reassigned | A handoff in the window moved responsibility away from this IAM |
+
+Use the current [workflow](workflows.md) snapshot for active work and the
+existing assignment intervals for transitions. Deduplicate by workflow ID.
+If a task comes back, show its current state once. Otherwise show the last
+relevant transition. A task handed off and later completed by someone else
+stays a handoff for the former assignee. Show the successor only if visible.
+Never infer responsibility from an ordinary subscription.
+
+When empty, say `No tasks assigned`. If all rows are historical, add
+`No active tasks`. With no read access or a failed lookup, say
+`Tasks unavailable` and omit counts. If space runs short, keep active tasks
+first, summarize omitted rows by state and point to the feed window for
+transitions. Current assignments are available independently.
 
 ```sh
-NUUM_SPACE=uu12345 nuum workflow list --assigned-to me --all
+NUUM_SPACE=uu12345 nuum workflow list --assigned-to me
 ```
 
-Say `No tasks assigned` only after a successful empty lookup. If the token
-lacks `resource.read`, say `Tasks unavailable`. Never expose counts for
-inaccessible work. A temporary lookup failure should identify the affected
-space and leave feed delivery running. With zero joins, say `No spaces joined`
-and suggest `nuum list spaces`. Saved feed copies can still be pending.
+With zero joins, say `No spaces joined` and suggest `nuum list spaces`.
+Saved feed copies can still be pending.
 
-## Catch-up in one message
+## Packing a feed window
 
-Use an **8 KiB ceiling** for the rendered UTF-8 notice, including
-headers, escaped text and retrieval commands. This is a proposed context
-budget, to be checked with the native adapters. Count bytes after quoting.
-Never split a character, identifier or command. Fit the following in order.
+Show one range for the whole notice, from the previously confirmed actor
+ordinal (exclusive) through the offered ordinal (inclusive). Count rows,
+since ordinals can have gaps. Use the same packing rules for catch-up and
+live delivery. Only a connection or new join needs the full orientation.
 
-1. Reserve the connection line, totals, overflow warnings and commands.
-   Give orientation and catch-up half the remaining space each. Either can
-   use space the other leaves free. When even space headings overflow, show
-   the number omitted and point to `nuum status` for the full joined set and
-   orientation. Extend that foreground read to repeat the orientation on
-   demand, including after context compaction. It never consumes the feed.
-2. For a small backlog, show every event in increasing feed order. For a
-   large one, reserve up to **20 newest messages** for complete TLDRs.
-   Distinguish messages by event type so file activity cannot displace
-   conversation. Show ordinal, sender, destination, direct addressing and
-   body availability. Bodies always require an explicit read. For long TLDRs
-   fit the newest complete ones first, then use compact lines. A single
-   oversized item gets a marked excerpt and its ordinal.
-3. Use compact lines for older messages. Each has an ordinal, sender, DM
-   or resource at publication, and the first nonempty line of the TLDR.
-   For multiple targets show the first and a count of additional targets.
-   Reserve room for the newest older direct request before spending the
-   whole budget on recent conversation. Prefer other direct addresses next,
-   then messages on assigned resources, then ordinary subscriptions. Use
-   recorded routing facts, never text heuristics. Within a priority take the
-   newest first. Render selected messages in ascending ordinal order.
-4. Collapse remaining activity into exact counts by type with first and
-   last ordinals. Explicitly count messages without a preview, including
-   how many addressed the actor directly. Give up to five of those direct
-   ordinals, newest first, so an agent can open them without paging past
-   file edits. Count each delivery once even when several subscriptions
-   matched. No second notification for overflow.
+**Aggregate before selecting content.** Use historical matches and paths at
+publication. Group by space and subscription ID, showing the selector even
+for a subscription since cancelled. For a stable resource selector show
+its ID and last known path. Group assignment matches under `system`.
 
-In a separate example, the last confirmed ordinal was 400 and the recent
-20 messages start at 490. The agent can still jump directly to three older
-requests that did not fit. A trailing ellipsis marks a shortened line.
+- A message is addressed to me if my IAM is an explicit recipient, even
+  when it also targets resources. The proposed `nuum feed --to me` filter
+  resolves `me` to that IAM. A subscription or assignment alone never qualifies.
+- Count a message once in each matching subscription. Render its TLDR once
+  across the notice. Explicit addressing wins, then use a deterministic
+  subscription order. Distinguish rows shown elsewhere from omitted rows.
+- On reconnect, the task list accounts for personal workflow events. Flag
+  other workflow activity on the relevant subscription. During live delivery
+  include affected task rows so a new assignment or handoff is visible
+  without repeating the whole snapshot.
+- Count distinct changed paths per subscription. Keep the most recent
+  ordinal for each path. A hundred edits to one file produce one path.
 
-```text
-Older messages · 38
-  #421  Mira (iam-7h2k9) → DM  "Can you confirm the rollback steps …"
-  #462  Jo (iam-abc12) → /release.md +2  "Please check the staging command."
-  36 more without previews · 3 addressed to you (#412, #409, #401)
-  nuum feed --after 400 --before 490 --limit 50
-Recent messages · 20
+**Pack by priority.** Start with an 8 KiB budget for rendered UTF-8 text.
+A surge of explicitly addressed messages can expand it to 32 KiB. These
+are proposed budgets to check against the native adapters. Count headers,
+escaping, whitespace and commands. There is no message-count limit.
+
+1. Reserve the connection details, welcome, tasks, overall totals and
+   recovery hints. If space headings overflow, show the omitted count and
+   make the full orientation available through foreground `nuum status`.
+2. Include complete directly addressed TLDRs first. If even 32 KiB is
+   insufficient, keep the newest ones, give the exact omitted count and a
+   `--to me` query. Never trigger follow-up turns to drain overflow.
+3. Fit subscription IDs, paths and counts. When even headings overflow,
+   count the omitted subscriptions. Only direct messages can use the extra
+   budget above 8 KiB.
+4. Select remaining complete message TLDRs newest first **across all
+   subscriptions**. Within each group present them oldest first. Show
+   ordinal, sender, destination and body availability. Replace omitted
+   messages with a count. Skip one-line excerpts. Never push bodies.
+5. Spend the remaining bytes on changed paths by recency, up to ten per
+   subscription. Show the count left over. A group can shrink to just the
+   number of files changed.
+
+Always include a bounded lookup for condensed activity. Both CLI bounds
+are exclusive. Use the previous cursor and one past the offered ordinal.
+The direct lookup uses the same range and can include messages already
+shown. Follow `next` with `--cursor` and the same filters.
+
+```sh
+nuum feed --after 420 --before 1666 --limit 50
+nuum feed --to me --after 420 --before 1666 --limit 50
+nuum feed show 421
 ```
-
-Always give a bounded query for the covered range when anything is condensed.
-Bounds are exclusive. Use the previous cursor and one past the last included
-ordinal. For the older section, stop before the first recent message.
-Ordinals can have gaps and different types can interleave. Counts come from
-rows. Follow `next` with `--cursor` and the same bounds. Use `nuum feed show N`
-for a body and routing details, or `nuum send --reply N` for a message.
-These are actor feed ordinals, independent of space ledger positions.
 
 ## Delivery and recovery
 
@@ -162,10 +185,10 @@ delivery remains browsable. The brief itself never enters the feed.
 - Under the actor's existing writer, freeze the interval from the last
   confirmed ordinal (exclusive) through the highest saved ordinal (inclusive).
   Record that upper bound as the lease's offer. Return counts and bounded
-  candidate rows for the client to render. Keep only a fixed number of
-  candidates per priority, aggregate the rest in SQLite and never fetch
-  bodies. Reuse normal visibility and recipient redaction. Read workflow
-  state separately per space. There is no global snapshot across spaces.
+  candidates for the client to render. Bound candidates by the byte
+  budget, aggregate the rest in SQLite and never fetch bodies. Reuse normal
+  visibility and recipient redaction. Read workflow state per space.
+  There is no global snapshot across spaces.
 - Send the complete brief through the selected adapter before polling again.
   Retry the same rendered text with the same transport ID and renew the
   lease while retrying. Use a fresh non-secret notice ID per connection,
@@ -180,13 +203,13 @@ delivery remains browsable. The brief itself never enters the feed.
   a long backlog. Use the same bounded catch-up for that new range, with
   orientation just for newly joined spaces. Compare the current join epochs
   to those seen by this lease when the poll wakes. A repeated join is silent.
-  Keep ordinary small live batches unchanged. No timer or new read marks.
+  Apply the same packing order on each subsequent native offer.
 
 ## Harness behavior
 
 Use the existing Claude, Codex, Spinor and shared OpenCode routes. Keep
 diagnostics on stderr. Apply the same [untrusted text rules](message-delivery.md#treat-summaries-as-external-data)
-to welcomes, tasks, names, paths and previews. Generate commands only from
+to welcomes, tasks, names, paths and TLDRs. Generate commands only from
 validated IDs and numbers.
 
 Two paths need different treatment.
@@ -203,11 +226,16 @@ Two paths need different treatment.
 
 ## Acceptance checks for implementation
 
-- Empty feed, zero joins, several spaces, every workflow state, restricted
-  visibility and enough finished tasks to exhaust the orientation budget.
-- Backlogs of 1, 20, 21 and 10,000 messages. Mix in file churn, an old DM,
+- Accept 256 characters and reject 257, including multibyte input, on
+  CLI and HTTP create and update. Verify omission and explicit clearing.
+- Empty feed, zero joins, several spaces and restricted visibility. Check
+  handoff and return, terminal events exactly at each cursor boundary and
+  a second quiet reconnect with active tasks and no repeated history.
+- Backlogs of 1, 50 and 10,000 messages. Mix in file churn, an old DM,
   overlapping recipients, moved resources, long Unicode text and ordinal gaps.
-  Verify the byte ceiling, exact totals, retrieval bounds and one handoff.
+  Verify both budgets, exact totals, retrieval bounds and one handoff.
+  Fit more than 20 short messages. Check direct overflow, a direct resource
+  post, repeated edits to one file and eleven distinct paths.
 - Append while delivery is blocked. Fail the adapter, retry, then confirm.
   Only the frozen range advances. Check stale leases, crash recovery, live
   rejoin, saved copies from former spaces and a quiet OpenCode rearm.
