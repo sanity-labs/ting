@@ -2,6 +2,23 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Connection briefs and live dispatch
+
+At `1e96b9b` the idle Apple M4 completed `node tests/benchmark.mjs` in
+9.79, 9.68 and 9.70 s. The 1,000-actor workload passed at **9.70 s median**,
+**55.70 ms push p95**, 63.13 ms p99 and **zero HTTP 503s** across all runs.
+Median sampled RSS was 264.14 MiB. This measures raw connector pages.
+The previous run was 9.58 s and 55.62 ms. A single comparison cannot
+distinguish small changes from host variation.
+
+Separately, `NUUM_BIN=target/release python3 -B tests/e2e.py Nuum.test_brief_large_replay`
+seeds 10,000 source messages including one old direct address. On the release
+suite run, the native connector delivered one notice to a local recording
+adapter in 0.26 s from startup. Sampled peak daemon RSS was 20.9 MiB.
+The test verifies the old DM and recent posts are visible, the text fits
+8 KiB and confirmation advances through all 10,000 rows. The timing excludes
+fixture creation and model execution. Memory sampling can miss short peaks.
+
 ## Full-text ledger index
 
 At `a129761` on the Apple M4, `node tests/benchmark.mjs` took 9.62, 9.56
