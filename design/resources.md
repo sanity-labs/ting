@@ -234,11 +234,13 @@ nuum history show /docs/auth.md --at 1842
 
 Save the upper bound **after** processing succeeds. On the next pass use it as the exclusive lower bound. Start at 0 for a fresh review. Omitting `--until` uses the request snapshot. JSON includes both bounds, so a single request can also establish the next checkpoint. Reject negative, reversed or future bounds. A checkpoint belongs to one space and does not extend text retention.
 
-- `changed` lists each stable ID touched in the interval once, including metadata edits and reverted edits. Match either side of each transition using [subscription glob syntax](feed.md). Report additions, modifications, deletions, renames and transient resources created and deleted between snapshots. Preserve both identities when a path is reused.
+- `changed` lists each stable ID touched in the interval once, including metadata edits and reverted edits. Match either side of each transition using [subscription glob syntax](#subscriptions-and-replay). Report additions, modifications, deletions, renames and transient resources created and deleted between snapshots. Preserve both identities when a path is reused.
 - `diff` compares the text trees selected by the glob at the two endpoints. A move within scope retains its identity. Moving into scope adds the file and moving out removes it. Metadata, directories and intermediate edits produce no text hunks. Fail the whole request if a required text has expired. A curator can still enumerate changes and rebuild from a fresh snapshot.
 - `show --at` resolves the path or stable ID at that instant and returns its latest text at or before the requested version. Deletion leaves a gap until restoration. The file may have moved or been replaced since then. Historical reads inside `exec` see committed history at the script's starting snapshot.
 
 Retain a compact change ledger indefinitely. Store one transition per changed resource with its old and new path (either can be absent), kind and commit sequence. Use it for both conflict detection and history. Index by resource and path for historical lookup. The ledger holds no text. Check current space access for every query.
+
+`changed` and `diff` accept up to 8,192 matching IDs. Diffs have an 8 MiB output budget and share the 32 MiB execution read budget. Narrow the range or glob on a limit error. A result never silently skips a resource. The shell has its own smaller output limit.
 
 ### Writing and reading versions
 
@@ -252,7 +254,7 @@ nuum history res-7h2k9abc --revision 14
 nuum restore res-7h2k9abc --revision 14
 ```
 
-History lists revision, author, time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Validate the target ID and current revision at commit. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
+File history lists revision, author and commit message. JSON also includes time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Validate the target ID and current revision at commit. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
 
 ### Removal and recovery
 

@@ -1,4 +1,5 @@
 use super::*;
+use nuum_skills::resources::{History, Range};
 
 const UU: &str = "uu12345";
 const A: &str = "iam-abcde";
@@ -129,17 +130,125 @@ fn expired_history_never_reuses_identity() {
     assert_ne!(id, t.node("/a").unwrap().id);
     assert!(
         t.action(Action::History {
-            target: id.clone(),
+            query: None,
+            target: Some(id.clone()),
             revision: Some(1)
         })
         .is_err()
     );
     assert_eq!(
         t.action(Action::History {
-            target: id,
+            query: None,
+            target: Some(id),
             revision: None
         })
         .unwrap()["deleted"],
         true
+    );
+}
+
+#[test]
+fn expiry_preserves_bounds_and_never_substitutes_newer_text() {
+    let (_dir, mut app, r) = setup();
+    app.retention = 0;
+    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let mut t = open();
+    t.put("/a", b"original").unwrap();
+    commit(&mut t, &r).unwrap();
+    let mut t = open();
+    t.put("/a", b"later").unwrap();
+    commit(&mut t, &r).unwrap();
+    let mut t = open();
+    let range = Range {
+        glob: "/**".into(),
+        since: 1,
+        until: None,
+    };
+    let items = t.review(History::Changed(range.clone())).unwrap();
+    assert_eq!(items["items"][0]["change"], "M");
+    assert_eq!(items["until"], 2);
+    for q in [
+        History::Diff(range),
+        History::Show {
+            target: "/a".into(),
+            at: 1,
+        },
+    ] {
+        assert!(t.review(q).unwrap_err().2.contains("expired"));
+    }
+    let fresh = Range {
+        glob: "/**".into(),
+        since: 0,
+        until: None,
+    };
+    assert!(
+        t.review(History::Diff(fresh)).unwrap()["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+later")
+    );
+}
+
+#[test]
+fn concurrent_reviews_and_replacements() {
+    let (_dir, app, r) = setup();
+    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let mut seed = open();
+    seed.put("/old", b"a").unwrap();
+    seed.put("/new", b"b").unwrap();
+    commit(&mut seed, &r).unwrap();
+    let mut reader = open();
+    let mut pinned = open();
+    let mut latest = open();
+    let mut watched = open();
+    watched.node("/old").unwrap();
+    let mut writer = open();
+    let moved = writer.node("/old").unwrap();
+    writer.stage("/old", None).unwrap();
+    writer.stage("/new", Some(moved.clone())).unwrap();
+    commit(&mut writer, &r).unwrap();
+    let query = |until| {
+        History::Changed(Range {
+            glob: "/new".into(),
+            since: 0,
+            until,
+        })
+    };
+    assert_eq!(reader.review(query(None)).unwrap()["until"], 1);
+    commit(&mut reader, &r).unwrap();
+    latest.review(query(None)).unwrap();
+    for t in [&mut watched, &mut latest] {
+        t.put("/report", b"stale").unwrap();
+        assert_eq!(commit(t, &r).unwrap_err().0, 409);
+    }
+    pinned.review(query(Some(1))).unwrap();
+    pinned.put("/report", b"pinned").unwrap();
+    assert_eq!(commit(&mut pinned, &r).unwrap()["version"], 3);
+    let mut t = open();
+    let changes = t
+        .review(History::Changed(Range {
+            glob: "/new".into(),
+            since: 1,
+            until: Some(2),
+        }))
+        .unwrap();
+    assert_eq!(changes["items"][0]["change"], "D");
+    assert_eq!(changes["items"][1]["change"], "R");
+    assert_eq!(changes["items"][1]["id"], moved.id);
+    assert_eq!(
+        t.review(History::Show {
+            target: "/new".into(),
+            at: 1
+        })
+        .unwrap()["content"],
+        "b"
+    );
+    assert_eq!(
+        t.review(History::Show {
+            target: "/new".into(),
+            at: 2
+        })
+        .unwrap()["content"],
+        "a"
     );
 }

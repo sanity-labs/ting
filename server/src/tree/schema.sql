@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS resources(
 CREATE INDEX IF NOT EXISTS children ON resources(parent);
 CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5(name,title,description,content);
 CREATE TABLE IF NOT EXISTS versions(
- id TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, created INTEGER NOT NULL,
+ id TEXT NOT NULL, revision INTEGER NOT NULL REFERENCES commits(seq),
  content TEXT, expires INTEGER, PRIMARY KEY(id,revision)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS expiring ON versions(expires) WHERE expires IS NOT NULL AND content IS NOT NULL;
@@ -19,9 +19,13 @@ CREATE TABLE IF NOT EXISTS commits(
  message TEXT, request TEXT, digest TEXT, receipt TEXT, UNIQUE(actor,request)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS changes(
- commit_seq INTEGER NOT NULL, path TEXT NOT NULL, resource TEXT NOT NULL, revision INTEGER,
- PRIMARY KEY(commit_seq,path)
+ commit_seq INTEGER NOT NULL REFERENCES commits(seq), resource TEXT NOT NULL,
+ old_path TEXT, path TEXT, directory INTEGER NOT NULL,
+ CHECK(old_path IS NOT NULL OR path IS NOT NULL),
+ PRIMARY KEY(commit_seq,resource)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS resource_history ON changes(resource,commit_seq);
+CREATE UNIQUE INDEX IF NOT EXISTS path_history ON changes(path,commit_seq) WHERE path IS NOT NULL;
 CREATE TABLE IF NOT EXISTS event_targets(
  seq INTEGER NOT NULL, resource TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(seq,resource,path)
 ) STRICT;

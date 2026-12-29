@@ -379,6 +379,12 @@ mod tests {
     #[test]
     fn reject_invalid_combinations_before_connecting() {
         for args in [
+            "history",
+            "history --revision 42",
+            "history changed /a",
+            "history show /a",
+            "history diff /a --until 5",
+            "history /a current",
             "feed ack batch_1",
             "feed mark read 1",
             "feed --unread",

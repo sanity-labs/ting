@@ -29,6 +29,10 @@ For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
   `stdout` and `stderr`. A conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or
   `{"op":"search","text":"rotation","scope":"/docs/**"}`.
+- For history, POST `{"op":"history","query":{"kind":"current"}}` to `resources`.
+  Use `{"kind":"changed","glob":"/docs/**","since":12,"until":42}` or `"diff"`
+  in `query` for a range. Use `{"kind":"show","target":"/docs/a.md","at":42}`
+  to read historical text. Tree commits return `version`.
 - `subscriptions` accepts `{"op":"subscribe","target":"/docs/**","because":"Review docs"}`
   or `{"op":"unsubscribe","id":"sub-abc123456789"}`.
 - `copy` accepts `{"source":"/docs","recursive":true}`. To upload, send

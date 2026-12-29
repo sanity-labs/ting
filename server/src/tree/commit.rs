@@ -115,7 +115,14 @@ impl Tree {
         if self.paths.is_empty() && self.dirs.is_empty() && self.scopes.is_empty() {
             return Ok(());
         }
-        let mut q=tx.prepare_cached("SELECT path,resource,revision,actor,created FROM changes JOIN commits ON seq=commit_seq WHERE commit_seq>? ORDER BY seq DESC LIMIT 32769")?;
+        // Validate both path bindings on a move, including the vacated name.
+        let mut q = tx.prepare_cached(
+            "SELECT path,resource,commit_seq AS revision,actor,created,seq FROM changes JOIN commits ON seq=commit_seq
+             WHERE commit_seq>?1 AND path IS NOT NULL
+             UNION ALL
+             SELECT old_path,resource,NULL,actor,created,seq FROM changes JOIN commits ON seq=commit_seq
+             WHERE commit_seq>?1 AND old_path IS NOT NULL AND old_path IS NOT path
+             ORDER BY seq DESC, revision DESC LIMIT 32769")?;
         let mut rows = q.query([self.base])?;
         let mut conflicts = Map::new();
         let mut count = 0;
@@ -153,7 +160,7 @@ impl Tree {
         let mut old = Map::new();
         let kept: Set<_> = self.staged.values().flatten().map(|n| &n.id).collect();
         // Remove old bindings first so swaps and directory moves are atomic.
-        for (p, new) in &self.staged {
+        for p in self.staged.keys() {
             if let Some(n) = Self::lookup(tx, p)? {
                 tx.execute(
                     "DELETE FROM documents WHERE rowid=(SELECT rowid FROM resources WHERE id=?)",
@@ -163,15 +170,13 @@ impl Tree {
                 if !kept.contains(&n.id) {
                     tx.execute(
                         "INSERT INTO deleted VALUES(?,?,?,?,?)",
-                        params![n.id, n.rev + 1, at, p, n.meta.to_string()],
+                        params![n.id, seq, at, p, n.meta.to_string()],
                     )?;
                     expire(tx, &n.id, expiry)?;
                     change(tx, a, at, &n, p, "resource.deleted", None)?;
-                }
-                if new.is_none() {
                     tx.execute(
-                        "INSERT INTO changes VALUES(?,?,?,NULL)",
-                        params![seq, p, n.id],
+                        "INSERT INTO changes VALUES(?,?,?,NULL,?)",
+                        params![seq, n.id, p, n.dir()],
                     )?;
                 }
                 old.insert(n.id.clone(), (p.as_str(), n));
@@ -197,7 +202,6 @@ impl Tree {
                 Some(d) => Some(text(p, d)?),
                 None => old_text,
             };
-            let rev = n.rev + 1;
             let restored = self
                 .actions
                 .iter()
@@ -217,7 +221,7 @@ impl Tree {
                     n.id,
                     p,
                     if p == "/" { "" } else { parent(p) },
-                    rev,
+                    seq,
                     at,
                     a,
                     n.meta.to_string(),
@@ -225,8 +229,8 @@ impl Tree {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO changes VALUES(?,?,?,?)",
-                params![seq, p, n.id, rev],
+                "INSERT INTO changes VALUES(?,?,?,?,?)",
+                params![seq, n.id, before.map(|b| b.0), p, n.dir()],
             )?;
             index(tx, n, p, data)?;
             if let Some(content) = data
@@ -234,8 +238,8 @@ impl Tree {
             {
                 expire(tx, &n.id, expiry)?;
                 tx.execute(
-                    "INSERT INTO versions VALUES(?,?,?,?,?,NULL)",
-                    params![n.id, rev, a, at, content],
+                    "INSERT INTO versions VALUES(?,?,?,NULL)",
+                    params![n.id, seq, content],
                 )?;
             }
             let moved = before.map(|b| b.0).filter(|old| *old != p);
@@ -404,7 +408,8 @@ impl Tree {
                 message,
                 key,
                 digest,
-                key.map(|_| out.to_string())
+                key.filter(|_| self.staged.is_empty())
+                    .map(|_| out.to_string())
             ])?;
             let seq = tx.last_insert_rowid();
             let before = if notify {
@@ -417,6 +422,18 @@ impl Tree {
             };
             if !self.staged.is_empty() {
                 self.publish(&tx, at, seq)?;
+                // Only the writer knows the final sequence. Never guess a
+                // future version from the reader's snapshot.
+                out["version"] = json!(seq);
+                if out.get("revision").is_some() {
+                    out["revision"] = json!(seq);
+                }
+                if key.is_some() {
+                    tx.execute(
+                        "UPDATE commits SET receipt=? WHERE seq=?",
+                        params![out.to_string(), seq],
+                    )?;
+                }
             }
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;

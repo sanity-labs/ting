@@ -6,6 +6,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 
 mod commit;
+mod history;
 mod ops;
 mod shell;
 mod subscriptions;
@@ -142,7 +143,7 @@ impl Tree {
         let db = app.workers.reader(space)?;
         db.execute_batch("BEGIN")?;
         let base = db
-            .prepare_cached("SELECT coalesce(max(seq),0) FROM commits")?
+            .prepare_cached("SELECT coalesce(max(commit_seq),0) FROM changes")?
             .query_row([], |r| r.get(0))?;
         Ok(Self {
             db,
@@ -552,7 +553,7 @@ pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
     let owner = creator.unwrap_or("system");
     let root = Node::new(owner, true);
     db.execute(
-        "INSERT INTO resources VALUES(?, '/', '',1,?,?,?,NULL)",
+        "INSERT INTO resources VALUES(?, '/', '',0,?,?,?,NULL)",
         params![root.id, now(), owner, root.meta.to_string()],
     )?;
     Ok(())

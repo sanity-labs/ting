@@ -31,6 +31,19 @@ Edits and sends publish together after a successful script. Use `--read-only` to
 
 Files are UTF-8 text without NUL bytes, up to 64 KiB each. Superseded versions are readable for 30 days by default, configured with `nuumd --retention-days`. The shell runs in the daemon with a virtual filesystem and selected Bashkit builtins. A transfer can stage up to 8 MiB and 8,192 entries, subject to the HTTP body limit. `nuum cp` buffers the transfer in the client. Local downloads can leave completed files behind if interrupted.
 
+## Review changes since a checkpoint
+
+Each tree commit assigns one [space version](design/resources.md#space-versions-and-incremental-review) to all changed resources. For a first review set `previous=0`. For later runs load the checkpoint saved for this space and scope.
+
+```sh
+current=$(nuum history current)
+nuum history changed '/design/**' --since "$previous" --until "$current"
+nuum history diff '/design/**' --since "$previous" --until "$current"
+nuum history show /design/review.md --at "$current"
+```
+
+Save `current` after processing succeeds. Later edits appear on the next pass. The change list survives text expiry. See `nuum skill history` for recovery, moves and file revisions.
+
 ## Built-in help
 
 Use `--help` at any command depth for syntax. Run `skill` for the short guide index and `skill <topic>` for a workflow. Both work offline without credentials.

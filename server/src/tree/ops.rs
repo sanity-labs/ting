@@ -130,13 +130,20 @@ impl Tree {
         v["id"] = json!(n.id);
         v["path"] = json!(p);
         v["reference"] = json!(format!("{}:{p}", self.space));
-        v["revision"] = json!(n.rev + i64::from(self.staged.contains_key(p)));
+        v["revision"] = json!((!self.staged.contains_key(p)).then_some(n.rev));
         v["kind"] = json!(if n.dir() { "folder" } else { "file" });
         v["updated_ms"] = json!(n.updated);
         Ok(v)
     }
-    fn version(&self, rid: &str, rev: i64) -> Result<String> {
-        self.db.query_row("SELECT content FROM versions WHERE id=? AND revision=? AND content IS NOT NULL AND (expires IS NULL OR expires>?)",params![rid,rev,self.at],|r|r.get(0)).optional()?.ok_or_else(||invalid("Unknown or expired text revision"))
+    pub(super) fn version(&self, rid: &str, rev: i64) -> Result<String> {
+        self.db
+            .prepare_cached(
+                "SELECT content FROM versions WHERE id=? AND revision=?
+             AND content IS NOT NULL AND (expires IS NULL OR expires>?)",
+            )?
+            .query_row(params![rid, rev, self.at], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| invalid(format!("Unknown or expired text revision {rev} for {rid}")))
     }
     fn history(
         &mut self,
@@ -193,11 +200,21 @@ impl Tree {
             return self.metadata(&path, &n);
         }
         let mut list = vec![];
-        let mut q=self.db.prepare("SELECT revision,actor,created,content IS NOT NULL AND (expires IS NULL OR expires>?) FROM versions WHERE id=? ORDER BY revision DESC LIMIT 8193")?;
+        let mut q = self.db.prepare(
+            "SELECT revision,c.actor,c.created,content IS NOT NULL AND (expires IS NULL OR expires>?),message
+             FROM versions v JOIN commits c ON c.seq=v.revision
+             WHERE v.id=? ORDER BY revision DESC LIMIT 8193"
+        )?;
         let mut rows = q.query(params![self.at, n.id])?;
         while let Some(r) = rows.next()? {
             let a: String = r.get(1)?;
-            list.push(json!({"revision":r.get::<_,i64>(0)?,"author":self.visible(&a).then_some(a),"created_ms":r.get::<_,i64>(2)?,"available":r.get::<_,bool>(3)?}));
+            list.push(json!({
+                "revision":r.get::<_,i64>(0)?,
+                "author":self.visible(&a).then_some(a),
+                "created_ms":r.get::<_,i64>(2)?,
+                "available":r.get::<_,bool>(3)?,
+                "message":r.get::<_,Option<String>>(4)?
+            }));
         }
         if list.len() > ITEMS {
             return Err(invalid("History exceeds result limit"));
@@ -210,8 +227,16 @@ impl Tree {
             return self.search(*q, &key);
         }
         match op {
-            Action::History { target, revision } => {
-                return self.history(&target, revision, false, None);
+            Action::History {
+                query,
+                target,
+                revision,
+            } => {
+                return match (query, target, revision) {
+                    (Some(query), None, None) => self.review(query),
+                    (None, Some(target), rev) => self.history(&target, rev, false, None),
+                    _ => Err(invalid("Supply a file or one history query")),
+                };
             }
             Action::Restore {
                 target,
@@ -395,7 +420,7 @@ impl Tree {
             {
                 continue;
             }
-            let v = json!({"path":p,"id":n.id,"reference":format!("{}:{p}",self.space),"kind":kind,"revision":n.rev+i64::from(self.staged.contains_key(&p)),"excerpt":excerpt});
+            let v = json!({"path":p,"id":n.id,"reference":format!("{}:{p}",self.space),"kind":kind,"revision":(!self.staged.contains_key(&p)).then_some(n.rev),"excerpt":excerpt});
             items.push((score, p, v));
         }
         items.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));

@@ -40,6 +40,42 @@ pub struct Search {
     #[arg(short = 'a', long)]
     pub all: bool,
 }
+#[derive(Args, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    /// Absolute path or quoted glob, e.g. '/docs/**/*.md'
+    pub glob: String,
+    /// Exclude changes through this space version (0 starts at creation)
+    #[arg(long)]
+    pub since: i64,
+    /// Include changes through this version (default: current)
+    #[arg(long)]
+    pub until: Option<i64>,
+}
+
+#[derive(Subcommand, Serialize, Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum History {
+    /// Print the latest committed tree version as an integer
+    Current {
+        /// Select a joined space instead of the default
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// List touched resources once, including moves, deletions and metadata
+    Changed(Range),
+    /// Print a unified text diff between two versions
+    Diff(Range),
+    /// Read the file occupying a path or ID at a space version
+    Show {
+        /// Absolute path or stable resource ID
+        target: String,
+        /// Space version, including changes at this version
+        #[arg(long)]
+        at: i64,
+    },
+}
+
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -74,12 +110,19 @@ pub enum Action {
         /// File or folder
         target: String,
     },
-    /// List text versions or print one retained revision
+    /// Review space changes or list a file's text versions
+    #[command(
+        args_conflicts_with_subcommands = true,
+        arg_required_else_help = true,
+        after_help = "Use nuum history /file.md for text revisions. See nuum skill history for incremental reviews."
+    )]
     History {
+        #[command(subcommand)]
+        query: Option<History>,
         /// File path or stable ID
-        target: String,
-        /// Return the exact text at this revision
-        #[arg(long)]
+        target: Option<String>,
+        /// Return text from this exact revision of the file
+        #[arg(long, requires = "target")]
         revision: Option<i64>,
     },
     /// Recover retained text as a new revision
@@ -97,6 +140,11 @@ pub enum Action {
 impl Action {
     pub fn target(&self) -> Option<&str> {
         match self {
+            Self::History { query, target, .. } => match query {
+                Some(History::Show { target, .. }) => Some(target),
+                Some(History::Changed(range) | History::Diff(range)) => Some(&range.glob),
+                _ => target.as_deref(),
+            },
             Self::Search(q) => q.scope.as_deref().or_else(|| {
                 q.terms
                     .iter()
@@ -112,7 +160,6 @@ impl Action {
             | Self::Assign { target, .. }
             | Self::Archive { target }
             | Self::Complete { target }
-            | Self::History { target, .. }
             | Self::Restore { target, .. } => Some(target),
         }
     }
@@ -147,6 +194,12 @@ pub fn qualifier(s: &str) -> Option<&str> {
 }
 
 pub fn render(v: &Value) -> String {
+    if let Some(version) = v["current"].as_i64() {
+        return format!("{version}\n");
+    }
+    if let Some(diff) = v["diff"].as_str() {
+        return diff.into();
+    }
     if let Some(text) = v["content"].as_str() {
         return text.into();
     }
@@ -154,7 +207,19 @@ pub fn render(v: &Value) -> String {
         return items
             .iter()
             .map(|r| {
-                if let Some(path) = r["reference"].as_str() {
+                if let Some(change) = r["change"].as_str() {
+                    let path = r["path"].as_str().unwrap_or_default();
+                    let from = r["from"]
+                        .as_str()
+                        .map(|old| format!("{old} → "))
+                        .unwrap_or_default();
+                    format!("{change}  {}  {from}{path}\n", r["revision"])
+                } else if let Some(available) = r["available"].as_bool() {
+                    let author = r["author"].as_str().unwrap_or("-");
+                    let message = r["message"].as_str().unwrap_or("");
+                    let expired = if available { "" } else { "  [expired]" };
+                    format!("{}  {author}  {message}{expired}\n", r["revision"])
+                } else if let Some(path) = r["reference"].as_str() {
                     format!("{}  {}\n", path, r["excerpt"].as_str().unwrap_or_default())
                 } else {
                     format!("{r}\n")

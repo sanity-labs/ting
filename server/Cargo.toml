@@ -24,6 +24,7 @@ ring="0.17"
 bashkit={version="=0.25.0",default-features=false,features=["jq"]}
 async-trait="0.1"
 globset="0.4"
+similar="2.7"
 
 [dev-dependencies]
 shlex.workspace=true

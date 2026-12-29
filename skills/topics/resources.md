@@ -40,7 +40,6 @@ can receive assignments and messages. A `.ch` suffix is a convention.
 ```sh
 nuum exec 'set -e -o pipefail; sed -i "s/draft/ready/" /docs/a.md; cat /docs/a.md | nuum send --to /docs/a.md --tldr "Ready for review"'
 nuum history /docs/a.md
-nuum restore /docs/a.md --revision 1
 nuum cp ./notes.md :/docs/notes.md
 nuum cp -r uu12345:/docs ./snapshot
 nuum cp -r uu12345:/docs uuabc12:/review
@@ -56,4 +55,5 @@ Files hold up to 65,536 UTF-8 bytes without NULs. A bad file rejects the
 whole upload. Copying over a file keeps the destination ID and metadata.
 Use `mv` inside the space to retain identity. `rm` releases the path. Use the
 stable ID to recover retained text, adding `--dest /free/path` if needed.
-`nuum archive` freezes a subtree in place.
+`nuum archive` freezes a subtree in place. See `nuum skill history` for
+checkpoints, scoped diffs and restores.

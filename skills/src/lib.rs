@@ -39,6 +39,7 @@ macro_rules! topics {
 topics! {
     Start => "start",
     Resources => "resources",
+    History => "history",
     Send => "send",
     Feed => "feed",
     Connect => "connect",
@@ -67,7 +68,7 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, Send, Feed, Connect, Spaces, Identity, Restricted,
+                Start, Resources, History, Send, Feed, Connect, Spaces, Identity, Restricted,
             ],
             Self::Server => &[Admin, Api, Restricted],
         }

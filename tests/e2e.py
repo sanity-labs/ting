@@ -362,6 +362,94 @@ echo after >>/docs/a.md
         self.assertEqual(run("exec", "cat /saved")["stdout"], "draft text\n")
         self.assertEqual(run("exec", "cat /design/a.md")["stdout"], "other\n")
 
+    def test_history_checkpoint(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="curator", **kw)
+        run("join", self.uu)
+        def current():
+            return run("history", "current")["current"]
+        self.assertEqual(current(), 0)
+        first = run("exec", "mkdir /docs; echo old >/docs/a.md; printf '' >/docs/b.md",
+                    "--message", "Seed docs", "--request-id", "seed")
+        base = first["version"]
+        self.assertEqual(first, run("exec", "mkdir /docs; echo old >/docs/a.md; printf '' >/docs/b.md",
+                                    "--message", "Seed docs", "--request-id", "seed"))
+        self.assertEqual(base, current())
+        for path in ["/docs", "/docs/a.md", "/docs/b.md"]:
+            self.assertEqual(run("meta", path)["revision"], base)
+        run("feed", "subscribe", "/docs/**")
+        run("send", self.uu, "--to", "/docs/a.md", "--tldr", "Check")
+        run("exec", "echo old >/docs/a.md")
+        self.assertEqual(current(), base)
+        run("exec", "echo unused >/docs/a.md; echo temp >/docs/temp.md")
+        meta = run("meta", "/docs/b.md", "--set", "title=Empty")
+        self.assertEqual(meta["revision"], current())
+        run("exec", "echo new >/docs/a.md; rm /docs/temp.md; echo other >/other")
+        pin = current()
+        run("exec", "echo later >/docs/a.md")
+        bounds = [self.uu + ":/docs/**/*.md", "--since", str(base), "--until", str(pin)]
+        delta = run("history", "changed", *bounds)
+        self.assertEqual((delta["since"], delta["until"]), (base, pin))
+        self.assertEqual([(i["change"], i["path"]) for i in delta["items"]],
+                         [("M", "/docs/a.md"), ("M", "/docs/b.md"), ("T", "/docs/temp.md")])
+        diff = run("history", "diff", *bounds)["diff"]
+        self.assertIn("--- a/docs/a.md\n+++ b/docs/a.md\n", diff)
+        self.assertIn("-old\n+new\n", diff)
+        for excluded in ["unused", "later", "temp", "b.md", "other"]:
+            self.assertNotIn(excluded, diff)
+        self.assertEqual(run("history", "show", "/docs/b.md", "--at", str(pin))["revision"], base)
+        self.assertEqual(run("history", "/docs/a.md")["items"][-1]["message"], "Seed docs")
+        self.assertEqual(run("history", "show", "/docs/a.md", "--at", str(pin))["content"], "new\n")
+        latest = run("history", "diff", "/docs/*", "--since", str(pin))
+        self.assertEqual(latest["until"], current())
+        self.assertIn("-new\n+later\n", latest["diff"])
+        self.assertEqual(run("history", "changed", "/**", "--since", str(current()))["items"], [])
+        run("history", "changed", "/**", "--since", str(pin), "--until", "0", error="since")
+        run("history", "diff", "/**", "--since", "0", "--until", str(current()+1), error="version")
+        run("history", "show", "/other", "--at", str(base), error="404")
+        script = f"nuum history current; nuum history changed '/docs/*' --since {pin}; nuum history diff '/docs/*' --since {pin}"
+        self.assertEqual(run("exec", script)["stdout"],
+                         f"{current()}\nM  {current()}  /docs/a.md\n" + latest["diff"])
+        self.assertEqual(subprocess.check_output(
+            [BIN / "nuum", "history", "current", "--space", self.uu],
+            env=dict(self.env, CODEX_THREAD_ID="curator"), text=True), f"{current()}\n")
+        other = run("create", "space", "--title", "Other")["id"]
+        run("join", other)
+        self.assertEqual(run("history", "current", "--space", other)["current"], 0)
+        self.assertEqual(run("history", "diff", *bounds)["diff"], diff)
+
+    def test_history_bindings(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="curator", **kw)
+        run("join", self.uu)
+        def edit(script):
+            return str(run("exec", script)["version"])
+        start = edit("mkdir /a; printf old >/a/one; printf '' >/a/two")
+        rid = run("meta", "/a/one")["id"]
+        move = edit("mv /a /b")
+        self.assertEqual(run("history", "show", rid, "--at", move)["path"], "/b/one")
+        run("history", "show", "/a/one", "--at", move, error="404")
+        items = run("history", "changed", "/a/*", "--since", start)["items"]
+        self.assertEqual([(i["change"],i["from"],i["path"]) for i in items],
+                         [("R","/a/one","/b/one"),("R","/a/two","/b/two")])
+        self.assertIn("rename from a/one\nrename to b/one",
+                      run("history", "diff", "/{a,b}/**", "--since", start)["diff"])
+        self.assertIn("+++ /dev/null", run("history", "diff", "/a/one", "--since", start)["diff"])
+        self.assertIn("new file mode", run("history", "diff", "/b/two", "--since", start)["diff"])
+        replaced = edit("rm /b/one; echo replacement >/b/one")
+        run("history", "show", rid, "--at", replaced, error="404")
+        self.assertEqual(run("history", "show", "/b/one", "--at", move)["content"], "old")
+        items = run("history", "changed", "/b/one", "--since", move)["items"]
+        self.assertEqual([i["change"] for i in items], ["D", "A"])
+        self.assertNotEqual(items[0]["id"], items[1]["id"])
+        restored = run("restore", rid, "--revision", start, "--dest", "/saved")
+        self.assertEqual(restored["revision"], restored["version"])
+        run("history", "show", rid, "--at", replaced, error="404")
+        self.assertEqual(run("history", "show", rid, "--at", str(restored["version"]))["path"], "/saved")
+        edit("echo temp >/saved")
+        edit("printf old >/saved")
+        self.assertEqual(run("history", "diff", "/saved", "--since", str(restored["version"]))["diff"], "")
+
     def test_resource_archive(self):
         self.call("join", self.uu, actor="a")
         self.call("exec", "mkdir /docs; echo kept >/docs/a", actor="a")
@@ -551,6 +639,28 @@ echo after >>/docs/a.md
         self.assertEqual(run("cat /f")["stdout"], "old\n")
         self.http("POST", url, {"script": "cat /f"}, token=self.restrict(
             identity="codex:a", spaces=[self.uu], actions=["message.send"]), code=403)
+
+    def test_history_permissions(self):
+        self.call("join", self.uu, actor="a")
+        self.call("exec", "echo secret >/f", actor="a")
+        path = f"spaces/{self.uu}/resources"
+        role = {"identity": "codex:a", "spaces": [self.uu]}
+        reader = self.restrict(**role, actions=["resource.read"])
+        sender = self.restrict(**role, actions=["message.send"])
+        for query in [
+            {"kind": "current"},
+            {"kind": "show", "target": "/f", "at": 1},
+            {"kind": "diff", "glob": "/**", "since": 0},
+            {"kind": "changed", "glob": "/**", "since": 0},
+        ]:
+            body = {"op": "history", "query": query}
+            self.http("POST", path, body, token=sender, code=403)
+            result = self.http("POST", path, body, token=reader)
+            self.assertEqual(result["space"], self.uu)
+            if query["kind"] == "diff":
+                self.assertIn("+secret", result["diff"])
+        self.call("leave", self.uu, actor="a")
+        self.http("POST", path, body, token=reader, code=403)
 
     def test_skill_catalog(self):
         self.http("GET", "skills", token="bogus", code=401)

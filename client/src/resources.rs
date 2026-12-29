@@ -1,5 +1,5 @@
 use super::*;
-use nuum_skills::resources::{Action, Subscription, qualifier, render};
+use nuum_skills::resources::{Action, History, Subscription, qualifier, render};
 use std::{fs, io::Write, path::Path};
 
 pub fn space(c: &Client, explicit: Option<&str>) -> Result<String> {
@@ -26,7 +26,14 @@ pub fn subscribe(c: &Client, op: Subscription) -> Result<Value> {
     c.send(&format!("spaces/{uu}/subscriptions"), json!(op), &key())
 }
 pub fn action(c: &Client, op: Action, json: bool) -> Result<()> {
-    let uu = space(c, op.target().and_then(qualifier))?;
+    let explicit = match &op {
+        Action::History {
+            query: Some(History::Current { space }),
+            ..
+        } => space.as_deref(),
+        _ => op.target().and_then(qualifier),
+    };
+    let uu = space(c, explicit)?;
     let v = c.send(&format!("spaces/{uu}/resources"), json!(op), &key())?;
     if json {
         println!("{v}")
