@@ -46,9 +46,15 @@ Keep one explicit allowlist in Nuum. A Bashkit upgrade must never silently expos
 | Purpose | Examples to enable |
 | --- | --- |
 | Inspect resources | `ls`, `tree`, `find`, `stat`, `cat`, `head`, `tail`, `wc` |
-| Process text and pipelines | `rg`, `sed`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
+| Process text and pipelines | `rg`, `sed`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
 | Edit the virtual tree | `mkdir`, `cp`, `mv`, `rm` and redirection through the staged filesystem |
 | Nuum operations | Approved subcommands of `nuum` and their explicit aliases, subject to the same commit rules |
+
+Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` builtin. Use it to filter JSON inside the space before returning results to the client. For example, list the slugs of available guides.
+
+```sh
+nuum skill --json | jq -r '.items[].topic'
+```
 
 Exclude unrelated commands even when they have virtual implementations. This includes `curl`, `wget`, `git`, `ssh`, package managers, database consoles and extra language runtimes. Leave optional integrations disabled at build time. Never fall back to a host command or a general host callback.
 
