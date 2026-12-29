@@ -20,6 +20,12 @@ Lists are newest first. Keep sender, thread, summary search, time, ordinal and p
 
 The active connector fetches up to four summaries from `GET /v1/connection/events`. After the adapter succeeds or stdout flushes, it posts `{"through":421}` to the same path to confirm the last ordinal and request more events. The daemon saves progress before waiting. For a final handoff, `POST /v1/connection/delivered` saves progress without fetching another page. The server checks the lease and the offered range before advancing. A failed handoff blocks later events. A crash between handoff and persistence can repeat summaries. The cursor records transport success. [Workflows](workflows.md) represent work requiring action. The reserved `system` reason explains implicit deliveries to assignees.
 
+The [native batching proposal](message-delivery.md#offer-and-acknowledge)
+retains this cursor. Source checkpoints may advance as the router saves
+copies. The server can inspect pending rows and prepare a notice while
+the delivery cursor stays put. The client's successful handoff confirmation
+is what authorizes the server to advance through the offered window.
+
 Manual consumers use `GET /v1/feed/poll?after=421&wait=30`. This can ingest visible joined spaces without a connector. It reads saved copies in ascending order after the exclusive bound (default zero), optionally filtered by `--space`. Follow the returned `next` ordinal after processing, keeping a separate position per filter. A timeout returns null. Browsing and polling leave the connector cursor unchanged.
 
 ## Subscriptions

@@ -141,8 +141,10 @@ Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has 
 
 ## Live batching proposal
 
-**For review.** A burst should cost roughly the same attention whether
-it arrives during a disconnect or while the agent is working.
+**Design for implementation.** The daemon decides when a window is due,
+packs it and renders one notice. The connector hands that notice to the
+harness and acknowledges success. Only then can the daemon advance the
+actor's delivery cursor.
 
 ### What happens today
 
@@ -163,15 +165,15 @@ it arrives during a disconnect or while the agent is working.
    native handoffs. Individually timed arrivals could produce 100.
    Harnesses control when those handoffs turn into model calls.
 
-### One renderer, two occasions
+### One server packer
 
-Use the [same packing rules](connection-brief.md#packing-a-feed-window) for
-every native offer. Connection adds the welcome and current tasks. Ongoing
-delivery shows only activity in the new window, including affected task
-rows. Skip empty headings. Keep each message actionable with its feed
-ordinal, sender, destination, full TLDR and a body hint when applicable.
-Preserve visible co-recipients and reply context. Never fetch bodies to
-build a notice.
+Call the [same packing algorithm](connection-brief.md#packing-a-feed-window)
+for every native notice. Its inputs are a frozen actor feed window, optional
+orientation, relevant task rows and the byte budgets. It receives no
+dispatch priority or delivery mode. Identical inputs produce identical
+text. A connection supplies the welcome and full task snapshot. Ongoing
+delivery supplies affected task rows and no welcome. Empty sections drop
+out naturally. The one-message case uses the same rules.
 
 A single direct question can stand alone.
 
@@ -195,38 +197,128 @@ Subscriptions
 All events   nuum feed --after 421 --before 523
 ```
 
-### Proposed pacing for persistent native connectors
+### Two overlapping minutes
 
-Try a **five-second minimum interval** between ongoing notices for one
-actor across all spaces. Let the first event after idle through immediately.
-No periodic messages. No separate per-space timers. An empty welcome does
-not count as a feed handoff.
+There is one schedule per connected actor across all spaces. Two clocks
+run independently. Neither clock restarts when another event arrives.
 
-- On successful handoff, confirm the frozen upper ordinal promptly with
-  `/connection/delivered`. Start the interval from handoff. Wait outside
-  database workers, keeping the lease alive. Never delay confirmation just
-  to collect more events.
-- At the deadline, request one packed offer covering everything pending
-  through the new tail. If empty, long-poll as usual. New arrivals never
-  postpone the deadline. Reuse durable storage for the backlog. No second
-  client queue or additional cursor is needed.
-- Failed handoffs keep the same frozen range and transport retry behavior.
-  A later direct address can take priority inside the next offer without
-  overtaking an unconfirmed range. It can wait up to the remaining interval
-  plus routing and adapter time when the connector is healthy.
-- Pace only native agent notices. Keep stdout event streams, manual polls
-  and application WebSockets independent. Private OpenCode returns one
-  notice and exits, so a process-local timer cannot pace its next invocation.
+- **Aggregation** starts with the first pending feed row. Ordinary activity
+  becomes due 60 seconds later. A high-priority event makes the entire
+  pending window due immediately.
+- **Cooldown** blocks every ongoing dispatch until 60 seconds after the
+  daemon accepts the previous successful handoff acknowledgement. This
+  receipt is the server's observable dispatch time. Even high priority waits.
 
-A single commit with 100 eligible edits can fit one notice. A burst spanning
-the first handoff and ending inside the interval takes two. Continuous
-traffic can still produce about 12 notices a minute. Evaluate that rate and
-the delay for a question arriving behind edits before settling on defaults.
+With no pending rows there is no deadline. Otherwise dispatch at the first
+instant both conditions permit it.
 
-Measure first-event latency after idle, notifications per burst, direct
-message delay during sustained edits, and handoff count during retries.
-The [load test](../tests/load.mjs) measures receipt of raw HTTP pages. Add
-a recording native adapter to measure the agent-facing behavior separately.
+```text
+ready_at = min(first_pending + 60s, first_high_priority)
+send_at  = max(ready_at, cooldown_until)
+```
+
+A missing high-priority time means infinity. An absent cooldown is already
+satisfied. Under healthy delivery the timers add at most one minute from
+the first pending arrival. Adapter retries and time spent awaiting a prior
+acknowledgement can add delay.
+
+| Previous acknowledgement | First pending | First high priority | Dispatch |
+| --- | --- | --- | --- |
+| 00:00 | 00:10 | 00:40 | 01:00 |
+| 00:00 | 00:10 | none | 01:10 |
+| 00:00 | 00:59 | none | 01:59 |
+| 00:00 | 02:30 | 02:35 | 02:35 |
+| 02:35 | 02:40 (high) | 02:40 | 03:35 |
+
+The connection brief is immediate on each new connection. A brief covering
+pending feed rows starts cooldown on acknowledgement. Orientation alone
+does not. A new join can supply orientation without moving the cursor.
+Apply the live clocks to pending deliveries while the connector remains
+active. Repeating a join or renewing the lease creates no notice.
+
+### What can accelerate dispatch
+
+Evaluate only rows already routed to this actor. Treat these as high priority.
+
+- a message explicitly addressed to the actor, including a resource post
+  with the actor in its recipient list,
+- a message to a resource the actor owns or whose active workflow is
+  assigned to the actor,
+- a workflow transition giving or ending the actor's responsibility,
+  including both sides of a handoff.
+
+File edits, ordinary subscriptions and unrelated workflow activity wait
+for aggregation. Use assignment intervals at publication. For ownership,
+check the visible resource's owner on first inspection of the pending
+message. Current resource metadata has no owner history. Once a row triggers
+early readiness, keep that decision for the pending window. Ownership alone
+grants no delivery or additional access.
+
+Priority changes the deadline only. Never pull a triggering row ahead of
+earlier rows, change its packing weight or acknowledge it separately. At
+dispatch include the entire pending range, including ordinary activity
+arriving after the trigger. A direct TLDR has the same space preference
+during catch-up and live delivery.
+
+### Waiting without a second queue
+
+Use the existing actor feed and [source checkpoints](routing.md#routing-and-recovery).
+Keep only scheduling facts on the daemon for the active lease. The first
+pending row's `routed_ms` anchors aggregation, including rows arriving during
+cooldown. Remember the highest ordinal inspected for priority and whether
+any match was seen. Inspect only newly appended rows until a match is known.
+This temporary scan position confers no authority to acknowledge anything.
+
+Register for actor wakes before checking the feed. When the window is not
+due, release database workers and wait asynchronously for a signal or the
+next deadline. Recheck on timeout even if no new event arrives. A pending
+ordinary row must not cause repeated immediate HTTP responses. Short HTTP
+poll timeouts and lease renewals leave both clocks intact. Keep the lease
+alive throughout the minute. No pending message payloads are copied into
+a timer queue and no packing work runs until dispatch is due.
+
+### Offer and acknowledge
+
+1. When due, route through the current source positions, freeze the actor
+   range `(delivered, through]` and run the shared packer once. Return a
+   prepared notice with a non-secret ID and its exact `through` ordinal.
+   An orientation-only notice has no feed bound. Neither packing nor returning
+   an offer advances `delivered`.
+2. Allow one outstanding feed offer per lease. Repeated fetches return
+   that same offer while authorized. For orientation alone, reuse the
+   initial request ID on retries and proceed to live polling on success. The connector forwards the text verbatim
+   using the harness transport. Failed handoffs retry without acknowledgement.
+   Later arrivals stay beyond the frozen range.
+3. After successful handoff, the connector immediately sends
+   `POST /v1/connection/delivered` with `{"through":522}` under the lease.
+   The existing confirmation can also travel on the next poll. Both forms
+   use the same server operation. For packed notices validate the active
+   lease and require the exact offered end for any forward movement.
+4. Advance the durable actor cursor only through that end and begin
+   cooldown once. A lost confirmation response calls for retrying the
+   acknowledgement. Duplicate confirmations never restart cooldown. A stale
+   lease cannot advance the cursor. A crash between handoff and confirmation
+   can repeat the unconfirmed range on reconnect.
+
+For example, suppose the cursor is 420 and the daemon offers through 522.
+Row 523 arrives during handoff. Even if the next poll sees 523, confirming
+522 leaves 523 pending with its own original arrival time. If handoff fails,
+the cursor stays at 420.
+
+Apply these clocks to ongoing native delivery. Keep raw stdout streams,
+manual feed consumers and application WebSockets independent. A private
+OpenCode one-shot has no continuing lease between invocations. Each
+explicit reconnect follows the connection brief rules.
+
+### Verification
+
+Use a controlled clock for every row of the timing table, deadlines with
+no further arrivals, continuous traffic and repeated polls across lease
+renewals. Check overlapping subscriptions, priority behind a long ordinary
+backlog, delayed and duplicate confirmations, adapter failure and an
+arrival during handoff. Compare identical packing inputs byte for byte,
+including overflow. Measure native handoff counts separately from the
+[load test](../tests/load.mjs), which times receipt of raw HTTP pages.
 
 ## Evidence and implementation checks
 

@@ -120,8 +120,10 @@ Saved feed copies can still be pending.
 
 Show one range for the whole notice, from the previously confirmed actor
 ordinal (exclusive) through the offered ordinal (inclusive). Count rows,
-since ordinals can have gaps. Use the same packing rules for catch-up and
-live delivery. Only a connection or new join needs the full orientation.
+since ordinals can have gaps. The daemon runs one deterministic packer for
+catch-up and ongoing delivery. Its inputs are the frozen window, optional
+orientation, task rows and byte budgets. The [dispatch clocks](message-delivery.md#two-overlapping-minutes)
+decide when to call it. Priority never changes the packing algorithm.
 
 **Aggregate before selecting content.** Use historical matches and paths at
 publication. Group by space and subscription ID, showing the selector even
@@ -141,7 +143,7 @@ its ID and last known path. Group assignment matches under `system`.
 - Count distinct changed paths per subscription. Keep the most recent
   ordinal for each path. A hundred edits to one file produce one path.
 
-**Pack by priority.** Start with an 8 KiB budget for rendered UTF-8 text.
+**Allocate the byte budget.** Start with an 8 KiB budget for rendered UTF-8 text.
 A surge of explicitly addressed messages can expand it to 32 KiB. These
 are proposed budgets to check against the native adapters. Count headers,
 escaping, whitespace and commands. There is no message-count limit.
@@ -157,8 +159,9 @@ escaping, whitespace and commands. There is no message-count limit.
    budget above 8 KiB.
 4. Select remaining complete message TLDRs newest first **across all
    subscriptions**. Within each group present them oldest first. Show
-   ordinal, sender, destination and body availability. Replace omitted
-   messages with a count. Skip one-line excerpts. Never push bodies.
+   ordinal, sender, destination and body availability. Preserve visible
+   co-recipients and reply context. Replace omitted messages with a count.
+   Skip one-line excerpts. Never push bodies.
 5. Spend the remaining bytes on changed paths by recency, up to ten per
    subscription. Show the count left over. A group can shrink to just the
    number of files changed.
@@ -182,33 +185,25 @@ cursor](feed.md#one-delivery-cursor). The cursor records transport handoff.
 It makes no claim about what the agent read or completed. Every original
 delivery remains browsable. The brief itself never enters the feed.
 
-- After acquiring a lease, request a non-waiting initial offer. Reuse
-  `/v1/connection/events` with a proposed `view=brief`. Run the usual
-  [routing pass](routing.md#routing-and-recovery) to fixed source positions
-  before selecting the tail. Counting just the first four rows would leave
-  the rest queued for immediate replay.
-- Under the actor's existing writer, freeze the interval from the last
-  confirmed ordinal (exclusive) through the highest saved ordinal (inclusive).
-  Record that upper bound as the lease's offer. Return counts and bounded
-  candidates for the client to render. Bound candidates by the byte
-  budget, aggregate the rest in SQLite and never fetch bodies. Reuse normal
-  visibility and recipient redaction. Read workflow state per space.
-  There is no global snapshot across spaces.
-- Send the complete brief through the selected adapter before polling again.
-  Retry the same rendered text with the same transport ID and renew the
-  lease while retrying. Use a fresh non-secret notice ID per connection,
-  even with no events. Never include a lease credential in the ID. A
-  heartbeat or retry of the same connection creates no new welcome.
-- Confirm the offered upper bound only after successful handoff, using the
-  existing `through` protocol. Empty catch-up needs no confirmation. Failure
-  leaves the cursor untouched. A crash after handoff can repeat a range.
-  Events appended above the bound during rendering or retry remain pending.
-  Never confirm the latest position at acknowledgement time.
-- Normal live delivery resumes immediately. A live join can also expose
-  a long backlog. Use the same bounded catch-up for that new range, with
-  orientation just for newly joined spaces. Compare the current join epochs
-  to those seen by this lease when the poll wakes. A repeated join is silent.
-  Apply the same packing order on each subsequent native offer.
+Follow the [server offer and client acknowledgement protocol](message-delivery.md#offer-and-acknowledge).
+On connection, request an immediate initial offer through the proposed
+`/v1/connection/events?view=brief`. Run the usual [routing pass](routing.md#routing-and-recovery)
+to fixed source positions before freezing the range. Later polls use the
+same view and wait for the daemon's dispatch deadline.
+
+Aggregate in SQLite, bound candidate data by the byte budget and never
+fetch bodies. Apply normal visibility and recipient redaction. Read current
+workflow state per space. There is no global snapshot across spaces.
+
+The daemon returns the finished text. The client only wraps it for the
+selected harness, retries the same offer when necessary and acknowledges
+its frozen end after handoff. Use a distinct non-secret notice ID even
+for a welcome with no pending rows. Such a welcome requires no feed
+acknowledgement and starts no cooldown.
+
+On a live join, compare join epochs to identify newly joined spaces for
+orientation. Preserve the live schedule for pending rows. A repeated join
+is silent. Heartbeats and poll retries never generate another welcome.
 
 ## Harness behavior
 
