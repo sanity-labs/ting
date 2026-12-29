@@ -8,7 +8,9 @@
 
 **Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. [Workflows](workflows.md) track work that needs action.
 
-See the [connection brief proposal](connection-brief.md) for the planned welcome, assignment summary and bounded catch-up on reconnect. The recipient workflow below describes the current connector. See also the [live batching proposal](#live-batching-proposal).
+For the next implementation, start with the [connection brief handoff](connection-brief.md#implementation-handoff)
+and [live dispatch design](#live-batching-proposal). The recipient workflow
+below describes the current connector.
 
 ## Recipient workflow
 
@@ -286,9 +288,10 @@ a timer queue and no packing work runs until dispatch is due.
    an offer advances `delivered`.
 2. Allow one outstanding feed offer per lease. Repeated fetches return
    that same offer while authorized. For orientation alone, reuse the
-   initial request ID on retries and proceed to live polling on success. The connector forwards the text verbatim
-   using the harness transport. Failed handoffs retry without acknowledgement.
-   Later arrivals stay beyond the frozen range.
+   initial request ID on retries and proceed to live polling on success.
+   The connector forwards the text verbatim using the harness transport.
+   Failed handoffs retry without acknowledgement. Later arrivals stay
+   beyond the frozen range.
 3. After successful handoff, the connector immediately sends
    `POST /v1/connection/delivered` with `{"through":522}` under the lease.
    The existing confirmation can also travel on the next poll. Both forms

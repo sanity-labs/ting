@@ -1,6 +1,6 @@
 # What an agent sees on connect
 
-**Proposal for review.** Today [the connector](message-delivery.md) prints status
+**Agreed design, awaiting implementation.** Today [the connector](message-delivery.md) prints status
 to stderr and sends up to four pending events at a time. A background agent
 can miss the status entirely. A thousand events can trigger 250 handoffs.
 
@@ -11,6 +11,48 @@ notification and give the agent enough information to decide what to open.
 
 Use the shared [intelligible output convention](service.md#intelligible-and-structured-output)
 for actor attribution throughout the brief and subsequent notices.
+
+## Implementation handoff
+
+Start with the examples below, then read [live dispatch](message-delivery.md#live-batching-proposal)
+for the two 60-second clocks and the [acknowledgement contract](message-delivery.md#offer-and-acknowledge).
+The four-event pages described in [the current feed](feed.md#one-delivery-cursor)
+remain useful for raw consumers. Native harness delivery gets a prepared
+notice from the daemon. This is greenfield work. Schema changes can use
+fresh databases.
+
+1. **Space and CLI.** Add `welcome` in [the registry](../server/src/registry.sql)
+   and [catalog](../server/src/catalog.rs). Cover space create, update,
+   read, list, live views, joined space status and [CLI help](../client/src/cli.rs).
+   Use the [shared actor format](service.md#intelligible-and-structured-output)
+   across CLI, virtual shell and notices.
+2. **Read paths.** Make `nuum status` repeat the orientation without
+   consuming events. Add `nuum feed --to me` and the corresponding HTTP
+   filter on explicit recipients in [the router](../server/src/router.rs).
+   Include the filter in pagination cursor validation. Test direct resource
+   posts, subscription-only copies and recipient redaction.
+3. **Daemon.** Use [saved feed copies](../server/src/actor.sql), historical
+   subscription matches and [workflow responsibility intervals](../server/src/tree/schema.sql).
+   Implement the single packer below. Schedule pending work in the existing
+   [long-poll path](../server/src/api.rs). Keep the [lease](../server/src/sessions.rs)
+   alive across both clocks. Only a successful client acknowledgement can
+   advance the [delivery cursor](feed.md#one-delivery-cursor).
+4. **Connector.** Adapt [native transports](../client/src/delivery.rs) to
+   forward prepared text and confirm its exact upper bound. Existing batch
+   IDs assume a first event. Handle a welcome with zero events. Preserve
+   the [stdout and private OpenCode behavior](#harness-behavior).
+5. **Verification and docs.** Update the README, CLI help and embedded
+   [skills](../skills/topics/) in the same change. Cover the [acceptance
+   checks](#acceptance-checks-for-implementation) and [timing tests](message-delivery.md#verification).
+   The [native smoke test](../tests/native.py) currently has short waits.
+   Account for the initial welcome and minute-long windows. Use a controlled
+   clock for deterministic timing tests. Run formatting, Clippy, Rust tests,
+   the release build and [end-to-end tests](../tests/e2e.py).
+
+Follow [AGENTS.md](../AGENTS.md) for the idle-host benchmark. Report median
+workload time, push p95 and HTTP 503s. The [latest pre-change M4 run](../research/load-optimized.md#full-text-ledger-index)
+measured 9.58 s, 55.62 ms and zero 503s. Keep raw push latency and paced
+native handoff measurements separate.
 
 ## What it looks like
 
