@@ -1,15 +1,27 @@
 # Routing performance with 1,000 agents
 
-The same single-space push workload went from 19.23 seconds to 8.52 seconds. The server returned zero HTTP 503s in all five final runs. Each run checked the exact expected recipients, message bodies, read marks and subscription gaps.
+The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
 ## File subscriptions, single-space push
 
-The current benchmark scenario is `push-1-subscribed-files`. It preserves the scale and thresholds of `push-1-tracked-files`. Each group of ten subscribes to an ordinary file. Each round covers 1,000 subscriptions, 2,000 DMs, 100 mixed posts, 1,000 cancellations by subscription ID, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one subscriber to verify deduplication. The subtree workload uses the same counts with `/group-N/**` matching `/group-N/notes`.
+The current benchmark scenario is `push-1-feed-cursor`. It preserves the scale and thresholds of `push-1-tracked-files`. Each group of ten subscribes to an ordinary file. Each round covers 1,000 subscriptions, 2,000 DMs, 100 mixed posts, 1,000 cancellations by subscription ID, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one subscriber to verify deduplication. The subtree workload uses the same counts with `/group-N/**` matching `/group-N/notes`.
 
 ```sh
 node tests/benchmark.mjs
 node tests/load.mjs --spaces 1 --push --subtrees
 ```
+
+### Automatic delivery cursor
+
+Each poller checks increasing ordinals and confirms delivery through the last ordinal of each response. Pollers confirm with the next poll or issue a final confirmation before stopping. The driver also checks that each saved cursor equals the last delivered ordinal and that a separate feed query after the previous round's ordinal contains the expected events.
+
+| Apple M4 implementation | Runs | Workload | Push p95 | Push p99 | HTTP 503s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `5c5cb82` separate confirmation | 3, median | 8.69 s | 61.32 ms | 66.19 ms | 0 |
+| `4aa5ade` confirmation with next poll | 3, median | 8.56 s | 46.13 ms | 52.01 ms | 0 |
+| `4aa5ade` subtree glob | 1 | 8.68 s | 46.3 ms | 49.7 ms | 0 |
+
+At `4aa5ade` the three literal-path runs took 8.56, 8.57 and 8.53 seconds. No other project jobs ran during measurement. CPU was about 83% idle before the run. Push latency includes the HTTP handoff to a simulated connector. Real harness latency is outside the benchmark.
 
 ### Feed and subscription history
 
