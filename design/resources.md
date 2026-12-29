@@ -27,9 +27,9 @@ $ nuum ls --ext md /projects/nuum
 $ nuum search "key rotation" '/projects/**'
 ```
 
-In a command, `/` means the root of the selected space. In a document or message, it means the root of the space where the content originated. An inbox reader can follow such a link even when another space is selected. The connector may listen to several spaces. Selecting one for a command leaves those subscriptions alone. If the current space is ambiguous, require an explicit destination. There is no resource working directory.
+In a command, `/` means the root of the selected space. In a document or message, it means the root of the space where the content originated. An inbox reader can follow such a link even when another space is selected. The connector may listen to several spaces. Selecting one for a command leaves those subscriptions alone. If the current space is ambiguous, require an explicit destination. Nuum references have no working directory. Within a [single script](execution.md#shell-and-service-boundary), ordinary shell utilities can use a temporary working directory. It never persists across requests.
 
-[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to page through everything. Filtered trees and relevance-ranked searches page through every match.
+[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to inspect its contents. Filtered trees and relevance-ranked searches skip the per-folder cap. [Large results](resource-queries.md#large-results) remain available as temporary files.
 
 ## One reference grammar
 
@@ -143,6 +143,8 @@ Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing 
 
 A temporary edit or patch helper can reuse the same protocol. The exact revision representation, merge workflow and handling of directory checkouts remain open.
 
+For server-side editing, [execute a script](execution.md) in the space. It reads a snapshot and sees its own staged writes. Nuum automatically validates and commits the final changes together. A script with no persistent effects can finish against its snapshot without edit conflicts.
+
 ## Text revisions and headstones
 
 Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable per space. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
@@ -151,7 +153,7 @@ Keep the current text as long as the resource exists. Keep **every superseded te
 
 Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Multiple revisions may share identical text. A move or metadata change need not duplicate the bytes.
 
-On each successful edit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](resource-queries.md#ranked-results-and-full-text-indexing) and append the change event in one transaction. A conflict leaves all of them untouched. Debouncing notifications never coalesces versions.
+For each text resource changed by a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](resource-queries.md#ranked-results-and-full-text-indexing) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
 
 ```sh
 nuum history /design/auth.md

@@ -1,6 +1,6 @@
 # Finding resources
 
-**Design proposal · 29 December 2026** · [Resource trees](resources.md) · [Text revisions and headstones](resources.md#text-revisions-and-headstones)
+**Design proposal · 29 December 2026** · [Resource trees](resources.md) · [Script execution](execution.md) · [Text revisions and headstones](resources.md#text-revisions-and-headstones)
 
 `ls` answers “Where does this fit?” and `search` answers “What should I open first?” Both operate on the same set of readable resources. An agent can switch views without learning a second query language.
 
@@ -26,7 +26,7 @@ $ nuum search 'key rotation' /projects --ext md --depth 3
 
 Both queries match four documents. The tree shows the folders needed to reach them. The flat view ranks all four together. A folder included solely for context never becomes a search hit.
 
-Use one resource query operation on the space worker. It takes a scope, predicates, optional full-text expression and view. The two CLI commands supply different defaults. The server applies the view and output bounds before sending a response. The client never downloads a tree to filter it.
+Use one resource query operation on the space worker. It takes a scope, predicates, optional full-text expression and view. The two CLI commands supply different defaults. The server applies the view and output bounds before sending a response. The client never downloads a tree to filter it. Inside a [script](execution.md#from-snapshot-to-commit), query the snapshot together with the script's own staged changes.
 
 ## Scope and filters
 
@@ -53,11 +53,11 @@ The positional argument to `ls` is a scope. In `search [TEXT] [SCOPE]`, a path, 
 
 Combine different filters with AND. Repeated choices within one field use OR. A missing field fails its predicate. A plain folder listing defaults to immediate children. A folder path sets the starting point of a walk. Search, a glob or a filtered listing examines the whole matching subtree unless given a depth bound. A file scope tests the file itself. A single `*` stays inside a path component. A `**` spans zero or more levels.
 
-Resolve [one destination space](resources.md#a-link-is-passive) before querying. Neither wildcards nor full-text search traverse links into another space. Use current access rules before deriving counts, folder context, snippets and pages. No query should reveal a hidden sibling through an overflow count.
+Resolve [one destination space](resources.md#a-link-is-passive) before querying. Neither wildcards nor full-text search traverse links into another space. Use current access rules before deriving counts, folder context, snippets and previews. No query should reveal a hidden sibling through an overflow count.
 
 ## A quick tree preview
 
-Only an **unfiltered** `ls` with an explicit `--depth` greater than one abbreviates individual folders. This is the exploratory command an agent runs before it knows how large the tree is.
+Only an **unfiltered** `ls` with an explicit `--depth` greater than one abbreviates individual folders. Offer `tree -L 2 /projects` as the familiar equivalent of `ls /projects --depth 2`. This is the exploratory command an agent runs before it knows how large the tree is.
 
 ```console
 $ nuum ls /projects --depth 2
@@ -84,21 +84,48 @@ Count only omitted immediate children, never their descendants. Skip the omitted
 To see the remaining entries, list the folder directly. To find a specific file, filter the original tree.
 
 ```sh
-nuum ls /projects/nuum --limit 20
-nuum ls /projects/nuum --limit 20 --cursor NEXT
+nuum ls /projects/nuum
 nuum ls /projects --depth 2 --ext md
 nuum search 'rotation' /projects --depth 2
 ```
 
 **A filter turns off the per-folder preview.** A glob, text query or metadata predicate makes the request selective. All matching children qualify, even in a folder with hundreds of matches. An explicit depth still limits how far to look. A matching folder that also provides context appears once. No empty context branches appear. A plain `ls`, `ls --depth 1` and every `search` also skip the preview cap. The visibility switch `-a` alone keeps preview mode.
 
-## One page at a time
+## Matching lines and reading ranges
 
-Bound the whole response too. Even a five-way tree can grow large. Proposed defaults are 100 tree entries and 20 ranked hits. Use `--limit` to change the page size. Keep result counts, context rows and overflow markers within the response budget. Return full paths in JSON so a page remains intelligible when it starts in the middle of a folder.
+Use `search` for relevant documents and excerpts. Use `rg` for matching lines in readable text. A concrete file restricts the scan to one resource. Quote `*` to scan just the immediate children and `**` for descendants. An unqualified folder argument to `rg` implies recursive traversal.
 
-A single `next` cursor resumes the same query in tree or relevance order. For a preview it continues the bounded walk, skipping branches marked as omitted. For a filtered listing or search, paging to the end reaches every hit. No per-folder cursor is needed.
+```sh
+nuum rg -n 'Status:' /projects/nuum/review.task
+nuum rg -F 'Status: ready' '/projects/nuum/*'
+nuum rg -i -C 2 'rotation' '/projects/nuum/**'
+nuum sed -n '40,80p' /projects/nuum/design/auth.md
+```
 
-Repeat the same query with `--cursor`. Bind cursors to the space, caller, effective query, ordering and view. Freeze relative time cutoffs. Reject stale cursors when changes would reorder results or invalidate visibility.
+Shell pipelines also have `cat`, `head`, `tail`, `find`, `wc` and other virtual utilities. Share the supported syntax with the direct CLI where practical and document the subset in help. Apply the same scope and permissions in every case. A word index can accelerate a line search only when it cannot omit a possible match.
+
+## Large results
+
+Keep the default response small. The proposed inline budget is 8 KiB. When the formatted result exceeds that budget, return a preview and make the complete output available as an immutable private file for 15 minutes. This replaces user-facing cursors for resource exploration. The [existing inbox](routing.md#one-ledger-across-spaces) keeps its current paging contract.
+
+```console
+$ nuum search 'rotation' '/projects/**'
+/projects/nuum/design/keys.md    …rotation requires a new key…
+/projects/horizon/runbook.md     …rotation during maintenance…
+…
+Showing 24 of 472 hits.
+Full output  /.tmp/search-7h2k9abc.txt
+Expires in 15 minutes.
+
+$ nuum rg -C 2 'horizon' /.tmp/search-7h2k9abc.txt
+$ nuum sed -n '80,120p' /.tmp/search-7h2k9abc.txt
+```
+
+- Bound the final response at the client-facing boundary. A pipeline inside a script consumes its full input within execution limits. Never inject a preview banner into piped data or redirected file content. A consumer reading the entire file can request `--full` for a stream. Keep diagnostics separate.
+- The complete output reflects one execution. It includes any intentional query limits or tree abbreviations. To see children omitted by `tree`, list their folder directly. A temporary result never holds a SQLite snapshot open after execution.
+- In JSON, return structured preview data, an explicit completion indicator and, when available, a result reference, format, size and absolute expiry. Bound materialization by time, bytes and quotas. If a hard bound prevents completion, report that fact and suggest a narrower scope. Never describe a partial file as complete.
+- Reserve `/.tmp` for server-generated results. Keep files private to the originating space, actor and credential. Recheck authority on reads and deny access if the underlying scope no longer permits the result. Expire on access even before physical cleanup. Exclude them from ordinary traversal, indexing, revisions, routing and trackers.
+- Creating a result file is a delivery detail outside durable space state. It never turns a read into a mutating execution. This differs from the script's writable `/tmp`, which exists only during one run.
 
 ## Ranked results and full-text indexing
 
@@ -112,8 +139,8 @@ Both JSON views carry stable ID, path, kind and revision for each result. Tree r
 
 ## Checks for implementation
 
-- Compare the IDs from all filtered tree pages with all ranked pages for the same scope, depth, filters and text. Exclude context rows and check for duplicates.
+- Compare the IDs from a complete filtered tree with the complete ranked result for the same scope, depth, filters and text. Exclude context rows and check for duplicates.
 - Put 567 visible children and two inaccessible children in one folder and two visible children in another. Verify `… +562 items` and both entries in the small folder.
-- Put six matching Markdown files in one folder. Show all six with `ls --depth 2 --ext md`. Put the highest-ranked match behind a branch omitted by the unfiltered preview. It must still lead the ranked page. Put the only match under the last alphabetic sibling and verify that it survives filtering.
-- Bound a deep, wide tree by total page size. Resume each view, then change access and verify stale pages cannot disclose results.
+- Put six matching Markdown files in one folder. Show all six with `ls --depth 2 --ext md`. Put the highest-ranked match behind a branch omitted by the unfiltered preview. It must still lead the ranked results. Put the only match under the last alphabetic sibling and verify that it survives filtering.
+- Inspect a large result using line ranges. Change the source and verify the result stays stable. Verify isolation, revocation and expiry. Check that a large pipeline writes the full result without preview text.
 - Update a text file and verify the previous wording disappears from both views immediately. Delete, restore and reuse a path without reviving stale matches.
