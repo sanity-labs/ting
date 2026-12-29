@@ -2,6 +2,19 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Full-text ledger index
+
+At `a129761` on the Apple M4, `node tests/benchmark.mjs` took 9.62, 9.56
+and 9.58 s. Median workload time was **9.58 s**, median push p95 **55.62 ms**
+and p99 60.13 ms. All three runs verified 14,500 deliveries each with **zero
+HTTP 503s**. Both timing checks passed. The host was about 82% idle before
+the run with no other project jobs running.
+
+Compared with the live views measurement below, workload time increased by
+0.36 s (3.9%) and push p95 by 3.54 ms. This workload includes indexing
+11,000 messages per run. It does not measure search latency. The synthetic
+bodies mostly repeat a single character, so index costs may differ for prose.
+
 ## Message ledger and live views
 
 On Apple M4 with no other project jobs running and 83–86% idle before the
