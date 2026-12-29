@@ -221,9 +221,28 @@ Each transfer stands alone. Copying a file back can overwrite edits made since t
 
 Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable on the daemon with `--retention-days`. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
 
+### Space versions and incremental review
+
+A new space starts at version 0. All durable tree changes in one transaction share the same integer version, including moves, deletions, metadata and directory edits. Use the space commit sequence. The latest tree version is the largest sequence in the change ledger. Messages and subscriptions alone leave it unchanged and can cause gaps. A resource's revision is the version when it last changed. Its text history can be sparser still.
+
+```sh
+nuum history current
+nuum history changed '/docs/**/*.md' --since 1700 --until 1842
+nuum history diff '/docs/**/*.md' --since 1700 --until 1842
+nuum history show /docs/auth.md --at 1842
+```
+
+Save the upper bound **after** processing succeeds. On the next pass use it as the exclusive lower bound. Start at 0 for a fresh review. Omitting `--until` uses the request snapshot. JSON includes both bounds, so a single request can also establish the next checkpoint. Reject negative, reversed or future bounds. A checkpoint belongs to one space and does not extend text retention.
+
+- `changed` lists each stable ID touched in the interval once, including metadata edits and reverted edits. Match either side of each transition using [subscription glob syntax](feed.md). Report additions, modifications, deletions, renames and transient resources created and deleted between snapshots. Preserve both identities when a path is reused.
+- `diff` compares the text trees selected by the glob at the two endpoints. A move within scope retains its identity. Moving into scope adds the file and moving out removes it. Metadata, directories and intermediate edits produce no text hunks. Fail the whole request if a required text has expired. A curator can still enumerate changes and rebuild from a fresh snapshot.
+- `show --at` resolves the path or stable ID at that instant and returns its latest text at or before the requested version. Deletion leaves a gap until restoration. The file may have moved or been replaced since then. Historical reads inside `exec` see committed history at the script's starting snapshot.
+
+Retain a compact change ledger indefinitely. Store one transition per changed resource with its old and new path (either can be absent), kind and commit sequence. Use it for both conflict detection and history. Index by resource and path for historical lookup. The ledger holds no text. Check current space access for every query.
+
 ### Writing and reading versions
 
-Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Moves and metadata changes leave the current text version and its retention clock untouched.
+Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the latest resource revision on the resource and identify the current text by its open retention window. Moves and metadata changes leave the current text version and its retention clock untouched.
 
 For each file whose text changes in a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
 
