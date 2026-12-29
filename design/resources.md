@@ -158,22 +158,38 @@ Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscr
 
 Debounce routine change notifications into summaries while retaining the underlying events. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
 
-## Copying between host and space
+## Copying between hosts and spaces
 
-Use `nuum cp [-r] SOURCE DEST` on the host. Mark exactly one operand as a Nuum path. Use `:/path` for the selected space or `nuum://uu12345/path` for a named space. The other operand is a host path, including when it starts with `/`. The `:` shorthand is local to this command.
+For `nuum cp [-r] SOURCE DEST`, **each space acts like a logical host** with its own filesystem rooted at `/`. The client resolves the two operands independently. At least one must name a space.
+
+| Operand | Where the client looks |
+| --- | --- |
+| `./auth.md` or `/tmp/auth.md` | Local filesystem |
+| `:/design/auth.md` | Default space selected for this command |
+| `uu12345:/design/auth.md` | Space `uu12345`, regardless of the default |
 
 ```sh
 nuum cp ./auth.md :/design/auth.md
-nuum cp :/design/auth.md ./review.md
-nuum cp -r ./diagrams :/design/
-nuum cp -r nuum://uu12345/design ./snapshot
+nuum cp uu12345:/design/auth.md ./review.md
+nuum cp :/design/auth.md uuabc12:/review/auth.md
+nuum cp -r uu12345:/design uuabc12:/archive/
 ```
 
-Use `-r` to copy a directory and its descendants, including empty directories. An existing destination directory receives the source under its basename. An absent destination names the copy itself. For example, with `uu12345` selected, an existing `/design` and an absent `./snapshot`, the examples create `/design/diagrams` and `./snapshot/auth.md`. Merge matching directories, leave unrelated entries alone and reject file/directory mismatches.
+Only `:/` needs a default. Fail if it is ambiguous. Explicit endpoints never change the default or connector subscriptions. The prefix identifies a configured space, never an arbitrary network address. A qualified URI such as `nuum://uu12345/design/auth.md` also works. Use `./` to disambiguate local names. Keep this host syntax specific to `nuum cp`. Documents and messages use the [resource reference grammar](#one-reference-grammar).
 
-Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. A download creates ordinary local files with no hidden Nuum state.
+Use `-r` for directories, including empty ones. An existing destination directory receives the source under its basename. The last example creates or merges `/archive/design` if `/archive` exists. An absent destination names the copy itself. Leave unrelated entries alone and reject file/directory mismatches.
 
-Stage an upload as one bounded [space commit](execution.md#from-snapshot-to-commit). Validate destination paths, revisions and permissions before publishing. A conflict or exceeded limit leaves the space unchanged. Download from one readable snapshot. Keep local writes within the requested destination tree and reject unsafe entries. Report any partial local transfer on failure.
+Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. Links stay literal, so `[[/README.md]]` in a copied document resolves in the destination space. A download creates ordinary local files with no hidden Nuum state.
+
+### One client, independent spaces
+
+For a copy between spaces, the CLI streams a snapshot from the source into a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
+
+1. The source authorizes reads and supplies one consistent snapshot. The client uses each endpoint's own credentials. Neither service needs access to the other.
+2. The destination validates write permissions, path bindings and revisions. Publish the entire upload and its events in one bounded [space commit](execution.md#from-snapshot-to-commit). A failed read, denied write, conflict or exceeded limit aborts staging without publishing a partial tree.
+3. The source remains unchanged. Later source edits leave the copy alone. Only the destination commits, so there is no distributed transaction.
+
+For a local destination, keep writes within the requested tree and report any partial transfer on failure. When both endpoints resolve to the same space, use the ordinary in-space `cp` semantics in one transaction. Reject copying a file onto itself or a directory into itself or its descendants.
 
 ### Editing in the space
 
@@ -222,6 +238,7 @@ The first retention policy covers text files. Binary version retention, handling
 
 - Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and trackers survive both operations.
 - Copy a tree containing an empty directory, a binary and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
+- Copy between two explicit spaces with no default. Repeat using `:/` for one endpoint. Verify independent grants, destination-only events and no partial publication after a source read fails. Resolve both endpoints to the same space and reject a recursive self-copy.
 - Assign and track a directory, a binary file and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.

@@ -6,7 +6,7 @@
 
 These examples describe a proposed server interface. The current binaries do not yet implement `exec`.
 
-## One command, one space
+## One execution, one space
 
 ```sh
 nuum exec 'rg -n "rotation" /design'
@@ -47,7 +47,7 @@ BASH
 - Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
 - Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum assign`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
 - Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
-- Keep connector control, [host transfers with `nuum cp`](resources.md#copying-between-host-and-space), token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
+- Keep connector control, [client transfers with `nuum cp`](resources.md#copying-between-hosts-and-spaces), token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
 
 ### Output and redirection
 
