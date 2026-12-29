@@ -265,7 +265,7 @@ impl Tree {
                     thread,
                     reply,
                 } => {
-                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr) VALUES(?,'message',?,?,?,?,?)",params![mid,self.actor,at,thread,reply,tldr])?;
+                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id) VALUES(?,'message',?,?,?,?,?,?)",params![mid,self.actor,at,thread,reply,tldr,resources.first()])?;
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
                         self.check_actor(reg, actor)?;

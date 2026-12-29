@@ -242,7 +242,7 @@ class Nuum(unittest.TestCase):
             capture_output=True,
             timeout=8,
         )
-        if error:
+        if error is not None:
             self.assertNotEqual(0, p.returncode)
             self.assertIn(error, p.stderr)
             return
@@ -303,6 +303,139 @@ class Nuum(unittest.TestCase):
 
     def restrict(self, **manifest):
         return self.http("POST", "tokens/restrict", manifest)["token"]
+
+    def test_space_shell(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.uu)
+        script = """set -e -o pipefail
+mkdir -p /docs/sub
+echo 'draft text' >/docs/a.md
+echo 'draft text' >/docs/sub/b.md
+nuum search draft '/docs/**' --json | jq -r '.items[].path'
+"""
+        result = run("exec", data=script)
+        self.assertEqual(result["stdout"], "/docs/a.md\n/docs/sub/b.md\n")
+        original = run("meta", "/docs/a.md")
+        rid = original["id"]
+        run("meta", rid, "--set", "title=Runbook")
+        run("assign", rid, "me")
+        run("track", rid)
+        edited = run("exec", """set -e
+sed -i 's/draft/final/' /docs/a.md
+nuum search final /docs/a.md
+nuum search draft /docs/a.md
+echo after >>/docs/a.md
+""", "--request-id", "edit-1")
+        self.assertEqual(edited["stdout"].count(":/docs/a.md"), 1)
+        self.assertIn("final", edited["stdout"])
+        self.assertNotIn("draft", edited["stdout"])
+        rev = run("meta", rid)["revision"]
+        self.assertEqual(len(run("history", rid)["items"]), 2)
+        self.assertEqual(run("history", rid, "--revision", "1")["content"], "draft text\n")
+        run("exec", "mv /docs /design")
+        self.assertEqual(run("exec", "rg -n after /design/a.md")["stdout"], "2:after\n")
+        meta = run("meta", self.uu + ":" + rid)
+        self.assertEqual(meta["reference"], self.uu + ":/design/a.md")
+        self.assertEqual(meta["assignee"], original["owner"])
+        self.assertEqual(meta["trackers"], [original["owner"]])
+        self.assertEqual(meta["fields"]["title"], "Runbook")
+        hits = run("search", "runbook", "--assigned-to", "me", "/design/**")
+        self.assertEqual(hits["items"][0]["id"], rid)
+        self.assertEqual(len(run("search", "/design/*", "--ext", "md")["items"]), 1)
+        self.assertEqual(len(run("search", "/design/**/*.md")["items"]), 2)
+        run("exec", "cp /design/a.md /copy; rm /design/a.md")
+        self.assertNotEqual(run("meta", "/copy")["id"], rid)
+        run("exec", "echo other >/design/a.md")
+        run("restore", rid, "--revision", str(rev), error="409")
+        run("restore", rid, "--revision", "1", "--dest", "/saved")
+        self.assertEqual(run("meta", "/saved")["id"], rid)
+        self.assertEqual(run("exec", "cat /saved")["stdout"], "draft text\n")
+        self.assertEqual(run("exec", "cat /design/a.md")["stdout"], "other\n")
+
+    def test_tree_transfers(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.uu)
+        root = Path(self.tmp) / "source"
+        root.mkdir()
+        (root / "empty").mkdir()
+        (root / "plain").write_bytes(b"")
+        data = ("ø" * 32762 + "\r\n terminal!").encode()
+        self.assertEqual(len(data), 65536)
+        (root / "big").write_bytes(data)
+        run("cp", "-r", str(root), ":/docs")
+        self.assertEqual(len(run("search", "terminal")["items"]), 1)
+        run("exec", "echo y >>/docs/big", error="65536")
+        run("exec", r"printf 'a\0b' >/docs/plain", error="NUL")
+        dst = Path(self.tmp) / "export"
+        run("cp", "-r", ":/docs", str(dst))
+        self.assertEqual((dst / "big").read_bytes(), data)
+        self.assertTrue((dst / "empty").is_dir())
+        for bad in (b"\xff", b"\0", data + b"!"):
+            (root / "invalid").write_bytes(bad)
+            run("cp", "-r", str(root), ":/reject", error="invalid")
+            run("meta", "/reject", error="404")
+        other = self.call("create", "space", "--title", "Copy")["id"]
+        run("join", other)
+        run("meta", "/", error="Select one")
+        run("cp", "-r", self.uu + ":/docs", other + ":/copy")
+        a = run("meta", self.uu + ":/docs/big")
+        b = run("meta", other + ":/copy/big")
+        self.assertNotEqual(a["id"], b["id"])
+        run("cp", self.uu + ":/docs/plain", b["reference"])
+        self.assertEqual(b["id"], run("meta", b["reference"])["id"])
+        run("cp", "-r", other + ":/copy", other + ":/copy/x", error="itself")
+        run("exec", "--space", other, "nuum meta " + a["reference"], error="")
+
+    def test_resource_delivery(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("exec", "mkdir /d; echo test >/d/a; echo test >/d/b", actor="a")
+        self.call("track", "/d/**", actor="b")
+        self.call("track", "/d/a", actor="b")
+        script = "echo hello | nuum send --to /d/a --to /d/b --to " + b + " --tldr hi"
+        first = self.call("exec", script, "--request-id", "ok", actor="a")
+        self.assertEqual(first, self.call("exec", script, "--request-id", "ok", actor="a"))
+        self.call("exec", "echo other >/d/b; " + script + "; exit 2", actor="a", error="")
+        self.call("exec", "printf 'x' >/d/b; " + script, "--request-id", "ok", actor="a", error="409")
+        post = self.call("send", "--to", "/d/a", "--to", "/d/b", "--tldr", "second", actor="a")
+        self.call("exec", "mv /d/a /moved; echo fresh >/d/a", actor="a")
+        self.call("untrack", "/d/**", actor="b")
+        self.call("send", "--to", "/d/b", "--tldr", "late", actor="a")
+        self.call("assign", "/d/b", b, actor="a")
+        self.connect("b", self.uu)
+        items = self.call("inbox", actor="b")["items"]
+        messages = [e for e in items if e["type"] == "message"]
+        self.assertEqual([e["tldr"] for e in messages], ["second", "hi"])
+        self.assertEqual(self.call("read", str(messages[1]["ordinal"]), actor="b")["body"], "hello\n")
+        self.assertIn("resource.assigned", [e["type"] for e in items])
+        reply = self.call("send", "--reply", post["reference"], "--tldr", "ok", actor="b")
+        self.assertEqual(reply["thread_id"], post["id"])
+        viewed = self.call("read", reply["reference"], actor="a")
+        self.assertEqual({r["reference"] for r in viewed["resources"]},
+                         {self.uu + ":/moved", self.uu + ":/d/b"})
+
+    def test_shell_permissions(self):
+        self.call("join", self.uu, actor="a")
+        self.call("exec", "echo old >/f", actor="a")
+        url = "spaces/" + self.uu + "/exec"
+        restricted = self.restrict(identity="codex:a", spaces=[self.uu], actions=["resource.read"])
+        def run(script, **extra):
+            return self.http("POST", url, {"script": script, **extra}, token=restricted)
+
+        self.assertEqual(run("cat /f")["stdout"], "old\n")
+        self.assertEqual(run("echo ok >/tmp/x && cat /tmp/x", read_only=True)["stdout"], "ok\n")
+        self.assertNotEqual(run("cat /tmp/x")["exit_code"], 0)
+        for cmd in ["echo changed >/f", "rm /f", "mv /f /new", "nuum meta /f --set title=a",
+                    "nuum send --to /f --tldr no", "nuum track /f", "cat /etc/passwd",
+                    "git status", "x=curl; $x --version", "command python3", "eval 'git status'"]:
+            self.assertNotEqual(run(cmd)["exit_code"], 0, cmd)
+        self.assertEqual(run("cat /f")["stdout"], "old\n")
+        self.http("POST", url, {"script": "cat /f"}, token=self.restrict(
+            identity="codex:a", spaces=[self.uu], actions=["message.send"]), code=403)
 
     def test_skill_catalog(self):
         self.http("GET", "skills", token="bogus", code=401)

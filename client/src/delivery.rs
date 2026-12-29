@@ -14,7 +14,13 @@ static STOP: AtomicBool = AtomicBool::new(false);
 pub fn summary(v: &Value) -> String {
     let uu = text(&v["space"]);
     let reference = text(&v["reference"]);
-    let label = if v["channel"].is_string() {
+    let label = if let Some(destinations) = v["resources"].as_array() {
+        destinations
+            .iter()
+            .map(|r| safe(&r["reference"]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else if v["channel"].is_string() {
         format!("Channel {}", safe(&v["channel"]))
     } else {
         "DM".into()

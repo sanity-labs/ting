@@ -89,7 +89,13 @@ fn participant(
         WHERE m.id=?1 AND m.type='message' AND (m.actor_id=?2 OR EXISTS(
             SELECT 1 FROM event_recipients WHERE event_seq=m.seq AND actor_id=?2)
             OR (SELECT type FROM events WHERE actor_id=?2 AND channel_id=m.channel_id AND seq<m.seq
-                AND type IN ('subscription.joined','subscription.left') ORDER BY seq DESC LIMIT 1)='subscription.joined')";
+                AND type IN ('subscription.joined','subscription.left') ORDER BY seq DESC LIMIT 1)='subscription.joined'
+            OR EXISTS(SELECT 1 FROM event_targets t JOIN events s ON s.actor_id=?2
+              AND s.type IN ('resource.track','resource.untrack') AND s.seq<m.seq
+              WHERE t.seq=m.seq AND s.type='resource.track'
+              AND (s.resource_id=t.resource OR (substr(s.resource_id,1,1)='/' AND nuum_match(s.resource_id,t.path)))
+              AND NOT EXISTS(SELECT 1 FROM events x WHERE x.actor_id=?2 AND x.resource_id=s.resource_id
+                  AND x.type='resource.untrack' AND x.seq>s.seq AND x.seq<m.seq)))";
     Ok(db.query_row(sql, params![mid, actor], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })?)
@@ -208,6 +214,20 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
             .resource(uu, input.channel.as_deref())?;
         sessions::target(&reg, uu, false)?;
     }
+    if let Some(p) = &parent
+        && app.workers.run(uu, |db| {
+            Ok(db
+                .query_row(
+                    "SELECT resource_id IS NOT NULL FROM events WHERE id=? AND type='message'",
+                    [p],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })?
+    {
+        return tree::request(app, req, uu, a, "messages");
+    }
     let digest = digest(&input);
     app.workers.run(uu, move |db| {
         router::flush(app, db, uu)?;
@@ -291,18 +311,26 @@ pub struct Event {
 
 pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
-    let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,channel_id,type
+    let sql =
+        "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,channel_id,type,resource_id,seq
       FROM events LEFT JOIN event_bodies ON event_seq=seq WHERE id=?";
     Ok(db.prepare_cached(sql)?.query_row([mid], |r| {
         let parent: Option<String> = r.get(3)?;
         let body_id: Option<String> = r.get(5)?;
-        let value = json!({
+        let mut value = json!({
             "id":mid,"type":r.get::<_,String>(7)?,"space":uu,"reference":reference(uu,mid),"to":to,
             "sender":r.get::<_,String>(0)?,"created_ms":r.get::<_,i64>(1)?,
             "thread_id":r.get::<_,Option<String>>(2)?,"reply_to":parent.map(|p|reference(uu,&p)),
             "tldr":r.get::<_,Option<String>>(4)?,"has_body":body_id.is_some(),
             "channel":r.get::<_,Option<String>>(6)?
         });
+        if r.get_ref(8)?.as_str().is_ok() && value["tldr"].is_string(){
+            let seq:i64=r.get(9)?;
+            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,path")?
+            .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{uu}:{}",t.get::<_,String>(1)?)})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            value["resources"]=json!(targets);
+        }
         Ok(Event { value, body_id })
     })?)
 }
@@ -341,6 +369,9 @@ pub fn recipients(app: &App, req: &Call, a: &str, rows: &mut [Value]) -> Result<
 fn source(reg: &Connection, req: &Call, a: &str, uu: &str, v: &Value) -> Result<()> {
     let access = req.access(reg, Some(a))?;
     access.resource(uu, v["channel"].as_str())?;
+    if v["resources"].is_array() {
+        policy::require(access.actions.allows("resource.read"))?;
+    }
     let sender = v["sender"].as_str().ok_or_else(unavailable)?;
     policy::require(sender == a || access.user(reg, Some(uu), sender)?)
 }

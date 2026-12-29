@@ -134,6 +134,7 @@ fn verify(db: &Connection, uu: &str) -> Result<()> {
         CREATE INDEX IF NOT EXISTS channel_posts ON events(channel_id,seq) WHERE type='message';",
     )?;
     db.execute_batch(include_str!("tree/schema.sql"))?;
+    tree::register(db)?;
     Ok(())
 }
 fn open(path: &PathBuf, uu: &str) -> Result<Connection> {

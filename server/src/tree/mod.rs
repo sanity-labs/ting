@@ -154,6 +154,7 @@ impl Tree {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.execute_batch("PRAGMA temp_store=MEMORY; BEGIN")?;
+        register(&db)?;
         let base = db.query_row("SELECT coalesce(max(seq),0) FROM commits", [], |r| r.get(0))?;
         Ok(Self {
             db,
@@ -496,4 +497,21 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
         _ => return Err(missing()),
     };
     tree.finish(req, v)
+}
+
+// Match historical subscription patterns against the path at publication.
+pub fn register(db: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    db.create_scalar_function(
+        "nuum_match",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let matcher = ctx.get_or_create_aux(0, |value| -> rusqlite::Result<_> {
+                ops::pattern(value.as_str()?).map_err(|_| rusqlite::Error::InvalidQuery)
+            })?;
+            Ok(matcher.is_match(ctx.get_raw(1).as_str()?))
+        },
+    )?;
+    Ok(())
 }

@@ -61,7 +61,9 @@ fn message(db: &Connection, space: &str, seq: i64, id: &str) -> Result<messages:
     let v = &mut event.value;
     v["seq"] = json!(seq);
     v["summary"] = v["tldr"].clone();
-    v["kind"] = json!(if v["channel"].is_null() {
+    v["kind"] = json!(if v["resources"].is_array() {
+        "resource"
+    } else if v["channel"].is_null() {
         "dm"
     } else {
         "channel"
@@ -185,6 +187,12 @@ WITH membership AS (
     ) AS stop, type
     FROM events
     WHERE actor_id=?1 AND type IN ('subscription.joined','subscription.left')
+), interests AS (
+    SELECT resource_id,seq,lead(seq,1,?3+1) OVER (
+        PARTITION BY resource_id ORDER BY seq
+    ) AS stop,type
+    FROM events
+    WHERE actor_id=?1 AND type IN ('resource.track','resource.untrack')
 ), eligible(seq) AS (
     SELECT event_seq FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
@@ -194,8 +202,14 @@ WITH membership AS (
         AND m.type='message' AND m.channel_id=s.channel_id
         AND m.seq>max(?2,s.seq) AND m.seq<min(?3+1,s.stop)
         AND m.actor_id!=?1 AND (s.catch_up_ms IS NULL OR m.created_ms>=?4-s.catch_up_ms)
+    UNION
+    SELECT t.seq FROM interests i CROSS JOIN event_targets t JOIN events e ON e.seq=t.seq
+    WHERE ?5 AND i.type='resource.track' AND i.stop>?2 AND i.seq<?3
+        AND t.seq>max(?2,i.seq) AND t.seq<min(?3+1,i.stop)
+        AND e.actor_id!=?1 AND e.created_ms>=?4-604800000
+        AND (t.resource=i.resource_id OR (substr(i.resource_id,1,1)='/' AND nuum_match(i.resource_id,t.path)))
 )
-SELECT seq, id,channel_id FROM eligible JOIN events USING(seq) ORDER BY seq LIMIT 128";
+SELECT seq, id,channel_id,resource_id FROM eligible JOIN events USING(seq) ORDER BY seq LIMIT 128";
 
 pub(crate) fn route(
     app: &App,
@@ -213,6 +227,12 @@ pub(crate) fn route(
     let key = match &policy.channels {
         policy::Selector::Ids(ids) => format!("{}:{}", space, hex(&hash(&json!(ids).to_string()))),
         _ => space.to_owned(),
+    };
+    let resources = policy.actions.allows("resource.read");
+    let key = if resources {
+        key
+    } else {
+        format!("{key}:no-tree")
     };
     let mut after = db
         .prepare_cached("SELECT seq FROM checkpoints WHERE space=?")?
@@ -241,12 +261,14 @@ pub(crate) fn route(
             // space. Release the space before writing the inbox.
             let mut end = last.min(after.saturating_add(4096));
             let mut q = log.prepare_cached(ROUTE)?;
-            let mut rows = q.query(params![who, after, end, at])?;
+            let mut rows = q.query(params![who, after, end, at, resources])?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
                 let channel: Option<String> = row.get(2)?;
-                if channel.as_ref().is_none_or(|ch| policy.channels.allows(ch)) {
+                if (resources || matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null))
+                    && channel.as_ref().is_none_or(|ch| policy.channels.allows(ch))
+                {
                     posts.push(message(log, space, seq, &row.get::<_, String>(1)?)?);
                 }
                 scanned += 1;
