@@ -43,7 +43,7 @@ nuum search 'rotation' '/design/**'
 BASH
 ```
 
-- Mount the selected space at `/` through a permission-aware virtual filesystem. Read SQLite text and immutable blob content on demand. Never materialize the whole tree for a script.
+- Mount the selected space at `/` through a permission-aware virtual filesystem. Read [text files](resources.md#text-files-in-sqlite) from the space database on demand. Never materialize the whole tree for a script.
 - Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
 - Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum assign`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
 - Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
@@ -103,7 +103,7 @@ Bound execution time, commands, memory, filesystem reads, staged bytes, result b
 1. **Read.** Borrow a reader connection. Begin a deferred read transaction and read the space's tree revision to establish the snapshot. Keep this view for all resource reads during the script. Record which files, paths and query results the script observes.
 2. **Stage.** Put writes in a private copy-on-write overlay. Record intentional moves and domain actions separately. Later commands see earlier changes, including directory listings, glob expansion and searches. Merge staged content with index results so an overwritten or removed file cannot match on its old text.
 3. **Finish the script.** On a nonzero final shell status, execution error, cancellation or exceeded limit, discard pending effects. Ordinary shell control flow still works. A non-match handled by an `if` is not a failed script. Use `set -e -o pipefail` when an unhandled command or pipeline failure should stop execution.
-4. **Reduce.** Compare the final state of touched resources with their original state. Capture the resulting changes and dependencies, then release the reader. If there are no durable changes or actions, return the output immediately. No writer, revision comparison or edit conflict is needed.
+4. **Reduce.** Compare the final state of touched resources with their original state. Check the [64 KiB text rule](resources.md#text-files-in-sqlite) on the final bytes of every new or changed persistent file, including appends, redirects and moves from scratch. Capture the resulting changes and dependencies, then release the reader. If there are no durable changes or actions, return the output immediately. No writer, revision comparison or edit conflict is needed.
 5. **Validate.** For persistent effects, acquire the space writer and start a short `BEGIN IMMEDIATE` transaction. Check the current credential, identity, space state, grants and destination eligibility. Validate the observations below against the current state while holding the writer. A conflict or authorization failure aborts the whole commit.
 6. **Publish.** Apply resource changes, revision history, index updates, staged actions and events in the space database. Give them one commit ID, actor, time and optional `--message`. Commit once, then wake [routers](routing.md#routing-and-recovery). Return success only after commit.
 
@@ -164,7 +164,7 @@ Discarded 1 edit and 1 message.
 
 The [current pool](../server/src/workers.rs) serializes jobs on a single connection per database. Keep one writer per space and add a bounded set of independent readers. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
 
-The atomic boundary is one space database. Prepare immutable binary content before publication, pin content needed by live snapshots and reclaim unreferenced blobs after failed commits. Use the database transaction to publish references. The shared registry, actor inboxes and remote servers are outside that transaction.
+The atomic boundary is one space database. The same SQLite transaction publishes file content, revisions, metadata, index entries and events. The shared registry, actor inboxes and remote servers are outside that transaction.
 
 Initially expose only mutations that can commit in this boundary. Registry-backed operations such as today's subscription changes require a durable coordination design before they can join a script. Do not call a separately committing HTTP endpoint from a builtin. Coordinate live authorization checks with revocation through the commit boundary.
 
@@ -176,6 +176,7 @@ Before enabling mutations, test these cases against real space storage.
 
 - Compare a search run on the host with the same `nuum search` inside the shell. Check that shell help lists only permitted operations and that a qualified reference cannot escape the selected space.
 - Redirect output locally, to scratch and to a space path. Only the space path creates a revision. Force an output limit and verify a nonzero status and no commit.
+- Stage a message and append one byte to a 64 KiB file. Verify that neither publishes and the original text remains searchable. Repeat with invalid UTF-8 moved from `/tmp`. A larger scratch file reduced to a valid final text file within execution limits can commit.
 - Hold a reader open across another commit. Its two reads agree and it returns without a conflict. Repeat with a net-zero edit.
 - Race two independent edits and then two edits to the same file. Both independent edits succeed. Only one competing edit succeeds.
 - Change two files read by a script that only sends a message. Report both conflicts and deliver nothing. Repeat with a newly matching file in a formerly empty glob.

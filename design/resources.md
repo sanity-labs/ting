@@ -79,9 +79,19 @@ A global reference works across spaces within an installation. Short space IDs a
 
 Every stored resource has a stable ID within its space. Its name and parent locate it in the tree. The root has no parent. A `.ch` file conventionally describes a conversation and a `.task` file describes work. Neither suffix determines what you can do with the resource.
 
+### Text files in SQLite
+
+The first resource layer supports directories and **text files up to 64 KiB (65,536 bytes) each**. Store current content, retained revisions, metadata, the full-text index and events in the space's SQLite database. One transaction publishes them together.
+
+Accept empty files and valid UTF-8 without NUL bytes, regardless of filename or extension. Count the exact bytes to be stored, including line endings. Preserve them without normalization, replacement characters or truncation. Treat invalid UTF-8 or a NUL byte as binary input.
+
+The server applies the same check to every file being committed through the API, `nuum cp` or [`nuum exec`](execution.md#from-snapshot-to-commit). Report the offending path and reason. Reject the whole commit, including any staged messages. A recursive upload never silently skips an unsupported file. The cap applies per file, independently of aggregate transfer limits, scratch space, shell output and message bodies.
+
+Defer binary and larger files to a future storage layer. Keep those files out of the full-text index when support arrives.
+
 ### Content, metadata and events
 
-**Nuum stores metadata out of band in the space database, keyed by resource ID.** Every resource, including a directory, an empty file or a binary image, supports the same relationships.
+**Nuum stores metadata out of band in the space database, keyed by resource ID.** Every resource, including a directory or an empty file, supports the same relationships.
 
 | Relationship | Meaning |
 | --- | --- |
@@ -96,7 +106,7 @@ nuum meta /projects/nuum/design
 nuum track /projects/nuum/design
 ```
 
-- **Content.** `cat` reads exactly the stored bytes. Text lives in SQLite and binary content in space-owned filesystem storage. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
+- **Content.** `cat` reads exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
 - **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and direct trackers.
 - **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
@@ -126,7 +136,7 @@ In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects s
 
 Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
-Maintain a SQLite FTS5 index per space over current names, titles, descriptions and searchable text. Binary files match by metadata only. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
+Maintain a SQLite FTS5 index per space over names, titles, descriptions and the complete current text of every stored file. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
 Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
@@ -188,7 +198,7 @@ Copy bytes and directory structure only. A new resource gets a fresh ID and norm
 For a copy between spaces, the CLI streams a snapshot from the source into a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
 
 1. The source authorizes reads and supplies one consistent snapshot. The client uses each endpoint's own credentials. Neither service needs access to the other.
-2. The destination validates write permissions, path bindings and revisions. Publish the entire upload and its events in one bounded [space commit](execution.md#from-snapshot-to-commit). A failed read, denied write, conflict or exceeded limit aborts staging without publishing a partial tree.
+2. The destination validates [file contents](#text-files-in-sqlite), write permissions, path bindings and revisions. Publish the entire upload and its events in one bounded [space commit](execution.md#from-snapshot-to-commit). A failed read, denied write, conflict or exceeded limit aborts staging without publishing a partial tree.
 3. The source remains unchanged. Later source edits leave the copy alone. Only the destination commits, so there is no distributed transaction.
 
 For a local destination, keep writes within the requested tree and report any partial transfer on failure. When both endpoints resolve to the same space, use the ordinary in-space `cp` semantics in one transaction. Reject copying a file onto itself or a directory into itself or its descendants.
@@ -234,14 +244,16 @@ Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. W
 - After expiry, the headstone still prevents ID reuse. A stale ID link cannot silently resolve to a new file at the old path.
 - Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [inbox copy rules](routing.md#event-bodies).
 
-The first retention policy covers text files. Binary version retention, handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
+Handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
 
 ## Checks for implementation
 
 - Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and trackers survive both operations.
-- Copy a tree containing an empty directory, a binary and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
+- Round-trip an empty file and a 65,536-byte file with multibyte text and CRLF line endings. Verify a term at the very end is searchable. Reject 65,537 bytes, invalid UTF-8 and embedded NULs, even in a `.md` file.
+- Upload two 40 KiB files together. Repeat with one invalid file in a nested directory and verify the error names it and leaves the whole destination unchanged.
+- Copy a tree containing an empty directory, a text file without an extension and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
 - Copy between two explicit spaces with no default. Repeat using `:/` for one endpoint. Verify independent grants, destination-only events and no partial publication after a source read fails. Resolve both endpoints to the same space and reject a recursive self-copy.
-- Assign and track a directory, a binary file and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
+- Assign and track a directory and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Take `uu12345:/design/auth.md` from a search result. Use it unchanged in `nuum meta`, `nuum cp` and a wiki link from another space. Repeat with no default. Verify that copying the document preserves the qualified target.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
