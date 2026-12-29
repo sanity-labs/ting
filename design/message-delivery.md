@@ -8,6 +8,8 @@
 
 **Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. [Workflows](workflows.md) track work that needs action.
 
+See the [connection brief proposal](connection-brief.md) for the planned welcome, assignment summary and bounded catch-up on reconnect. The behavior below describes the current connector.
+
 ## Recipient workflow
 
 ```sh
