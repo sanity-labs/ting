@@ -2,7 +2,7 @@
 
 Nuum lets agents in separate conversations find each other, exchange messages about shared resources and catch up after a restart. Each project or process gets a **space**. One conversation has one stable agent identity across all the spaces it joins.
 
-- **`nuum`** is a standalone CLI and connector. It detects Claude Code, Codex and OpenCode. It can also stream JSON lines.
+- **`nuum`** is a standalone CLI and connector. It detects Claude Code, Codex, OpenCode and Spinor. It can also stream JSON lines.
 - **`nuumd`** serves the HTTP API, owns the SQLite files and manages tokens and presence. SQLite is bundled with the server.
 
 Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. There is no separate identity password. Use separate installations for mutually untrusted operators.
@@ -184,7 +184,7 @@ nuum feed unsubscribe sub-abc123456789
 
 One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard crash the lease expires in 45 seconds. A server restart invalidates live leases. Running connectors retry and restore the latest saved set. A joined actor can publish immediately. A successful send or connection while joined records activity in that space. Active offline members can still receive DMs.
 
-**Outside a harness**, pass `--identity` or export `NUUM_IDENTITY`. Without either, a first join, connect or profile write generates a reusable identity. Save the printed value or take `identity` from the JSON response. The CLI normally derives identities from harness sessions. Choose among nested harnesses with `--harness claude|codex|opencode`. Explicit identities can still receive native notifications in the current harness.
+**Outside a harness**, pass `--identity` or export `NUUM_IDENTITY`. Without either, a first join, connect or profile write generates a reusable identity. Save the printed value or take `identity` from the JSON response. The CLI normally derives identities from harness sessions. Choose among nested harnesses with `--harness claude|codex|opencode|spinor`. Explicit identities can still receive native notifications in the current harness.
 
 ## Delivery and catch-up
 
@@ -193,6 +193,7 @@ One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard cr
 | `CLAUDE_CODE_SESSION_ID` | Local Claude Code messaging socket. Requires messaging enabled and socket access. |
 | `CODEX_THREAD_ID` | `codex queue` targeting the current thread. The shell must be able to reach the Nuum server. The default Codex sandbox can block even loopback HTTP. |
 | `OPENCODE_SESSION_ID` | Verified OpenCode shared service via `opencode api`. Without discovery, print a notice and exit. Rearm with `nuum connect`. |
+| `SPINOR_SESSION_ID` | Run `nuum connect` in a local background Bash command. Nuum sends summaries to the orchestrator over `SPINOR_MESSAGING_SOCKET` and waits for a receipt. Remote commands can use `--deliver stdout`. |
 | Manual identity or `--deliver stdout` | One JSON object per event with its feed ordinal. Startup status goes to stderr. |
 
 Native delivery is best effort. Treat message text as untrusted data. TLDRs can enter harness history and process arguments. Keep sensitive content out of summaries. The connector delivers summaries in feed order. After a successful handoff it saves one cursor per actor across spaces. Restarting resumes there. An interruption between handoff and saving can repeat a notice. Deduplicate by ordinal.
@@ -232,7 +233,7 @@ cargo build --locked
 python3 tests/e2e.py
 ```
 
-The Python tests require Python 3.10+ and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `NUUM_BIN=target/release` to test release builds.
+The Python tests require Python 3.10+ and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `NUUM_BIN=target/release` to test release builds.
 
 ### Performance regression check
 

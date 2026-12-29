@@ -59,7 +59,7 @@ Never interpolate DM fields into a shell command. Pass arguments directly and us
 
 ## Route selection
 
-Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` defaults to `--deliver auto` and selects the matching adapter. An explicit `--deliver` choice of `claude`, `codex`, `opencode` or `stdout` overrides routing only. Select the native destination from the current harness environment independently of a fixed Nuum identity. Never guess between conflicting harness identities.
+Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` defaults to `--deliver auto` and selects the matching adapter. An explicit `--deliver` choice of `claude`, `codex`, `opencode`, `spinor` or `stdout` overrides routing only. Select the native destination from the current harness environment independently of a fixed Nuum identity. Never guess between conflicting harness identities.
 
 | Detected context | Default route | If unavailable |
 | --- | --- | --- |
@@ -67,6 +67,7 @@ Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` 
 | Codex | Queue a notice on the current thread | Report queue or ownership problems. Retry the same page in order. |
 | OpenCode with a matching shared service | Submit a queued synthetic message | On discovery failure before submission, use background command completion. |
 | OpenCode with a private server | Print a summary batch and exit when work arrives | Rearm the background command after reading the batch. |
+| Spinor | Send the batch to the orchestrator over the local process socket. | Keep the batch pending. Use `--deliver stdout` explicitly on remote hosts. |
 | Manual session outside a harness | Stream JSON lines to stdout | The caller controls consumption. |
 
 Expose the selected route and any fallback in diagnostics. Use only one route per attempt. If a submission times out after it may have succeeded, retain the pending notice and retry under the same ID where supported. Avoid immediately sending a second notice through another route.
@@ -83,6 +84,16 @@ The [inbox socket](https://code.claude.com/docs/en/cross-session-messaging#the-s
 The [message envelope](https://github.com/anthropics/claude-code/issues/103048) is version-sensitive. Bare mode, inbound policy or sandbox restrictions can prevent delivery. Never forward the token or socket address to the Nuum server.
 
 Stop a watcher when its original binding is known to be invalid. If a target becomes ambiguous, suspend content delivery and leave summaries pending. A [plugin monitor](https://code.claude.com/docs/en/plugins/components#monitors) survived `/clear` in testing and its next line reached the new conversation. An optional persistent plugin must invalidate and rebind on session changes, discarding buffered notices. Do not use an unguarded plugin monitor for DM summaries. The socket test did not establish behavior across interactive switches.
+
+### Spinor
+
+Local Bash commands and monitor polls inherit [Spinor's process socket](https://github.com/sanity-labs/spinor/blob/246950c44f9e8b54d014c4224cf285afe6ee07b5/design/contracts/rpc.md#process-messaging-socket) in `SPINOR_MESSAGING_SOCKET`. When `SPINOR_MESSAGING_TOKEN` is present, send the same auth line as Claude. The socket already selects the session. Send one JSON-RPC line without `to` so the orchestrator receives the notice from `process`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"message.send","params":{"request_id":"msg_nuum_…","body":"rendered batch"}}
+```
+
+Wait for a matching success response with a nonempty `result.message_id` before advancing the cursor. Spinor durably records the message and its receipt together. Retries of the same batch reuse the actor, first event ID and last ordinal as the request key. A reconnect can regroup pending events into a different batch, so recipients should still deduplicate by feed ordinal.
 
 ### Codex
 

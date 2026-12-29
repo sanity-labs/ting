@@ -87,6 +87,7 @@ Authenticate every request against the shared registry. The key is **`(scope_id,
 | Claude Code | `CLAUDE_CODE_SESSION_ID` | No direct conversation ID observed. See the Claude fallback below. |
 | Codex | `CODEX_THREAD_ID` | `threadId` |
 | OpenCode | `OPENCODE_SESSION_ID` | `ai.opencode/sessionID` |
+| Spinor | `SPINOR_SESSION_ID` | No HTTP mapping. Spinor supplies the session ID to stdio MCP servers. |
 
 Use the Codex thread ID even when it equals `CODEX_SESSION_ID`. The [app-server contract](https://learn.chatgpt.com/docs/app-server) allows multiple threads in a session tree. The root can describe lineage, but using it for lookups could merge independent forks.
 

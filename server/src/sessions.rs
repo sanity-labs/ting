@@ -338,7 +338,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             let instance = req.body["instance"].as_str().unwrap_or_default();
             check_text(instance, 128, "instance")?;
             let route = req.body["route"].as_str().unwrap_or("stdout");
-            if !matches!(route, "stdout" | "codex" | "claude" | "opencode") {
+            if !matches!(route, "stdout" | "codex" | "claude" | "opencode" | "spinor") {
                 return Err(invalid("Delivery route must match harness"));
             }
             let live = connected(&db, &a)?;

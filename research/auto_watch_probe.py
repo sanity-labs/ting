@@ -117,10 +117,10 @@ class Model(Fixture):
                 ]
             elif "exec_command" in tools:
                 calls = [("exec_command", {"cmd": cmd, "yield_time_ms": 100})]
-            elif "shell" in tools:
+            elif "shell" in tools or "bash" in tools:
                 calls = [
                     (
-                        "shell",
+                        "shell" if "shell" in tools else "bash",
                         {"command": cmd, "description": "Test notification", "background": True},
                     )
                 ]

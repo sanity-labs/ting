@@ -11,7 +11,10 @@ nuum feed subscribe 'uu12345:/docs/**'
 nuum status
 ```
 
-Automatic delivery uses Claude Code messaging, Codex queue or OpenCode API.
+Automatic delivery uses Claude Code messaging, Codex queue, the OpenCode API
+or Spinor's local messaging socket. In Spinor, run `nuum connect` as a local
+background Bash command. Remote commands only get the session ID and can
+use `--deliver stdout` instead.
 If OpenCode discovery fails, process the printed batch and restart the connector.
 With no harness or `--deliver stdout`, read one JSON line per event. Status
 goes to stderr.
