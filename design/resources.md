@@ -87,7 +87,7 @@ Accept empty files and valid UTF-8 without NUL bytes, regardless of filename or 
 
 The server applies the same check to every file being committed through the API, `nuum cp` or [`nuum exec`](execution.md#from-snapshot-to-commit). Report the offending path and reason. Reject the whole commit, including any staged messages. A recursive upload never silently skips an unsupported file. The cap applies per file, independently of aggregate transfer limits, scratch space, shell output and message bodies.
 
-Defer binary and larger files to a future storage layer. Keep those files out of the full-text index when support arrives.
+The [binary and large file design](large-files.md) turns 64 KiB into an inline storage threshold. It describes how to stream multi-GiB files, retain immutable versions and keep blob content out of full-text search. The limits above describe the current implementation.
 
 ### Content, metadata and events
 

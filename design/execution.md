@@ -98,6 +98,8 @@ Enforce read-only access at the filesystem and service boundaries. Reject change
 
 Bound execution time, commands, memory, filesystem reads, staged bytes, result bytes and concurrent executions. Keep those limits in the Nuum filesystem adapter too. Bashkit's [configuration guide](https://github.com/everruns/bashkit/blob/main/docs/configuration.md) describes the limits a custom filesystem must supply.
 
+The proposed [large file layer](large-files.md#shell-search-and-history) keeps these execution budgets. Tree operations can use immutable content references while raw transfers stream outside the interpreter.
+
 ## From snapshot to commit
 
 1. **Read.** Borrow a reader connection. Begin a deferred read transaction and read the space's tree revision to establish the snapshot. Keep this view for all resource reads during the script. Record which files, paths and query results the script observes.
