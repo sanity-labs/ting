@@ -1,6 +1,7 @@
 use super::*;
+#[cfg(unix)]
+use std::{env, io::BufRead, os::unix::net::UnixStream};
 use std::{
-    env,
     io::Write,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -107,14 +108,28 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
     Ok(rx.recv_timeout(Duration::from_secs(1))??)
 }
 
+// Reuse the same transport ID when retrying a feed range after an uncertain handoff.
+fn batch_id(actor: &str, page: &Value) -> Result<String> {
+    let first = part(text(&page["events"][0]["id"]))?;
+    let last = page["next"].as_i64().context("Missing feed ordinal")?;
+    Ok(format!("msg_nuum_{actor}_{first}_{last}"))
+}
+
+#[cfg(unix)]
+fn inbox(path_key: &str, token: Option<String>) -> Result<UnixStream> {
+    let path = env::var_os(path_key).with_context(|| format!("{path_key} unavailable"))?;
+    let mut socket = UnixStream::connect(path)?;
+    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    if let Some(token) = token {
+        writeln!(socket, "{}", json!({"type":"auth","token":token}))?;
+    }
+    Ok(socket)
+}
+
 #[cfg(unix)]
 fn claude(message: &str) -> Result<()> {
-    let path =
-        env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").context("Claude inbox socket unavailable")?;
     let token = env::var("CLAUDE_CODE_MESSAGING_TOKEN").context("Claude messaging is disabled")?;
-    let mut socket = std::os::unix::net::UnixStream::connect(path)?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-    writeln!(socket, "{}", json!({"type":"auth","token":token}))?;
+    let mut socket = inbox("CLAUDE_CODE_MESSAGING_SOCKET", Some(token))?;
     writeln!(
         socket,
         "{}",
@@ -122,9 +137,31 @@ fn claude(message: &str) -> Result<()> {
     )?;
     Ok(())
 }
-#[cfg(not(unix))]
-fn claude(_: &str) -> Result<()> {
-    bail!("Claude inbox requires Unix domain sockets")
+
+#[cfg(unix)]
+fn spinor(actor: &str, page: &Value, notice: &str) -> Result<()> {
+    let token = env::var("SPINOR_MESSAGING_TOKEN").ok();
+    let mut socket = inbox("SPINOR_MESSAGING_SOCKET", token)?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "message.send",
+        "params": {"request_id": batch_id(actor, page)?, "body": notice}
+    });
+    writeln!(socket, "{request}")?;
+
+    // Auth has no reply. Only a matching message.send receipt confirms delivery.
+    let mut line = String::new();
+    io::BufReader::new(socket.take(64 * 1024)).read_line(&mut line)?;
+    ensure!(line.ends_with('\n'), "Incomplete Spinor receipt");
+    let reply: Value = serde_json::from_str(&line)?;
+    ensure!(
+        reply["jsonrpc"] == "2.0"
+            && reply["id"] == request["id"]
+            && reply.get("error").is_none()
+            && !text(&reply["result"]["message_id"]).trim().is_empty(),
+        "Spinor did not acknowledge message.send"
+    );
+    Ok(())
 }
 
 fn opencode(
@@ -152,10 +189,7 @@ fn opencode(
     };
     let current: Value = serde_json::from_str(&reply)?;
     ensure!(current["data"]["id"] == sid, "OpenCode session mismatch");
-    // A retry of the same range uses the same OpenCode synthetic ID.
-    let first = part(text(&page["events"][0]["id"]))?;
-    let last = page["next"].as_i64().context("Missing feed ordinal")?;
-    let msg = format!("msg_nuum_{actor}_{first}_{last}");
+    let msg = batch_id(actor, page)?;
     let payload = json!({"id":msg,"text":notice,"description":"Nuum updates","delivery":"queue","resume":true});
     let result = run(
         "opencode",
@@ -188,7 +222,12 @@ fn deliver(
     }
     let notice = render(page);
     match route {
+        #[cfg(unix)]
         "claude" => claude(&notice)?,
+        #[cfg(unix)]
+        "spinor" => spinor(actor, page, &notice)?,
+        #[cfg(not(unix))]
+        "claude" | "spinor" => bail!("{route} inbox requires Unix domain sockets"),
         "codex" => {
             run(
                 "codex",

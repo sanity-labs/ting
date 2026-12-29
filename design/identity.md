@@ -44,6 +44,7 @@ The CLI can derive a default from a harness session. These are conventions for c
 | `CODEX_THREAD_ID` | `codex:<thread-id>` |
 | `CLAUDE_CODE_SESSION_ID` | `claude:<session-id>` |
 | `OPENCODE_SESSION_ID` | `opencode:<session-id>` |
+| `SPINOR_SESSION_ID` | `spinor:<session-id>` |
 | Application | For example, `cottn:agent:1234` |
 
 A fork with a new harness ID gets a different default. An explicitly shared identity intentionally survives a fork. The CLI still uses the actual harness context to deliver notifications. A worker with a fixed Cottn identity can receive a notification in its current Claude conversation.

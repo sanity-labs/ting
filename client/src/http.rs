@@ -117,6 +117,7 @@ impl Client {
                 ("claude", "CLAUDE_CODE_SESSION_ID"),
                 ("codex", "CODEX_THREAD_ID"),
                 ("opencode", "OPENCODE_SESSION_ID"),
+                ("spinor", "SPINOR_SESSION_ID"),
             ] {
                 if cli.harness.as_ref().is_some_and(|v| v != h) {
                     continue;

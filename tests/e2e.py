@@ -1477,6 +1477,71 @@ else:
                 self.assertIn("Claude test", notice["message"]["content"])
                 self.assertNotIn("only-local", str(notice))
 
+    def test_spinor_delivery(self):
+        self.connect("a", self.uu)
+        env = {
+            "SPINOR_SESSION_ID": "s-test",
+            "SPINOR_MESSAGING_SOCKET": str(Path(self.tmp) / "inbox"),
+            "SPINOR_MESSAGING_TOKEN": "only-local",
+        }
+        self.call("status", actor="nested", env=env, error="--harness")
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(env["SPINOR_MESSAGING_SOCKET"])
+            sock.listen(1)
+            sock.settimeout(5)
+
+            def exchange(reply=None):
+                with sock.accept()[0] as conn, conn.makefile() as stream:
+                    conn.settimeout(5)
+                    if "SPINOR_MESSAGING_TOKEN" in env:
+                        self.assertEqual(
+                            json.loads(stream.readline()),
+                            {"type": "auth", "token": "only-local"},
+                        )
+                    request = json.loads(stream.readline())
+                    self.assertEqual(request["jsonrpc"], "2.0")
+                    self.assertEqual(request["method"], "message.send")
+                    self.assertNotIn("only-local", str(request))
+                    if reply is not None:
+                        response = {"jsonrpc": "2.0", "id": request["id"], **reply}
+                        conn.sendall((json.dumps(response) + "\n").encode())
+                    return request["params"]
+
+            proc, recipient = self.connect(None, self.uu, native=True, env=env)
+            self.assertEqual(
+                self.call("iam", "--identity", "spinor:s-test")["actor_id"], recipient
+            )
+            legacy = {"X-Nuum-Harness": "spinor", "X-Nuum-External": "s-test"}
+            self.assertEqual(self.http("GET", "status", **legacy)["actor_id"], recipient)
+            self.send(recipient, "Spinor test", data="SECRET BODY")
+            first = exchange()  # Lose the receipt after accepting the message.
+            self.assertTrue(first["request_id"])
+            self.assertIn("Spinor test", first["body"])
+            self.assertNotIn("SECRET BODY", first["body"])
+            self.assertEqual(exchange({"error": {"code": -32000}}), first)
+            receipt = {"result": {"message_id": "message-1"}}
+            self.assertEqual(exchange({"id": "wrong", **receipt}), first)
+            self.wait_for_cursor(recipient, 0)
+            self.assertEqual(exchange(receipt), first)
+            self.wait_for_cursor(recipient, 1)
+            stop(proc)
+
+            del env["SPINOR_MESSAGING_TOKEN"]
+            _, resumed = self.connect(
+                "nested",
+                "--harness", "spinor",
+                "--deliver", "spinor",
+                native=True,
+                env=env,
+            )
+            self.assertEqual(resumed, recipient)
+            self.send(recipient, "Second notice")
+            second = exchange({"result": {"message_id": "message-2"}})
+            self.assertNotEqual(second["request_id"], first["request_id"])
+            self.assertIn("Second notice", second["body"])
+            self.assertNotIn("Spinor test", second["body"])
+            self.wait_for_cursor(recipient, 2)
+
     def test_worker_sleep_and_new_arrival(self):
         _, a = self.connect("a", self.uu)
         listener, b = self.connect("b", self.uu)

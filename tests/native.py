@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from e2e import BIN, ENV, ROOT, line, stop
@@ -82,6 +83,55 @@ with open("trace","w") as trace:
 """
 
 
+def spinor(root, mock):
+    (root / "watch.py").write_text(WATCH)
+    (root / "config.toml").write_text(
+        f"""version = 1
+builtin_roles = false
+[providers.local]
+protocol = "openai-chat"
+adapter = "generic-openai-chat"
+base_url = "http://127.0.0.1:{mock.server_port}/v1"
+anonymous = true
+"""
+        + "".join(
+            f'[roles.{role}]\nprovider = "local"\nmodel = "fake"\n'
+            for role in ("epic", "frontier", "workhorse", "flash")
+        )
+    )
+    mock.started = False
+    mock.finished = threading.Event()
+    mock.delivered = threading.Event()
+    mock.marker = "nuum-notice-" + secrets.token_hex(16)
+    owner = subprocess.Popen(
+        ["spinor", "--rpc", "--local-only", "--config", "config.toml", "--data-dir", "data"],
+        cwd=root,
+        env=dict(ENV, HOME=str(root)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        bufsize=0,
+    )
+
+    def rpc(i, method, **params):
+        request = dict(jsonrpc="2.0", id=i, method=method, params=params)
+        owner.stdin.write((json.dumps(request) + "\n").encode())
+        reply = json.loads(line(owner.stdout))
+        assert reply["id"] == i and "result" in reply, reply
+
+    try:
+        rpc(1, "initialize", version="2026-11-01", client=dict(name="nuum", version="1"))
+        rpc(2, "session.open", mode="create", cwd=str(root))
+        rpc(3, "prompt.submit", request_id="initial", prompt="nuum-initial", mode="direct")
+        assert mock.finished.wait(10), "Spinor did not run the background command"
+        mock.trigger = time.monotonic()
+        (root / "ready").write_text(mock.marker)
+        assert mock.delivered.wait(15), "Spinor did not deliver the notice to the model"
+    finally:
+        (root / "stop").touch()
+        owner.stdin.close()
+        stop(owner)
+
+
 def test(mode, tmp):
     root = tmp / "home"
     root.mkdir()
@@ -133,7 +183,9 @@ def test(mode, tmp):
         with probe.ProbeServer(("127.0.0.1", 0), model) as mock:
             threading.Thread(target=mock.serve_forever, daemon=True).start()
             try:
-                if mode == "opencode":
+                if mode == "spinor":
+                    spinor(root, mock)
+                elif mode == "opencode":
                     shared.test(root, mock, native=True)
                 else:
                     probe.exercise(
@@ -154,8 +206,9 @@ def test(mode, tmp):
 
 
 if __name__ == "__main__":
-    for mode in sys.argv[1:] or ["claude", "codex", "opencode", "opencode-once"]:
-        assert mode in ("claude", "codex", "opencode", "opencode-once")
+    modes = ["claude", "codex", "opencode", "opencode-once", "spinor"]
+    for mode in sys.argv[1:] or modes:
+        assert mode in modes
         with tempfile.TemporaryDirectory(prefix="nuum-") as tmp:
             print("Checking", mode, flush=True)
             test(mode, Path(tmp).resolve())

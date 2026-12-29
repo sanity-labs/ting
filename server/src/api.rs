@@ -189,7 +189,7 @@ pub async fn handle(
     if !harness.is_empty() || !external.is_empty() {
         if !identity.is_empty()
             || !session.is_empty()
-            || !matches!(harness.as_str(), "codex" | "claude" | "opencode")
+            || !matches!(harness.as_str(), "codex" | "claude" | "opencode" | "spinor")
         {
             return Err(invalid("Ambiguous identity or unknown harness"));
         }

@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "harness", hide = true)]
     pub session: Option<String>,
     /// Choose a harness when nested
-    #[arg(long, global = true, help_heading = "Global options", value_parser = ["claude","codex","opencode"])]
+    #[arg(long, global = true, help_heading = "Global options", value_parser = ["claude","codex","opencode","spinor"])]
     pub harness: Option<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
@@ -251,7 +251,7 @@ pub enum Cmd {
         #[command(flatten)]
         profile: Profile,
         /// Route notifications to a harness or stream JSON lines
-        #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode"])]
+        #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode","spinor"])]
         deliver: String,
     },
     /// Add a space to saved joins without restarting
