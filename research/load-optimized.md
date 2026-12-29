@@ -2,6 +2,38 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Workflow handoffs
+
+At `0116171` on Apple M4 the host was about 85% idle before each benchmark,
+with no other project jobs running. Each scenario ran three times in a separate
+process with a fresh server per run. Push latency runs from publication request
+to receipt by a simulated connector. For competing claims it starts with the
+first attempt. Real harness processing time is outside these measurements.
+
+| Scenario | Workload runs (s) | Median | Push p95 | Push p99 | HTTP 503s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| File subscriptions | 8.92, 8.74, 8.80 | 8.80 s | 48.03 ms | 52.40 ms | 0 |
+| Workflow handoffs | 13.38, 13.58, 13.44 | 13.44 s | 62.75 ms | 73.69 ms | 0 |
+
+```sh
+node tests/benchmark.mjs --workflows
+```
+
+The `workflow-handoff` scenario uses 1,000 connected actors in one space,
+64 concurrent foreground requests and five rounds. Each round creates
+1,000 files with pending tasks. Neighbors in groups of ten race in pairs
+for each task. Exactly one claim must succeed and the other must return
+409. The winner assigns the task to the other actor and returns it to
+pending in one guarded update. A third actor addresses a review note to
+the resource and the previous assignee. The new assignee completes the
+task using assignment and state guards.
+
+The winner receives the claim, handoff and note. The reviewer receives
+the handoff, note and completion. Each run verified all 30,000 pushes
+against saved feed entries, including cursor progress. This gives a first
+timing baseline for this workload. The test fails on incorrect results
+or any HTTP 503. The file benchmark retains its own timing limits.
+
 ## File subscriptions, single-space push
 
 The current benchmark scenario is `push-1-feed-cursor`. It preserves the scale and thresholds of `push-1-tracked-files`. Each group of ten subscribes to an ordinary file. Each round covers 1,000 subscriptions, 2,000 DMs, 100 mixed posts, 1,000 cancellations by subscription ID, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one subscriber to verify deduplication. The subtree workload uses the same counts with `/group-N/**` matching `/group-N/notes`.
