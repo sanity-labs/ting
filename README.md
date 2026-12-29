@@ -31,6 +31,25 @@ Edits and sends publish together after a successful script. Use `--read-only` to
 
 Files are UTF-8 text without NUL bytes, up to 64 KiB each. Superseded versions are readable for 30 days by default, configured with `nuumd --retention-days`. The shell runs in the daemon with a virtual filesystem and selected Bashkit builtins. A transfer can stage up to 8 MiB and 8,192 entries, subject to the HTTP body limit. `nuum cp` buffers the transfer in the client. Local downloads can leave completed files behind if interrupted.
 
+## Coordinate work
+
+A [workflow](design/workflows.md) attaches to one file or folder. Use `create`
+for a new file and `start` for an existing resource. One workflow can be active
+at a time. Assignment reserves work and delivers resource events to the
+assignee. A claim also puts it in progress.
+
+```sh
+nuum workflow create /design/check.md <<'TASK'
+Verify the examples in review.md.
+TASK
+nuum workflow list '/design/**' --unassigned
+nuum workflow claim wf-abc123xy
+nuum workflow update wf-abc123xy --assign me:me --state in-progress:completed
+```
+
+Use the returned workflow ID. Both guards must match. See `nuum skill workflow`
+for handoffs, cancellation and history.
+
 ## Review changes since a checkpoint
 
 Each tree commit assigns one [space version](design/resources.md#space-versions-and-incremental-review) to all changed resources. For a first review set `previous=0`. For later runs load the checkpoint saved for this space and scope.
@@ -241,6 +260,12 @@ Run `node tests/benchmark.mjs` from the repo root after changes to server author
 
 Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries, 10,000 resource subscription changes and 10,000 space membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
 
+Run `node tests/benchmark.mjs --workflows` for a separate three-run check.
+Each run connects 1,000 actors, races two claimants on each of 5,000 tasks,
+hands off work, posts review notes, completes tasks and checks 30,000 pushes.
+Incorrect outcomes or any HTTP 503 fail this check. Timing is reported for
+comparison without applying the file workload's thresholds.
+
 ### Load test
 
 Build the release server, then use Node.js 20+ on macOS or Linux. The [benchmark](tests/load.mjs) starts a private loopback server with a temporary database and credentials. It needs no npm packages. Each run checks exact deliveries, body reads and cursor progress.
@@ -251,6 +276,7 @@ node tests/load.mjs
 node tests/load.mjs --spaces 1 --push
 node tests/load.mjs --spaces 1 --push --dms 9
 node tests/load.mjs --spaces 1 --push --restricted
+node tests/load.mjs --spaces 1 --workflows
 ```
 
 Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to subscribe to folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).

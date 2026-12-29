@@ -18,6 +18,7 @@ const { values } = parseArgs({
     dms: { type: "string", default: "2" },
     rounds: { type: "string", default: "5" },
     concurrency: { type: "string", default: "64" },
+    workflows: { type: "boolean", default: false },
     push: { type: "boolean", default: false },
     json: { type: "boolean", default: false },
     restricted: { type: "boolean", default: false },
@@ -31,7 +32,8 @@ const [size, spaces, rounds, concurrency] = [
   values.rounds,
   values.concurrency,
 ].map(Number);
-const push = values.push;
+const workflows = values.workflows;
+const push = values.push || workflows;
 const dms = Number(values.dms);
 assert(
   Number.isSafeInteger(dms) && dms >= 1 && dms <= 99,
@@ -202,6 +204,11 @@ async function call(op, a, method, path, data, key) {
         continue;
       }
     }
+    if (status === 409 && op === "claim") {
+      assert.equal(JSON.parse(raw).error, "conflict");
+      record("lost-claim", clock() - start);
+      return null;
+    }
     if (status !== 200)
       throw new Error(op + " HTTP " + status + " " + raw.slice(0, 160));
     record(op, clock() - start);
@@ -235,7 +242,8 @@ async function poll(a) {
   const start = clock();
   try {
     let confirmation;
-    while (a.seen.size < (a.i % groupSize === 0 ? dms : dms + 1)) {
+    const total = workflows ? 6 : a.i % groupSize === 0 ? dms : dms + 1;
+    while (a.seen.size < total) {
       if (clock() - start > 60000)
         throw new Error("Timed out waiting for actor " + a.i);
       const batch = await call("poll", a, confirmation ? "POST" : "GET",
@@ -250,8 +258,9 @@ async function poll(a) {
           "Duplicate push or leaked body",
         );
         a.seen.add(e.id);
-        assert(sentAt.has(e.tldr), "Unexpected message in push");
-        record("delivery", clock() - sentAt.get(e.tldr));
+        const key = eventKey(e);
+        assert(sentAt.has(key), "Unexpected event in push: " + key);
+        record("delivery", clock() - sentAt.get(key));
       }
       assert.equal(batch.next, a.delivered);
       confirmation = { through: batch.next };
@@ -271,6 +280,75 @@ async function subscription(a, on) {
   else assert.equal(result.id, a.subscription);
 }
 const sentAt = new Map();
+const eventKey = (e) => e.workflow ? e.workflow.id + "/" + e.workflow.state : e.tldr;
+
+// In a ring, each actor competes twice, once on its own task and once on
+// the previous actor's. A third actor posts a note to the file and the
+// previous assignee. Each pair must receive exactly six copies altogether.
+async function workflowRound(r) {
+  const start = clock();
+  sentAt.clear();
+  const work = (a, op, query) =>
+    call(op, a, "POST", "spaces/" + a.space + "/resources",
+      { op: "workflow", query }, op + "-" + a.i + "-" + (query.id ?? r));
+  await all(agents, async (a) => {
+    a.seen = new Set();
+    a.expected = [];
+    const target = "/task-" + r + "-" + a.i + ".md";
+    const task = await work(a, "create", { kind: "create", target, content: "Review " + target });
+    assert.equal(task.state, "pending");
+    assert.equal(task.assignee, null);
+    a.task = task;
+  });
+  const listeners = Promise.all(agents.map(poll));
+  listeners.catch((e) => { fatal = e; });
+  await sleep(200 + Math.floor((size - 1) / 50) * 10);
+  assert.equal(active, size, "Failed to start all pollers");
+
+  // Queue both contenders next to one another without exceeding concurrency.
+  await all(agents.flatMap((owner) => [owner, next(owner)].map((actor) =>
+    ({ owner, actor }))), async ({ owner, actor }) => {
+    const { id } = owner.task;
+    if (!sentAt.has(id + "/in-progress")) sentAt.set(id + "/in-progress", clock());
+    const won = await work(actor, "claim", { kind: "claim", id });
+    if (won) {
+      assert.equal(won.state, "in-progress");
+      assert.equal(won.assignee, actor.id);
+      assert(!owner.task.winner, "Two successful claims");
+      owner.task.winner = actor;
+    }
+  });
+  await all(agents, async (a) => {
+    const { id, winner, path } = a.task;
+    assert(winner, "Neither actor won");
+    const reviewer = winner === a ? next(a) : a;
+    const note = "review-" + id;
+    winner.expected.push(id + "/in-progress", id + "/pending", note);
+    reviewer.expected.push(id + "/pending", note, id + "/completed");
+    sentAt.set(id + "/pending", clock());
+    const handoff = await work(winner, "handoff", {
+      kind: "update", id, assign: "me:" + reviewer.id, state: "in-progress:pending",
+    });
+    assert.equal(handoff.assignee, reviewer.id);
+    sentAt.set(note, clock());
+    await call("post", prev(a), "POST", "spaces/" + a.space + "/messages",
+      { tldr: note, to: [winner.id, path] }, note);
+    sentAt.set(id + "/completed", clock());
+    const done = await work(reviewer, "complete", {
+      kind: "update", id, assign: "me:me", state: "pending:completed",
+    });
+    assert.equal(done.state, "completed");
+  });
+  await listeners;
+  await all(agents, async (a) => {
+    const { items } = await call("feed", a, "GET", "feed?after=" + a.after);
+    assert.deepEqual(items.map(eventKey).sort(), a.expected.sort());
+    assert.deepEqual(new Set(items.map((e) => e.id)), a.seen);
+    a.after = items[0].ordinal;
+    assert.equal(a.after, a.delivered);
+  });
+  log("workflow round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
+}
 async function round(r) {
   const start = clock();
   sentAt.clear();
@@ -364,6 +442,7 @@ async function run() {
     concurrency,
     push,
     dms,
+    workflows,
     subtrees: values.subtrees,
     restricted: values.restricted,
   });
@@ -386,7 +465,7 @@ async function run() {
         identity: "load:" + a.i,
         spaces: [a.space],
         users: "*",
-        actions: ["message.send", "resource.read"],
+        actions: ["message.send", "resource.read", ...(workflows ? ["resource.write"] : [])],
         manage: { subscriptions: true },
       });
       assert(role.token.startsWith("nuum_"));
@@ -401,7 +480,7 @@ async function run() {
     assert(info.connected);
   });
   // Seed ordinary text files with the unrestricted parent credential.
-  await all(ids, async (space, i) => {
+  if (!workflows) await all(ids, async (space, i) => {
     const writer = { i: "setup-" + i };
     await call("seed-join", writer, "PUT", "spaces/" + space + "/join", {});
     const script = leaders
@@ -427,11 +506,12 @@ async function run() {
       );
       renewAt = clock() + 10000;
     }
-    await round(r);
+    if (workflows) await workflowRound(r);
+    else await round(r);
     resources();
   }
-  const messages = (dms * size + 2 * leaders.length) * rounds;
-  const delivered = ((dms + 1) * size - leaders.length) * rounds;
+  const messages = (workflows ? size : dms * size + 2 * leaders.length) * rounds;
+  const delivered = (workflows ? 6 * size : (dms + 1) * size - leaders.length) * rounds;
   const workload = report("workload", start);
   const { seconds } = workload;
   log(
@@ -466,6 +546,7 @@ async function run() {
     console.log(
       JSON.stringify({
         restricted: values.restricted,
+        workflows,
         subtrees: values.subtrees,
         setup,
         workload,

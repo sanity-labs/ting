@@ -13,8 +13,10 @@ const reference = {
 };
 // Allow 25% on elapsed time and 50% on push p95 (milliseconds).
 const limits = { seconds: 10.65, p95: 63.45 };
+const workflows = process.argv[2] === "--workflows";
 const args = [
   "tests/load.mjs",
+  ...(workflows ? ["--workflows"] : []),
   "--json",
   "--push",
   "--spaces",
@@ -39,7 +41,10 @@ function measure() {
   );
   const { setup, workload, teardown, maxPolls, maxRssMiB, maxThreads } = result;
   assert.equal(maxPolls, 1000);
-  const expected = {
+  const expected = workflows ? {
+    create: 5000, claim: 5000, "lost-claim": 5000, handoff: 5000, post: 5000,
+    complete: 5000, delivery: 30000, feed: 5000, confirm: 5000,
+  } : {
     dm: 10000,
     post: 1000,
     delivery: 14500,
@@ -78,7 +83,7 @@ function compare(runs) {
       "Invalid " + key,
     );
     median[key] = values.sort((a, b) => a - b)[1];
-    if (key in limits && median[key] > limits[key])
+    if (!workflows && key in limits && median[key] > limits[key])
       failures.push(key + " exceeds " + limits[key].toFixed(2));
   }
   if (runs.some((r) => r.http503 !== 0))
@@ -86,7 +91,7 @@ function compare(runs) {
   return { median, failures };
 }
 
-assert.equal(process.argv.length, 2, "Use tests/load.mjs for custom options");
+assert.equal(process.argv.length, workflows ? 3 : 2, "Use tests/load.mjs for custom options");
 execFileSync(
   "cargo",
   ["build", "--locked", "--release", "-p", "nuumd", "--target-dir", "target"],
@@ -101,7 +106,8 @@ const host = {
   cpu: cpus()[0].model,
   node: process.version,
 };
-console.log("File subscriptions, single-space push", revision, host.cpu, "vs Apple M4 reference (65d9506)");
+if (workflows) console.log("Workflows, single-space push", revision, host.cpu);
+else console.log("File subscriptions, single-space push", revision, host.cpu, "vs Apple M4 reference (65d9506)");
 const runs = [];
 for (let i = 1; i <= 3; i++) {
   const run = measure();
@@ -116,10 +122,10 @@ const entry = {
   date: new Date().toISOString(),
   revision,
   host,
-  scenario: "push-1-feed-cursor",
+  scenario: workflows ? "workflow-handoff" : "push-1-feed-cursor",
   runs,
-  reference,
-  limits,
+  reference: workflows ? null : reference,
+  limits: workflows ? null : limits,
   median,
   failures,
 };
@@ -127,10 +133,12 @@ appendFileSync(history, JSON.stringify(entry) + "\n");
 console.table(
   Object.keys(reference).map((metric) => ({
     metric,
-    reference: reference[metric],
     median: +median[metric].toFixed(2),
-    change: ((median[metric] / reference[metric] - 1) * 100).toFixed(1) + "%",
-    limit: limits[metric]?.toFixed(2) ?? "report only",
+    ...(!workflows && {
+      reference: reference[metric],
+      change: ((median[metric] / reference[metric] - 1) * 100).toFixed(1) + "%",
+      limit: limits[metric]?.toFixed(2) ?? "report only",
+    }),
   })),
 );
 console.log("Saved", history);
