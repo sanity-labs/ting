@@ -25,23 +25,24 @@ Shell utilities interpret filenames as usual. After `cd /design`, `cat auth.md` 
 
 ## One reference grammar
 
-Use the same parser for Nuum resource arguments, wiki links and references returned by the service. In a message or document, resolve local references in the originating space, even when reading from a combined inbox. Preserve the difference between a path and an ID until the operation needs a concrete object.
+**`uu12345:/design/auth.md` is the canonical global reference to a resource by path.** The space ID acts as the host. Use the same spelling in Nuum commands, wiki links, messages, search results and API responses. A reference copied from a result must work unchanged in another space or with no default selected.
 
 | Spelling | Meaning |
 | --- | --- |
-| `/` | Root of the current space |
-| `/design/auth.md` | Absolute path in the current space |
-| `//uu12345/` | Root of the named space |
-| `//uu12345/design/auth.md` | Absolute path in the named space |
-| `nuum://uu12345/design/auth.md` | URI spelling of the same qualified path |
-| `res-7h2k9abc` | Stable resource ID |
-| `uu12345.res-7h2k9abc` | Stable resource ID qualified by its space |
+| `uu12345:/` | Root of the named space |
+| `uu12345:/design/auth.md` | Absolute path in the named space |
+| `:/design/auth.md` | Absolute path in the default space |
+| `/design/auth.md` | Absolute path where a space is already understood |
+| `res-7h2k9abc` | Stable resource ID in the current space |
+| `uu12345:res-7h2k9abc` | Stable resource ID in the named space |
 | `iam-def23` | Actor address |
-| `uu12345.msg-123456789abc` | Existing qualified message reference |
+| `uu12345.msg-123456789abc` | Existing v1 message reference |
 
-Parse the URI and double slash before the single slash. Never collapse the two leading slashes. A bare string is an ID candidate. Reject `README.md` as an invalid ID and suggest `/README.md`. Do not try a relative path or search other spaces on failure. An ID-shaped filename such as `/res-7h2k9abc` is still a path. Inbox ordinals remain local to commands that explicitly accept them.
+**A path follows a location. An ID follows an object.** If the file moves and another takes its place, `uu12345:/design/auth.md` opens the replacement. `uu12345:res-7h2k9abc` still opens the original. Return both the canonical path reference and stable ID in structured resource results. Never reuse an archived resource's ID.
 
-**A path follows a location. An ID follows an object.** If a document moves and a new one takes its place, a path link opens the replacement. An ID link opens the original. A qualified resource identity includes its space. Keep that qualification when copying a reference out of its original context. Never reuse an archived resource's ID.
+- In Nuum resource arguments, `/` and `:/` use the selected space. In a message or document, they use the originating space, even when viewed from a combined inbox. Emit an explicit space ID when sharing a reference outside that context.
+- [`nuum cp`](#copying-between-hosts-and-spaces) also accepts local filesystem paths. There `/design/auth.md` is on the host and `:/design/auth.md` is in the default space. Inside `nuum exec`, ordinary Unix commands see only the mounted space.
+- Parse the optional space qualifier first. A leading slash after it denotes a path. Otherwise require a recognized ID. Reject `uu12345:README.md` and suggest `uu12345:/README.md`. An ID-shaped filename such as `/res-7h2k9abc` is still a path. Never search other spaces on failure. Inbox ordinals remain local to commands that explicitly accept them.
 
 ## A link is passive
 
@@ -49,7 +50,7 @@ Suppose a document in `uuabc12` contains this paragraph.
 
 ```markdown
 Review [[/projects/nuum/security.ch]] with [[iam-def23]].
-The shared policy lives in [[//uu12345/design/auth.md]].
+The shared policy lives in [[uu12345:/design/auth.md]].
 ```
 
 Saving the document succeeds even if the author cannot read the policy, the policy has moved or its server is offline. Store the written reference. A local index can record outgoing links for search. Writing, indexing, reading or routing the source never fetches the target, writes a remote backlink or notifies anyone mentioned.
@@ -57,7 +58,8 @@ Saving the document succeeds even if the author cannot read the policy, the poli
 A reader can follow the link explicitly. The host client accepts qualified references in Nuum operations. To use a Unix command, select the destination before starting the shell.
 
 ```sh
-nuum search "rotation" //uu12345/design/auth.md
+nuum meta uu12345:/design/auth.md
+nuum search "rotation" uu12345:/design/auth.md
 nuum exec --space uu12345 'cat /design/auth.md'
 ```
 
@@ -71,7 +73,7 @@ A delivered message can contain the same link. The [durable inbox copy](routing.
 
 Today a configured Nuum installation can locate its own spaces. A shared registry and an actor's combined inbox are conveniences of the installation. A space must be able to operate without opening another space's database. A future client may resolve two spaces to different servers. Keep that lookup outside the space database and its workers. No cross-space transactions, remote joins, synchronized indexes or shared event ordering are required.
 
-Short space IDs are unique within an installation. Two independent installations may both have a `uu12345`. The syntax for a globally qualified authority, discovery, trust and credential selection remain open. Until a destination is unambiguous, fail resolution. A reference embedded in text cannot choose an arbitrary network endpoint or cause the client to forward a source credential to another server.
+A global reference works across spaces within an installation. Short space IDs are unique within that installation. Two independent installations may both have a `uu12345`. Federation still needs a way to disambiguate installations, establish trust and select credentials. Until a destination is unambiguous, fail resolution. A reference embedded in text cannot choose an arbitrary network endpoint or cause the client to forward a source credential to another server.
 
 ## Resources and conventions
 
@@ -120,13 +122,13 @@ nuum search 'key rotation' '/projects/**' --ext md --updated-since 7d
 nuum search --assigned-to me --state open '/projects/**/*.task'
 ```
 
-In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope. Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [tracking](#tracking-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
+In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope, including a [space-qualified reference](#one-reference-grammar). Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [tracking](#tracking-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
 
 Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
 Maintain a SQLite FTS5 index per space over current names, titles, descriptions and searchable text. Binary files match by metadata only. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
-Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
+Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
 ## One message, many destinations, one space
 
@@ -175,11 +177,11 @@ nuum cp :/design/auth.md uuabc12:/review/auth.md
 nuum cp -r uu12345:/design uuabc12:/archive/
 ```
 
-Only `:/` needs a default. Fail if it is ambiguous. Explicit endpoints never change the default or connector subscriptions. The prefix identifies a configured space, never an arbitrary network address. A qualified URI such as `nuum://uu12345/design/auth.md` also works. Use `./` to disambiguate local names. Keep this host syntax specific to `nuum cp`. Documents and messages use the [resource reference grammar](#one-reference-grammar).
+Use the same [global references](#one-reference-grammar) as everywhere else. Only `:/` needs a default. Fail if it is ambiguous. Explicit endpoints never change the default or connector subscriptions. The prefix identifies a configured space, never an arbitrary network address. Use `./` to disambiguate local names.
 
 Use `-r` for directories, including empty ones. An existing destination directory receives the source under its basename. The last example creates or merges `/archive/design` if `/archive` exists. An absent destination names the copy itself. Leave unrelated entries alone and reject file/directory mismatches.
 
-Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. Links stay literal, so `[[/README.md]]` in a copied document resolves in the destination space. A download creates ordinary local files with no hidden Nuum state.
+Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. Links stay literal. After a copy to another space, `[[/README.md]]` resolves in the destination and `[[uu12345:/README.md]]` still points to `uu12345`. A download creates ordinary local files with no hidden Nuum state.
 
 ### One client, independent spaces
 
@@ -241,6 +243,7 @@ The first retention policy covers text files. Binary version retention, handling
 - Copy between two explicit spaces with no default. Repeat using `:/` for one endpoint. Verify independent grants, destination-only events and no partial publication after a source read fails. Resolve both endpoints to the same space and reject a recursive self-copy.
 - Assign and track a directory, a binary file and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
+- Take `uu12345:/design/auth.md` from a search result. Use it unchanged in `nuum meta`, `nuum cp` and a wiki link from another space. Repeat with no default. Verify that copying the document preserves the qualified target.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
 - Resolve `/res-7h2k9abc` and `res-7h2k9abc` independently. Move the original file, reuse its path and verify links, a pending edit and an existing thread.
 - Address an actor directly and through two tracked resources. Deliver once. Add a destination in another space and verify that neither space gets a message.
