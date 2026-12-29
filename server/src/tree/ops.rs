@@ -1,16 +1,21 @@
 use super::*;
 use commit::Effect;
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-pub(super) fn pattern(key: &str) -> Result<GlobMatcher> {
-    if key.len() > 2048 || key.contains(['[', ']', '{', '}', '?', '\\']) {
-        return Err(invalid("Use * or ** for path patterns"));
-    }
-    Ok(GlobBuilder::new(key)
+// Only path arguments are patterns. A stable ID may resolve to a path
+// containing metacharacters, which must still be treated literally.
+pub(super) const META: [char; 6] = ['*', '?', '[', '{', '}', '\\'];
+
+pub(super) fn pattern(key: &str) -> Result<GlobSet> {
+    let glob = GlobBuilder::new(key)
         .literal_separator(true)
+        .backslash_escape(true)
         .build()
-        .map_err(|_| invalid("Invalid path pattern"))?
-        .compile_matcher())
+        .map_err(|e| invalid(e.to_string()))?;
+    GlobSetBuilder::new()
+        .add(glob)
+        .build()
+        .map_err(|e| invalid(e.to_string()))
 }
 fn expression(s: &str) -> Result<String> {
     let mut terms = vec![];
@@ -76,8 +81,8 @@ impl Tree {
         }
         let mut current = Map::new();
         let mut q = self.db.prepare_cached(
-            "SELECT actor,target FROM trackers WHERE target=?1
-             UNION ALL SELECT actor,target FROM trackers WHERE target GLOB '/*' AND nuum_match(target,?2)"
+            "SELECT actor,target FROM trackers WHERE glob=0 AND target IN (?1,?2)
+             UNION ALL SELECT actor,target FROM trackers WHERE glob=1 AND nuum_match(target,?2)",
         )?;
         let mut rows = q.query(params![id, p])?;
         while let Some(r) = rows.next()? {
@@ -87,9 +92,15 @@ impl Tree {
             }
         }
         for effect in &self.actions {
-            if let Effect::Track(key, on) = effect
-                && (key == id || (key.starts_with('/') && pattern(key)?.is_match(p)))
-            {
+            let Effect::Track(key, on) = effect else {
+                continue;
+            };
+            let matches = if key.contains(META) {
+                pattern(key)?.is_match(p)
+            } else {
+                key == id || key == p
+            };
+            if matches {
                 current.insert((self.actor.clone(), key.clone()), *on);
             }
         }
@@ -211,18 +222,27 @@ impl Tree {
                     return self
                         .fail("Tracking requires subscription management and writable execution");
                 }
-                let target = if !on && valid(self.local(&key)?, "res-", 8) {
-                    self.local(&key)?.to_string()
-                } else if key.contains('*') {
-                    let path = clean(self.local(&key)?)?;
-                    pattern(&path)?;
-                    path
-                } else {
-                    let p = self.resolve(&key)?;
-                    if virtual_path(&p) {
+                let local = self.local(&key)?;
+                let target = if local.starts_with('/') {
+                    // A location can be watched before it exists, or untracked
+                    // after a move. Do not resolve it to today's occupant.
+                    let path = clean(local)?;
+                    if virtual_path(&path) {
                         return Err(invalid("Not a persistent resource"));
                     }
-                    self.node(&p)?.id
+                    if path.contains(META) {
+                        pattern(&path)?;
+                    }
+                    path
+                } else {
+                    if !valid(local, "res-", 8) {
+                        return Err(invalid("Expected resource ID or absolute path"));
+                    }
+                    if on {
+                        let path = self.resolve(local)?;
+                        self.node(&path)?;
+                    }
+                    local.to_owned()
                 };
                 self.actions.push(Effect::Track(target.clone(), on));
                 return Ok(json!({"target":target,"tracking":on}));
@@ -292,17 +312,17 @@ impl Tree {
             .map(|s| router::duration(&s))
             .transpose()?
             .map(|age| self.at.saturating_sub(age));
-        let scope = if key.contains('*') {
-            clean(self.local(key)?)?
+        let scope = self.resolve(key)?;
+        let first = if self.local(key)?.starts_with('/') {
+            scope.find(META)
         } else {
-            self.resolve(key)?
+            None
         };
-        let matcher = scope.contains('*').then(|| pattern(&scope)).transpose()?;
-        let root = if matcher.is_some() {
-            parent(scope.split('*').next().unwrap())
+        let (root, matcher) = if let Some(i) = first {
+            (parent(&scope[..i]), Some(pattern(&scope)?))
         } else {
             self.node(&scope)?;
-            &scope
+            (scope.as_str(), None)
         };
         self.scopes.insert(root.to_owned());
         let mut scores = Map::new();

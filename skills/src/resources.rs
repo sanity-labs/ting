@@ -12,7 +12,7 @@ pub struct Search {
     /// Force text interpretation of an ID or path
     #[arg(long)]
     pub text: Option<String>,
-    /// File, folder, ID or quoted path pattern (* and **)
+    /// File, folder, stable ID or quoted glob such as '/docs/**/*.{md,txt}'
     #[arg(long)]
     pub scope: Option<String>,
     /// Filename extension
@@ -74,9 +74,9 @@ pub enum Action {
         /// File or folder
         target: String,
     },
-    /// Follow a resource by ID or match paths with * and **
+    /// Track a location, quoted glob or stable resource ID
     Track {
-        /// Path or ID, or quote '/docs/*' for children and '/docs/**' for descendants
+        /// Paths stay in place. IDs follow moves. Quote globs like '/docs/**/[ab]?.md'
         target: String,
     },
     /// Stop following an object or pattern

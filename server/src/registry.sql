@@ -40,5 +40,5 @@ CREATE TEMP TABLE offered(
  agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, checked INTEGER,
  PRIMARY KEY(agent_id,nuum_id)
 ) STRICT;
-PRAGMA user_version=5;
+PRAGMA user_version=6;
 COMMIT;

@@ -29,27 +29,29 @@ fn append(db: &Connection, event: &messages::Event) -> Result<()> {
 }
 
 // Tracking intervals use the original path at publication. Keep the indexed
-// exact-ID lookup separate from glob matching. UNION deduplicates overlaps.
+// ID and path lookups separate from glob matching. UNION deduplicates overlaps.
 const ROUTE: &str = "
-WITH interests AS (
-    SELECT resource_id,seq,lead(seq,1,?3+1) OVER (
+WITH history AS (
+    SELECT resource_id,nuum_is_glob(resource_id) AS glob,seq,lead(seq,1,?3+1) OVER (
         PARTITION BY resource_id ORDER BY seq
     ) AS stop,type
     FROM events
     WHERE actor_id=?1 AND type IN ('resource.track','resource.untrack')
+), interests AS (
+    SELECT resource_id AS target,glob,max(?2,seq) AS lo,min(?3+1,stop) AS hi
+    FROM history WHERE ?5 AND type='resource.track' AND stop>?2 AND seq<?3
 ), eligible(seq) AS (
     SELECT event_seq FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
     SELECT t.seq FROM interests i CROSS JOIN event_targets t
-    WHERE ?5 AND i.type='resource.track' AND i.stop>?2 AND i.seq<?3
-        AND t.resource=i.resource_id AND t.seq>max(?2,i.seq) AND t.seq<min(?3+1,i.stop)
+    WHERE t.resource=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
     SELECT t.seq FROM interests i CROSS JOIN event_targets t
-    WHERE ?5 AND i.type='resource.track' AND i.stop>?2 AND i.seq<?3
-        AND substr(i.resource_id,1,1)='/'
-        AND t.seq>max(?2,i.seq) AND t.seq<min(?3+1,i.stop)
-        AND nuum_match(i.resource_id,t.path)
+    WHERE NOT i.glob AND t.path=i.target AND t.seq>i.lo AND t.seq<i.hi
+    UNION
+    SELECT t.seq FROM interests i CROSS JOIN event_targets t
+    WHERE i.glob AND t.seq>i.lo AND t.seq<i.hi AND nuum_match(i.target,t.path)
 )
 -- Drive primary key lookups from the short candidate list, even without ANALYZE.
 SELECT seq,id FROM eligible CROSS JOIN events USING(seq)

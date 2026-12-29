@@ -154,7 +154,7 @@ nuum meta /rotation.ch
 nuum untrack /rotation.ch
 ```
 
-`.ch` is just a filename convention. Every file and folder works the same way. Track `/docs` for the folder itself, `'/docs/*'` for immediate children or `'/docs/**'` for all descendants. An exact track follows the ID. Patterns follow paths. Quote globs to keep the local shell from expanding them. Leaving a space pauses pushes and preserves its tracks.
+`.ch` is just a filename convention. Every file and folder works the same way. Track `/docs` for the folder itself, `'/docs/*'` for immediate children or `'/docs/**'` for all descendants. Paths stay at their location through moves and replacements. Track a `res-…` ID from `nuum meta` to follow the original object. Tracking and search both accept globset patterns like `'/{docs,design}/**/[ab]?.{md,txt}'`. Quote globs to keep the local shell from expanding them. Leaving a space pauses pushes and preserves its tracks.
 
 ## Identities and subscriptions
 

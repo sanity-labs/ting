@@ -38,7 +38,7 @@ The connector polls for work under its lease. A connected actor's inbox or batch
 The actor database serializes writes. Each pass fixes a high water mark and starts after that actor's checkpoint. The [routing query](../server/src/router/spool.rs) uses two paths into the same log.
 
 - An index on `event_recipients(actor_id, event_seq)` finds direct deliveries by actor and sequence. Explicit targets bypass the age limit.
-- The actor’s tracking events define intervals per target. For `/docs`, match the folder ID through moves using `event_targets(resource,seq)`. For `/docs/*` or `/docs/**`, match immediate children or descendants against the recorded paths in the interval. A replacement file at the old path gets a new ID. Only a pattern can follow the replacement automatically.
+- The actor’s tracking events define intervals per target. An ID follows the object through moves using `event_targets(resource,seq)`. A literal path like `/docs` matches that location using `event_targets(path,seq)`, including any replacement. For globs, match against paths recorded during the interval using the same globset rules as search.
 
 Combine sequence numbers with SQL `UNION` before fetching envelopes. A direct address plus any number of matching patterns and exact tracks produces one copy. Exclude the sender from indirect delivery.
 

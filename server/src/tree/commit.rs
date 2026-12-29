@@ -270,7 +270,7 @@ impl Tree {
                         Self::live(tx, key)?;
                     }
                     let sql = if *on {
-                        "INSERT OR IGNORE INTO trackers VALUES(?,?)"
+                        "INSERT OR IGNORE INTO trackers VALUES(?1,?2,nuum_is_glob(?2))"
                     } else {
                         "DELETE FROM trackers WHERE actor=? AND target=?"
                     };
@@ -457,7 +457,7 @@ impl Tree {
     }
 }
 
-// Exact targets use the ID index. Only patterns need to match paths.
+// IDs and literal paths share an index. Only patterns need to match paths.
 // Deduplicate after the range scans to avoid a full scan in actor order.
 // Replay checks tracking at the event sequence.
 fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
@@ -466,9 +466,9 @@ fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
         "SELECT DISTINCT actor_id FROM (
          SELECT actor_id FROM event_recipients WHERE event_seq>?1
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
-            WHERE t.seq>?1 AND s.target=t.resource
+            WHERE t.seq>?1 AND s.glob=0 AND s.target IN (t.resource,t.path)
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
-            WHERE t.seq>?1 AND s.target GLOB '/*' AND nuum_match(s.target,t.path))",
+            WHERE t.seq>?1 AND s.glob=1 AND nuum_match(s.target,t.path))",
         [after],
     )
 }

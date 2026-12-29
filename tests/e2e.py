@@ -1334,13 +1334,21 @@ BODY
     def test_resource_tracking_depth_and_moves(self):
         self.call("join", self.uu, actor="a")
         self.call("exec", "mkdir -p /docs/sub; echo t >/docs/x; echo t >/docs/sub/y", actor="a")
-        for actor, path in [("folder", "/docs"), ("children", "/docs/*"), ("tree", "/docs/**")]:
-            self.call("join", self.uu, actor=actor)
-            self.call("track", path, actor=actor)
+        rid = self.call("meta", "/docs", actor="a")["id"]
+        actors = {}
+        for actor, path in [
+            ("folder", "/docs"), ("stable", rid),
+            ("children", "/docs/*"), ("tree", "/docs/**"),
+        ]:
+            actors[actor] = self.call("join", self.uu, actor=actor)["actor_id"]
+            self.assertEqual(self.call("track", path, actor=actor)["target"], path)
         self.send("/docs", "folder")
         self.send("/docs/x", "child")
         self.send("/docs/sub/y", "deep")
         self.call("exec", "mv /docs /moved; mkdir /docs; echo fresh >/docs/z", actor="a")
+        self.assertEqual(self.call("meta", "/moved", actor="a")["trackers"], [actors["stable"]])
+        self.assertEqual(self.call("meta", "/docs", actor="a")["trackers"], [actors["folder"]])
+        self.send("/docs", "new folder")
         self.send("/moved", "same folder")
         self.send("/moved/sub/y", "outside")
         self.send("/docs/z", "replacement")
@@ -1348,9 +1356,47 @@ BODY
             self.connect(actor)
             events = self.call("inbox", actor=actor)["items"]
             return [r["summary"] for r in reversed(events) if r["type"] == "message"]
-        self.assertEqual(messages("folder"), ["folder", "same folder"])
+        self.assertEqual(messages("folder"), ["folder", "new folder"])
+        self.assertEqual(messages("stable"), ["folder", "same folder"])
         self.assertEqual(messages("children"), ["child", "replacement"])
         self.assertEqual(messages("tree"), ["child", "deep", "replacement"])
+
+    def test_glob_tracking_and_search(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("track", "/future", actor="b")
+        self.call("untrack", "/future", actor="b")
+        self.call("exec", """mkdir -p /docs/sub /src
+echo text >/docs/a1.md
+echo text >/docs/a2.txt
+echo text >/docs/sub/b5.md
+echo text >/src/a3.md
+echo text >'/docs/[draft].md'
+""", actor="a")
+        patterns = {
+            "/{src,docs}/a?.md": ["/docs/a1.md", "/src/a3.md"],
+            "/docs/**/[ab][0-9].{md,txt}": ["/docs/a1.md", "/docs/a2.txt", "/docs/sub/b5.md"],
+            "/docs/[!b]?.txt": ["/docs/a2.txt"],
+            r"/docs/\[draft\].md": ["/docs/[draft].md"],
+        }
+        for pattern, expected in patterns.items():
+            hits = self.call("search", pattern, actor="a")["items"]
+            self.assertEqual(sorted(item["path"] for item in hits), expected)
+            self.call("track", pattern, actor="b")
+        self.call("track", "/docs/[", actor="b", error="422")
+        paths = sorted(set().union(*patterns.values()))
+        for path in paths:
+            self.assertEqual(self.call("meta", path, actor="a")["trackers"], [b])
+            self.send(path, path)
+        self.call("untrack", "/{src,docs}/a?.md", actor="b")
+        self.send("/src/a3.md", "outside")
+        listener, _ = self.connect("b")
+        items = self.call("inbox", actor="b")["items"]
+        self.assertEqual([e["tldr"] for e in reversed(items)], paths)
+        self.send("/docs/a2.txt", "live")
+        for _ in range(len(items)):
+            line(listener.stdout)
+        self.assertEqual(json.loads(line(listener.stdout))["tldr"], "live")
 
     def test_resource_distribution_and_replies(self):
         u = self.uu

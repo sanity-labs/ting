@@ -18,10 +18,21 @@ nuum assign /docs/a.md me
 nuum complete /docs/a.md
 ```
 
-Track `/docs` for the folder itself, `'/docs/*'` for its children or
-`'/docs/**/*.md'` for Markdown at any depth. Tracking and search patterns
-support `*` and `**` only. Quote patterns. An exact track follows an ID
-through moves. A pattern follows locations. Read the
+A path tracks a location, even before a file exists. A `res-…` ID from
+`nuum meta` follows an object through moves. Untrack with the same selector.
+Quote globs so the host shell passes them through.
+
+```sh
+nuum track /docs
+nuum track res-7h2k9abc
+nuum track '/docs/**'
+nuum track '/{docs,design}/**/[ab]?.{md,txt}'
+```
+
+`/docs` tracks the folder itself. `/docs/*` matches its immediate children
+and `/docs/**` matches all descendants. Tracking and search use globset
+with `?`, ranges, negated classes, brace alternatives and backslash escapes.
+Use `'/docs/\[draft\].md'` for literal brackets. Read the
 ledger with `nuum inbox`. `nuum untrack` stops new matches. Ownership,
 assignments and tracking live outside file content. Any file or folder
 can receive assignments and messages. A `.ch` suffix is a convention.

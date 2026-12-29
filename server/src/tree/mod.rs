@@ -515,29 +515,31 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
 // Match historical subscription patterns against the path at publication.
 pub fn register(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    db.create_scalar_function("nuum_is_glob", 1, flags, |ctx| {
+        Ok(ctx.get_raw(0).as_str()?.contains(ops::META))
+    })?;
     // SQLite auxiliary data is discarded when the pattern comes from a
     // column. Reuse compiled globs across event rows on this connection.
-    let patterns = std::cell::RefCell::new(Map::<String, globset::GlobMatcher>::new());
-    db.create_scalar_function(
-        "nuum_match",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        move |ctx| {
-            let key = ctx.get_raw(0).as_str()?;
-            let path = ctx.get_raw(1).as_str()?;
-            let mut cache = patterns.borrow_mut();
-            if let Some(matcher) = cache.get(key) {
-                return Ok(matcher.is_match(path));
-            }
-            let matcher = ops::pattern(key).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let matched = matcher.is_match(path);
-            if cache.len() >= 256 {
-                cache.clear();
-            }
-            cache.insert(key.to_owned(), matcher);
-            Ok(matched)
-        },
-    )?;
+    let patterns = std::cell::RefCell::new(Map::<String, globset::GlobSet>::new());
+    db.create_scalar_function("nuum_match", 2, flags, move |ctx| {
+        let key = ctx.get_raw(0).as_str()?;
+        let path = ctx.get_raw(1).as_str()?;
+        if !key.contains(ops::META) {
+            return Ok(key == path);
+        }
+        let mut cache = patterns.borrow_mut();
+        if let Some(matcher) = cache.get(key) {
+            return Ok(matcher.is_match(path));
+        }
+        let matcher = ops::pattern(key).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let matched = matcher.is_match(path);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key.to_owned(), matcher);
+        Ok(matched)
+    })?;
     Ok(())
 }
 

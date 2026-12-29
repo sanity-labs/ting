@@ -107,7 +107,7 @@ nuum track /projects/nuum/design
 ```
 
 - **Content.** `cat` reads exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
-- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and direct trackers.
+- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based trackers.
 - **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
@@ -159,12 +159,15 @@ Replies retain the root's resource destinations and thread ID, even after a move
 
 ```sh
 nuum track /projects/nuum/design/auth.md
+nuum track res-7h2k9abc
 nuum track '/projects/nuum/*'
 nuum track '/projects/nuum/**'
 nuum track '/projects/**/*.task'
 ```
 
-An exact track binds to the resolved object, including a folder itself. A target containing `*` is a path pattern. A single star matches within one component and a double star spans a subtree. Nuum accepts these two wildcards in tracking and search. In a pattern the parser rejects `?`, character classes, brace alternatives and backslash escapes. Scope every pattern to one space.
+**Track the selector as written.** A normalized absolute path tracks a location, even if it is currently empty. If `/docs` moves to `/archive`, tracking `/docs` records the move and continues at `/docs`. A replacement there matches. Tracking the folder by its `res-…` ID follows it to `/archive`. Both selectors concern the folder itself. Use `'/docs/*'` for immediate children and `'/docs/**'` for descendants. Untrack the same selector independently of the current occupant.
+
+Tracking and search use the same case-sensitive globset syntax. Quote patterns such as `'/{docs,design}/**/[a-z]?.{md,txt}'`. Stars and question marks stay within a component. Use `**` for recursion, `[!a-z]` for a negated range and backslashes to escape special characters, for example `'/docs/\[draft\].md'`. An ID always selects its object even when the object's name contains metacharacters.
 
 Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscription changes in the space stream and retain the paths needed to evaluate events as they happened. A move records old and new locations. A delayed router must reach the same decision as a live router even if the tree has since changed.
 
