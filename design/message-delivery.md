@@ -8,10 +8,6 @@
 
 **Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. [Workflows](workflows.md) track work that needs action.
 
-For the next implementation, start with the [connection brief handoff](connection-brief.md#implementation-handoff)
-and [live dispatch design](#live-batching-proposal). The recipient workflow
-below describes the current connector.
-
 ## Recipient workflow
 
 ```sh
@@ -20,18 +16,11 @@ nuum connect
 
 Start this command through the harness's background facility. A foreground call can block the agent. The connector prints [startup status](sessions.md#startup-status) on stderr, resumes delivery in actor feed order and renews one session lease while waiting. Use `nuum join uu12345` or `nuum leave uu12345` from another shell in the same session. Closing the connector preserves the joins. An explicit list on `connect` replaces saved joins. Omit the list to resume them.
 
-A notification contains the space, sender ID and display name, qualified message reference, TLDR, feed ordinal and body availability. For example, one pending batch may render as follows.
-
-```text
-Nuum DM · uu12345 · from Luca (iam-def23)
-Message  uu12345.msg-123456789abc  (#421)
-TLDR     "Review the two redacted findings"
-Read more  nuum feed show 421
-```
-
-For [resource posts](service.md#resource-posts), show resource references and visible direct recipients. Replies keep the root resources. Overlapping matches produce one feed event.
-
-When there is no body, omit the read-more hint. Keep the qualified reference available for replies. For a multi-recipient DM, show the other recipient IDs so the agent can see who else will get a reply. For a reply, show its parent and [thread root](service.md#threads) as qualified references. When they coincide, show the reference once. For the first message, the message reference already identifies the thread. For a burst, send up to four summaries in ascending feed order. Split between messages so each TLDR stays intact. Exclude bodies and attachment contents regardless of size.
+Persistent adapters deliver one [connection brief](connection-brief.md) with
+orientation and pending activity. Later notices use [live batching](#live-batching).
+Resource posts show destinations and visible co-recipients. The packer
+includes a reply’s parent and thread root, collapsing equal references.
+Only summaries enter the notice. Use the printed range for condensed activity.
 
 | Recipient action | Result |
 | --- | --- |
@@ -49,7 +38,7 @@ The connector waits on `GET /connection/events` even with zero joins. The server
 
 Joins govern ingestion. Route newly eligible events into the actor database using the [source checkpoints](routing.md#routing-and-recovery). Apply the seven-day indirect delivery limit during ingestion. Leaving or archiving a space stops new ingestion and preserves the actor's copies. A connector with zero joins can still hand off pending summaries.
 
-Read up to four events strictly after the actor's last delivered ordinal. A single page can span spaces. On success, report the last ordinal to the daemon. On failure, keep retrying the same summaries with backoff and renew the lease between attempts. After interruption, resume from the durable cursor. A crash after handoff can repeat a notice. No later ordinal can overtake a failed one.
+Read the pending range after the actor’s last delivered ordinal. Raw streams take four events at a time. A single page can span spaces. On success, report the last ordinal to the daemon. On failure, keep retrying the same summaries with backoff and renew the lease between attempts. After interruption, resume from the durable cursor. A crash after handoff can repeat a notice. No later ordinal can overtake a failed one.
 
 For example, suppose 41 and 42 belong to different spaces. If the connector fails after fetching both and the actor leaves the first space, the next connector still gets 41 and 42 in order. Manual polling uses a caller-supplied position and leaves the push cursor unchanged.
 
@@ -97,7 +86,7 @@ Local Bash commands and monitor polls inherit [Spinor's process socket](https://
 {"jsonrpc":"2.0","id":1,"method":"message.send","params":{"request_id":"msg_nuum_…","body":"rendered batch"}}
 ```
 
-Wait for a matching success response with a nonempty `result.message_id` before advancing the cursor. Spinor durably records the message and its receipt together. Retries of the same batch reuse the actor, first event ID and last ordinal as the request key. A reconnect can regroup pending events into a different batch, so recipients should still deduplicate by feed ordinal.
+Wait for a matching success response with a nonempty `result.message_id` before advancing the cursor. Spinor durably records the message and its receipt together. Retries reuse the daemon’s notice ID as the request key. A reconnect can regroup pending events into a different batch, so recipients should still deduplicate by feed ordinal.
 
 ### Codex
 
@@ -115,7 +104,7 @@ Prefer the [synthetic inbox](https://github.com/anomalyco/opencode/blob/af61279c
 
 1. Run `opencode service status` with a short timeout. If it reports a running service, use `opencode api GET "/api/session/$OPENCODE_SESSION_ID"` and verify `data.id`. Skip the API command when stopped because it can start a service.
 2. Use `opencode api POST "/api/session/$OPENCODE_SESSION_ID/synthetic" --data <json>`. Let the bundled CLI handle discovery and authentication. Supply JSON as one argument, close stdin and bound execution time.
-3. Verify the returned session ID, message ID and synthetic type. Derive a stable `msg_nuum_…` ID from the actor, first event ID and final ordinal. This is an OpenCode transport ID, separate from the Nuum message ID. Reuse it on retry. A 409 indicates an identity conflict that needs investigation.
+3. Verify the returned session ID, message ID and synthetic type. Use the daemon’s `msg_nuum_…` notice ID. This is an OpenCode transport ID, separate from the Nuum message ID. Reuse it on retry. A 409 indicates an identity conflict that needs investigation.
 
 ```json
 {
@@ -139,33 +128,20 @@ Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has 
 2. **Wake after commit.** A long poll registers under its actor ID before checking for work. The server signals direct targets and matching subscribers. Space join changes wake the affected actor. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router checks historical subscription intervals and writes durable envelopes before offering delivery.
 3. **Offer.** Read a page after the cursor. The current lease records the highest ordinal offered. Fetching the same page again is safe.
 4. **Hand off.** The adapter writes to the messaging socket, submits the queue request or flushes stdout. The daemon cannot tell whether the model has acted on a notice.
-5. **Advance.** Post `{"through":421}` to `/connection/events` on the next poll, or `/connection/delivered` on exit. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
+5. **Advance.** Native connectors immediately post `{"through":421}` to `/connection/delivered`. Raw connectors can confirm on the next poll. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
 
-## Live batching proposal
+## Live batching
 
-**Design for implementation.** The daemon decides when a window is due,
+The daemon decides when a window is due,
 packs it and renders one notice. The connector hands that notice to the
 harness and acknowledges success. Only then can the daemon advance the
 actor's delivery cursor.
 
-### What happens today
-
-1. A [space commit](../server/src/tree/commit.rs) wakes matching actor
-   waits. Multiple signals can share one pending wake. The [HTTP long
-   poll](../server/src/api.rs) returns as soon as a page is ready. The
-   connector's `wait=1` is an idle timeout.
-2. The [router](../server/src/router.rs) ingests eligible events and offers
-   the oldest four outstanding rows across all spaces. It can have much
-   more than four rows stored by the time it answers.
-3. The [connector](../client/src/delivery.rs) formats each event using the
-   same message template, separates them with blank lines and makes one
-   native handoff per page. File and workflow events get the same
-   `Message` and `TLDR` labels as correspondence.
-4. On success it confirms the range on the next poll and immediately asks
-   for more. A failed adapter retries the same page with backoff. There is
-   no pacing after success. A hundred rows waiting together produce 25
-   native handoffs. Individually timed arrivals could produce 100.
-   Harnesses control when those handoffs turn into model calls.
+Use `GET /v1/connection/events?view=brief&request=R` with a unique request
+key per poll. Reuse the key on retry, including an orientation without feed
+rows. Add `wait` for subsequent polls. A response is null or a JSON object
+with `id`, `text` and optional `through`. Private OpenCode adds `once=true`
+to suppress empty responses with orientation until activity arrives.
 
 ### One server packer
 
@@ -180,23 +156,29 @@ out naturally. The one-message case uses the same rules.
 A single direct question can stand alone.
 
 ```text
-Nuum · uu12345 · #421 · Mira (iam-7h2k9) → DM
-"Can you confirm the rollback steps before I publish?"
-Body available · nuum feed show 421
+Nuum · 420 → 421 · 1 event
+
+Addressed to you
+    #421  Mira (iam-7h2k9) → uu12345 DM · uu12345.msg-123456789abc · body available · nuum feed show 421
+      "Can you confirm the rollback steps before I publish?"
+
+All events  nuum feed --after 420 --before 422 --limit 50
 ```
 
 A burst can include a direct question and many edits to the same two files.
 
 ```text
-Nuum · uu12345 · 421 → 522 · 101 events
+Nuum · 421 → 522 · 101 events
+
 Addressed to you
-  #511  Jo (iam-abc12) → /release.md
+    #511  Jo (iam-abc12) → uu12345:/release.md · uu12345.msg-567890abcdef
         "Is staging ready?"
 Subscriptions
-  sub-abc123456789  /build/** · 2 files changed
+  uu12345.sub-abc123456789  /build/** · 2 files changed
     /build/status.json
     /build/index.html
-All events   nuum feed --after 421 --before 523
+
+All events  nuum feed --after 421 --before 523 --limit 50
 ```
 
 ### Two overlapping minutes

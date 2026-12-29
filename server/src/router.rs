@@ -1,3 +1,4 @@
+pub(crate) mod brief;
 pub(crate) mod spool;
 use super::*;
 use api::Call;
@@ -130,6 +131,13 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
     let space = req.param("space");
     let live = ingest_spaces(app, req, a, false)?;
     let from = req.param("from");
+    let to = req.param("to").map(|s| if s == "me" { a } else { s });
+    if let Some(id) = to {
+        if !valid(id, "iam-", 5) {
+            return Err(invalid("Expected me or an IAM"));
+        }
+        policy::require(id == a || req.auth.policy.users.allows(id))?;
+    }
     let thread = req.param("thread");
     let search = req.param("search");
     let since = req.param("since").map(duration).transpose()?;
@@ -140,7 +148,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
         .map(ordinal)
         .transpose()?
         .unwrap_or(i64::MAX);
-    let filters = json!([a, space, from, thread, search, since, after, before]);
+    let filters = json!([a, space, from, to, thread, search, since, after, before]);
     let tag = |n: i64| hex(&hash(&json!([filters, n]).to_string())[..12]);
     if let Some(cursor) = req.param("cursor") {
         let (n, sig) = cursor
@@ -165,6 +173,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
             AND (?5 IS NULL OR envelope->>'thread_id'=?5)
             AND (?6 IS NULL OR instr(lower(envelope->>'summary'),lower(?6))>0)
             AND (?7 IS NULL OR envelope->>'created_ms'>=?7)
+            AND (?9 IS NULL OR EXISTS(SELECT 1 FROM json_each(envelope,'$.to') WHERE value=?9))
             ORDER BY ordinal DESC LIMIT ?8"
         );
         let mut q = db.prepare_cached(&sql)?;
@@ -176,7 +185,8 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
             thread,
             search,
             since.map(|ms| now() - ms),
-            limit + 1
+            limit + 1,
+            to
         ])?)
     })?;
     let next = if rows.len() > limit {
@@ -284,17 +294,25 @@ pub(crate) fn window(
     })
 }
 
-fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<i64> {
+fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<sessions::Lease> {
     let tid = auth::user(reg, req)?;
     sessions::lease(reg, a, &tid, req)
 }
 
-pub fn poll(app: &App, req: &Call, a: &str) -> Result {
+pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Result {
+    let native = match req.param("view") {
+        None => false,
+        Some("brief") => true,
+        _ => return Err(invalid("Unknown delivery view")),
+    };
     // Cache only which source revisions this lease has scanned. Rejoining
     // changes the epoch. A new publication invalidates the cached revision.
     let targets = {
         let reg = app.db()?;
-        check_lease(&reg, req, a)?;
+        let lease = check_lease(&reg, req, a)?;
+        if !native && lease.native {
+            return Err(conflict("Reconnect to change delivery mode"));
+        }
         let policy = req.access(&reg, Some(a))?;
         let mut q = reg.prepare_cached(
             "SELECT j.nuum_id,j.epoch,coalesce(v.revision,0) FROM joined_nuums j
@@ -315,30 +333,40 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
         targets.retain(|(space, ..)| policy.spaces.allows(space));
         targets
     };
-    if req.method == "GET" && targets.is_empty() && !app.routers.exists(a)? {
+    if !native && req.method == "GET" && targets.is_empty() && !app.routers.exists(a)? {
         return Ok(Value::Null);
     }
-    let rows = app.routers.run(a, |db| {
+    app.routers.run(a, |db| {
         // Persist a completed handoff before waiting for new work. Long
         // poll wakeups may repeat the same confirmation, which is harmless.
         let cursor = cursor(app, db, req, a)?;
         for (space, _, _) in &targets {
             spool::route(app, db, a, space, req, spool::Trigger::Connector)?;
         }
-        let rows = forward(db, cursor, None, 4)?;
+        let rows = (!native)
+            .then(|| forward(db, cursor, None, 4))
+            .transpose()?;
         let reg = app.db()?;
         check_lease(&reg, req, a)?;
         for (space, epoch, revision) in targets {
             reg.prepare_cached("INSERT OR REPLACE INTO scanned VALUES(?,?,?,?)")?
                 .execute(params![a, space, epoch, revision])?;
         }
-        if let Some(last) = rows.last() {
-            reg.prepare_cached("UPDATE leases SET offered=? WHERE agent_id=?")?
-                .execute(params![last["ordinal"].as_i64(), a])?;
+        let Some(rows) = rows else {
+            drop(reg);
+            return brief::poll(app, db, req, a, cursor, deadline);
+        };
+        if let Some(last) = rows.last()
+            && reg
+                .prepare_cached("UPDATE leases SET offered=? WHERE agent_id=? AND brief IS NULL")?
+                .execute(params![last["ordinal"].as_i64(), a])?
+                == 0
+        {
+            return Err(conflict("Reconnect to change delivery mode"));
         }
-        Ok(rows)
-    })?;
-    page(req, a, rows)
+        drop(reg);
+        page(req, a, rows)
+    })
 }
 
 fn cursor(app: &App, db: &Connection, req: &Call, a: &str) -> Result<i64> {
@@ -352,21 +380,7 @@ fn cursor(app: &App, db: &Connection, req: &Call, a: &str) -> Result<i64> {
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or_else(|| invalid("Expected a positive through ordinal"))?;
-    // Validate the lease under the actor lock. Release the registry before writing.
-    let offered = check_lease(&*app.db()?, req, a)?;
-    if through <= current {
-        return Ok(current);
-    }
-    if through > offered
-        || !db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM feed WHERE ordinal=?)")?
-            .query_row([through], |r| r.get::<_, bool>(0))?
-    {
-        return Err(conflict("Ordinal has not been offered to this connector"));
-    }
-    db.prepare_cached("UPDATE identity SET delivered=?")?
-        .execute([through])?;
-    Ok(through)
+    brief::advance(app, db, req, a, current, through)
 }
 
 pub fn delivered(app: &App, req: &Call, a: &str) -> Result {

@@ -4,13 +4,17 @@ A space owns its resource tree and event log. Join before working in it.
 Creation normally leaves joins unchanged. Use the ID returned by `create`.
 
 ```sh
-nuum create space --title "Checks"
+nuum create space --title "Checks" --welcome "Read /README.md before starting."
 nuum list spaces
 nuum join uu12345
 nuum list actors --space uu12345
 nuum read uu12345
 nuum update uu12345 --description "Release verification"
+nuum update uu12345 --welcome "Check /runbook.md first."
 ```
+
+`--welcome` accepts 256 Unicode characters. Omit to preserve, pass `""` to clear.
+Editing it sends no notification. `nuum status` shows current pointers and work.
 
 The roster shows actors active in the last seven days. Use `--connected`
 for live connectors or `--all` for the full participation history.

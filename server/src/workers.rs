@@ -160,6 +160,7 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
         {
             return Err(unavailable());
         }
+        tree::register(&db)?;
         return Ok(db);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

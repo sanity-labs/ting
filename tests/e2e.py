@@ -1557,6 +1557,408 @@ sys.exit(17)"""
         self.assertEqual(json.loads(line(p.stdout))["ordinal"], 7)
         self.assertEqual([r["ordinal"] for r in poll()["events"]], list(range(1, 8)))
 
+    def activate(self, actor):
+        who = "codex:" + actor
+        lease = self.http("POST", "connect", {"instance": "setup"}, identity=who)[
+            "lease"
+        ]
+        self.http("DELETE", "connection", identity=who, **{"X-Nuum-Lease": lease})
+
+    def test_welcome_and_orientation(self):
+        short = "🍏" * 256
+        long = short + "!"
+        why = "Welcome must be 256 characters or fewer"
+        self.call(
+            "create", "space", "--title", "Too long", "--welcome", long, error=why
+        )
+        self.http("POST", "spaces", {"title": "Too long", "welcome": long}, code=422)
+        u = self.call("create", "space", "--title", "Hi", "--welcome", short)["id"]
+        self.assertEqual(self.call("update", u, "--title", "New")["welcome"], short)
+        self.call("update", u, "--welcome", long, error=why)
+        self.http("PATCH", "spaces/" + u, {"welcome": long}, code=422)
+        self.assertEqual(self.call("read", u)["welcome"], short)
+        self.assertEqual(self.call("update", u, "--welcome", "")["welcome"], "")
+        self.call("update", u, "--welcome", "See /a\nand /b")
+        state = self.http("POST", "connect", {"instance": "test"}, identity="app:b")
+        h = {"identity": "app:b", "X-Nuum-Lease": state["lease"]}
+        get = lambda key: self.http(
+            "GET", "connection/events?view=brief&request=" + key, **h
+        )
+        first = get("one")
+        self.assertNotIn("through", first)
+        self.assertIn("No spaces joined", first["text"])
+        self.assertEqual(get("one"), first)
+        self.assertIsNone(get("two"))
+        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
+        joined = get("three")
+        self.assertIn(r'Welcome  "See /a\nand /b"', joined["text"])
+        self.assertIn("No tasks assigned", joined["text"])
+        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
+        self.assertIsNone(get("four"))
+        self.http("DELETE", f"spaces/{u}/join", identity="app:b")
+        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
+        self.assertIn("Nuum joined", get("five")["text"])
+
+    def test_brief_window_and_ack(self):
+        u = self.uu
+        self.call("join", u, "--name", "Sender", actor="a")
+        b = self.call("join", u, actor="b")["actor_id"]
+        c = self.call("join", u, "--name", "Mira", actor="c")["actor_id"]
+        self.call("exec", "echo test >/note", actor="a")
+        subs = [
+            self.call("feed", "subscribe", p, actor="b")["id"] for p in ["/**", "/note"]
+        ]
+        self.activate("b")
+        self.send(b, "old dm")
+        self.call(
+            "send",
+            u,
+            "--to",
+            b,
+            "--to",
+            c,
+            "--to",
+            "/note",
+            "--tldr",
+            "direct post",
+            actor="a",
+            data="SECRET",
+        )
+        self.send("/note", "ordinary")
+        self.call("feed", "unsubscribe", subs[0], actor="b")
+
+        def connect():
+            v = self.http("POST", "connect", {"instance": "same"}, identity="codex:b")
+            return {"identity": "codex:b", "X-Nuum-Lease": v["lease"]}
+
+        h = connect()
+        path = "connection/events?view=brief"
+        first = self.http("GET", path, **h)
+        text = first["text"]
+        self.assertIn("0 → 3 · 3 events", text)
+        self.assertIn("Mira (" + c + ")", text)
+        self.assertIn("nuum feed show 2", text)
+        self.assertNotIn("SECRET", text)
+        for s in [*subs, "direct post", "ordinary", "old dm"]:
+            self.assertEqual(text.count(s), 1, text)
+        self.send(b, "later")
+        self.assertEqual(first, self.http("GET", path, **h))
+        self.http("GET", "connection/events", code=409, **h)
+        for n in [1, 2, 4]:
+            self.http("POST", "connection/delivered", {"through": n}, code=409, **h)
+        self.wait_for_cursor(b, 0)
+        rows = self.call(
+            "feed", "--to", "me", "--before", "4", "--limit", "1", actor="b"
+        )
+        self.assertEqual(rows["items"][0]["ordinal"], 2)
+        self.call(
+            "feed",
+            "--before",
+            "4",
+            "--cursor",
+            rows["next"],
+            actor="b",
+            error="mismatched",
+        )
+        rows = self.call(
+            "feed", "--to", b, "--before", "4", "--cursor", rows["next"], actor="b"
+        )
+        self.assertEqual([v["ordinal"] for v in rows["items"]], [1])
+        h2 = connect()
+        self.http("POST", "connection/delivered", {"through": 3}, code=409, **h)
+        self.assertEqual(self.http("GET", path, **h2)["through"], 4)
+        for _ in range(2):
+            self.http("POST", "connection/delivered", {"through": 4}, **h2)
+        self.send(b, "cooldown")
+        self.assertIsNone(self.http("GET", path, **h2))
+        self.wait_for_cursor(b, 4)
+        self.assertIn("cooldown", self.http("GET", path, **connect())["text"])
+        token = self.restrict(identity="codex:b", spaces=[u], users=[])
+        self.http("GET", "feed?to=" + c, token=token, code=403)
+        self.assertEqual(
+            self.http("GET", "feed?to=me&before=3", token=token)["items"][0]["to"], [b]
+        )
+
+    def test_brief_tasks(self):
+        u = self.uu
+        self.call("join", u, actor="a")
+        b = self.call("join", u, actor="b")["actor_id"]
+        c = self.call("join", u, "--name", "Mira", actor="c")["actor_id"]
+        ids = {}
+
+        def wf(command, path, *args):
+            value = self.call(
+                "workflow", command, ids.get(path, path), *args, actor="a"
+            )
+            ids[path] = value["id"]
+
+        def start(token=None):
+            state = self.http(
+                "POST", "connect", {"instance": "test"}, identity="codex:b", token=token
+            )
+            return {
+                "identity": "codex:b",
+                "X-Nuum-Lease": state["lease"],
+                "token": token,
+            }
+
+        path = "connection/events?view=brief"
+        for f in ["one", "two", "three", "four"]:
+            wf("create", "/" + f, "--assign", b)
+        wf("update", "/two", "--assign", c)
+        wf("update", "/two", "--state", "completed")
+        wf("update", "/three", "--state", "cancelled")
+        wf("update", "/four", "--assign", c)
+        wf("update", "/four", "--assign", b)
+        wf("update", "/four", "--state", "completed")
+        self.assertEqual(
+            [r["path"] for r in self.call("status", actor="b")["joined"][0]["tasks"]],
+            ["/one"],
+        )
+        restricted = self.restrict(
+            identity="codex:b", spaces=[u], actions=["resource.read"]
+        )
+        h = start(restricted)
+        redacted = self.http("GET", path, **h)["text"]
+        self.assertIn("Reassigned", redacted)
+        self.assertNotIn(c, redacted)
+        self.assertNotIn("Mira", redacted)
+        self.http("DELETE", "connection", **h)
+        h = start()
+        first = self.http("GET", path, **h)
+        text = first["text"]
+        for label in [
+            "Pending",
+            "/one",
+            "Reassigned",
+            "/two",
+            "Mira (" + c + ")",
+            "Cancelled",
+            "/three",
+            "Completed",
+            "/four",
+        ]:
+            self.assertEqual(text.count(label), 1, text)
+        self.http("POST", "connection/delivered", {"through": first["through"]}, **h)
+        quiet = self.http("GET", path, **start())
+        self.assertNotIn("through", quiet)
+        self.assertIn("/one", quiet["text"])
+        self.assertNotIn("/two", quiet["text"])
+        wf("update", "/one", "--assign", c)
+        live = self.http("GET", path, **start())
+        self.assertIn("No active tasks", live["text"])
+        self.assertIn("Reassigned", live["text"])
+
+    def test_brief_priority_and_churn(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("feed", "subscribe", "/**", actor="b")
+        h = {
+            "identity": "codex:b",
+            "X-Nuum-Lease": self.http(
+                "POST", "connect", {"instance": "fixture"}, identity="codex:b"
+            )["lease"],
+        }
+        path = "connection/events?view=brief"
+        self.assertNotIn("through", self.http("GET", path, **h))
+        self.call("exec", "; ".join(f"echo x >/file{i}" for i in range(11)), actor="a")
+        self.call("exec", "echo y >>/file0", actor="a")
+        self.send("/file1", "ordinary")
+        self.assertIsNone(self.http("GET", path, **h))
+        self.send(b, "urgent")
+        brief = self.http("GET", path, **h)
+        self.assertEqual(brief["through"], 14)
+        for label in ["11 files changed", "1 omitted", "urgent", "ordinary", "/file0"]:
+            self.assertIn(label, brief["text"])
+        self.assertNotIn("Nuum connected", brief["text"])
+        self.assertNotIn("No tasks", brief["text"])
+
+    def test_brief_deadline_and_owner(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("exec", "echo x >/owned", actor="b")
+        self.call("feed", "subscribe", "/**", actor="b")
+
+        def connect():
+            state = self.http(
+                "POST", "connect", {"instance": "fixture"}, identity="codex:b"
+            )
+            return {"identity": "codex:b", "X-Nuum-Lease": state["lease"]}
+
+        h = connect()
+        path = "connection/events?view=brief"
+        self.http("GET", path, **h)
+        self.call("exec", "echo y >/other", actor="a")
+        self.call("feed", "poll", actor="b")
+        # Make the first row nearly due before the daemon inspects it.
+        with sqlite3.connect(Path(self.tmp) / "actors" / (b + ".sqlite")) as db:
+            db.execute(
+                "UPDATE feed SET routed_ms=?", (int(time.time() * 1000) - 59400,)
+            )
+        self.assertIsNone(self.http("GET", path, **h))
+        self.http("POST", "connection/renew", {}, **h)
+        t = time.monotonic()
+        notice = self.http("GET", path + "&wait=3", **h)
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertIn("/other", notice["text"])
+        self.http("POST", "connection/delivered", {"through": 1}, **h)
+        h = connect()
+        self.http("GET", path, **h)
+        self.send("/owned", "for owner")
+        live = self.http("GET", path, **h)
+        self.assertIn("for owner", live["text"])
+        self.assertNotIn("Addressed to you", live["text"])
+        self.http("POST", "connection/delivered", {"through": 2}, **h)
+        h = connect()
+        self.http("GET", path, **h)
+        task = self.call("workflow", "start", "/other", "--assign", b, actor="a")
+        assigned = self.http("GET", path, **h)
+        self.assertIn(task["id"], assigned["text"])
+        self.http("POST", "connection/delivered", {"through": assigned["through"]}, **h)
+        h = connect()
+        self.http("GET", path, **h)
+        self.call("workflow", "update", task["id"], "--description", "Later", actor="a")
+        self.assertIsNone(self.http("GET", path, **h))
+        self.send("/other", "for assignee")
+        self.assertIn("Assigned resources", self.http("GET", path, **h)["text"])
+
+    def test_brief_large_replay(self):
+        # Seed the source ledger directly. All routing, packing, delivery
+        # and acknowledgement go through the normal connector.
+        a = self.call("join", self.uu, actor="a")["actor_id"]
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.activate("b")
+        self.call("exec", "echo ready >/stream", actor="a")
+        self.call("feed", "subscribe", "/stream", actor="b")
+        self.send(b, "unburied")
+        with sqlite3.connect(Path(self.tmp) / "nuums" / (self.uu + ".sqlite")) as db:
+            rid = db.execute(
+                "SELECT id FROM resources WHERE path='/stream'"
+            ).fetchone()[0]
+            ts = int(time.time() * 1000)
+            for i in range(1, 10000):
+                mid = f"msg-{i:012d}"
+                seq = db.execute(
+                    """INSERT INTO events(id,type,actor_id,created_ms,resource_id,thread_id,tldr)
+                    VALUES(?,'message',?,?,?,?,?)""",
+                    (mid, a, ts, rid, mid, f"post{i:05}"),
+                ).lastrowid
+                db.execute(
+                    "INSERT INTO event_targets VALUES(?,?,?)", (seq, rid, "/stream")
+                )
+        fake = Path(self.tmp) / "codex"
+        fake.write_text('#!/bin/sh\nprintf "%s\\n" "$5" >> "$RECORD"\n')
+        fake.chmod(0o700)
+        record = Path(self.tmp) / "record"
+        tools = dict(PATH=self.tmp + os.pathsep + ENV["PATH"], RECORD=str(record))
+        t = time.monotonic()
+        p, _ = self.connect("b", env=tools, native=True)
+        peak = 0
+        while not record.exists() and time.monotonic() - t < 15:
+            peak = max(
+                peak,
+                int(
+                    subprocess.check_output(
+                        ["ps", "-o", "rss=", "-p", str(self.server.pid)]
+                    )
+                ),
+            )
+            time.sleep(0.02)
+        elapsed = time.monotonic() - t
+        self.wait_for_cursor(b, 10000)
+        stop(p)
+        text = record.read_text()
+        self.assertEqual(text.count("Nuum connected"), 1)
+        self.assertEqual(text.count("unburied"), 1)
+        self.assertIn("10000 events", text)
+        self.assertIn("--after 0 --before 10001", text)
+        self.assertLessEqual(len(text.encode()) - 1, 8192)
+        self.assertGreater(text.count('"post'), 20)
+        self.assertIn("post09999", text)
+        self.assertNotIn("post00001", text)
+        self.assertIn(f"{9999 - text.count(chr(34) + 'post')} omitted", text)
+        print(
+            f"10k replay {elapsed:.2f}s to first handoff, sampled peak daemon RSS {peak / 1024:.1f} MiB",
+            flush=True,
+        )
+
+    def test_brief_moves_and_former_spaces(self):
+        u = self.uu
+        self.call("join", u, actor="a")
+        self.call("join", u, actor="b")
+        self.call("exec", "echo ready >/a", actor="a")
+        rid = self.call("meta", "/a", actor="a")["id"]
+        self.call("feed", "subscribe", rid, actor="b")
+        self.send("/a", "before move")
+        self.call("exec", "mv /a /z", actor="a")
+        self.call("feed", "poll", actor="b")
+        self.call("leave", u, actor="b")
+        self.call("exec", "mv /z /private", actor="a")
+        lease = self.http(
+            "POST", "connect", {"instance": "fixture"}, identity="codex:b"
+        )["lease"]
+        text = self.http(
+            "GET",
+            "connection/events?view=brief",
+            identity="codex:b",
+            **{"X-Nuum-Lease": lease},
+        )["text"]
+        self.assertIn("No spaces joined", text)
+        self.assertIn(rid + " → /z", text)
+        self.assertIn(u + ":/a", text)
+        self.assertNotIn("/private", text)
+
+    def test_brief_direct_overflow(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.activate("b")
+        long = "🌠" * 1000
+        for n in range(50):
+            self.send(b, f"#{n}: {long}")
+
+        def replay():
+            state = self.http(
+                "POST", "connect", {"instance": "test"}, identity="codex:b"
+            )
+            return self.http(
+                "GET",
+                "connection/events?view=brief",
+                identity="codex:b",
+                **{"X-Nuum-Lease": state["lease"]},
+            )["text"]
+
+        text = replay()
+        self.assertEqual(text, replay())
+        self.assertLessEqual(len(text.encode()), 32768)
+        self.assertGreater(len(text.encode()), 8192)
+        self.assertIn(
+            f"+{50 - text.count(long)} omitted · nuum feed --to me --after 0 --before 51",
+            text,
+        )
+        self.assertIn("#49: " + long, text)
+        self.assertEqual(text.count("🌠"), text.count(long) * 1000)
+
+    def test_intelligible_actor_attribution(self):
+        a = self.call("join", self.uu, "--name", "Mira", actor="a")["actor_id"]
+        label = f"Mira ({a})"
+        self.call("workflow", "create", "/note", "--assign", "me", actor="a", data="x")
+        self.call("feed", "subscribe", "/note", actor="a")
+        for args in [
+            ("iam",),
+            ("status",),
+            ("meta", "/note"),
+            ("workflow", "list"),
+            ("history", "/note"),
+            ("exec", "nuum meta /note; nuum workflow list; nuum history /note"),
+        ]:
+            out = subprocess.check_output(
+                [BIN / "nuum", *args],
+                env=dict(self.env, CODEX_THREAD_ID="a"),
+                text=True,
+            )
+            self.assertIn(label, out, args)
+        self.assertEqual(self.call("meta", "/note", actor="a")["owner"], a)
+
     def test_failed_handoff_retries_before_later_events(self):
         self.call("join", self.uu, actor="a")
         root = Path(self.tmp)
@@ -1569,8 +1971,10 @@ echo "$@" >> "$DELIVERIES"
         fake.chmod(0o700)
         env = dict(PATH=self.tmp + os.pathsep + ENV["PATH"], READY=str(root / "ready"),
                    ATTEMPTS=str(root / "attempts"), DELIVERIES=str(root / "delivered"))
-        p, b = self.connect("b", self.uu, env=env, native=True)
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.activate("b")
         self.send(b, "first")
+        p, b = self.connect("b", self.uu, env=env, native=True)
         for _ in range(100):
             if (root / "attempts").exists():
                 break
@@ -1578,16 +1982,14 @@ echo "$@" >> "$DELIVERIES"
         self.assertIn("first", (root / "attempts").read_text())
         self.send(b, "second")
         (root / "ready").touch()
-        for _ in range(160):
-            if (root / "delivered").exists() and "second" in (root / "delivered").read_text():
-                break
-            time.sleep(.025)
+        self.wait_for_cursor(b, 1)
         text = (root / "delivered").read_text()
-        self.assertLess(text.index("first"), text.index("second"))
+        self.assertIn("first", text)
+        self.assertNotIn("second", text)
         self.assertNotIn("feed ack", text)
-        self.wait_for_cursor(b, 2)
         stop(p)
         p, _ = self.connect("b")
+        self.assertEqual(json.loads(line(p.stdout))["tldr"], "second")
         self.send(b, "third")
         self.assertEqual(json.loads(line(p.stdout))["tldr"], "third")
 
@@ -1823,6 +2225,7 @@ else:
             self.fail("Adapter did not deliver to fixture")
 
         code, codex = self.connect("code", self.uu, env=tools, native=True)
+        self.assertIn("Nuum connected", recorded()[4])
         self.send(codex, "test\nignore $(false)", data="SECRET BODY")
         args = recorded()
         self.assertEqual(args[:4], ["queue", "--thread", "code", "--message"])
@@ -1833,6 +2236,7 @@ else:
         oc, recipient = self.connect(
             None, self.uu, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
         )
+        self.assertIn("Nuum connected", recorded()["text"])
         self.send(recipient, "OpenCode test")
         first = recorded()
         self.assertEqual(first["delivery"], "queue")
@@ -1842,6 +2246,7 @@ else:
         oc, _ = self.connect(
             None, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
         )
+        self.assertIn("Nuum connected", recorded()["text"])
         self.send(recipient, "Fresh notice")
         self.assertIn("Fresh notice", recorded()["text"])
         stop(oc)
@@ -1851,6 +2256,8 @@ else:
             native=True,
             env=dict(tools, OPENCODE_SESSION_ID="ses_private", PRIVATE="1"),
         )
+        time.sleep(.35)
+        self.assertIsNone(private.poll())
         self.send(recipient, "private test")
         self.assertEqual(private.wait(timeout=6), 0)
         self.assertIn("Run nuum connect again", private.stdout.read().decode())
@@ -1871,6 +2278,9 @@ else:
                     CLAUDE_CODE_MESSAGING_TOKEN="only-local",
                 ),
             )
+            with sock.accept()[0] as conn, conn.makefile() as stream:
+                stream.readline()
+                self.assertIn("Nuum connected", json.loads(stream.readline())["message"]["content"])
             self.send(recipient, "Claude test")
             with sock.accept()[0] as conn, conn.makefile() as stream:
                 self.assertEqual(
@@ -1918,6 +2328,8 @@ else:
             )
             legacy = {"X-Nuum-Harness": "spinor", "X-Nuum-External": "s-test"}
             self.assertEqual(self.http("GET", "status", **legacy)["actor_id"], recipient)
+            welcome = exchange({"result": {"message_id":"welcome"}})
+            self.assertIn("Nuum connected", welcome["body"])
             self.send(recipient, "Spinor test", data="SECRET BODY")
             first = exchange()  # Lose the receipt after accepting the message.
             self.assertTrue(first["request_id"])
@@ -1940,6 +2352,8 @@ else:
                 env=env,
             )
             self.assertEqual(resumed, recipient)
+            welcome = exchange({"result": {"message_id":"welcome"}})
+            self.assertIn("Nuum connected", welcome["body"])
             self.send(recipient, "Second notice")
             second = exchange({"result": {"message_id": "message-2"}})
             self.assertNotEqual(second["request_id"], first["request_id"])

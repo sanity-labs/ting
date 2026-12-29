@@ -19,12 +19,22 @@ fn fields(req: &Call) -> Result<(Option<&str>, Option<&str>)> {
     }
     Ok((title, description))
 }
+fn welcome(req: &Call) -> Result<Option<&str>> {
+    let Some(raw) = req.body.get("welcome") else {
+        return Ok(None);
+    };
+    let text = raw
+        .as_str()
+        .ok_or_else(|| invalid("Expected welcome text"))?;
+    nuum_skills::welcome(text).map_err(invalid)?;
+    Ok(Some(text))
+}
 fn object(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id":row.get::<_,String>(0)?,
         "title":row.get::<_,String>(1)?,
         "description":row.get::<_,String>(2)?,
-        "state":row.get::<_,String>(3)?
+        "state":row.get::<_,String>(3)?, "welcome":row.get::<_,String>(4)?
     }))
 }
 pub fn list(db: &Connection, req: &Call) -> Result {
@@ -35,7 +45,7 @@ pub fn list(db: &Connection, req: &Call) -> Result {
     }
     let mut items: Vec<Value> = db
         .prepare(
-            "SELECT id,title,description,state FROM nuums WHERE state!='creating'
+            "SELECT id,title,description,state,welcome FROM nuums WHERE state!='creating'
                   AND (?1='all' OR state=?1) ORDER BY id",
         )?
         .query_map([filter], object)?
@@ -50,7 +60,7 @@ pub fn read(db: &Connection, req: &Call, id: &str) -> Result {
 }
 fn metadata(db: &Connection, id: &str) -> Result {
     Ok(db.query_row(
-        "SELECT id,title,description,state FROM nuums WHERE id=?",
+        "SELECT id,title,description,state,welcome FROM nuums WHERE id=?",
         [id],
         object,
     )?)
@@ -59,12 +69,13 @@ pub fn update(db: &Connection, req: &Call, id: &str) -> Result {
     require(req.auth.policy.manage.spaces)?;
     sessions::target(db, id, true)?;
     let (title, description) = fields(req)?;
-    if title.is_none() && description.is_none() {
-        return Err(invalid("Supply a title or description"));
+    let welcome = welcome(req)?;
+    if title.is_none() && description.is_none() && welcome.is_none() {
+        return Err(invalid("Supply a title, description or welcome"));
     }
     db.execute(
-        "UPDATE nuums SET title=coalesce(?,title),description=coalesce(?,description) WHERE id=?",
-        params![title, description, id],
+        "UPDATE nuums SET title=coalesce(?,title),description=coalesce(?,description),welcome=coalesce(?,welcome) WHERE id=?",
+        params![title, description, welcome,id],
     )?;
     metadata(db, id)
 }
@@ -78,6 +89,7 @@ pub fn create(app: &App, req: &Call) -> Result {
     let (title, desc) = fields(req)?;
     let title = title.ok_or_else(|| invalid("Title is required"))?;
     let desc = desc.unwrap_or_default();
+    let welcome = welcome(req)?.unwrap_or_default();
     let mut guard = app.db()?;
     let db = guard.transaction()?;
     auth::user(&db, req)?;
@@ -87,8 +99,8 @@ pub fn create(app: &App, req: &Call) -> Result {
     let uu = loop {
         let uu = id("uu", 5);
         if db.execute(
-            "INSERT OR IGNORE INTO nuums VALUES(?,?,?,'creating')",
-            params![uu, title, desc],
+            "INSERT OR IGNORE INTO nuums VALUES(?,?,?,'creating',?)",
+            params![uu, title, desc, welcome],
         )? == 1
         {
             break uu;

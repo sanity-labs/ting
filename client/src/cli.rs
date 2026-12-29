@@ -85,6 +85,9 @@ pub struct Details {
     /// Purpose or scope
     #[arg(long, default_value = "", hide_default_value = true)]
     pub description: String,
+    /// Short instructions shown on connect (up to 256 characters)
+    #[arg(long, value_parser=parse_welcome, default_value="")]
+    pub welcome: String,
 }
 
 #[derive(Subcommand)]
@@ -255,10 +258,12 @@ pub enum Cmd {
     Iam(Profile),
     #[command(subcommand, hide = true)]
     Profile(Edit),
-    /// Show the current actor, connection and saved joins
+    /// Show the current actor, connection, welcomes and active assignments
     Status,
     /// Resume delivery or replace saved spaces with an explicit list
-    #[command(after_help = "Keep one connector running per actor. See nuum skill connect.")]
+    #[command(
+        after_help = "Native delivery starts with one brief, then batches live events for up to a minute. See nuum skill connect."
+    )]
     Connect {
         /// Space IDs to replace visible joins. Omit to resume
         #[arg(value_name = "SPACE")]
@@ -293,8 +298,8 @@ pub enum Cmd {
     /// Create a space
     #[command(subcommand)]
     Create(Create),
-    /// Change a space title or description
-    #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["title","description"]))]
+    /// Change space details or connection instructions
+    #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["title","description","welcome"]))]
     Update {
         /// Space (uu12345)
         id: String,
@@ -304,6 +309,9 @@ pub enum Cmd {
         /// New description, empty to clear
         #[arg(long)]
         description: Option<String>,
+        /// New instructions (up to 256 characters), empty to clear
+        #[arg(long,value_parser=parse_welcome)]
+        welcome: Option<String>,
     },
     /// Browse space correspondence including direct messages (nuum skill messages)
     Messages {
@@ -381,6 +389,9 @@ pub enum Cmd {
         /// Filter by sender
         #[arg(long, value_name = "IAM")]
         from: Option<String>,
+        /// Explicit recipient, including resource posts (me or IAM)
+        #[arg(long)]
+        to: Option<String>,
         /// Filter by root message ID
         #[arg(long, value_name = "MSG_ID")]
         thread: Option<String>,
@@ -413,6 +424,11 @@ pub enum Cmd {
         after_help = "See nuum skill admin for rotation and revocation."
     )]
     Token(Token),
+}
+
+fn parse_welcome(s: &str) -> Result<String, &'static str> {
+    nuum_skills::welcome(s)?;
+    Ok(s.to_owned())
 }
 
 #[cfg(test)]

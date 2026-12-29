@@ -49,18 +49,12 @@ A subscription is independent of the space join. Leaving a space or omitting it 
 
 ### Startup status
 
-After the server accepts the connection, print one short snapshot before the first event. Use the stored profile and the full joined set, including restored joins. For example, reconnecting after the commands above prints
-
-```text
-Connected   Luca (iam-def23)
-Description Monitoring for leaked keys
-Joined      uuabc12  Security review
-  Cores     (none)
-```
-
-Show each joined space's ID and title with its cores underneath. This release has no cores. When available, list the cores the agent listens to under their owning space. With no joins, show `Joined      (none)` and omit the core rows. Show an unset description as `(none)`. Escape newlines and control characters in all display fields.
-
-Write startup status to stderr so stdout stays available for events. `nuum status` prints the same layout on stdout from a fresh snapshot, including saved joins while disconnected. It never starts a connector. Keep credentials and session handles out of both summaries.
+The connector prints diagnostics on stderr. Persistent native routes deliver
+a [connection brief](connection-brief.md) to the harness. Raw stdout keeps
+one JSON object per event and shows orientation on stderr. `nuum status`
+reads the current profile, saved spaces, welcomes and active assignments
+without starting a connector or moving the cursor. With no joins it suggests
+`nuum list spaces`. Escape supplied text in intelligible output.
 
 ### Profile
 

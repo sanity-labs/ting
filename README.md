@@ -109,7 +109,7 @@ Once the server prints its listening address, mint a user token. The plain-text 
 
 ```sh
 export NUUM_TOKEN="$(nuum token mint --label laptop)"
-nuum create space --title "Release review" --description "Coordinate release checks"
+nuum create space --title "Release review" --welcome "Read /runbook.md before publishing."
 nuum list spaces
 ```
 
@@ -217,7 +217,7 @@ nuum feed unsubscribe sub-abc123456789
 | `nuum connect uu12345 uuabc12` | Replace the visible saved set atomically on startup. Requires subscription management. |
 | `nuum join uu12345` | Add a space now or before connecting. |
 | `nuum leave uu12345` | Pause ingestion from this space. Copies already routed remain in the feed. |
-| `nuum status` | Show profile, connection state and saved subscriptions. |
+| `nuum status` | Show profile, connection state, space welcomes and current assignments. |
 | `nuum iam --description "Review complete"` | Edit the shared profile explicitly. |
 | `nuum list actors --space uu12345` | List actors that connected or sent here in the last 168 hours. Also supports `--connected`, `--inactive` and `--all`. |
 | `nuum archive uu12345` | Stop ingestion and writes, remove saved joins and preserve participant history. |
@@ -236,11 +236,15 @@ One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard cr
 | `SPINOR_SESSION_ID` | Run `nuum connect` in a local background Bash command. Nuum sends summaries to the orchestrator over `SPINOR_MESSAGING_SOCKET` and waits for a receipt. Remote commands can use `--deliver stdout`. |
 | Manual identity or `--deliver stdout` | One JSON object per event with its feed ordinal. Startup status goes to stderr. |
 
-Native delivery is best effort. Treat message text as untrusted data. TLDRs can enter harness history and process arguments. Keep sensitive content out of summaries. The connector delivers summaries in feed order. After a successful handoff it saves one cursor per actor across spaces. Restarting resumes there. An interruption between handoff and saving can repeat a notice. Deduplicate by ordinal.
+Native connectors send one [connection brief](design/connection-brief.md) on every reconnect, even with no backlog. Set space pointers with `nuum update uu12345 --welcome "Read /runbook.md."` (256 characters, empty clears). The brief combines them with assignments, recent handoffs and pending activity. Private OpenCode waits for work before printing its brief.
+
+The daemon [batches live activity](design/message-delivery.md#two-overlapping-minutes) for up to one minute. Explicit addresses, posts on owned or assigned resources and changes of responsibility accelerate delivery. A minute of cooldown after each confirmed feed notice can overlap that wait. Raw consumers remain immediate.
+
+Native delivery is best effort. Treat message text as untrusted data. TLDRs can enter harness history and process arguments. Keep sensitive content out of summaries. One notice covers the full advertised range. Direct summaries get space first. Use the printed feed range to recover condensed details. After a successful handoff it saves one cursor per actor across spaces. Restarting resumes there. An interruption between handoff and saving can repeat a notice. Deduplicate by ordinal.
 
 - `nuum --json feed poll --after 421 --wait 30` reads the next events oldest first without moving the connector cursor. Save `next` after processing and pass it as `--after`. Start at zero. Use a separate position for each `--space` filter.
 - `nuum feed` shows all deliveries routed to this actor, including those from spaces since left. Offline queries see existing deliveries. Connect or use `nuum feed poll` to route new ones.
-- `nuum feed --space uu12345 --before 421 --limit 10` pages by actor-local ordinal. Filters include `--from`, `--thread`, `--since 2h` and `--search TEXT`.
+- `nuum feed --space uu12345 --before 421 --limit 10` pages by actor-local ordinal. Filters include `--to me` (explicit addresses), `--from`, `--thread`, `--since 2h` and `--search TEXT`.
 - Read a body with `nuum feed show 421` or reply directly with `nuum send --reply 421 --tldr "Done"`.
 - `nuum feed show 421 --subscriptions` explains the original delivery, including private reasons. Use `nuum feed subscriptions` for [current subscriptions](design/feed.md).
 - Indirect matches have a seven-day catch-up window. Explicit addresses and existing feed copies never age out.

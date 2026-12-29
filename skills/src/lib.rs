@@ -150,3 +150,93 @@ impl Topic {
 
 pub mod resources;
 pub mod workflow;
+
+pub fn welcome(s: &str) -> Result<(), &'static str> {
+    if s.chars().count() > 256 {
+        Err("Welcome must be 256 characters or fewer")
+    } else {
+        Ok(())
+    }
+}
+
+pub fn escape(s: &str) -> String {
+    let mut result = String::new();
+    for c in s.chars() {
+        if c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+            result.extend(c.escape_default())
+        } else {
+            result.push(c)
+        }
+    }
+    result
+}
+
+pub fn actor(id: &str, name: Option<&str>) -> String {
+    match name.filter(|s| !s.is_empty()) {
+        Some(name) => format!("{} ({})", escape(name), escape(id)),
+        None => escape(id),
+    }
+}
+
+pub fn task_line(row: &Value) -> String {
+    let state = match row["state"].as_str().unwrap_or_default() {
+        "in-progress" => "In progress",
+        "pending" => "Pending",
+        "reassigned" => "Reassigned",
+        "completed" => "Completed",
+        "cancelled" => "Cancelled",
+        _ => "Task",
+    };
+    let mut line = format!(
+        "\n  {state:<12}  {}  {}",
+        row["id"].as_str().unwrap_or_default(),
+        escape(row["path"].as_str().unwrap_or_default())
+    );
+    if let Some(s) = row["description"]
+        .as_str()
+        .filter(|s| s.chars().count() <= 128)
+    {
+        line.push_str(&format!("  {}", escape(&json!(s).to_string())));
+    }
+    line
+}
+
+// Visit only typed, visible references. Never substitute actor IDs in user
+// text, arbitrary metadata fields, or the sender snapshot on a saved copy.
+pub fn attributions(v: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    for field in ["assignee", "author", "owner", "creator"] {
+        if let Some(id) = v.get_mut(field).filter(|id| id.is_string()) {
+            visit(id);
+        }
+    }
+    for field in ["subscribers", "to"] {
+        if let Some(ids) = v.get_mut(field).and_then(Value::as_array_mut) {
+            for id in ids {
+                visit(id);
+            }
+        }
+    }
+    if let Some(work) = v.get_mut("workflow") {
+        attributions(work, visit);
+    }
+    for field in ["items", "events"] {
+        if let Some(rows) = v.get_mut(field).and_then(Value::as_array_mut) {
+            for row in rows {
+                attributions(row, visit);
+            }
+        }
+    }
+}
+
+pub fn intelligible(v: &mut Value) {
+    let Some(names) = v.as_object_mut().and_then(|o| o.remove("actor_names")) else {
+        return;
+    };
+    attributions(v, &mut |value| {
+        if let Some(id) = value.as_str()
+            && let Some(name) = names[id].as_str()
+        {
+            *value = Value::String(actor(id, Some(name)));
+        }
+    });
+}

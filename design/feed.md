@@ -6,6 +6,7 @@ The feed is the actor’s permanent ledger of deliveries across spaces. A space 
 
 ```sh
 nuum feed --since 2h --limit 20
+nuum feed --to me --after 420 --before 523
 nuum feed --space uu12345 --before 421
 nuum feed show 421
 nuum feed show 421 --subscriptions
@@ -18,10 +19,9 @@ Lists are newest first. Keep sender, thread, summary search, time, ordinal and p
 
 `nuum connect` consumes the entire feed in increasing ordinal order, including copies from spaces since left or archived. The actor database stores the last successfully delivered ordinal, initially zero. Independent per-space source checkpoints govern ingestion. A later join can append older events at new ordinals. Gaps are valid.
 
-The active connector fetches up to four summaries from `GET /v1/connection/events`. After the adapter succeeds or stdout flushes, it posts `{"through":421}` to the same path to confirm the last ordinal and request more events. The daemon saves progress before waiting. For a final handoff, `POST /v1/connection/delivered` saves progress without fetching another page. The server checks the lease and the offered range before advancing. A failed handoff blocks later events. A crash between handoff and persistence can repeat summaries. The cursor records transport success. [Workflows](workflows.md) represent work requiring action. The reserved `system` reason explains implicit deliveries to assignees.
+The raw connector fetches up to four summaries from `GET /v1/connection/events`. After the adapter succeeds or stdout flushes, it posts `{"through":421}` to the same path to confirm the last ordinal and request more events. The daemon saves progress before waiting. For a final handoff, `POST /v1/connection/delivered` saves progress without fetching another page. The server checks the lease and the offered range before advancing. A failed handoff blocks later events. A crash between handoff and persistence can repeat summaries. The cursor records transport success. [Workflows](workflows.md) represent work requiring action. The reserved `system` reason explains implicit deliveries to assignees.
 
-The [native batching proposal](message-delivery.md#offer-and-acknowledge)
-retains this cursor. Source checkpoints may advance as the router saves
+The [native connector](message-delivery.md#offer-and-acknowledge) uses `?view=brief` and acknowledges the exact end of one prepared window on this same cursor. Source checkpoints may advance as the router saves
 copies. The server can inspect pending rows and prepare a notice while
 the delivery cursor stays put. The client's successful handoff confirmation
 is what authorizes the server to advance through the offered window.

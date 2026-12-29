@@ -12,6 +12,7 @@ pub struct Client {
     pub external: String,
     pub source: String,
     pub lease: String,
+    names: bool,
     page: Vec<(String, String)>,
 }
 fn env_value(key: &str) -> Option<String> {
@@ -92,6 +93,11 @@ impl Client {
             harness: String::new(),
             source: "manual".into(),
             lease: String::new(),
+            names: !cli.json
+                && matches!(
+                    cli.cmd,
+                    Cmd::Feed { .. } | Cmd::Read { .. } | Cmd::Messages { .. } | Cmd::Resource(_)
+                ),
             page,
         };
         if admin || matches!(cli.cmd, Cmd::Restricted(_)) {
@@ -178,16 +184,21 @@ impl Client {
         body: Option<&str>,
         key: Option<&str>,
     ) -> Result<Value> {
-        let req = self.raw(method, path, key).timeout(Duration::from_secs(40));
+        let mut req = self.raw(method, path, key).timeout(Duration::from_secs(40));
+        if self.names {
+            req = req.set("X-Nuum-Names", "true");
+        }
         let result = match body {
             Some(json) => req
                 .set("Content-Type", "application/json")
                 .send_string(json),
             None => req.call(),
         };
-        Ok(serde_json::from_reader(
-            self.response(result)?.into_reader(),
-        )?)
+        let mut result = serde_json::from_reader(self.response(result)?.into_reader())?;
+        if self.names {
+            nuum_skills::intelligible(&mut result);
+        }
+        Ok(result)
     }
     pub fn raw(&self, method: &str, path: &str, key: Option<&str>) -> ureq::Request {
         let mut req = self

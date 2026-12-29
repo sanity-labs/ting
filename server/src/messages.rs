@@ -114,7 +114,9 @@ pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
         });
         if r.get_ref(7)?.as_str().is_ok() && value["tldr"].is_string(){
             let seq:i64=r.get(8)?;
-            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,path")?
+            // A move records its destination before its source. Preserve that
+            // order for stable subscriptions while sorting posts by resource.
+            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
             .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{uu}:{}",t.get::<_,String>(1)?)})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
@@ -208,4 +210,34 @@ pub fn body(db: &Connection, id: Option<String>) -> Result {
         ),
         None => Value::Null,
     })
+}
+
+pub(crate) fn names<'a>(
+    reg: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let ids: BTreeSet<_> = ids.collect();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut q=reg.prepare_cached("SELECT agent_id,display_name FROM agents WHERE agent_id IN (SELECT value FROM json_each(?))")?;
+    Ok(
+        q.query_map([json!(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?,
+    )
+}
+
+// Called only on the already redacted public response, after receipt
+// serialization. Normal JSON and raw connector pages need no enrichment.
+pub fn with_names(app: &App, v: &mut Value) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    nuum_skills::attributions(v, &mut |value| {
+        if let Some(id) = value.as_str().filter(|s| valid(s, "iam-", 5)) {
+            ids.insert(id.to_owned());
+        }
+    });
+    if !ids.is_empty() {
+        v["actor_names"] = json!(names(&*app.db()?, ids.iter().map(String::as_str))?);
+    }
+    Ok(())
 }

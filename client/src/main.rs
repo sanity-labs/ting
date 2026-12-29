@@ -31,7 +31,7 @@ impl Profile {
 }
 impl Details {
     fn body(self) -> Value {
-        json!({"title":self.title,"description":self.description})
+        json!({"title":self.title,"description":self.description,"welcome":self.welcome})
     }
 }
 impl Visibility {
@@ -113,15 +113,10 @@ fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 fn safe(v: &Value) -> String {
-    let mut result = String::new();
-    for c in text(v).chars() {
-        if c.is_control() {
-            result.extend(c.escape_default());
-        } else {
-            result.push(c);
-        }
-    }
-    result
+    nuum_skills::escape(text(v))
+}
+fn attribution(v: &Value) -> String {
+    nuum_skills::actor(text(&v["actor_id"]), v["name"].as_str())
 }
 fn status(v: &Value) -> String {
     let state = if v["connected"] == true {
@@ -131,21 +126,38 @@ fn status(v: &Value) -> String {
     };
     let desc = safe(&v["description"]);
     let mut s = format!(
-        "{state:<13}{} ({})\nDescription  {}",
-        safe(&v["name"]),
-        text(&v["actor_id"]),
+        "{state:<13}{}\nDescription  {}",
+        attribution(v),
         if desc.is_empty() { "(none)" } else { &desc }
     );
     if let Some(items) = v["joined"].as_array().filter(|a| !a.is_empty()) {
         for item in items {
             s += &format!(
-                "\nJoined       {}  {}\n  Cores      (none)",
+                "\nJoined       {}  {}",
                 text(&item["id"]),
                 safe(&item["title"])
             );
+            if item["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
+                s += &format!(
+                    "\nWelcome      {}",
+                    nuum_skills::escape(&item["welcome"].to_string())
+                )
+            }
+            if let Some(value) = item.get("tasks") {
+                match value.as_array() {
+                    None => s += "\nTasks unavailable",
+                    Some(rows) if rows.is_empty() => s += "\nNo tasks assigned",
+                    Some(rows) => {
+                        s += "\nTasks";
+                        for row in rows {
+                            s += &nuum_skills::task_line(row);
+                        }
+                    }
+                }
+            }
         }
     } else {
-        s += "\nJoined       (none)"
+        s += "\nNo spaces joined · nuum list spaces"
     }
     s
 }
@@ -229,7 +241,13 @@ fn display(v: &Value) {
             safe(&v["title"]),
             text(&v["state"]),
             safe(&v["description"])
-        )
+        );
+        if v["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
+            println!(
+                "Welcome  {}",
+                nuum_skills::escape(&v["welcome"].to_string())
+            )
+        }
     } else if v["actor_id"].is_string() {
         let state = if v["connected"] == true {
             "connected"
@@ -239,10 +257,9 @@ fn display(v: &Value) {
             "inactive"
         };
         println!(
-            "{}  {}  {}  {state}  {}  last active {}  last connected {}",
-            text(&v["actor_id"]),
+            "{}  {}  {state}  {}  last active {}  last connected {}",
+            attribution(v),
             text(&v["kind"]),
-            safe(&v["name"]),
             safe(&v["description"]),
             v["last_activity_ms"]
                 .as_i64()
@@ -353,6 +370,7 @@ fn main() -> Result<()> {
             id,
             title,
             description,
+            welcome,
         } => {
             let mut body = json!({});
             if let Some(t) = title {
@@ -360,6 +378,9 @@ fn main() -> Result<()> {
             }
             if let Some(d) = description {
                 body["description"] = json!(d)
+            }
+            if let Some(w) = welcome {
+                body["welcome"] = json!(w)
             }
             client.call("PATCH", &space_path(&id)?, body)
         }
@@ -514,6 +535,7 @@ fn main() -> Result<()> {
             page: _,
             space,
             from,
+            to,
             thread,
             search,
             since,
@@ -524,6 +546,7 @@ fn main() -> Result<()> {
             for (k, v) in [
                 ("space", space),
                 ("from", from),
+                ("to", to),
                 ("thread", thread),
                 ("search", search),
                 ("since", since),
@@ -563,9 +586,8 @@ fn main() -> Result<()> {
         }
         if identity {
             println!(
-                "{} ({}, {})\n{}",
-                safe(&out["name"]),
-                text(&out["actor_id"]),
+                "{}  {}\n{}",
+                attribution(&out),
                 text(&out["kind"]),
                 safe(&out["description"])
             );

@@ -91,7 +91,13 @@ impl Builtin for Fs {
         };
         Ok(match result {
             Ok(v) if args.json => ExecResult::ok(format!("{v}\n")),
-            Ok(v) => ExecResult::ok(render(&v)),
+            Ok(mut v) => {
+                if let Err(e) = messages::with_names(&t.app, &mut v) {
+                    return Ok(ExecResult::err(e.2, 1));
+                }
+                nuum_skills::intelligible(&mut v);
+                ExecResult::ok(render(&v))
+            }
             Err(e) => ExecResult::err(format!("nuum: {}\n", e.2), 1),
         })
     }

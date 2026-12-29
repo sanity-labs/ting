@@ -25,10 +25,9 @@ pub fn summary(v: &Value) -> String {
         "DM".into()
     };
     let mut s = format!(
-        "Nuum {label} · {} · from {} ({})\nMessage  {}",
+        "Nuum {label} · {} · from {}\nMessage  {}",
         safe(&v["space"]),
-        safe(&v["sender_name"]),
-        safe(&v["sender"]),
+        nuum_skills::actor(text(&v["sender"]), v["sender_name"].as_str()),
         safe(&v["reference"])
     );
     if let Some(n) = v["ordinal"].as_i64() {
@@ -110,11 +109,10 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
     Ok(rx.recv_timeout(Duration::from_secs(1))??)
 }
 
-// Reuse the same transport ID when retrying a feed range after an uncertain handoff.
-fn batch_id(actor: &str, page: &Value) -> Result<String> {
-    let first = part(text(&page["events"][0]["id"]))?;
-    let last = page["next"].as_i64().context("Missing feed ordinal")?;
-    Ok(format!("msg_nuum_{actor}_{first}_{last}"))
+fn batch_id(page: &Value) -> Result<&str> {
+    let id = part(text(&page["id"]))?;
+    ensure!(id.starts_with("msg_nuum_"), "Invalid notice ID");
+    Ok(id)
 }
 
 #[cfg(unix)]
@@ -141,13 +139,13 @@ fn claude(message: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn spinor(actor: &str, page: &Value, notice: &str) -> Result<()> {
+fn spinor(page: &Value, notice: &str) -> Result<()> {
     let token = env::var("SPINOR_MESSAGING_TOKEN").ok();
     let mut socket = inbox("SPINOR_MESSAGING_SOCKET", token)?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     let request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "message.send",
-        "params": {"request_id": batch_id(actor, page)?, "body": notice}
+        "params": {"request_id": batch_id(page)?, "body": notice}
     });
     writeln!(socket, "{request}")?;
 
@@ -166,32 +164,26 @@ fn spinor(actor: &str, page: &Value, notice: &str) -> Result<()> {
     Ok(())
 }
 
-fn opencode(
-    sid: &str,
-    actor: &str,
-    page: &Value,
-    notice: &str,
-    allow_fallback: bool,
-) -> Result<bool> {
+fn private_opencode(sid: &str) -> Result<bool> {
     part(sid)?;
-    let base = format!("/api/session/{sid}");
     let found = run("opencode", &["service", "status"]).and_then(|url| {
         ensure!(url.trim().starts_with("http"), "No shared OpenCode service");
-        run("opencode", &["api", "GET", &base])
+        run("opencode", &["api", "GET", &format!("/api/session/{sid}")])
     });
-    let reply = match found {
-        Ok(reply) => reply,
-        Err(_) if allow_fallback => {
-            let mut out = io::stdout().lock();
-            writeln!(out, "{notice}\nRun nuum connect again to resume delivery.")?;
-            out.flush()?;
-            return Ok(true);
-        }
-        Err(e) => return Err(e),
+    let Ok(reply) = found else {
+        eprintln!(
+            "Private OpenCode. Waiting for activity before exiting. Use nuum status for orientation."
+        );
+        return Ok(true);
     };
     let current: Value = serde_json::from_str(&reply)?;
     ensure!(current["data"]["id"] == sid, "OpenCode session mismatch");
-    let msg = batch_id(actor, page)?;
+    Ok(false)
+}
+
+fn opencode(sid: &str, page: &Value, notice: &str) -> Result<()> {
+    let base = format!("/api/session/{sid}");
+    let msg = batch_id(page)?;
     let payload = json!({"id":msg,"text":notice,"description":"Nuum updates","delivery":"queue","resume":true});
     let result = run(
         "opencode",
@@ -209,40 +201,60 @@ fn opencode(
         data["sessionID"] == sid && data["type"] == "synthetic" && data["id"] == msg,
         "Unexpected synthetic response"
     );
-    Ok(false)
+    Ok(())
 }
-fn deliver(
-    client: &Client,
-    route: &str,
-    actor: &str,
-    page: &Value,
-    fallback: bool,
-) -> Result<bool> {
+
+fn deliver(client: &Client, route: &str, page: &Value, once: bool) -> Result<()> {
     if route == "stdout" {
-        stream(page)?;
-        return Ok(false);
+        return stream(page);
     }
-    let notice = render(page);
+    let notice = page["text"].as_str().context("Missing prepared brief")?;
     match route {
         #[cfg(unix)]
-        "claude" => claude(&notice)?,
+        "claude" => claude(notice)?,
         #[cfg(unix)]
-        "spinor" => spinor(actor, page, &notice)?,
+        "spinor" => spinor(page, notice)?,
         #[cfg(not(unix))]
         "claude" | "spinor" => bail!("{route} inbox requires Unix domain sockets"),
         "codex" => {
             run(
                 "codex",
-                &["queue", "--thread", &client.external, "--message", &notice],
+                &["queue", "--thread", &client.external, "--message", notice],
             )?;
         }
-        "opencode" => return opencode(&client.external, actor, page, &notice, fallback),
+        "opencode" if once => {
+            let mut out = io::stdout().lock();
+            writeln!(out, "{notice}\nRun nuum connect again to resume delivery.")?;
+            out.flush()?;
+        }
+        "opencode" => opencode(&client.external, page, notice)?,
         _ => bail!("Unknown route"),
     }
-    Ok(false)
+    Ok(())
 }
-fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
+
+fn retryable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<http::HttpError>()
+        .is_none_or(|e| e.code >= 500)
+}
+
+// A lost response must retry the same operation under this lease before
+// reconnecting. Never hand off a second time just to retry confirmation.
+fn exchange(client: &Client, method: &str, path: &str, body: Value) -> Result<Value> {
+    for delay in [200, 500, 1000] {
+        match client.call(method, path, body.clone()) {
+            Err(e) if retryable(&e) => thread::sleep(Duration::from_millis(delay)),
+            result => return result,
+        }
+    }
+    client.call(method, path, body)
+}
+
+fn listen(client: &Client, route: &str) -> Result<()> {
     let mut renewed = Instant::now();
+    let native = route != "stdout";
+    let once = route == "opencode" && private_opencode(&client.external)?;
+    let mut initial = true;
     let mut delivered = None;
     loop {
         if STOP.load(Ordering::Relaxed) {
@@ -255,17 +267,35 @@ fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
             client.call("POST", "connection/renew", json!({}))?;
             renewed = Instant::now();
         }
-        let path = "connection/events?wait=1";
+        let path = if native {
+            let wait = if initial && !once { 0 } else { 1 };
+            format!(
+                "connection/events?view=brief&wait={wait}&once={once}&request={}",
+                key()
+            )
+        } else {
+            "connection/events?wait=1".to_owned()
+        };
+        initial = false;
         let page = match delivered.take() {
-            Some(through) => client.call("POST", path, json!({"through":through}))?,
-            None => client.call("GET", path, Value::Null)?,
+            Some(through) => client.call("POST", &path, json!({"through":through}))?,
+            None if native => exchange(client, "GET", &path, Value::Null)?,
+            None => client.call("GET", &path, Value::Null)?,
         };
         if page.is_null() {
             continue;
         }
-        let through = page["next"].as_i64().context("Missing feed ordinal")?;
+        let through = if native {
+            page["through"].as_i64()
+        } else {
+            Some(page["next"].as_i64().context("Missing feed ordinal")?)
+        };
+        ensure!(
+            !once || through.is_some(),
+            "Expected activity for one-shot delivery"
+        );
         let mut delay = 0;
-        let once = loop {
+        loop {
             if STOP.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -279,8 +309,8 @@ fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
                 client.call("POST", "connection/renew", json!({}))?;
                 renewed = Instant::now();
             }
-            match deliver(client, route, actor, &page, delay == 0) {
-                Ok(once) => break once,
+            match deliver(client, route, &page, once) {
+                Ok(()) => break,
                 Err(e)
                     if route == "stdout"
                         || e.downcast_ref::<io::Error>().is_some_and(|err| {
@@ -298,12 +328,22 @@ fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
                     );
                 }
             }
-        };
-        if once {
-            client.call("POST", "connection/delivered", json!({"through":through}))?;
-            return Ok(());
         }
-        delivered = Some(through);
+        if native {
+            if let Some(through) = through {
+                exchange(
+                    client,
+                    "POST",
+                    "connection/delivered",
+                    json!({"through":through}),
+                )?;
+            }
+            if once {
+                return Ok(());
+            }
+        } else {
+            delivered = through;
+        }
     }
 }
 pub fn connect(
@@ -331,7 +371,15 @@ pub fn connect(
     let mut delay = 1;
     let mut started = false;
     while !STOP.load(Ordering::Relaxed) {
-        let res = client.call("POST", "connect", body.clone());
+        let res = client.call(
+            "POST",
+            if route == "stdout" {
+                "connect?view=orientation"
+            } else {
+                "connect"
+            },
+            body.clone(),
+        );
         let failure = match res {
             Ok(mut state) => {
                 client.lease = state
@@ -354,7 +402,7 @@ pub fn connect(
                 body = json!({"instance":body["instance"],"route":route});
                 delay = 1;
                 started = true;
-                match listen(&client, &route, part(text(&state["actor_id"]))?) {
+                match listen(&client, &route) {
                     Ok(()) => {
                         let _ = client.call("DELETE", "connection", Value::Null);
                         return Ok(());

@@ -8,12 +8,15 @@ to catch up. Listing offline searches saved deliveries.
 nuum --json feed --limit 10
 nuum feed --space uu12345 --since 2h --search "release"
 nuum feed --from iam-7h2k9 --before 42
+nuum feed --to me --after 420 --before 523 --limit 50
 nuum feed --thread msg-123456789abc
 nuum feed show 42
 nuum feed show 42 --subscriptions
 ```
 
-Newest first. Search matches summaries. Pass `--cursor` the previous `next`
+Newest first. `--to me` selects explicit recipients including resource posts.
+Subscription matches alone do not qualify. For a brief covering 420 → 522,
+use `--after 420 --before 523`. Search matches summaries. Pass `--cursor` the previous `next`
 with the same filters. `--before` and `--after` exclude the given ordinal.
 `show` includes the body. Browsing, polling and replying leave the connector
 position unchanged. `nuum connect` resumes automatically after the last

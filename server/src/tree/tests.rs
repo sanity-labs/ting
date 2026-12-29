@@ -10,7 +10,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
     reg.execute_batch(
         "
         INSERT INTO agents VALUES ('s','iam-abcde','default','identity','test','Alice','','agent');
-        INSERT INTO nuums VALUES ('uu12345','Space','','live');
+        INSERT INTO nuums(id,title,description,state) VALUES ('uu12345','Space','','live');
         INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
     ",
     )

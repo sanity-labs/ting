@@ -197,13 +197,22 @@ pub fn connected(db: &Connection, a: &str) -> Result<bool> {
     )?)
 }
 // A lease can confirm at most the last feed ordinal offered to it.
-pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<i64> {
-    let sql = "SELECT offered FROM leases
+pub struct Lease {
+    pub offered: i64,
+    pub native: bool,
+}
+pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<Lease> {
+    let sql = "SELECT offered,brief IS NOT NULL FROM leases
         WHERE agent_id=? AND token_id=? AND generation=? AND expires>? AND credential IS ?";
     db.prepare_cached(sql)?
         .query_row(
             params![a, tid, req.lease, now(), req.auth.fingerprint],
-            |r| r.get(0),
+            |r| {
+                Ok(Lease {
+                    offered: r.get(0)?,
+                    native: r.get(1)?,
+                })
+            },
         )
         .optional()?
         .ok_or_else(|| {
@@ -241,7 +250,7 @@ pub fn add(db: &Connection, a: &str, uu: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
+pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     let profile = "SELECT display_name,description,NULLIF(harness,'identity'),
         (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind FROM agents WHERE agent_id=?1";
     let mut result = db.query_row(profile, params![a, now()], |r| {
@@ -254,7 +263,8 @@ fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
         }))
     })?;
     result["connected"] = json!(!result["route"].is_null());
-    let sql = "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms FROM joined_nuums j
+    let sql =
+        "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome FROM joined_nuums j
              JOIN nuums n ON n.id=j.nuum_id
              LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.nuum_id=j.nuum_id
              WHERE j.agent_id=? ORDER BY n.id";
@@ -264,7 +274,7 @@ fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
             Ok(json!({
                 "id": r.get::<_,String>(0)?,
                 "title": r.get::<_,String>(1)?,
-                "cores": [],
+                "cores": [],"welcome":r.get::<_,String>(4)?,
                 "last_connected_ms": r.get::<_,Option<i64>>(2)?,
                 "last_activity_ms":r.get::<_,Option<i64>>(3)?
             }))
@@ -309,7 +319,15 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let mut generation = None;
     let mut notify = true;
     match op {
-        ("GET", ["status"]) => return snapshot(&db, &a, &policy),
+        ("GET", ["status"]) => {
+            let mut out = snapshot(&db, &a, &policy)?;
+            db.commit()?;
+            drop(guard);
+            if req.param("view") != Some("joins") {
+                router::brief::status(app, req, &a, &mut out)?;
+            }
+            return Ok(out);
+        }
         ("POST", ["iam"]) | ("PATCH", ["me"]) => {
             if name.is_none() && desc.is_none() && kind.is_none() {
                 return Err(invalid("Supply a name, description or kind"));
@@ -403,6 +421,9 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     db.commit()?;
     drop(guard);
+    if op == ("POST", &["connect"][..]) && req.param("view") == Some("orientation") {
+        router::brief::status(app, req, &a, &mut out)?;
+    }
     app.live.registry();
     if notify {
         app.waits.wake(&a)

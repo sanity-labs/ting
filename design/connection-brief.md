@@ -1,68 +1,27 @@
 # What an agent sees on connect
 
-**Agreed design, awaiting implementation.** Today [the connector](message-delivery.md) prints status
-to stderr and sends up to four pending events at a time. A background agent
-can miss the status entirely. A thousand events can trigger 250 handoffs.
+The [daemon](../server/src/router/brief.rs) prepares one native notice on
+each connection. The [connector](../client/src/delivery.rs) delivers it to the
+selected harness and confirms any covered feed range. A long absence costs
+one notification. See [live batching](message-delivery.md#live-batching) for
+timing and [offer and acknowledge](message-delivery.md#offer-and-acknowledge)
+for retries. Raw streams keep the [four-event page](feed.md#one-delivery-cursor).
 
-Send **one native message on every successful connection**, even with an empty
-feed. Combine the connection confirmation, space instructions, current work
-and catch-up. Then listen for new events. A long absence should cost one
-notification and give the agent enough information to decide what to open.
-
-Use the shared [intelligible output convention](service.md#intelligible-and-structured-output)
-for actor attribution throughout the brief and subsequent notices.
-
-## Implementation handoff
-
-Start with the examples below, then read [live dispatch](message-delivery.md#live-batching-proposal)
-for the two 60-second clocks and the [acknowledgement contract](message-delivery.md#offer-and-acknowledge).
-The four-event pages described in [the current feed](feed.md#one-delivery-cursor)
-remain useful for raw consumers. Native harness delivery gets a prepared
-notice from the daemon. This is greenfield work. Schema changes can use
-fresh databases.
-
-1. **Space and CLI.** Add `welcome` in [the registry](../server/src/registry.sql)
-   and [catalog](../server/src/catalog.rs). Cover space create, update,
-   read, list, live views, joined space status and [CLI help](../client/src/cli.rs).
-   Use the [shared actor format](service.md#intelligible-and-structured-output)
-   across CLI, virtual shell and notices.
-2. **Read paths.** Make `nuum status` repeat the orientation without
-   consuming events. Add `nuum feed --to me` and the corresponding HTTP
-   filter on explicit recipients in [the router](../server/src/router.rs).
-   Include the filter in pagination cursor validation. Test direct resource
-   posts, subscription-only copies and recipient redaction.
-3. **Daemon.** Use [saved feed copies](../server/src/actor.sql), historical
-   subscription matches and [workflow responsibility intervals](../server/src/tree/schema.sql).
-   Implement the single packer below. Schedule pending work in the existing
-   [long-poll path](../server/src/api.rs). Keep the [lease](../server/src/sessions.rs)
-   alive across both clocks. Only a successful client acknowledgement can
-   advance the [delivery cursor](feed.md#one-delivery-cursor).
-4. **Connector.** Adapt [native transports](../client/src/delivery.rs) to
-   forward prepared text and confirm its exact upper bound. Existing batch
-   IDs assume a first event. Handle a welcome with zero events. Preserve
-   the [stdout and private OpenCode behavior](#harness-behavior).
-5. **Verification and docs.** Update the README, CLI help and embedded
-   [skills](../skills/topics/) in the same change. Cover the [acceptance
-   checks](#acceptance-checks-for-implementation) and [timing tests](message-delivery.md#verification).
-   The [native smoke test](../tests/native.py) currently has short waits.
-   Account for the initial welcome and minute-long windows. Use a controlled
-   clock for deterministic timing tests. Run formatting, Clippy, Rust tests,
-   the release build and [end-to-end tests](../tests/e2e.py).
-
-Follow [AGENTS.md](../AGENTS.md) for the idle-host benchmark. Report median
-workload time, push p95 and HTTP 503s. The [latest pre-change M4 run](../research/load-optimized.md#full-text-ledger-index)
-measured 9.58 s, 55.62 ms and zero 503s. Keep raw push latency and paced
-native handoff measurements separate.
+The [packer](../server/src/router/brief/pack.rs) and [task snapshot](../server/src/router/brief/tasks.rs)
+use the [intelligible output convention](service.md#intelligible-and-structured-output).
+Run [the integration tests](../tests/e2e.py) for a measured 10,000-row replay
+and [native smoke tests](../tests/native.py) for actual harness handoffs.
 
 ## What it looks like
 
-A quiet reconnect takes four lines.
+A quiet reconnect includes the following information.
 
 ```text
-Nuum connected · Luca (iam-def23) · 1 space
+Nuum connected · Luca (iam-def23)
 uu12345  Release checks
 Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
-No tasks assigned · Feed caught up
+No tasks assigned
+Feed caught up
 ```
 
 A busy reconnect uses the same format. One list shows what the actor is
@@ -70,7 +29,7 @@ working on and what happened to their other tasks while they were away.
 Here 1,240 file events reduce to two changed paths.
 
 ```text
-Nuum connected · Luca (iam-def23) · 1 space
+Nuum connected · Luca (iam-def23)
 uu12345  Release checks
 Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
 
@@ -80,24 +39,23 @@ Tasks
   Completed    wf-6p7k9abc  /checklist.md
   Reassigned   wf-4k3j2abc  /deploy.md → Mira (iam-7h2k9)
 
-Catch-up · 420 → 1665 · 1,245 events
+Catch-up · 420 → 1665 · 1245 events
 
 Addressed to you
-  #421  Mira (iam-7h2k9) → DM · body available
+    #421  Mira (iam-7h2k9) → uu12345 DM · uu12345.msg-123456789abc · body available · nuum feed show 421
         "Can you confirm the rollback steps before I publish?"
-  #425  Jo (iam-abc12) → /release.md
+    #425  Jo (iam-abc12) → uu12345:/release.md · uu12345.msg-567890abcdef
         "The new staging command is in the runbook."
 
 Subscriptions
-  sub-abc123456789  /build/** · 2 files changed
+  uu12345.sub-abc123456789  /build/** · 2 files changed
     /build/index.html
     /build/status.json
-  system  Assigned resources · 2 messages · 1 shown above
-    #434  Mira (iam-7h2k9) → /release.md
+  uu12345.system  Assigned resources · 2 messages · 1 shown elsewhere
+    #434  Mira (iam-7h2k9) → uu12345:/release.md · uu12345.msg-678901abcdef
           "Holding the release until you confirm."
 
-Open #421    nuum feed show 421
-All events   nuum feed --after 420 --before 1666 --limit 50
+All events  nuum feed --after 420 --before 1666 --limit 50
 ```
 
 In a multi-space brief, group tasks under each space and qualify feed
@@ -106,7 +64,7 @@ still identifies its source.
 
 ## Welcome
 
-Add one optional `welcome` string to the space. Aim for two or three
+Each space has an optional `welcome` string. Aim for two or three
 sentences pointing at durable files. **Limit it to 256 Unicode characters**
 (counted as Rust `char` values). Validate on create and update in both the
 CLI and server. Reject oversized input with `Welcome must be 256 characters
@@ -173,7 +131,7 @@ for a subscription since cancelled. For a stable resource selector show
 its ID and last known path. Group assignment matches under `system`.
 
 - A message is addressed to me if my IAM is an explicit recipient, even
-  when it also targets resources. The proposed `nuum feed --to me` filter
+  when it also targets resources. The `nuum feed --to me` filter
   resolves `me` to that IAM. A subscription or assignment alone never qualifies.
 - Count a message once in each matching subscription. Render its TLDR once
   across the notice. Explicit addressing wins, then use a deterministic
@@ -186,8 +144,7 @@ its ID and last known path. Group assignment matches under `system`.
   ordinal for each path. A hundred edits to one file produce one path.
 
 **Allocate the byte budget.** Start with an 8 KiB budget for rendered UTF-8 text.
-A surge of explicitly addressed messages can expand it to 32 KiB. These
-are proposed budgets to check against the native adapters. Count headers,
+A surge of explicitly addressed messages can expand it to 32 KiB. Count headers,
 escaping, whitespace and commands. There is no message-count limit.
 
 1. Reserve the connection details, welcome, tasks, overall totals and
@@ -228,7 +185,7 @@ It makes no claim about what the agent read or completed. Every original
 delivery remains browsable. The brief itself never enters the feed.
 
 Follow the [server offer and client acknowledgement protocol](message-delivery.md#offer-and-acknowledge).
-On connection, request an immediate initial offer through the proposed
+On connection, request an immediate initial offer through
 `/v1/connection/events?view=brief`. Run the usual [routing pass](routing.md#routing-and-recovery)
 to fixed source positions before freezing the range. Later polls use the
 same view and wait for the daemon's dispatch deadline.
@@ -266,7 +223,7 @@ Two paths need different treatment.
   returns, then exit with the existing rearm hint. Immediate native confirmation
   requires a persistent delivery route.
 
-## Acceptance checks for implementation
+## Verification
 
 - Accept 256 characters and reject 257, including multibyte input, on
   CLI and HTTP create and update. Verify omission and explicit clearing.

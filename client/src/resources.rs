@@ -9,7 +9,7 @@ pub fn space(c: &Client, explicit: Option<&str>) -> Result<String> {
     if let Ok(s) = std::env::var("NUUM_SPACE") {
         return Ok(part(&s)?.into());
     }
-    let status = c.call("GET", "status", Value::Null)?;
+    let status = c.call("GET", "status?view=joins", Value::Null)?;
     let spaces = status["joined"].as_array().context("Expected space list")?;
     ensure!(
         spaces.len() == 1,

@@ -95,6 +95,7 @@ class Observe(Model):
         if req.get("tools"):
             context = json.dumps(req.get("messages", []))
             if self.server.marker in context:
+                self.server.welcomes.append(context.count("Nuum connected"))
                 self.server.counts.append(
                     (context.count(self.server.marker), context.count(self.server.second))
                 )
@@ -107,6 +108,7 @@ def test(root, model, *, native=False):
     model.marker = uuid.uuid4().hex
     model.second = uuid.uuid4().hex
     model.counts = []
+    model.welcomes = []
     model.started = False
     model.finished = threading.Event()
     model.delivered = threading.Event()
@@ -183,10 +185,14 @@ def test(root, model, *, native=False):
         (root / "trigger").rename(root / "next")
         wait(lambda: model.again.is_set() and (root / "posted").exists(), "HTTP notice")
         print("Marker counts per model request", model.counts)
-        assert model.counts == [(1, 0), (1, 1)]
         if native:
-            print("PASS two DMs across reconnect, no duplicate after replay")
+            # A quiet reconnect delivers orientation. The first DM remains
+            # in context exactly once throughout all three model requests.
+            assert model.counts == [(1, 0), (1, 0), (1, 1)]
+            assert model.welcomes == [1, 2, 2], model.welcomes
+            print("PASS fresh welcome and two DMs across reconnect without replay")
         else:
+            assert model.counts == [(1, 0), (1, 1)]
             print("PASS two notifications via one live watcher, retry returned same inbox item")
     finally:
         (root / "stop").touch()

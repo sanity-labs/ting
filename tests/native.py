@@ -33,6 +33,8 @@ def wait(name):
 
 def send(name):
     address = [cfg["uu"], "--to", cfg["resource"] or agent]
+    if cfg["resource"] and cfg["mode"] == "claude":
+        address.extend(["--to", agent])  # Immediate priority even on a resource post.
     subprocess.run(["./nuum", "--session", cfg["session"], "send", *address,
                     "--tldr", Path(name).read_text()], check=True, capture_output=True,
                    stdin=subprocess.DEVNULL, timeout=5)

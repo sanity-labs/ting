@@ -134,6 +134,7 @@ pub async fn handle(
     Query(query): Query<BTreeMap<String, String>>,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
+    let names = headers.get("x-nuum-names").is_some_and(|v| v == "true");
     let req = Arc::new(parse(&app, method, uri, headers, query, &bytes)?);
 
     let wait = if matches!(
@@ -161,18 +162,30 @@ pub async fn handle(
             .await
             .map_err(|_| unavailable())?;
         let (a, q) = (app.clone(), req.clone());
-        let (result, listener) = tokio::task::spawn_blocking(move || {
+        let (result, listener, deadline) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut listener = None;
-            let result = dispatch(&a, &q, wait != 0, &mut listener)?;
-            Ok::<_, Error>((result, listener))
+            let mut deadline = None;
+            let mut result = dispatch(&a, &q, wait != 0, &mut listener, &mut deadline)?;
+            if names && (q.path.starts_with("feed") || q.path.starts_with("spaces/")) {
+                messages::with_names(&a, &mut result)?;
+            }
+            Ok::<_, Error>((result, listener, deadline))
         })
         .await
         .map_err(|_| unavailable())??;
         let Some(listener) = listener.filter(|_| result.is_null()) else {
             return Ok(Json(result));
         };
-        if Instant::now() >= until || timeout_at(until, listener.signal.notified()).await.is_err() {
+        let wake = deadline
+            .map(|t| Instant::now() + Duration::from_millis((t - now()).max(0) as u64))
+            .unwrap_or(until);
+        if Instant::now() >= until
+            || (timeout_at(until.min(wake), listener.signal.notified())
+                .await
+                .is_err()
+                && wake >= until)
+        {
             if req.auth.expires.is_some_and(|t| now() >= t) {
                 return Err(auth::denied());
             }
@@ -280,7 +293,13 @@ pub(crate) fn parse(
     })
 }
 
-fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> Result {
+fn dispatch(
+    app: &App,
+    req: &Call,
+    wait: bool,
+    listener: &mut Option<Wait>,
+    deadline: &mut Option<i64>,
+) -> Result {
     let mut path = req.path.split('/').collect::<Vec<_>>();
     // Preserve the v1 transport spelling for existing deployments.
     if path.first() == Some(&"nuums") {
@@ -362,7 +381,7 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         ("GET", ["feed", "poll"]) => router::manual_poll(app, req, &a),
         ("GET", ["feed", ordinal]) => router::show(app, req, &a, ordinal),
         ("POST", ["connection", "delivered"]) => router::delivered(app, req, &a),
-        ("GET" | "POST", ["connection", "events"]) => router::poll(app, req, &a),
+        ("GET" | "POST", ["connection", "events"]) => router::poll(app, req, &a, deadline),
         _ => Err(missing()),
     }
 }

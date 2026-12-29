@@ -69,6 +69,9 @@ const opened={};
 for (let i=0; i<3;i++) Object.assign(opened,index(await next()));
 assert.deepEqual(Object.keys(opened).sort(),["actors","catalog","other","pinned"]);
 assert.equal(opened.catalog.snapshot.filter(s=>s.joined).length,2);
+await call(base, {welcome:"Read /a"}, "PATCH");
+const welcome = index(await next()).catalog;
+assert.equal(welcome.upsert.find(s=>s.id===space).welcome,"Read /a");
 send({open:{bad:{...ledger,before:4}},close:["tree"]});
 assert.equal((await next()).error,"invalid_input"); // edits are atomic
 await call(base+"/exec", {script:"echo finish >/a; mv /a /b; nuum send --to /b --tldr updated"});

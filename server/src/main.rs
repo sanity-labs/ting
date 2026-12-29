@@ -227,7 +227,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 8),
+        matches!(version, 0 | 9),
         "Incompatible registry schema. Start nuumd with a fresh data directory."
     );
     db.execute_batch(include_str!("registry.sql"))?;
@@ -252,6 +252,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         dispatch: Arc::new(Semaphore::new(32)),
     };
     let pools = [app.workers.clone(), app.routers.clone()];
+    let registry = app.registry.clone();
     // Keep the sweep delay small relative to short idle intervals.
     let sweep = (idle / 10).min(Duration::from_secs(1));
     std::thread::Builder::new()
@@ -261,6 +262,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
                 std::thread::sleep(sweep);
                 for pool in &pools {
                     pool.retire();
+                }
+                // Discard abandoned transient offers even if an actor never returns.
+                if let Ok(reg) = registry.try_lock() {
+                    let _ = reg.execute("DELETE FROM leases WHERE expires<=?", [now()]);
                 }
             }
         })?;

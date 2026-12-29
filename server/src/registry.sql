@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS tokens(
 ) STRICT;
 CREATE TABLE IF NOT EXISTS nuums(
  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('creating','live','archived'))
+ state TEXT NOT NULL CHECK(state IN ('creating','live','archived')), welcome TEXT NOT NULL DEFAULT ''
 ) STRICT;
 CREATE TABLE IF NOT EXISTS agents(
  session_id TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL,
@@ -33,12 +33,12 @@ CREATE TABLE IF NOT EXISTS participation(
 CREATE TEMP TABLE leases(
  agent_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, generation TEXT NOT NULL,
  instance TEXT NOT NULL, expires INTEGER NOT NULL, route TEXT NOT NULL,
- offered INTEGER NOT NULL DEFAULT 0, credential BLOB
+ offered INTEGER NOT NULL DEFAULT 0, credential BLOB, brief TEXT
 ) STRICT;
 CREATE TEMP TABLE activity(nuum_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
 CREATE TEMP TABLE scanned(
  agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(agent_id,nuum_id)
 ) STRICT;
-PRAGMA user_version=8;
+PRAGMA user_version=9;
 COMMIT;
