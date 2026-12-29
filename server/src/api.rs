@@ -337,8 +337,7 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         ("GET", ["feed", "subscriptions"]) => tree::list(app, req, &a),
         ("GET", ["feed", "poll"]) => router::manual_poll(app, req, &a),
         ("GET", ["feed", ordinal]) => router::show(app, req, &a, ordinal),
-        ("POST", ["feed", "mark"]) => router::mark(app, req, &a),
-        ("POST", ["feed", "ack", batch]) => router::ack(app, req, &a, batch),
+        ("POST", ["connection", "delivered"]) => router::delivered(app, req, &a),
         ("GET", ["connection", "events"]) => router::poll(app, req, &a),
         _ => Err(missing()),
     }

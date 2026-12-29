@@ -1,7 +1,6 @@
 //! Command grammar and short help. Longer workflows live in skills/topics.
 use crate::restricted;
 use clap::{Args, Parser, Subcommand};
-use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(
@@ -126,35 +125,6 @@ pub enum List {
 }
 
 #[derive(Subcommand)]
-pub enum Mark {
-    /// Mark items read by number or through a cutoff
-    Read {
-        /// Feed numbers from nuum feed
-        #[arg(value_name = "ORDINAL", required_unless_present = "through", value_parser = clap::value_parser!(i64).range(1..))]
-        ordinals: Vec<i64>,
-        /// Include every item up to this ordinal across all spaces
-        #[arg(long, conflicts_with = "ordinals", value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
-        through: Option<i64>,
-    },
-    /// Restore specific items to unread
-    Unread {
-        /// Feed numbers from nuum feed
-        #[arg(value_name = "ORDINAL", required = true, value_parser = clap::value_parser!(i64).range(1..))]
-        ordinals: Vec<i64>,
-    },
-}
-impl Mark {
-    pub fn body(self) -> Value {
-        match self {
-            Self::Read { ordinals, through } => {
-                json!({"read":true,"ordinals":ordinals,"through":through})
-            }
-            Self::Unread { ordinals } => json!({"read":false,"ordinals":ordinals}),
-        }
-    }
-}
-
-#[derive(Subcommand)]
 pub enum FeedAction {
     /// Inspect one delivery, including body and routing details
     Show {
@@ -165,22 +135,23 @@ pub enum FeedAction {
         #[arg(long)]
         subscriptions: bool,
     },
-    /// Change read marks across spaces
-    #[command(subcommand)]
-    Mark(Mark),
-    /// Fetch the oldest unread batch, even without a connector
+    /// Fetch events oldest first after a caller-managed ordinal
+    #[command(
+        after_help = "Use --json and pass next to --after on the following poll. This never moves the connector cursor."
+    )]
     Poll {
-        /// Only this joined space
+        /// Filter by space
         #[arg(long)]
         space: Option<String>,
+        /// Last ordinal already processed. Start at zero for the full feed
+        #[arg(long,default_value_t=0,value_parser=clap::value_parser!(i64).range(0..))]
+        after: i64,
+        /// Maximum events to return
+        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u16).range(1..=500))]
+        limit: u16,
         /// Long poll for up to 30 seconds
         #[arg(long,value_name="SECONDS",default_value_t=0,value_parser=clap::value_parser!(u64).range(0..=30))]
         wait: u64,
-    },
-    /// Mark exactly one delivered batch read. Safe to repeat
-    Ack {
-        /// Batch ID from feed poll or connect
-        batch: String,
     },
     #[command(flatten)]
     Change(nuum_skills::resources::Subscription),
@@ -290,7 +261,7 @@ pub enum Cmd {
         #[command(flatten)]
         profile: Profile,
     },
-    /// Stop pushes from a space
+    /// Pause new arrivals from a space. Copies already in the feed stay eligible
     Leave {
         /// Space (uu12345). Delivered copies survive
         id: String,
@@ -346,7 +317,7 @@ pub enum Cmd {
     /// Search your deliveries across spaces, newest first
     #[command(
         args_conflicts_with_subcommands = true,
-        after_help = "See nuum skill feed for paging, reading bodies and marking deliveries."
+        after_help = "See nuum skill feed for paging, polling and subscription examples."
     )]
     Feed {
         #[command(subcommand)]
@@ -372,11 +343,8 @@ pub enum Cmd {
         #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
         before: Option<i64>,
         /// Newer than this feed number
-        #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
+        #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(0..))]
         after: Option<i64>,
-        /// Only unread deliveries
-        #[arg(long)]
-        unread: bool,
     },
     /// Fetch an event with its body or inspect a space
     Read {
@@ -411,14 +379,13 @@ mod tests {
     #[test]
     fn reject_invalid_combinations_before_connecting() {
         for args in [
-            "feed ack",
-            "feed ack uu12345 batch_1 --wait 0",
+            "feed ack batch_1",
+            "feed mark read 1",
+            "feed --unread",
             "feed poll --space uu12345 extra",
-            "feed poll --space uu12345 --wait 31",
-            "feed mark unread --through 1",
-            "feed mark read 1 --through 2",
-            "feed mark read 0",
-            "feed mark unread",
+            "feed poll --wait 31",
+            "feed poll --after -1",
+            "feed poll --limit 501",
             "send --reply 1 --to iam-12345 --tldr bad",
             "send uu12345 --tldr bad",
             "send --channel ch-12345 --tldr old",
@@ -428,7 +395,7 @@ mod tests {
             "feed --channel ch-12345",
             "feed show 0",
             "feed show 1 --limit 2",
-            "feed --unread poll",
+            "feed --before 1 poll",
             "feed unsubscribe",
             "feed subscribe /x --space uu12345",
             "feed subscriptions --limit 0",

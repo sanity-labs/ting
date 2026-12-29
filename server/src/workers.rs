@@ -55,7 +55,7 @@ impl Pool {
             db.execute_batch(include_str!("nuum.sql"))?;
             db.execute_batch(include_str!("tree/schema.sql"))?;
             tree::initialize(&db, creator)?;
-            db.execute("INSERT INTO identity VALUES(?)", [uu])?;
+            db.execute("INSERT INTO identity(id) VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
         }
         verify(&db, uu)
@@ -152,9 +152,9 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             db.execute_batch(include_str!("actor.sql"))?;
-            db.execute("INSERT INTO identity VALUES(?)", [uu])?;
+            db.execute("INSERT INTO identity(id) VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
-        } else if version != 3
+        } else if version != 4
             || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
         {
             return Err(unavailable());

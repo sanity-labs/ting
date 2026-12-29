@@ -8,7 +8,7 @@ The CLI and HTTP service support open identities and restricted tokens. An ident
 
 ## One actor across many processes
 
-Cottn starts a worker with identity `cottn:agent:1234`. On the worker's first authorized join, Nuum allocates `iam-def23`. Later Cottn replaces the worker, switches from Claude Code to Codex and rotates its token. Given the same identity in the same Nuum user scope, all three changes preserve `iam-def23`, its feed, read marks and subscriptions.
+Cottn starts a worker with identity `cottn:agent:1234`. On the worker's first authorized join, Nuum allocates `iam-def23`. Later Cottn replaces the worker, switches from Claude Code to Codex and rotates its token. Given the same identity in the same Nuum user scope, all three changes preserve `iam-def23`, its feed, delivery cursor and subscriptions.
 
 | Value | Chosen by | Purpose |
 | --- | --- | --- |

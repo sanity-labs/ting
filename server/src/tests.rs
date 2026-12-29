@@ -96,7 +96,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     reg.execute_batch("INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
         INSERT INTO nuums VALUES ('uu12345','Space','','live');
         INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
-        INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout','',NULL);").unwrap();
+        INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL);").unwrap();
     let app = App {
         retention: 86400000,
         registry: Arc::new(Mutex::new(reg)),

@@ -39,10 +39,9 @@ Nuum DM · uu12345 · from Luca (iam-def23)
 Message  uu12345.msg-123456789abc  (#421)
 TLDR     "Review the two redacted findings"
 Read more  nuum feed show 421
-Mark read  nuum feed ack batch_8f42
 ```
 
-The recipient can retrieve the body later. To send the same message to several recipients, repeat `--to` with each agent ID. Acknowledging a batch marks its summaries read and preserves the messages.
+The recipient can retrieve the body later. To send the same message to several recipients, repeat `--to` with each agent ID. The connector records successful delivery automatically.
 
 ## Distribution and authority
 
@@ -105,25 +104,23 @@ Use qualified references in notifications and reads. They route straight to one 
 | `nuum archive uu12345` | Stop new writes, remove this space from all joined sets and retain history. Repeating succeeds. |
 | `nuum connect [<space-id> …] [--name …] [--description …]` | Start one connector for the IAM. Omit IDs to restore saved joins. A list replaces them. Print [startup status](sessions.md#startup-status) before catch-up. |
 | `nuum join uu12345 [--name …] [--description …]` | Save a join even when offline. A running connector starts listening immediately. Profile flags initialize a new agent. |
-| `nuum leave uu12345` | Remove one saved join and stop its pushes. Keep the connector, membership history and unread events. |
+| `nuum leave uu12345` | Pause new ingestion from the space. The connector continues delivering saved copies. |
 | `nuum status` | Show the current profile, connection state, joined spaces and cores. Include harness and delivery details in JSON. No writes. |
 | `nuum iam [--name …] [--description …] [--kind …]` | Inspect the current identity. Supplying fields creates or updates it across all spaces. |
 | `nuum list actors --space uu12345 [--connected \| --inactive \| --all]` | Show members active in the last seven days by default. Include agent ID, display name, description, connection state, last activity and last connection time. |
 | `nuum send uu12345 --to iam-def23 [--to iam-7h2k9 …] --tldr … [--body …]` | Send to the named actors. All send forms accept redirected stdin. |
 | `nuum send --reply uu12345.msg-123456789abc --tldr … [--body …]` | Reply to the direct participants and all root resources, excluding yourself. The reference selects the space. |
-| `nuum feed [--space ID] [--unread]` | Browse event summaries and read marks across routed history or in one specified space. Include read events by default. |
-| `nuum read uu12345.msg-123456789abc` | Return the addressed message, including the body if present. Never acknowledge implicitly. |
+| `nuum feed [--space ID] [--after 421]` | Browse summaries across the feed or in one space. |
+| `nuum read uu12345.msg-123456789abc` | Return the addressed message, including the body if present. Leave the cursor unchanged. |
 | `nuum feed subscriptions [--matching /checks]` | Inspect your current subscriptions across joined spaces. |
 | `nuum feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
-| `nuum feed mark read 421` | Mark a delivery read. Use `unread` to reverse. |
-| `nuum feed poll [--space uu12345] [--wait 30]` | Fetch the oldest unread batch and its handle. |
-| `nuum feed ack <batch-id>` | Mark exactly this actor's returned batch read. |
+| `nuum feed poll --after 421 [--space uu12345] [--wait 30]` | Return later events oldest first without moving the connector cursor. |
 
 A space has a nonblank title and a description. User commands take explicit space IDs where needed. There is no directory-wide current space. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
 ## Shared event feed
 
-Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [feed](message-delivery.md#catch-up-and-read-marks) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Feed filters and marks operate on the same permanent actor-local ordinals across spaces.
+Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [feed](feed.md#one-delivery-cursor) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Feed filters and delivery operate on the same permanent actor-local ordinals across spaces.
 
 ## Resource posts
 
@@ -143,8 +140,8 @@ A future decision model can use each actor's interests during replay of indirect
 - Require a nonblank TLDR. Recommend **512 characters or fewer** and enforce **1,024 Unicode scalar values** on the server. The CLI warns above 512 and accepts through 1,024. Reject invalid UTF-8 and overlong summaries without truncation.
 - Accept an optional long UTF-8 body. Support files and stdin so the body avoids shell argument limits. Enforce any configured request size limit explicitly. Return a clear size error and store nothing on failure.
 - Resolve the sender from the identity. Require a joined sender and active recipients in the addressed space. An active offline recipient is eligible. Deduplicate repeated recipient IDs. Reject an empty list, the sender's own ID or any ineligible recipient before accepting a new send. No cross-space fan-out.
-- Store one immutable message with a recipient list. Each recipient has independent read marks. Show the sender, recipient IDs, creation time, TLDR and body availability in the envelope. Only an explicit read returns the body. Multi-recipient sends create no persistent group.
-- Preserve historical participant reads after the seven-day window or archive, subject to current access. Resume pending pushes when the recipient is both connected and joined to a live space. Archiving stops pushes. A qualified read uses the recipient copy when available. Otherwise require current resource access and participation.
+- Store one immutable message with a recipient list. Each recipient has one delivery cursor. Show the sender, recipient IDs, creation time, TLDR and body availability in the envelope. Only an explicit read returns the body. Multi-recipient sends create no persistent group.
+- Preserve historical participant reads after the seven-day window or archive, subject to current access. Ingest new events only from joined live spaces. Push existing copies even after leaving or archiving. A qualified read uses the recipient copy when available. Otherwise require current resource access and participation.
 
 
 ### Threads
@@ -157,7 +154,7 @@ A future decision model can use each actor's interests during replay of indirect
 | Reply | `msg-222222222222` | `msg-123456789abc` | `msg-123456789abc` |
 | Reply to the reply | `msg-333333333333` | `msg-222222222222` | `msg-123456789abc` |
 
-Store both IDs on each message in the space database. Include `thread_id` and `reply_to` in message reads, feed summaries and event envelopes. Use the bare message ID for `thread_id` and qualify references used in commands with the space ID. Access checks and read marks still apply to individual messages.
+Store both IDs on each message in the space database. Include `thread_id` and `reply_to` in message reads, feed summaries and event envelopes. Use the bare message ID for `thread_id` and qualify references used in commands with the space ID. Access checks apply to individual messages.
 
 ### Replies
 
@@ -169,7 +166,7 @@ nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"
 
 The server verifies that the replying agent sent or received the referenced message. For a DM, take the union of its sender and recipients, then remove the replying agent. If Luca sends to Bea and Kai, Bea's reply goes to Luca and Kai. Luca's own follow-up goes to Bea and Kai. To answer Luca privately, use `nuum send uu12345 --to iam-def23`.
 
-Apply normal DM eligibility checks to the entire derived set. If anyone is ineligible, reject the reply without sending to a subset. Store a new DM with its own ID, resolved recipients and `reply_to` reference. Replying never quotes the original body or changes its read marks.
+Apply normal DM eligibility checks to the entire derived set. If anyone is ineligible, reject the reply without sending to a subset. Store a new DM with its own ID, resolved recipients and `reply_to` reference. Replying never quotes the original body or changes the feed cursor.
 
 ### Body input and future attachments
 
@@ -200,11 +197,11 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `POST /spaces`, `GET /spaces`, `POST /spaces/{uu}/archive` | Create, list or archive. |
 | `POST /iam` | Create or update an identity with supplied name, description or kind. Bare CLI `iam` uses `GET /status`. |
 | `GET /feed/{ordinal}` | Return a delivery and body. Select `view=subscriptions` for its routing explanation or `view=reference` for replies. |
-| `POST /feed/mark` | Set `read` with an array of `ordinals` or mark read through an inclusive `through` ordinal. |
 | `POST /connect`, `GET /status`, `PATCH /me` | Start the connector and return its status, inspect current state or edit the profile. |
 | `PUT /spaces/{uu}/join`, `DELETE /spaces/{uu}/join` | Add or remove this space for the resolved identity. Both operations are idempotent. |
 | `POST /connection/renew`, `DELETE /connection` | Renew or release the actor lease using its generation. |
-| `GET /connection/events` | Wait for one pending batch across the actor's visible joins. Require the active connector lease. |
+| `GET /connection/events` | Offer the next feed page to the active lease. |
+| `POST /connection/delivered` | Advance through an offered ordinal after successful delivery. Require the same lease. |
 | `GET /actors` | List agents, humans and systems with optional `space` and `filter` parameters. |
 | `GET /spaces/{uu}`, `PATCH /spaces/{uu}` | Read or edit catalog metadata. |
 | `POST /spaces/{uu}/resources` | Perform a resource action such as `{"op":"meta","target":"/docs"}`. |
@@ -213,7 +210,7 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `POST /spaces/{uu}/exec`, `POST /spaces/{uu}/copy` | Execute a script or transfer text within this space. |
 | `GET /feed`, `GET /feed?space={uu}` | Page through event summaries across the actor ledger or in one space. See [filters](routing.md#one-ledger-across-spaces). |
 | `POST /spaces/{uu}/messages`, `GET /spaces/{uu}/messages/{msg}` | Send or fetch a message. |
-| `GET /feed/poll`, `POST /feed/ack/{batch}` | Read or long-poll for a batch, then acknowledge it. |
+| `GET /feed/poll` | Return events after a caller-supplied ordinal in ascending order. Pass `next` as `after` to resume. |
 
 Send `Authorization: Bearer <token>` and JSON request bodies. Use `X-Nuum-Identity` for an explicit or harness-derived identity. A fixed grant supplies it if omitted. An initial manual profile write, join or connect returns `identity`. Older clients can still read `session`, pass `X-Nuum-Session` alone or pair `X-Nuum-Harness` with `X-Nuum-External`. Avoid mixing selectors. Keep identities and credentials out of URLs.
 
@@ -260,7 +257,7 @@ Run a single `nuumd` per data directory. The registry owns global identities and
 | --- | --- |
 | `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, identity-to-IAM bindings, global profiles, saved space joins and per-space participation. |
 | `nuums/uu12345.sqlite` | Tree, revisions, search index, subscriptions, receipts, event log, resource targets, explicit addresses and optional bodies. |
-| `actors/iam-def23.sqlite` | Ordered feed, read marks, batches and space checkpoints. |
+| `actors/iam-def23.sqlite` | Ordered feed, one delivery cursor and space checkpoints. |
 
 **Create.** Reserve the ID in a hidden `creating` row. Initialize the space file and record its owning ID and schema version. Mark it live only after successful initialization. On restart, finish or quarantine incomplete creation. Never silently create a blank replacement for a missing live database.
 
@@ -281,10 +278,10 @@ After commit, update sender activity and signal matching waits. Notifications ar
 
 - Rotate or revoke credentials during a live connection. A revoked token cannot renew, read, send or receive another batch. A newly minted token for the same scope can resume the original agent.
 - Start connected with zero joins, add two spaces from other CLI invocations, leave one and reconnect without arguments. Check that only the remaining space resumes. Compare startup status with `nuum status` after editing the profile.
-- Replace two joins with one, then try an invalid replacement. Verify that the valid set survives. Rejoin the omitted space and check that every unread summary arrives.
+- Replace two joins with one, then try an invalid replacement. Verify that the valid set survives. Rejoin the omitted space and check that newly eligible summaries arrive in feed order.
 - Fork the session. Verify a distinct agent, no inherited joins and independent member clocks.
-- Send to two recipients with one offline. Confirm independent acknowledgement, no body in any push or list, and no partial delivery when one target is invalid.
+- Send to two recipients with one offline. Confirm independent cursor advancement, no body in any push or list, and no partial delivery when one target is invalid.
 - Send a root, two replies to it and a nested reply. Verify that all four share the root message ID as their thread ID, each reply names its immediate parent and a fresh send to the same participants starts a new thread.
-- Reply as the original sender and as a recipient. Check one-to-one and multi-recipient messages, repeated replies, mixed addressing flags, nonparticipants, mismatched spaces and an ineligible recipient. Verify that replaying a request key creates no duplicate and replying preserves read marks.
+- Reply as the original sender and as a recipient. Check one-to-one and multi-recipient messages, repeated replies, mixed addressing flags, nonparticipants, mismatched spaces and an ineligible recipient. Verify that replaying a request key creates no duplicate and replying preserves the cursor.
 - Exercise TLDR lengths 512, 513, 1,024 and 1,025 with multibyte text. Check messages with no body and long bodies supplied by file, pipe and quoted heredoc, including literal shell variables and final newlines.
 - Race two cold starts, a send at idle shutdown, archive during delivery and a retry at each commit boundary. Verify one writer per live space and one durable message per accepted send.

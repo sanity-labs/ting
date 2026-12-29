@@ -97,7 +97,7 @@ A token may authorize a catalog operation without selecting an actor. An identit
 | Inspect own profile, status or saved joins | Yes | Identity and applicable visibility filters |
 | Browse or search the feed, resolve an ordinal | Yes | The resolved IAM owns the copy. Preserve its recorded attribution. |
 | Read a qualified message, including its body | Yes | Check for the recipient's copy or independent participant access. Knowing the ID is insufficient. |
-| Pull, push, mark or acknowledge | Yes | Actor, authorized feed entries and the relevant batch or lease checks |
+| Poll or push | Yes | Only the active connector lease can advance the actor’s delivery cursor |
 
 This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the restricted-token filters applied. A catalog grant alone cannot expose rosters, message summaries, bodies or feeds.
 
@@ -113,7 +113,7 @@ An authorized delivery gives the receiving IAM a durable copy. Unsubscribing fro
 
 The right to read any event includes its [optional body](routing.md#event-bodies), even on first fetch after leaving. The backend resolves the private body ID from the authorized event. A parent or thread reference grants no additional messages.
 
-For example, Bea receives Luca's message as item 421. Bea later loses access to that space. Bea can still run `nuum feed show 421`, see Luca's original attribution and mark the item read. The copy grants no access to Luca's current profile, the subscriber list or later posts. `nuum send --reply 421` is a new send. Recheck the root resources and all derived recipients.
+For example, Bea receives Luca's message as item 421. Bea later loses access to that space. Bea can still run `nuum feed show 421`, see Luca's original attribution and retrieve the body. The copy grants no access to Luca's current profile, the subscriber list or later posts. `nuum send --reply 421` is a new send. Recheck the root resources and all derived recipients.
 
 The copy belongs to the IAM. Access still requires a valid credential authorized to use that feed. Revocation ends use of that credential. The [routing rules](routing.md#routing-and-recovery) still govern messages awaiting initial delivery.
 
@@ -161,7 +161,7 @@ Replacing joins only changes visible spaces. Routing uses separate checkpoints f
 - A token bound to a fresh identity gets the same IAM across harness changes. A forged identity header fails.
 - A management-only credential can create, list and archive a space. It cannot read the contents, see the participants or acquire a subscription through creation.
 - A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
-- An identity-free credential cannot read a feed or a qualified message. An identity grant covers marks on existing copies. It cannot mark a skipped event that has never been delivered.
+- An identity-free credential cannot read a feed or a qualified message. An identity grant covers all existing copies. A restricted connector can deliver these copies, including ones from spaces outside its current access. New ingestion requires a visible join.
 - No public response includes a body ID. A caller cannot supply one to retrieve a body or attach someone else's body to a new event.
 - Removing resource access preserves existing deliveries, including attribution and the first body read. A reply requires fresh authorization.
 - A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.

@@ -68,7 +68,7 @@ with open("trace","w") as trace:
                 finish(p)
                 p=start()
                 time.sleep(1)
-                Path("diff").write_text("replayed same batch through nuum connect")
+                Path("diff").write_text("resumed after successful delivery through nuum connect")
                 Path("reconciled").touch()
                 wait("next")
                 send("next")

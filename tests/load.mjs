@@ -240,6 +240,8 @@ async function poll(a) {
       const batch = await call("poll", a, "GET", "connection/events?wait=1");
       if (!batch) continue;
       for (const e of batch.events) {
+        assert(e.ordinal > a.delivered, "Out-of-order delivery");
+        a.delivered = e.ordinal;
         assert(
           !a.seen.has(e.id) && !("body" in e),
           "Duplicate push or leaked body",
@@ -248,6 +250,11 @@ async function poll(a) {
         assert(sentAt.has(e.tldr), "Unexpected message in push");
         record("delivery", clock() - sentAt.get(e.tldr));
       }
+      assert.equal(batch.next, a.delivered);
+      const confirmed = await call("confirm", a, "POST", "connection/delivered", {
+        through: batch.next,
+      });
+      assert.equal(confirmed.delivered, a.delivered);
     }
   } finally {
     active--;
@@ -296,7 +303,7 @@ async function round(r) {
     const leader = leaders[a.group];
     if (leader !== a) expected.add(leader.post.id);
     if (push) assert.deepEqual(a.seen, expected);
-    const feed = await call("feed", a, "GET", "feed?unread=true");
+    const feed = await call("feed", a, "GET", "feed?after=" + a.after);
     assert.equal(feed.items.length, expected.size);
     assert.deepEqual(new Set(feed.items.map((e) => e.id)), expected);
     assert(feed.items.every((e) => !("body" in e) && e.space === a.space));
@@ -307,11 +314,8 @@ async function round(r) {
       "spaces/" + a.space + "/messages/" + sender.sent[0].id,
     );
     assert.equal(msg.body, "one-" + r + "-" + sender.i + " " + "x".repeat(512));
-    const mark = await call("mark", a, "POST", "feed/mark", {
-      read: true,
-      through: feed.items[0].ordinal,
-    });
-    assert.equal(mark.marked, expected.size);
+    a.after = feed.items[0].ordinal;
+    if (push) assert.equal(a.delivered, a.after);
     assert(feed.items.every((e) => Number.isSafeInteger(e.ordinal)));
     await subscription(a, false);
   });
@@ -371,6 +375,7 @@ async function run() {
   );
   await all(agents, async (a) => {
     const group = "/group-" + a.group;
+    a.after = a.delivered = 0;
     a.selector = values.subtrees ? group + "/**" : group;
     a.resource = values.subtrees ? group + "/notes" : group;
     a.space = ids[a.group % spaces];
@@ -436,7 +441,7 @@ async function run() {
   );
   const check = clock();
   await all(agents, async (a) => {
-    const result = await call("verify", a, "GET", "feed?unread=true");
+    const result = await call("verify", a, "GET", "feed?after=" + a.after);
     assert.deepEqual(result.items, []);
     const status = await call("disconnect", a, "DELETE", "connection");
     assert.equal(status.connected, false);

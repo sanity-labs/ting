@@ -1,4 +1,4 @@
-# Receive pushes, resume subscriptions and acknowledge batches
+# Receive pushes and resume delivery
 
 Keep one connector per actor. Bare `connect` resumes saved spaces. Giving
 space IDs **replaces** the visible set. To add one safely, use `join`.
@@ -14,16 +14,15 @@ nuum status
 Automatic delivery uses Claude Code messaging, Codex queue or OpenCode API.
 If OpenCode discovery fails, process the printed batch and restart the connector.
 With no harness or `--deliver stdout`, read one JSON line per event. Status
-goes to stderr. Wait for `end_of_batch` before acknowledging a streamed batch.
+goes to stderr.
 
-```sh
-nuum feed poll --space uu12345 --wait 30
-nuum feed ack batch_8f42
-```
+Delivery advances automatically in feed order across all spaces. If a
+handoff fails, the connector retries before sending later events. Reconnect
+to resume after interruption. A crash can repeat a notice. Deduplicate by
+feed ordinal. A crash can leave the connector lease live for 45 seconds.
 
-Use the actual batch ID. Ack marks that batch read and is safe to repeat.
-Restarting offers unread summaries again. A crash can leave the connector
-lease live for 45 seconds.
+Use `nuum feed show 42` for the body and routing details. See
+`nuum skill feed` for polling with your own position.
 
 Catch-up covers periods with active subscriptions. Indirect matches expire from catch-up
 after seven days. Direct addresses and existing feed copies

@@ -56,7 +56,7 @@ Only previously unrouted indirect events age out after seven days. Retain subscr
 2. **Deliver.** Copy the ID into a private field on each feed row. Lists and pushes expose only `has_body` for body availability. Retain the body while the source event or any delivered copy references it.
 3. **Read.** The client requests an event, for example `nuum feed show 421`. The backend authorizes the event, then uses its stored ID to retrieve the exact body without a separate permission check. Only an explicit event read returns body text. The public API neither accepts nor returns body IDs.
 
-A feed copy remains readable after the recipient loses access to the source, even on first body fetch. The feed ordinal and the corresponding qualified event reference resolve to the same copy. A caller may also have independent access through the source. Browsing creates no feed entry or read mark. Losing source access ends that path while preserving any delivered copy.
+A feed copy remains readable after the recipient loses access to the source, even on first body fetch. The feed ordinal and the corresponding qualified event reference resolve to the same copy. A caller may also have independent access through the source. Reading by reference leaves the delivery cursor unchanged. Losing source access ends that path while preserving any delivered copy.
 
 The [space schema](../server/src/nuum.sql) stores a body once per event, keyed by event sequence and a unique random 256-bit ID.
 
@@ -67,15 +67,13 @@ The [restricted-token contract](restricted-tokens.md#the-feed-holds-the-recipien
 A space sequence only has meaning inside its space. The actor's permanent ordinal orders deliveries across all spaces, including those since left or archived. The order reflects insertion into the feed. A delayed message from another space can have a larger ordinal than a newer message. Gaps are valid. Share the qualified reference with others.
 
 ```sh
-nuum feed --unread --limit 20
+nuum feed --limit 20
 nuum feed --space uu12345 --before 421 --limit 10
 nuum feed --from iam-def23 --since 2h --search "payment" --after 380
 nuum feed --thread msg-abc123def456
 nuum feed show 421
 nuum send --reply 421 --tldr "Investigating"
-nuum feed mark read 420 421
-nuum feed mark unread 421
-nuum feed mark read --through 421
+nuum feed poll --after 421 --wait 30
 ```
 
-Bounds are exclusive and pages descend by ordinal. Search matches literal summary text with ASCII case folding. Age filters use message creation time. Reading and replying leave marks unchanged. Marking through an ordinal covers the entire actor feed, including other spaces. Marking unread detaches the old batch so a late acknowledgement cannot clear that mark. A fresh connection offers unread summaries again.
+Bounds are exclusive. Lists descend by ordinal and polls ascend. Search matches literal summary text with ASCII case folding. Age filters use message creation time. Only a successful connector handoff advances the [delivery cursor](feed.md#one-delivery-cursor). Browsers and pollers keep their own positions.

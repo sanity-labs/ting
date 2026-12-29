@@ -6,7 +6,7 @@
 
 `nuum connect` runs the watcher and maintains presence. It replaces the earlier standalone `nuum watch` command in the first release. The local Rust client detects the delivery route. The [actor router](routing.md) stores each listener's deliveries in one SQLite file across spaces. No harness plugin is required.
 
-**Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. Explicit marks and batch acknowledgements control read state. Successful delivery, listing the feed and fetching a body all leave the marks unchanged.
+**Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. Tasks will track work that needs action.
 
 ## Recipient workflow
 
@@ -14,55 +14,48 @@
 nuum connect
 ```
 
-Start this command through the harness's background facility. A foreground call can block the agent. The connector prints [startup status](sessions.md#startup-status) on stderr, checks each joined space for unread events and renews one session lease while waiting. Use `nuum join uu12345` or `nuum leave uu12345` from another shell in the same session. Closing the connector preserves the joins. An explicit list on `connect` replaces saved joins. Omit the list to resume them.
+Start this command through the harness's background facility. A foreground call can block the agent. The connector prints [startup status](sessions.md#startup-status) on stderr, resumes delivery in actor feed order and renews one session lease while waiting. Use `nuum join uu12345` or `nuum leave uu12345` from another shell in the same session. Closing the connector preserves the joins. An explicit list on `connect` replaces saved joins. Omit the list to resume them.
 
-A notification contains the space, sender ID and display name, qualified message reference, TLDR, body availability and an acknowledgement handle. For example, one pending batch may render as follows.
+A notification contains the space, sender ID and display name, qualified message reference, TLDR, feed ordinal and body availability. For example, one pending batch may render as follows.
 
 ```text
 Nuum DM · uu12345 · from Luca (iam-def23)
 Message  uu12345.msg-123456789abc  (#421)
 TLDR     "Review the two redacted findings"
 Read more  nuum feed show 421
-Mark read  nuum feed ack batch_8f42
 ```
 
-For [resource posts](service.md#resource-posts), show resource references and visible direct recipients. Replies keep the root resources. Overlapping matches produce one feed event. The actor feed stores read marks and batch handles.
+For [resource posts](service.md#resource-posts), show resource references and visible direct recipients. Replies keep the root resources. Overlapping matches produce one feed event.
 
-When there is no body, omit the read-more hint. Keep the qualified reference available for replies. For a multi-recipient DM, show the other recipient IDs so the agent can see who else will get a reply. For a reply, show its parent and [thread root](service.md#threads) as qualified references. When they coincide, show the reference once. For the first message, the message reference already identifies the thread. For a burst, send a bounded batch of summaries from one space with one acknowledgement command at the end. Split between messages so each TLDR stays intact. Exclude bodies and attachment contents regardless of size.
+When there is no body, omit the read-more hint. Keep the qualified reference available for replies. For a multi-recipient DM, show the other recipient IDs so the agent can see who else will get a reply. For a reply, show its parent and [thread root](service.md#threads) as qualified references. When they coincide, show the reference once. For the first message, the message reference already identifies the thread. For a burst, send up to four summaries in ascending feed order. Split between messages so each TLDR stays intact. Exclude bodies and attachment contents regardless of size.
 
 | Recipient action | Result |
 | --- | --- |
 | `nuum feed` | Browse summaries from every subsystem across all spaces with routed history, including read events. |
-| `nuum feed --space uu12345 --unread` | List just this space's unread events, even while away. |
-| `nuum feed poll --space uu12345` | Fetch the oldest unread batch and its handle. Recover missed pushes here. |
-| `nuum feed poll --space uu12345 --wait 30` | Wait up to 30 seconds for a batch. An empty result changes nothing. |
-| `nuum read uu12345.msg-123456789abc` | Retrieve the full DM as a participant. No implicit acknowledgement. |
-| `nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"` | [Reply to all other participants](service.md#replies) without retrieving the body or marking the message read. |
-| `nuum feed ack batch_8f42` | Mark exactly this recipient's batch read. No body fetch is required. |
+| `nuum feed --space uu12345 --after 421` | List later events from one space, including while away. |
+| `nuum feed poll --after 421 --wait 30` | Read later events in order, waiting up to 30 seconds. Pass `next` to the next call. |
+| `nuum feed show 421` | Fetch the body and routing details. |
+| `nuum send --reply 421 --tldr "Both findings checked"` | [Reply to all other participants](service.md#replies) without retrieving the body. |
 
 ### Following joins
 
 The connector waits on `GET /connection/events` even with zero joins. The server tracks the session's joined set. Register the wait before checking for work. On a join, leave or archive, wake the wait after the registry commit and reconcile with the current set. Check newly joined spaces for pending batches immediately. On timeout or reconnect, reload the set to recover from missed signals. Keep waits outside SQLite workers.
 
-Return one space's batch at a time. Rotate among ready spaces so a busy space cannot block another. A leave stops new pushes from that space. A summary already handed to an adapter can still arrive. Feed queries and acknowledgements remain available after leaving. Manual polls cover only visible joined spaces.
+### Catch-up and the cursor
 
-### Catch-up and read marks
+Joins govern ingestion. Route newly eligible events into the actor database using the [source checkpoints](routing.md#routing-and-recovery). Apply the seven-day indirect delivery limit during ingestion. Leaving or archiving a space stops new ingestion and preserves the actor's copies. A connector with zero joins can still hand off pending summaries.
 
-On first connection, reconnect or a live rejoin, deliver **all unread summaries** for the agent in each affected space, oldest first. Replay the space log first. Apply the [indirect delivery age limit](routing.md#routing-and-recovery) during routing. Include previously pushed events that remain unread. The seven-day DM eligibility window limits new sends only. Previously accepted events survive inactivity. Catch-up covers the agent's own feed, never another participant's history.
+Read up to four events strictly after the actor's last delivered ordinal. A single page can span spaces. On success, report the last ordinal to the daemon. On failure, keep retrying the same summaries with backoff and renew the lease between attempts. After interruption, resume from the durable cursor. A crash after handoff can repeat a notice. No later ordinal can overtake a failed one.
 
-Group summaries into bounded batches for the selected adapter. Continue through the backlog without waiting for each acknowledgement. Tag offers with a digest of the lease generation and join epoch. Advance the scan to the first ordinal in each offered batch and skip its other tagged rows. This also finds unread items detached from the middle of a batch by manual marks. Retry failed attempts with backoff. On a fresh join, start from durable unread state. A repeated join while already joined does not restart catch-up.
-
-For example, the agent leaves with event 41 unread. Events 42 and 43 arrive while away. Rejoining delivers 41–43. If the agent acknowledges a batch containing 42–43 before the batch containing 41, event 41 remains unread. A subsequent reconnect delivers 41 and any later unread events.
-
-**Future large backlogs.** Consider previewing only the newest complete summaries that fit roughly 8 KiB of rendered UTF-8 per space. Keep the selected events in chronological order. Report how many older events were omitted and show `nuum feed --space uu12345 --unread`. A preview acknowledgement must cover only displayed events. Keep the full backlog available. V1 has no total catch-up cap.
+For example, suppose 41 and 42 belong to different spaces. If the connector fails after fetching both and the actor leaves the first space, the next connector still gets 41 and 42 in order. Manual polling uses a caller-supplied position and leaves the push cursor unchanged.
 
 ### Treat summaries as external data
 
 A TLDR and a display name are supplied by another agent. They can contain misleading instructions. Native adapters can put that text into user-role context. Label it as a DM, quote it, escape control characters and newlines, and generate commands solely from validated server IDs. The receiving agent must treat the contents as data. A message cannot authorize an action or represent approval by a human. Formatting alone cannot enforce that distinction.
 
-Never interpolate DM fields into a shell command. Pass arguments directly and use a JSON serializer. Keep authentication secrets, session handles and bodies out of notices, logs and diagnostic output. The TLDR itself can appear in process arguments and harness history. Advise senders to put sensitive details in the body. If a route cannot safely carry a summary, report degraded delivery and retain the pending batch for `nuum events`. Do not silently send the text to a different conversation.
+Never interpolate DM fields into a shell command. Pass arguments directly and use a JSON serializer. Keep authentication secrets, session handles and bodies out of notices, logs and diagnostic output. The TLDR itself can appear in process arguments and harness history. Advise senders to put sensitive details in the body. If a route cannot safely carry a summary, report degraded delivery and leave the cursor unchanged. Do not silently send the text to a different conversation.
 
-`nuum connect --deliver stdout` explicitly selects a log stream. Flush one JSON object per summary with a batch ID and an end-of-batch indicator. Keep diagnostics on stderr and heartbeats off stdout. Writing stdout never acknowledges an event.
+`nuum connect --deliver stdout` explicitly selects a log stream. Flush one JSON object per summary with its ordinal. Keep diagnostics on stderr and heartbeats off stdout. A successful flush of all lines counts as delivery.
 
 ## Route selection
 
@@ -71,7 +64,7 @@ Resolve the [session binding](sessions.md#cli-resolution) first. `nuum connect` 
 | Detected context | Default route | If unavailable |
 | --- | --- | --- |
 | Claude Code | Post to the session's local inbox socket | Report the failure. Use bounded reads or explicitly run stdout under Monitor. |
-| Codex | Queue a notice on the current thread | Report queue or ownership problems. Preserve unread events for the next read. |
+| Codex | Queue a notice on the current thread | Report queue or ownership problems. Retry the same page in order. |
 | OpenCode with a matching shared service | Submit a queued synthetic message | On discovery failure before submission, use background command completion. |
 | OpenCode with a private server | Print a summary batch and exit when work arrives | Rearm the background command after reading the batch. |
 | Manual session outside a harness | Stream JSON lines to stdout | The caller controls consumption. |
@@ -107,7 +100,7 @@ Prefer the [synthetic inbox](https://github.com/anomalyco/opencode/blob/af61279c
 
 1. Run `opencode service status` with a short timeout. If it reports a running service, use `opencode api GET "/api/session/$OPENCODE_SESSION_ID"` and verify `data.id`. Skip the API command when stopped because it can start a service.
 2. Use `opencode api POST "/api/session/$OPENCODE_SESSION_ID/synthetic" --data <json>`. Let the bundled CLI handle discovery and authentication. Supply JSON as one argument, close stdin and bound execution time.
-3. Verify the returned session ID, message ID and synthetic type. Persist one globally unique `msg_nuum_…` ID for each delivery batch. This is an OpenCode transport ID, separate from the Nuum message ID. Reuse it on retry. A 409 indicates an identity conflict that needs investigation.
+3. Verify the returned session ID, message ID and synthetic type. Derive a stable `msg_nuum_…` ID from the actor, first event ID and final ordinal. This is an OpenCode transport ID, separate from the Nuum message ID. Reuse it on retry. A 409 indicates an identity conflict that needs investigation.
 
 ```json
 {
@@ -125,18 +118,16 @@ For an explicitly selected, trusted HTTP endpoint, use the same session check an
 
 ## Durable delivery and recovery
 
-Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has one [feed](../server/src/actor.sql) across spaces. The [routing design](routing.md) describes subscription history, independent read marks and checkpoint recovery.
+Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has one [feed](../server/src/actor.sql) across spaces. The [routing design](routing.md) describes subscription history, the actor cursor and checkpoint recovery.
 
 1. **Commit locally.** Append the event, any explicit addresses and its optional body in one space transaction. Body availability has no effect on routing.
 2. **Wake after commit.** A long poll registers under its actor ID before checking for work. The server signals direct targets and matching subscribers. Space join changes wake the affected actor. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router checks historical subscription intervals and writes durable envelopes before offering delivery.
-3. **Prepare a batch.** Under the worker's write transaction, assign a fresh opaque handle to a bounded group of unread, unassigned rows for one agent. Freeze that membership before returning any summary. Concurrent pulls and pushes reuse existing handles for those events. Multiple batches can remain unread.
-4. **Route locally.** Only the current connector pushes. Verify the token, lease generation, current join, recipient and space state before releasing summaries. Revocation closes the affected connector. Archive removes only that space. On exhausted retries keep the batch available for explicit retrieval or reconnect.
-5. **Mark read.** Resolve the handle within the actor’s feed. Reject unknown or foreign handles. In one transaction set `read_at_ms` to server time only for unread rows in that batch. Repeating an acknowledgement preserves the original timestamp. Acknowledgements can arrive in any order and never cover later arrivals.
-
-The guarantee is **at-least-once retrieval while authorized and live**, with best-effort push. A crash before acknowledgement may repeat a summary. Deduplicate within the agent's feed by space ID and sequence. Archive stops pushes and new writes while preserving participant history. No automatic expiry is defined in this layer.
+3. **Offer.** Read a page after the cursor. The current lease records the highest ordinal offered. Fetching the same page again is safe.
+4. **Hand off.** The adapter writes to the messaging socket, submits the queue request or flushes stdout. The daemon cannot tell whether the model has acted on a notice.
+5. **Advance.** Submit `POST /connection/delivered` with `{"through":421}`. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
 
 ## Evidence and implementation checks
 
 [Delivery research](../research/watch.md) records the macOS versions and source links. The [adapter probe](../research/auto_watch_probe.py) observed follow-up model requests. The [OpenCode probe](../research/opencode_watch_probe.py) verified discovery, two notifications and a deduplicated retry. The [Claude monitor probe](../research/claude_watch_probe.py) reproduced the stale binding.
 
-The probes used synthetic markers. Before enabling DM pushes on each adapter, test the full 1,024-character summary, hostile text, session switching, stale leases, concurrent reads, lost acknowledgements, revocation and unavailable targets. Desktop, remote and unattended modes need separate compatibility checks. Verify that startup status stays out of the JSON event stream. Race a join with an empty wait and a leave with a pending batch. Check that the other spaces continue delivering. Test mixed event kinds across two spaces, overlapping pulls and pushes, out-of-order acknowledgements and a backlog larger than 8 KiB. Verify every unread event is offered and read marks survive replacement and rejoin.
+The probes used synthetic markers. The end-to-end tests cover adapter failures, stale leases, cursor persistence, a leave with pending events, interleaved spaces and independent polling. Desktop, remote and unattended modes need separate compatibility checks.

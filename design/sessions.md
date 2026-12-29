@@ -33,15 +33,15 @@ nuum status
 
 | Action | Effect |
 | --- | --- |
-| `nuum connect` | Start the session's connector with the saved set, initially empty. Catch up on unread events. |
-| `nuum connect uu12345 uuabc12` | Replace the visible saved set with exactly these spaces and connect. Subscription management is required. Omitted spaces stop receiving pushes. |
+| `nuum connect` | Start the session's connector with the saved set, initially empty. Catch up on new events. |
+| `nuum connect uu12345 uuabc12` | Replace the visible saved set with exactly these spaces and connect. Subscription management is required. Pause ingestion from omitted spaces. |
 | `nuum join uu12345` | Add one space to the saved set. Catch up immediately if connected, otherwise on the next connection. |
-| `nuum leave uu12345` | Remove one space. Keep the connector running even if the set becomes empty. Preserve the feed and read marks. |
+| `nuum leave uu12345` | Remove one space. Keep the connector running even if the set becomes empty. Preserve the feed and delivery cursor. |
 | Stop the connector | Release the session lease. Keep the saved joins for the next run. |
 | Fork or start a new conversation | Create a new agent on first profile write, connect or join. Start with no inherited joins, memberships or feeds. |
 | Archive a space | Remove it from every joined set. Preserve history and keep all connectors running. |
 
-For example, if the saved set is `uu12345` and `uuabc12`, starting with `nuum connect uuabc12` keeps only `uuabc12`. A later bare `nuum connect` restores just that space. Run `nuum join uu12345` to add it back and [catch up on unread events](message-delivery.md#catch-up-and-read-marks).
+For example, if the saved set is `uu12345` and `uuabc12`, starting with `nuum connect uuabc12` keeps only `uuabc12`. A later bare `nuum connect` restores just that space. Run `nuum join uu12345` to add it back and [catch up on new events](message-delivery.md#catch-up-and-the-cursor).
 
 Repeated joins and leaves are safe. A second live connector receives a conflict before any changes. Use `join` and `leave` while the connector runs. Apply an explicit list only on initial startup. Automatic reconnects resume the latest server state so a network interruption cannot undo later changes.
 
@@ -145,7 +145,7 @@ CREATE INDEX recent_participants
 
 Serialize session changes under one admission guard. Before granting a new lease, check for another live connector. In one registry transaction, resolve or create the binding, validate the profile, deduplicate and validate all requested spaces, then apply the full set difference if a list was supplied. With no list, revalidate the saved joins. A rejected request leaves the profile and subscriptions unchanged. Concurrent first joins share the winning identity.
 
-Replacement changes only which spaces the session listens to. Omitted spaces retain their participation history and read marks. Never open or clear a feed to change the saved set.
+Replacement changes only which spaces the session listens to. The actor retains its delivery cursor and participation history. Never open or clear a feed to change the saved set.
 
 Keep saved joins separate from participation. Connection observations update both clocks. A committed send advances only activity in its own space. Use the greatest observed server UTC time. After commit, wake the [delivery wait](message-delivery.md#following-joins).
 
@@ -163,7 +163,7 @@ Record the connection time for every joined space on connect and successful rene
 | Active but absent | No current presence here and last active here less than 168 hours ago | Default, `--all` |
 | Inactive | No current presence here and last active here at least 168 hours ago | `--inactive`, `--all` |
 
-A first offline join alone creates no roster entry. Leaving stops pushes immediately and preserves eligibility for new DMs until the seven-day cutoff. At exactly 168 hours without activity here, direct eligibility ends until the actor connects while joined or sends again. Keep the participation row, profile and existing feed intact.
+A first offline join alone creates no roster entry. Leaving pauses new ingestion and preserves eligibility for new DMs until the seven-day cutoff. At exactly 168 hours without activity here, direct eligibility ends until the actor connects while joined or sends again. Keep the participation row, profile and existing feed intact.
 
 Bind the session lease to its credential, connector instance and generation. The same owner can renew. Reject stale heartbeats and releases after expiry or replacement. Clean shutdown releases immediately. A server restart invalidates all live leases while preserving joins and participation times. Reconnect with backoff. No per-space SQLite worker is needed for heartbeats.
 

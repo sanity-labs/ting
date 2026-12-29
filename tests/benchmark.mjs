@@ -45,7 +45,6 @@ function measure() {
     delivery: 14500,
     feed: 5000,
     read: 5000,
-    mark: 5000,
     subscribe: 5000,
     unsubscribe: 5000,
     "leave-space": 5000,
@@ -57,6 +56,7 @@ function measure() {
       count,
       "Unexpected count for " + op,
     );
+  assert(workload.operations.confirm.count >= 5000);
   const { p95, p99 } = workload.operations.delivery;
   return {
     seconds: workload.seconds,
@@ -116,7 +116,7 @@ const entry = {
   date: new Date().toISOString(),
   revision,
   host,
-  scenario: "push-1-subscribed-files",
+  scenario: "push-1-feed-cursor",
   runs,
   reference,
   limits,

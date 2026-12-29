@@ -29,16 +29,16 @@ CREATE TABLE IF NOT EXISTS participation(
  nuum_id TEXT REFERENCES nuums(id), agent_id TEXT REFERENCES agents(agent_id),
  last_connected_ms INTEGER, last_activity_ms INTEGER NOT NULL, PRIMARY KEY(nuum_id,agent_id)
 ) STRICT;
--- A restart invalidates all leases and transient delivery positions.
+-- Leases and the cache of source revisions expire at restart.
 CREATE TEMP TABLE leases(
  agent_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, generation TEXT NOT NULL,
  instance TEXT NOT NULL, expires INTEGER NOT NULL, route TEXT NOT NULL,
- last_nuum TEXT NOT NULL DEFAULT '', credential BLOB
+ offered INTEGER NOT NULL DEFAULT 0, credential BLOB
 ) STRICT;
 CREATE TEMP TABLE activity(nuum_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
-CREATE TEMP TABLE offered(
- agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, checked INTEGER,
+CREATE TEMP TABLE scanned(
+ agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(agent_id,nuum_id)
 ) STRICT;
-PRAGMA user_version=7;
+PRAGMA user_version=8;
 COMMIT;

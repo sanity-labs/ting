@@ -59,27 +59,19 @@ pub fn summary(v: &Value) -> String {
     }
     s
 }
-pub fn render(batch: &Value) -> String {
-    let mut out = batch["events"]
+pub fn render(page: &Value) -> String {
+    page["events"]
         .as_array()
         .into_iter()
         .flatten()
         .map(summary)
         .collect::<Vec<_>>()
-        .join("\n\n");
-    let uu = text(&batch["space"]);
-    let bid = text(&batch["batch_id"]);
-    if part(uu).is_ok() && part(bid).is_ok() {
-        out += &format!("\nMark read  nuum feed ack {bid}")
-    }
-    out
+        .join("\n\n")
 }
-fn stream(batch: &Value) -> Result<()> {
-    let rows = batch["events"].as_array().context("Missing events")?;
+fn stream(page: &Value) -> Result<()> {
+    let rows = page["events"].as_array().context("Missing events")?;
     let mut out = io::stdout().lock();
-    for (i, row) in rows.iter().enumerate() {
-        let mut event = row.clone();
-        event["end_of_batch"] = json!(i + 1 == rows.len());
+    for event in rows {
         writeln!(out, "{event}")?;
         out.flush()?;
     }
@@ -135,7 +127,13 @@ fn claude(_: &str) -> Result<()> {
     bail!("Claude inbox requires Unix domain sockets")
 }
 
-fn opencode(sid: &str, batch: &Value, notice: &str, allow_fallback: bool) -> Result<bool> {
+fn opencode(
+    sid: &str,
+    actor: &str,
+    page: &Value,
+    notice: &str,
+    allow_fallback: bool,
+) -> Result<bool> {
     part(sid)?;
     let base = format!("/api/session/{sid}");
     let found = run("opencode", &["service", "status"]).and_then(|url| {
@@ -145,15 +143,19 @@ fn opencode(sid: &str, batch: &Value, notice: &str, allow_fallback: bool) -> Res
     let reply = match found {
         Ok(reply) => reply,
         Err(_) if allow_fallback => {
-            println!("{notice}\nRun nuum connect again to resume delivery.");
-            io::stdout().flush()?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{notice}\nRun nuum connect again to resume delivery.")?;
+            out.flush()?;
             return Ok(true);
         }
         Err(e) => return Err(e),
     };
     let current: Value = serde_json::from_str(&reply)?;
     ensure!(current["data"]["id"] == sid, "OpenCode session mismatch");
-    let msg = format!("msg_nuum_{}", part(text(&batch["batch_id"]))?);
+    // A retry of the same range uses the same OpenCode synthetic ID.
+    let first = part(text(&page["events"][0]["id"]))?;
+    let last = page["next"].as_i64().context("Missing feed ordinal")?;
+    let msg = format!("msg_nuum_{actor}_{first}_{last}");
     let payload = json!({"id":msg,"text":notice,"description":"Nuum updates","delivery":"queue","resume":true});
     let result = run(
         "opencode",
@@ -173,12 +175,18 @@ fn opencode(sid: &str, batch: &Value, notice: &str, allow_fallback: bool) -> Res
     );
     Ok(false)
 }
-fn deliver(client: &Client, route: &str, batch: &Value, fallback: bool) -> Result<bool> {
+fn deliver(
+    client: &Client,
+    route: &str,
+    actor: &str,
+    page: &Value,
+    fallback: bool,
+) -> Result<bool> {
     if route == "stdout" {
-        stream(batch)?;
+        stream(page)?;
         return Ok(false);
     }
-    let notice = render(batch);
+    let notice = render(page);
     match route {
         "claude" => claude(&notice)?,
         "codex" => {
@@ -187,50 +195,61 @@ fn deliver(client: &Client, route: &str, batch: &Value, fallback: bool) -> Resul
                 &["queue", "--thread", &client.external, "--message", &notice],
             )?;
         }
-        "opencode" => return opencode(&client.external, batch, &notice, fallback),
+        "opencode" => return opencode(&client.external, actor, page, &notice, fallback),
         _ => bail!("Unknown route"),
     }
     Ok(false)
 }
-fn listen(client: &Client, route: &str) -> Result<()> {
+fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
     let mut renewed = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         if renewed.elapsed() >= Duration::from_secs(10) {
             client.call("POST", "connection/renew", json!({}))?;
             renewed = Instant::now();
         }
-        let batch = client.call("GET", "connection/events?wait=1", Value::Null)?;
-        if batch.is_null() {
+        let page = client.call("GET", "connection/events?wait=1", Value::Null)?;
+        if page.is_null() {
             continue;
         }
-        for attempt in 0..3 {
+        let through = page["next"].as_i64().context("Missing feed ordinal")?;
+        let mut delay = 0;
+        let once = loop {
             if STOP.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            if attempt > 0 {
-                thread::sleep(Duration::from_millis(300 * attempt));
-                let state = client.call("POST", "connection/renew", json!({}))?;
-                renewed = Instant::now();
-                if !state["joined"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|r| r["id"] == batch["space"]))
-                {
-                    break;
-                }
-            }
-            match deliver(client, route, &batch, attempt == 0) {
-                Ok(true) => return Ok(()),
-                Ok(false) => break,
-                Err(e) => {
-                    eprintln!(
-                        "{route} delivery failed: {e}. Batch remains unread. Use nuum feed poll --space {}",
-                        safe(&batch["space"])
-                    );
-                    if route == "stdout" {
+            if delay > 0 {
+                for _ in 0..delay {
+                    thread::sleep(Duration::from_millis(100));
+                    if STOP.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                 }
+                client.call("POST", "connection/renew", json!({}))?;
+                renewed = Instant::now();
             }
+            match deliver(client, route, actor, &page, delay == 0) {
+                Ok(once) => break once,
+                Err(e)
+                    if route == "stdout"
+                        || e.downcast_ref::<io::Error>().is_some_and(|err| {
+                            err.kind() == io::ErrorKind::BrokenPipe && route == "opencode"
+                        }) =>
+                {
+                    eprintln!("Output closed: {e}. Reconnect to resume delivery.");
+                    return Ok(());
+                }
+                Err(e) => {
+                    delay = (delay * 2).clamp(3, 100);
+                    eprintln!(
+                        "{route} delivery failed: {e}. Retrying in {} ms",
+                        delay * 100
+                    );
+                }
+            }
+        };
+        client.call("POST", "connection/delivered", json!({"through":through}))?;
+        if once {
+            return Ok(());
         }
     }
     Ok(())
@@ -283,7 +302,7 @@ pub fn connect(
                 body = json!({"instance":body["instance"],"route":route});
                 delay = 1;
                 started = true;
-                match listen(&client, &route) {
+                match listen(&client, &route, part(text(&state["actor_id"]))?) {
                     Ok(()) => {
                         let _ = client.call("DELETE", "connection", Value::Null);
                         return Ok(());

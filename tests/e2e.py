@@ -269,6 +269,14 @@ class Nuum(unittest.TestCase):
         self.assertNotIn("lease", status)
         return p, status["actor_id"]
 
+    def wait_for_cursor(self, actor_id, ordinal):
+        with sqlite3.connect(Path(self.tmp) / "actors" / (actor_id + ".sqlite")) as db:
+            for _ in range(100):
+                if db.execute("SELECT delivered FROM identity").fetchone()[0] == ordinal:
+                    return
+                time.sleep(.025)
+        self.fail("Delivery cursor did not advance")
+
     def send(self, recipient, summary="ping", **kw):
         return self.call(
             "send", self.uu, "--to", recipient, "--tldr", summary, actor="a", **kw
@@ -447,7 +455,8 @@ echo after >>/docs/a.md
         self.assertEqual(batch, feed("poll", "--space", u))
         self.assertNotIn("subscriptions", feed()["items"][0])
         self.call("leave", u, actor="b")
-        self.assertIsNone(feed("poll"))
+        self.assertEqual(batch, feed("poll"))
+        self.assertIsNone(feed("poll", "--after", str(batch["next"])))
         detail = feed("show", "1")
         self.assertEqual(detail["body"], "body text")
         self.assertTrue(detail["direct"])
@@ -456,10 +465,9 @@ echo after >>/docs/a.md
         self.assertEqual(detail["subscriptions"][0]["because"], "private reason")
         why = feed("show", "2", "--subscriptions")
         self.assertEqual(why, {"direct": False, "subscriptions": detail["subscriptions"]})
-        self.assertEqual(len(feed("--unread")["items"]), 2)
-        for _ in range(2):
-            feed("ack", batch["batch_id"])
-        self.assertEqual(feed("--unread")["items"], [])
+        self.assertNotIn("read_at_ms", detail)
+        self.assertNotIn("batch_id", detail)
+        self.assertEqual(feed("poll", "--after", "0", "--limit", "1")["next"], 1)
 
     def test_feed_poll_across_spaces_and_atomic_subscription(self):
         v = self.call("create", "space", "--title", "Another")["id"]
@@ -469,11 +477,14 @@ echo after >>/docs/a.md
             self.call("send", space, "--to", "/", "--tldr", "ready", actor="b")
             self.call("send", space, "--to", b, "--tldr", space, actor="a")
         first = self.call("feed", "poll", "--space", v, actor="b")
-        self.assertEqual(first, self.call("feed", "poll", actor="b"))
+        page = self.call("feed", "poll", actor="b")
+        self.assertEqual([e["space"] for e in page["events"]], [v, self.uu])
+        self.assertEqual(page["events"][0], first["events"][0])
         self.assertEqual(self.call("feed", "show", "1", "--subscriptions", actor="b"),
                          {"direct": True, "subscriptions": []})
-        self.call("feed", "ack", first["batch_id"], actor="b")
-        self.assertEqual(self.call("feed", "poll", actor="b")["space"], self.uu)
+        second = self.call("feed", "poll", "--after", str(first["next"]), actor="b")
+        self.assertEqual(second["events"], page["events"][1:])
+        self.assertEqual(second["next"], page["next"])
         script = "nuum feed subscribe /docs --because maintain"
         self.call("exec", "--space", v, script + "; exit 1", actor="b", error="")
         self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
@@ -710,7 +721,7 @@ echo after >>/docs/a.md
         self.assertEqual(len(self.call("status", env=env)["joined"]), 1)
         listed = self.call("feed", "subscriptions", env=env)["items"]
         self.assertEqual([s["reference"] for s in listed], [visible_sub])
-        self.call("feed", "poll", "--space", other, env=env, error="403")
+        self.assertIsNone(self.call("feed", "poll", "--space", other, env=env))
         self.call("meta", hidden, env=env, error="403")
         self.call("list", "actors", "--space", other, env=env, error="403")
 
@@ -768,10 +779,9 @@ echo after >>/docs/a.md
                 (copy["sender_name"], copy["body"]), ("Original", "Body " + visible)
             )
             self.assertNotIn("body_id", copy)
-        self.call("feed", "mark", "read", "--through", "1", env=narrow)
         self.http("DELETE", "connection", token=token, **{"X-Nuum-Lease": lease})
         self.http("POST", "connect", {"instance": "full"}, identity="codex:b")
-        items = self.call("feed", "--unread", actor="b")["items"]
+        items = self.call("feed", "--after", "1", actor="b")["items"]
         self.assertEqual([row["reference"] for row in items], [skipped])
         self.http(
             "POST",
@@ -965,49 +975,104 @@ sys.exit(17)"""
             set(self.call("read", reply["reference"], actor="b")["to"]), {a, c}
         )
         next_evt = json.loads(line(listener.stdout))
-        for _ in range(2):
-            self.call("feed", "ack", next_evt["batch_id"], actor="b")
-        self.call("feed", "ack", evt["batch_id"], actor="c", error="404")
-        self.assertEqual(
-            [r["id"] for r in self.call("feed", "--unread", actor="b")["items"]],
-            [root["id"]],
-        )
+        self.assertEqual(next_evt["id"], nested["id"])
+        self.assertEqual([r["id"] for r in self.call("feed", actor="b")["items"]],
+                         [nested["id"], root["id"]])
         self.assertEqual(self.call("feed", "--space", u, actor="c")["items"], [])
         self.connect("c")
         self.assertEqual(len(self.call("feed", "--space", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
         self.send(b, "away")
         self.call("join", u, actor="b")
-        self.assertEqual(
-            [json.loads(line(listener.stdout))["tldr"] for _ in range(2)],
-            ["Review", "away"],
-        )
+        self.assertEqual(json.loads(line(listener.stdout))["tldr"], "away")
         self.call("archive", u)
         self.assertEqual(self.call("status", actor="a")["joined"], [])
         self.assertEqual(self.call("read", root["reference"], actor="b")["body"], body)
         self.send(b, error="409")
 
-    def test_replay_after_split_batch(self):
+    def test_single_cursor_and_stale_connector(self):
+        u = self.uu
+        v = self.call("create", "space", "--title", "Other")["id"]
+        for space in [u, v]:
+            self.call("join", space, actor="a")
+            self.call("join", space, actor="b")
+            self.call("feed", "subscribe", space + ":/", actor="b")
+
+        def poll(*args):
+            return self.call("feed", "poll", *args, actor="b")
+
+        # Ingest alternating spaces before starting a connector. Preserve
+        # already routed copies after leaving both, even on archive.
+        for i, space in enumerate([v, u, v, u, v, u]):
+            self.call("send", space, "--to", "/", "--tldr", str(i), actor="a")
+            self.assertEqual(poll("--after", str(i))["next"], i + 1)
+        self.call("leave", u, actor="b")
+        self.call("archive", v)
+        self.assertEqual(poll("--space", v)["next"], 5)
+
+        def connect():
+            state = self.http("POST", "connect", {"instance": "fixture"}, identity="codex:b")
+            return {"identity": "codex:b", "X-Nuum-Lease": state["lease"]}
+
+        first = connect()
+        page = self.http("GET", "connection/events", **first)
+        self.assertEqual([e["ordinal"] for e in page["events"]], [1, 2, 3, 4])
+        self.assertEqual(self.http("GET", "connection/events", **first), page)
+        self.http("POST", "connection/delivered", {"through": 5}, code=409, **first)
+        second = connect()
+        self.http("POST", "connection/delivered", {"through": 4}, code=409, **first)
+        self.http("POST", "connection/delivered", {"through": 4}, code=409, **second)
+        self.assertEqual(self.http("GET", "connection/events", **second), page)
+        for n in [4, 4, 2]:
+            result = self.http("POST", "connection/delivered", {"through": n}, **second)
+            self.assertEqual(result["delivered"], 4)
+        # A crash before handoff repeats only the pending suffix.
+        tail = self.http("GET", "connection/events", **second)
+        stop(self.server)
+        self.start_server()
+        p, b = self.connect("b")
+        self.assertEqual([json.loads(line(p.stdout)) for _ in range(2)], tail["events"])
+        self.wait_for_cursor(b, 6)
+        stop(p)
+        p, _ = self.connect("b")
+        self.call("join", u, actor="b")
+        self.call("send", u, "--to", "/", "--tldr", "fresh", actor="a")
+        self.assertEqual(json.loads(line(p.stdout))["ordinal"], 7)
+        self.assertEqual([r["ordinal"] for r in poll()["events"]], list(range(1, 8)))
+
+    def test_failed_handoff_retries_before_later_events(self):
         self.call("join", self.uu, actor="a")
-        p, b = self.connect("b", self.uu)
+        root = Path(self.tmp)
+        fake = root / "codex"
+        fake.write_text("""#!/bin/sh
+echo "$@" >> "$ATTEMPTS"
+if [ ! -e "$READY" ]; then exit 1; fi
+echo "$@" >> "$DELIVERIES"
+""")
+        fake.chmod(0o700)
+        env = dict(PATH=self.tmp + os.pathsep + ENV["PATH"], READY=str(root / "ready"),
+                   ATTEMPTS=str(root / "attempts"), DELIVERIES=str(root / "delivered"))
+        p, b = self.connect("b", self.uu, env=env, native=True)
+        self.send(b, "first")
+        for _ in range(100):
+            if (root / "attempts").exists():
+                break
+            time.sleep(.025)
+        self.assertIn("first", (root / "attempts").read_text())
+        self.send(b, "second")
+        (root / "ready").touch()
+        for _ in range(160):
+            if (root / "delivered").exists() and "second" in (root / "delivered").read_text():
+                break
+            time.sleep(.025)
+        text = (root / "delivered").read_text()
+        self.assertLess(text.index("first"), text.index("second"))
+        self.assertNotIn("feed ack", text)
+        self.wait_for_cursor(b, 2)
         stop(p)
-        for i in range(3):
-            self.send(b, str(i))
         p, _ = self.connect("b")
-        rows = [json.loads(line(p.stdout)) for _ in range(3)]
-        stop(p)
-        self.assertEqual(len({row["batch_id"] for row in rows}), 1)
-        self.call("feed", "mark", "read", "2", actor="b")
-        self.call("feed", "mark", "unread", "2", actor="b")
-        p, _ = self.connect("b")
-        self.assertCountEqual(
-            [json.loads(line(p.stdout))["ordinal"] for _ in rows], [1, 2, 3]
-        )
-        self.call("feed", "ack", rows[0]["batch_id"], actor="b")
-        self.assertEqual(
-            [m["ordinal"] for m in self.call("feed", "--unread", actor="b")["items"]],
-            [2],
-        )
+        self.send(b, "third")
+        self.assertEqual(json.loads(line(p.stdout))["tldr"], "third")
 
     def test_system_publisher(self):
         self.call("iam", actor="new", error="No identity")
@@ -1141,13 +1206,7 @@ sys.exit(17)"""
         )
         self.assertEqual(feed("--search", "body only"), [])
         self.assertEqual(self.call("feed", "show", "1", actor="b")["body"], "body only")
-        self.call("feed", "mark", "read", "1", "99", actor="b", error="404")
-        self.assertEqual(len(feed("--unread")), 2)
-        self.call("feed", "mark", "read", "--through", "2", actor="b")
-        self.assertEqual(feed("--unread"), [])
-        self.call("feed", "mark", "unread", "1", actor="b")
-        self.assertEqual([m["ordinal"] for m in feed("--unread")], [1])
-        self.call("feed", "mark", "read", "1", actor="b")
+        self.assertEqual([r["ordinal"] for r in feed("--after", "1")], [2])
         self.call("leave", self.uu, actor="b")
         self.assertEqual(len(feed()), 2)
         self.call("join", self.uu, actor="b")
@@ -1261,11 +1320,13 @@ else:
         first = recorded()
         self.assertEqual(first["delivery"], "queue")
         self.assertIn("OpenCode test", first["text"])
+        self.wait_for_cursor(recipient, 1)
         stop(oc)
         oc, _ = self.connect(
             None, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
         )
-        self.assertEqual(recorded()["id"], first["id"])
+        self.send(recipient, "Fresh notice")
+        self.assertIn("Fresh notice", recorded()["text"])
         stop(oc)
         private, recipient = self.connect(
             None,
@@ -1308,8 +1369,7 @@ else:
         _, a = self.connect("a", self.uu)
         listener, b = self.connect("b", self.uu)
         self.send(b)
-        event = json.loads(line(listener.stdout))
-        self.call("feed", "ack", event["batch_id"], actor="b")
+        self.assertEqual(json.loads(line(listener.stdout))["ordinal"], 1)
         # The WAL sidecar disappears on close. Both agents stay online.
         wal = Path(self.tmp) / "nuums" / (self.uu + ".sqlite-wal")
         time.sleep(2.5)
@@ -1354,7 +1414,7 @@ else:
         self.assertCountEqual([r["tldr"] for r in rows], ["3", "2", "1", "0"])
         self.assertIsNone(rest["next"])
         self.call(
-            "feed", "--unread", "--cursor", first["next"], actor="b", error="422"
+            "feed", "--after", "1", "--cursor", first["next"], actor="b", error="422"
         )
         self.call("leave", v, actor="b")
         self.assertEqual(self.call("feed", "--cursor", first["next"], actor="b"), rest)
@@ -1669,8 +1729,7 @@ echo text >'/docs/[draft].md'
         row = json.loads(line(listener.stdout))
         self.assertEqual(row["resources"][0]["reference"], path)
         self.assertEqual(row["summary"], "saved")
-        self.call("feed", "ack", row["batch_id"], actor="b")
-        self.assertEqual(self.call("feed", "--unread", actor="b")["items"], [])
+        self.assertIsNone(self.call("feed", "poll", "--after", str(row["ordinal"]), actor="b"))
         self.call("send", "--to", path, "--tldr", "again", actor="a")
         self.assertEqual(json.loads(line(listener.stdout))["summary"], "again")
 
@@ -1700,14 +1759,12 @@ echo text >'/docs/[draft].md'
         self.send(b, "é" * 1024)
         event = json.loads(line(listener.stdout))
         addr = self.env["NUUM_URL"].split("//")[1]
+        self.wait_for_cursor(b, event["ordinal"])
         stop(self.server)
         self.start_server(addr)
-        self.assertEqual(
-            json.loads(line(listener.stdout))["batch_id"], event["batch_id"]
-        )
+        self.send(b, "after restart")
+        self.assertEqual(json.loads(line(listener.stdout))["tldr"], "after restart")
         self.assertEqual(self.call("status", actor="a")["actor_id"], a)
-        self.call("feed", "ack", event["batch_id"], actor="b")
-        self.assertIsNone(self.call("feed", "poll", "--space", u, actor="b"))
         stop(listener)
         for i in range(10):
             self.send(b, str(i))
@@ -1729,7 +1786,7 @@ echo text >'/docs/[draft].md'
             b,
         )
         self.send(b, error="422")
-        self.assertEqual(len(self.call("feed", "--space", u, "--unread", actor="b")["items"]), 10)
+        self.assertEqual(len(self.call("feed", "--space", u, "--after", "2", actor="b")["items"]), 10)
 
 
 if __name__ == "__main__":

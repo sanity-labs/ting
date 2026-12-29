@@ -186,16 +186,6 @@ fn display(v: &Value) {
         if v["tldr"].is_string() {
             println!("{}", delivery::summary(v));
         }
-        if v.get("read_at_ms").is_some() {
-            println!(
-                "  {}",
-                if v["read_at_ms"].is_null() {
-                    "Unread"
-                } else {
-                    "Read"
-                }
-            )
-        }
         if let Some(subscriptions) = v["subscriptions"].as_array() {
             if v["ordinal"].is_number() {
                 println!(
@@ -418,11 +408,17 @@ fn main() -> Result<()> {
                 };
                 get(&format!("feed/{ordinal}{view}"))
             }
-            FeedAction::Mark(mark) => post("feed/mark", mark.body()),
-            FeedAction::Ack { batch } => post(&format!("feed/ack/{}", part(&batch)?), json!({})),
-            FeedAction::Poll { space, wait } => {
+            FeedAction::Poll {
+                space,
+                after,
+                limit,
+                wait,
+            } => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
-                query.append_pair("wait", &wait.to_string());
+                query
+                    .append_pair("after", &after.to_string())
+                    .append_pair("limit", &limit.to_string())
+                    .append_pair("wait", &wait.to_string());
                 if let Some(space) = space {
                     query.append_pair("space", &space);
                 }
@@ -452,7 +448,6 @@ fn main() -> Result<()> {
             since,
             before,
             after,
-            unread,
         } => {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
@@ -468,7 +463,7 @@ fn main() -> Result<()> {
                     query.append_pair(k, &s);
                 }
             }
-            get(&format!("feed?unread={unread}&{}", query.finish()))
+            get(&format!("feed?{}", query.finish()))
         }
         Cmd::Read { reference } => {
             ensure!(

@@ -372,7 +372,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             let g = secret();
             db.execute("INSERT OR REPLACE INTO leases(agent_id,token_id,generation,instance,expires,route,credential) VALUES(?,?,?,?,?,?,?)",
                 params![a,tid,g,instance,lease_expiry(),route,req.auth.fingerprint])?;
-            db.execute("DELETE FROM offered WHERE agent_id=?", [&a])?;
+            db.execute("DELETE FROM scanned WHERE agent_id=?", [&a])?;
             generation = Some(g);
             touch(&db, &a, None, &policy)?;
         }
