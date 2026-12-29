@@ -1434,6 +1434,47 @@ sys.exit(17)"""
         self.http("GET",path+"?until=bad",identity="codex:c",code=422)
         self.http("GET",path,token=self.restrict(identity="codex:c",spaces=[u],actions=["message.send"]),code=403)
 
+    def test_ledger_search(self):
+        u = self.uu
+        a, b, _ = [self.call("join", u, actor=i)["actor_id"] for i in "abc"]
+        self.connect("b")
+        root = self.send(b, "Review", data="Résumé of key rotation")
+        reply = self.call("send", "--reply", root["reference"], "--tldr", "Rotation",
+                          actor="b", data="Key needs review")
+        nested = self.call("send", "--reply", reply["reference"], "--tldr", "Key rotation",
+                           actor="a")
+        self.send("/", "Unrelated", data="KEY rotation")
+        def search(text, *args):
+            return self.call("messages", "--search", text, *args, actor="c")
+
+        thread = ("--thread", root["id"])
+        matches = search("rotation key", *thread)["items"]
+        self.assertEqual([m["id"] for m in matches], [root["id"], reply["id"], nested["id"]])
+        self.assertTrue(all("body" not in m for m in matches))
+        self.assertEqual(search('"key rotation"', *thread)["items"], matches[::2])
+        self.assertEqual(search("review résumé", "--to", b, "--from", a)["items"], matches[:1])
+        self.assertEqual(search("rotat")["items"], [])
+        self.assertEqual(search("rotation", "--to", "/", "--bodies")["items"][0]["body"], "KEY rotation")
+        tail = search("key", *thread, "--limit", "1")
+        self.assertTrue(tail["more"])
+        self.assertEqual(tail["items"], matches[-1:])
+        self.assertEqual(search("key", *thread, "--before", str(matches[-1]["seq"]))["items"], matches[:2])
+        first = search("key", *thread, "--after", "0", "--limit", "1")
+        self.assertEqual(first["items"], matches[:1])
+        self.assertEqual(search("key", *thread, "--after", str(first["through"]))["items"], matches[1:])
+
+        q = dict(type="messages", space=u, search="key", thread=root["id"])
+        limited = self.restrict(identity="codex:c", spaces=[u], actions=["resource.read"], users=[a])
+        visible = self.http("POST", "query", q, token=limited)["items"]
+        self.assertEqual([m["id"] for m in visible], [root["id"], nested["id"]])
+        self.assertTrue(all(m["to"] == [] for m in visible))
+        for text in ["", '"unclosed', "x " * 65, "x" * 2049, "x\0y"]:
+            self.http("POST", "query", dict(q, search=text), identity="codex:c", code=422)
+        self.call("exec", "echo hi >/quartz", actor="a")
+        events = dict(type="events", space=u, search="quartz")
+        self.assertEqual(len(self.http("POST", "query", events, identity="codex:c")["items"]), 1)
+        self.assertEqual(search("quartz")["items"], [])
+
     def test_query_interfaces(self):
         self.call("join",self.uu,actor="a")
         self.call("workflow","create","/a","--assign","me",actor="a",data="hey")

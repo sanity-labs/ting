@@ -10,10 +10,26 @@ participant and personal feed access. The actor feed records actual deliveries
 and retains its private reasons and its own cursor.
 
 Use `nuum messages` or `GET /v1/spaces/{space}/messages`. Combine sender,
-recipient, thread, literal summary search, time range and exclusive sequence bounds.
+recipient, root thread ID, full-text search, time range and exclusive sequence bounds.
 Paths and globs match paths at publication. Resource IDs survive moves. Sequence
 numbers can have gaps. Request bodies explicitly. Page backwards with the oldest
 returned sequence. This query also powers the live end of a conversation.
+
+## Ledger search
+
+Each space indexes the TLDR and body of each new event together in one
+contentless FTS5 row keyed by event sequence. A commit indexes its new rows
+after writing bodies and before committing. A rollback discards both. A retry
+that returns a saved receipt does no indexing. Subscription bookkeeping has
+neither field and stays out of the index.
+
+Use the resource search grammar. All terms must match within one event.
+Separate terms may match different fields. A quoted phrase stays in one
+field. Scan matching row IDs in sequence order within the cursor bounds,
+apply the ordinary visibility and ledger filters before limiting, and return
+the same chronological envelopes as an unfiltered page. Both `messages`
+and `events` use this path for HTTP and live views. The personal feed still
+searches saved summaries locally in the actor database.
 
 ## Protocol
 

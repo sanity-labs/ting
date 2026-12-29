@@ -235,12 +235,28 @@ impl Tree {
         if let Some(from) = &s.from {
             policy::require(self.visible(from))?;
         }
-        let mut sql = String::from("SELECT seq,id FROM events WHERE seq>? AND seq<?");
         use rusqlite::types::Value as Arg;
         let mut args = vec![
             Arg::Integer(after.unwrap_or(0)),
             Arg::Integer(s.before.unwrap_or(i64::MAX)),
         ];
+        // Scan matching positions in page order, seeking directly past the
+        // cursor even for common terms. Only fetch envelopes for visible hits.
+        let (mut sql, position) = if let Some(text) = &s.search {
+            args.push(ops::expression(text)?.into());
+            (
+                String::from(
+                    "SELECT seq,id FROM event_text CROSS JOIN events ON seq=event_text.rowid
+                 WHERE event_text.rowid>? AND event_text.rowid<? AND event_text MATCH ?",
+                ),
+                "event_text.rowid",
+            )
+        } else {
+            (
+                String::from("SELECT seq,id FROM events WHERE seq>? AND seq<?"),
+                "seq",
+            )
+        };
         sql.push_str(if messages_only {
             " AND type='message'"
         } else {
@@ -253,7 +269,6 @@ impl Tree {
         for (value, clause) in [
             (&s.from, " AND actor_id=?"),
             (&s.thread, " AND thread_id=?"),
-            (&s.search, " AND instr(lower(tldr),lower(?))>0"),
         ] {
             if let Some(value) = value {
                 sql.push_str(clause);
@@ -290,10 +305,12 @@ impl Tree {
                 args.push(p.into());
             }
         }
+        sql.push_str(" ORDER BY ");
+        sql.push_str(position);
         sql.push_str(if after.is_some() {
-            " ORDER BY seq LIMIT ?"
+            " LIMIT ?"
         } else {
-            " ORDER BY seq DESC LIMIT ?"
+            " DESC LIMIT ?"
         });
         args.push(((s.limit + 1) as i64).into());
         let mut stmt = self.db.prepare_cached(&sql)?;

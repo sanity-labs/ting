@@ -63,7 +63,9 @@ Lists default to `limit:50` (1–500). Supply `space` except as indicated.
 - `workflows` accepts `path` glob, `assigned_to` or `unassigned:true`,
   `state` or `all:true`. `search` takes `text` and optional `path`.
 - `messages` and `events` use `nuum skill messages` filters. Events include
-  resource and workflow operations. Use `from` for actor activity.
+  resource and workflow operations. Use `from` for actor activity. Combine
+  `thread` (root message ID) and `search` (words or quoted phrases in TLDR
+  and body) to stream only matching replies and roots.
 - `history` streams space versions. `feed` streams personal summaries across
   spaces or one optional space, ingesting without advancing connector delivery.
 

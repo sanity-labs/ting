@@ -319,7 +319,7 @@ pub enum Cmd {
         /// Root message ID
         #[arg(long)]
         thread: Option<String>,
-        /// Literal substring in TLDR
+        /// Match all words or quoted phrases across TLDR and body
         #[arg(long)]
         search: Option<String>,
         /// Inclusive UTC date, RFC3339, epoch ms or age (2h)

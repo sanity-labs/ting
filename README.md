@@ -151,6 +151,7 @@ senders even if they joined later. The personal feed only contains routed copies
 
 ```sh
 nuum messages --to '/docs/**' --since 2h --limit 30
+nuum messages --thread msg-123456789abc --search '"key rotation"'
 nuum messages --space uu12345 --before 18420 --bodies
 nuum query '{"type":"resource","space":"uu12345","path":"/README","include":["content"]}'
 nuum skill live
@@ -258,7 +259,7 @@ nuum token revoke-all
 
 Admin commands use only `NUUM_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect to existing identities. Stop the local example with `kill "$server_pid"`.
 
-Use a fresh data directory for space schema 10. Earlier space files have no migration path. Rotating `NUUM_ADMIN_TOKEN` invalidates restricted credentials.
+Use a fresh data directory for space schema 11. Earlier space files have no migration path. Rotating `NUUM_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds identities, token verifiers, saved joins and participation. Each space owns its tree, subscriptions, event log, request receipts and bodies in `nuums/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

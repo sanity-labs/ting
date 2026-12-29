@@ -17,7 +17,10 @@ pub(super) fn pattern(key: &str) -> Result<GlobSet> {
         .build()
         .map_err(|e| invalid(e.to_string()))
 }
-fn expression(s: &str) -> Result<String> {
+pub(super) fn expression(s: &str) -> Result<String> {
+    if s.len() > 2048 || s.contains('\0') {
+        return Err(invalid("Search accepts up to 2048 bytes without NUL"));
+    }
     let mut terms = vec![];
     let parts: Vec<_> = s.split('"').collect();
     if parts.len() % 2 == 0 {
@@ -30,7 +33,7 @@ fn expression(s: &str) -> Result<String> {
             terms.push(*part)
         }
     }
-    if terms.is_empty() || terms.len() > 64 || s.len() > 2048 {
+    if terms.is_empty() || terms.len() > 64 {
         return Err(invalid("Search needs 1–64 words or phrases"));
     }
     Ok(terms

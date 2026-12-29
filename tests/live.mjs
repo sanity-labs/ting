@@ -97,7 +97,7 @@ const opened2={...index(await next()),...index(await next())};
 assert.deepEqual(Object.keys(opened2).sort(),["doc","feed"]);
 const agent=await call("connect",{instance:"test",spaces:[space]},"POST","live:peer");
 assert.equal(index(await next()).actors.upsert[0].connected,true);
-await call(base+"/messages",{to:[me.actor_id],tldr:"direct",body:"details"},"POST","live:peer");
+const dm=await call(base+"/messages",{to:[me.actor_id],tldr:"direct",body:"details"},"POST","live:peer");
 let delivered=false, visible=false;
 while (!delivered || !visible) {
   const changes=index(await next());
@@ -105,7 +105,18 @@ while (!delivered || !visible) {
   if (changes.ledger) visible=changes.ledger.append[0].body==="details";
 }
 assert.equal((await call("feed/poll",undefined,"GET")).events[0].sender,agent.actor_id);
+const hits={type:"messages",space,thread:dm.id,search:"details"};
+send({replace:{hits}});
+assert.deepEqual(index(await next()).hits.snapshot.map(r=>r.id),[dm.id]);
+await call(base+"/messages",{to:["/"],tldr:"details"});
+await call(base+"/messages",{reply_to:dm.reference,tldr:"no match"});
+const reply=await call(base+"/messages",{reply_to:dm.reference,tldr:"reply",body:"more details"});
+const matched=index(await next()).hits.append;
+assert.deepEqual(matched.map(r=>r.id),[reply.id]);
+assert.ok(!("body" in matched[0]));
 send({replace:{ledger,other:views.other}});
+const reopened={...index(await next()),...index(await next())};
+assert.equal(reopened.ledger.snapshot.at(-1).id,reply.id);
 await call("spaces/"+other+"/messages",{to:["/"],tldr:"second space"});
 let second=await next();
 if (!second.space) second=await next();

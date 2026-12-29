@@ -454,7 +454,17 @@ impl Tree {
             self.effects(&tx, &reg, at)?;
             drop(reg);
             let wake = match before {
-                Some(seq) => listeners(&tx, seq)?,
+                Some(seq) => {
+                    // Index the new ledger slice once, after bodies are present
+                    // and outside the registry lock. Roll back with the events.
+                    tx.prepare_cached(
+                        "INSERT INTO event_text(rowid,tldr,body)
+                         SELECT seq,tldr,body FROM events LEFT JOIN event_bodies ON event_seq=seq
+                         WHERE seq>? AND (tldr IS NOT NULL OR body IS NOT NULL) ORDER BY seq",
+                    )?
+                    .execute([seq])?;
+                    listeners(&tx, seq)?
+                }
                 None => vec![],
             };
             auth::user(&*self.app.db()?, req)?;

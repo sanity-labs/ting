@@ -16,9 +16,12 @@ CREATE TABLE event_bodies(
  event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL,
  body_id TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(32))))
 ) STRICT;
+-- The ledger is append-only. Keep positions for phrase matching, without
+-- duplicating the original text or storing lengths for relevance ranking.
+CREATE VIRTUAL TABLE event_text USING fts5(tldr,body,content='',columnsize=0);
 CREATE TABLE event_recipients(
  event_seq INTEGER REFERENCES events(seq), actor_id TEXT NOT NULL,
  PRIMARY KEY(event_seq,actor_id)
 ) STRICT;
 CREATE INDEX by_recipient ON event_recipients(actor_id,event_seq);
-PRAGMA user_version=10;
+PRAGMA user_version=11;

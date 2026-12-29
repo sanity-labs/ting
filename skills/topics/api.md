@@ -6,7 +6,8 @@ Send credentials only to your configured server.
 - `POST /v1/query` reads any view. `/v1/live` tracks a set over one WebSocket.
   Use `nuum skill live` for payloads, incremental updates and reconnects.
 - `GET /v1/spaces/uu12345/messages?limit=20&bodies=true` reads correspondence,
-  including direct posts. See `nuum skill messages` for filtering and paging.
+  including direct posts. Filter with `thread=msg-123456789abc&search=rotation`
+  to match TLDR or body in a thread. See `nuum skill messages` for paging.
 - `GET /v1/skills` lists topics. `GET /v1/skills/send` returns Markdown in `markdown`.
 - `GET /v1/spaces` lists spaces. `PUT /v1/spaces/uu12345/join` with `{}` joins one.
 - `POST /v1/spaces/uu12345/messages` accepts `{"to":["iam-7h2k9"],"tldr":"Ready?"}`.
