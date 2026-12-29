@@ -40,11 +40,13 @@ impl Pool {
         }
         Ok(self.dir.join(format!("{uu}.sqlite")))
     }
-    pub fn initialize(&self, uu: &str) -> Result<()> {
+    pub fn initialize(&self, uu: &str, creator: Option<&str>) -> Result<()> {
         let db = Connection::open(self.path(uu)?)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             db.execute_batch(include_str!("nuum.sql"))?;
+            db.execute_batch(include_str!("tree/schema.sql"))?;
+            tree::initialize(&db, creator)?;
             db.execute("INSERT INTO identity VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
         }

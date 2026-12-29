@@ -115,6 +115,8 @@ struct Tree {
     app: App,
     policy: policy::Policy,
     paths: Set<String>,
+    observed: Map<String, Option<i64>>,
+    addressed: Set<String>,
     dirs: Set<String>,
     scopes: Set<String>,
     staged: Map<String, Option<Node>>,
@@ -135,25 +137,14 @@ fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::
 impl Tree {
     fn open(app: &App, req: &Call, space: &str, a: &str, readonly: bool) -> Result<Self> {
         let policy = access(&*app.db()?, req, space, a)?;
-        app.workers.run(space, |db| {
-            if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM resources WHERE path='/')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )? {
-                let root = Node::new(a, true);
-                db.execute(
-                    "INSERT INTO resources VALUES(?, '/', '',1,?,?,?,NULL)",
-                    params![root.id, now(), a, root.meta.to_string()],
-                )?;
-            }
-            Ok(())
-        })?;
         let db = Connection::open_with_flags(
             app.workers.path(space)?,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.execute_batch("PRAGMA temp_store=MEMORY; BEGIN")?;
+        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != space {
+            return Err(unavailable());
+        }
         register(&db)?;
         let base = db.query_row("SELECT coalesce(max(seq),0) FROM commits", [], |r| r.get(0))?;
         Ok(Self {
@@ -169,6 +160,8 @@ impl Tree {
             policy,
             app: app.clone(),
             paths: Set::new(),
+            observed: Map::new(),
+            addressed: Set::new(),
             dirs: Set::new(),
             scopes: Set::new(),
             staged: Map::new(),
@@ -234,7 +227,10 @@ impl Tree {
         Ok(Some(n))
     }
     fn original(&self, p: &str) -> Result<Option<Node>> {
-        Ok(self.db.prepare_cached("SELECT id,revision,updated,meta,length(CAST(content AS BLOB)) FROM resources WHERE path=?")?.query_row([p],Node::row).optional()?)
+        Self::lookup(&self.db, p)
+    }
+    fn lookup(db: &Connection, p: &str) -> Result<Option<Node>> {
+        Ok(db.prepare_cached("SELECT id,revision,updated,meta,length(CAST(content AS BLOB)) FROM resources WHERE path=?")?.query_row([p],Node::row).optional()?)
     }
     fn get(&mut self, p: &str) -> Result<Option<Node>> {
         if self.paths.len() > ITEMS * 4 {
@@ -251,7 +247,9 @@ impl Tree {
                 Ok(None)
             };
         }
-        self.original(p)
+        let n = self.original(p)?;
+        self.observed.insert(p.into(), n.as_ref().map(|e| e.rev));
+        Ok(n)
     }
     fn node(&mut self, p: &str) -> Result<Node> {
         self.get(p)?.ok_or_else(missing)
@@ -515,3 +513,16 @@ pub fn register(db: &Connection) -> Result<()> {
     )?;
     Ok(())
 }
+
+pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
+    let owner = creator.unwrap_or("system");
+    let root = Node::new(owner, true);
+    db.execute(
+        "INSERT INTO resources VALUES(?, '/', '',1,?,?,?,NULL)",
+        params![root.id, now(), owner, root.meta.to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

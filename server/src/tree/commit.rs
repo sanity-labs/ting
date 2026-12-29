@@ -128,7 +128,7 @@ impl Tree {
             {
                 let rev: Option<i64> = r.get(2)?;
                 let actor: String = r.get(3)?;
-                let details = json!({"path":p,"resource":r.get::<_,String>(1)?,"revision":rev,"time":r.get::<_,i64>(4)?,
+                let details = json!({"path":p,"resource":r.get::<_,String>(1)?,"revision":rev,"expected":self.observed.get(&p).copied().flatten(),"time":r.get::<_,i64>(4)?,
                     "actor":(self.policy.users.allows(&actor)||actor==self.actor).then_some(actor)});
                 conflicts.entry(p).or_insert(details);
             }
@@ -149,16 +149,7 @@ impl Tree {
         let kept: Set<_> = self.staged.values().flatten().map(|n| &n.id).collect();
         // Remove old bindings first so swaps and directory moves are atomic.
         for (p, new) in &self.staged {
-            if let Some(n) = self.original(p)? {
-                let data = if n.dir() {
-                    None
-                } else {
-                    Some(self.db.query_row(
-                        "SELECT content FROM resources WHERE id=?",
-                        [&n.id],
-                        |r| r.get::<_, String>(0),
-                    )?)
-                };
+            if let Some(n) = Self::lookup(tx, p)? {
                 tx.execute(
                     "DELETE FROM documents WHERE rowid=(SELECT rowid FROM resources WHERE id=?)",
                     [&n.id],
@@ -178,13 +169,25 @@ impl Tree {
                         params![seq, p, n.id],
                     )?;
                 }
-                old.insert(n.id.clone(), (p.as_str(), n, data));
+                old.insert(n.id.clone(), (p.as_str(), n));
             }
         }
         for (p, new) in &self.staged {
             let Some(n) = new else { continue };
             let before = old.get(&n.id);
-            let old_text = before.and_then(|b| b.2.as_deref());
+            // Kept files still have a current version. Fetch a single
+            // original at a time, even for a large directory move.
+            let original: Option<String> = if before.is_some() && !n.dir() {
+                Some(
+                    tx.prepare_cached(
+                        "SELECT content FROM versions WHERE id=? AND expires IS NULL",
+                    )?
+                    .query_row([&n.id], |r| r.get(0))?,
+                )
+            } else {
+                None
+            };
+            let old_text = original.as_deref();
             let data = match &n.data {
                 Some(d) => Some(text(p, d)?),
                 None => old_text,
@@ -195,7 +198,13 @@ impl Tree {
                 .iter()
                 .any(|e| matches!(e,Effect::Restore(i) if *i==n.id));
             if restored {
-                tx.execute("DELETE FROM deleted WHERE id=?", [&n.id])?;
+                let removed = tx.execute(
+                    "DELETE FROM deleted WHERE id=? AND revision=?",
+                    params![n.id, n.rev],
+                )?;
+                if before.is_none() && removed != 1 {
+                    return Err(conflict("Resource already restored"));
+                }
             }
             tx.execute(
                 "INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)",
@@ -337,35 +346,55 @@ impl Tree {
         if self.readonly {
             return Err(invalid("Read-only execution"));
         }
-        let at = now();
+        // A reader never upgrades to a writer. WAL permits unrelated
+        // commits between closing this snapshot and taking the writer.
+        self.db.execute_batch("ROLLBACK")?;
         let key = (!req.key.is_empty()).then_some(&req.key);
+        let digest = key.map(|_| self.digest(req));
+        let message = req.body["message"].as_str();
+        if let Some(m) = message {
+            check_text(m, 1024, "Commit message")?;
+        }
         let is_send = self
             .actions
             .iter()
             .any(|a| matches!(a, Effect::Send { .. }));
+        let notify = is_send || !self.staged.is_empty();
         let result=self.app.workers.run(&self.space,|db|{
             let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let reg=self.app.db()?;
-            access(&reg,req,&self.space,&self.actor)?;
+            access(&*self.app.db()?,req,&self.space,&self.actor)?;
             if let Some(saved)=self.receipt(&tx,req)?{return Ok(saved)}
             self.validate(&tx)?;
+            let at=now();
             let cid=id("cmt-",12);
             out["commit"]=json!(cid);
-            let message=req.body["message"].as_str();
-            if let Some(m)=message{check_text(m,1024,"Commit message")?;}
-            tx.execute("INSERT INTO commits(id,actor,created,message,request,digest,receipt) VALUES(?,?,?,?,?,?,?)",
-                params![cid,self.actor,at,message,key,key.map(|_|self.digest(req)),key.map(|_|out.to_string())])?;
+            tx.execute(
+                "INSERT INTO commits(id,actor,created,message,request,digest,receipt)
+                 VALUES(?,?,?,?,?,?,?)",
+                params![cid,self.actor,at,message,key,digest,key.map(|_|out.to_string())]
+            )?;
             let seq=tx.last_insert_rowid();
             self.publish(&tx,at,seq)?;
+            // Keep the shared registry unlocked during tree and index work.
+            let reg=self.app.db()?;
+            access(&reg,req,&self.space,&self.actor)?;
+            for a in &self.addressed{self.check_actor(&reg,a)?;}
             self.effects(&tx,&reg,at)?;
             auth::user(&reg,req)?;
             tx.commit()?;
+            drop(reg);
+            if is_send{
+                messages::published(&self.app,&self.space,&self.actor,at)?
+            }else if notify{
+                self.app.db()?.execute(
+                   "INSERT INTO activity VALUES(?,1) ON CONFLICT(nuum_id) DO UPDATE SET revision=revision+1",
+                   [&self.space])?;
+            }
             Ok(out)
         })?;
-        if is_send {
-            messages::published(&self.app, &self.space, &self.actor, at)?
+        if notify {
+            self.app.waits.wake(&self.space);
         }
-        self.app.waits.wake(&self.space);
         Ok(result)
     }
 }

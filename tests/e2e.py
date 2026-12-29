@@ -418,6 +418,17 @@ echo after >>/docs/a.md
         self.assertEqual({r["reference"] for r in viewed["resources"]},
                          {self.uu + ":/moved", self.uu + ":/d/b"})
 
+    def test_live_resource_changes(self):
+        self.call("join", self.uu, actor="a")
+        self.call("join", self.uu, actor="b")
+        self.call("track", "/docs/**", actor="b")
+        listener, _ = self.connect("b", self.uu)
+        time.sleep(0.15)
+        self.call("exec", "mkdir /docs; echo received >/docs/info", actor="a")
+        event = json.loads(line(listener.stdout))
+        self.assertEqual(event["type"], "resource.created")
+        self.assertIn("/docs/info", event["tldr"])
+
     def test_shell_permissions(self):
         self.call("join", self.uu, actor="a")
         self.call("exec", "echo old >/f", actor="a")

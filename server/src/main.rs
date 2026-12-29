@@ -251,7 +251,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     for uu in strings(&db, "SELECT id FROM nuums WHERE state='creating'", [])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
     {
-        pool.initialize(&uu)
+        pool.initialize(&uu, None)
             .map_err(|_| anyhow::anyhow!("Cannot recover {uu}"))?;
         db.execute("UPDATE nuums SET state='live' WHERE id=?", [uu])?;
     }

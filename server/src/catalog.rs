@@ -193,7 +193,7 @@ pub fn create(app: &App, req: &Call, kind: &str) -> Result {
     };
     db.commit()?;
     drop(guard);
-    app.workers.initialize(&uu)?;
+    app.workers.initialize(&uu, creator.as_deref())?;
     let mut guard = app.db()?;
     let db = guard.transaction()?;
     db.execute("UPDATE nuums SET state='live' WHERE id=?", [&uu])?;

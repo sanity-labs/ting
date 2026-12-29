@@ -61,9 +61,10 @@ impl Tree {
         }
         Ok(())
     }
-    pub(super) fn actor_ref(&self, s: &str) -> Result<String> {
+    pub(super) fn actor_ref(&mut self, s: &str) -> Result<String> {
         let actor = if s == "me" { &self.actor } else { s };
         self.check_actor(&*self.app.db()?, actor)?;
+        self.addressed.insert(actor.into());
         Ok(actor.into())
     }
     fn tracking(&self) -> Result<Map<(String, String), bool>> {
@@ -298,9 +299,9 @@ impl Tree {
             let expr = expression(&query)?;
             // Keep the persistent FTS fast path for ordinary reads. A staged
             // edit shadows the base row and is searched in a private FTS table.
-            let sql = "SELECT r.path,bm25(documents,8,6,2,1),snippet(documents,-1,'','','…',14) FROM documents JOIN resources r ON r.rowid=documents.rowid WHERE documents MATCH ? LIMIT 8193";
+            let sql = "SELECT r.path,bm25(documents,8,6,2,1),snippet(documents,-1,'','','…',14) FROM documents JOIN resources r ON r.rowid=documents.rowid WHERE documents MATCH ?1 AND (r.path=?2 OR substr(r.path,1,length(?3))=?3) LIMIT 8193";
             let mut stmt = self.db.prepare(sql)?;
-            let mut rows = stmt.query([&expr])?;
+            let mut rows = stmt.query(params![expr, root, child(root, "")])?;
             while let Some(r) = rows.next()? {
                 let p: String = r.get(0)?;
                 if !self.staged.contains_key(&p) {

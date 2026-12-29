@@ -20,7 +20,7 @@ fn concurrent_cold_start_and_idle_retirement() {
     let root = tempfile::tempdir().unwrap();
     let pool = workers::Pool::new(root.path().into(), Duration::from_millis(25));
     let uu = "uu12345";
-    pool.initialize(uu).unwrap();
+    pool.initialize(uu, None).unwrap();
     let gate = Arc::new(Barrier::new(9));
     let jobs: Vec<_> = (0..8)
         .map(|_| {
@@ -60,7 +60,7 @@ fn missing_or_mismatched_database_is_never_silently_created() {
     let pool = workers::Pool::new(root.path().into(), Duration::from_millis(25));
     assert!(pool.run("uu12345", |_| Ok(())).is_err());
     assert!(!root.path().join("uu12345.sqlite").exists());
-    pool.initialize("uuabc12").unwrap();
+    pool.initialize("uuabc12", None).unwrap();
     fs::rename(
         root.path().join("uuabc12.sqlite"),
         root.path().join("uu12345.sqlite"),
@@ -116,7 +116,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         )
         .unwrap();
     let req = api::Call::test(&app);
-    app.workers.initialize(space).unwrap();
+    app.workers.initialize(space, None).unwrap();
     app.workers
         .run(space, |log| {
             log.execute_batch(
