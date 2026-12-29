@@ -114,10 +114,11 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Script activity | Durable result |
 | --- | --- |
 | Read a file or write scratch data | None |
-| Rewrite a file, then restore the original bytes and metadata | None |
+| Rewrite a file, then restore the original bytes with no other actions | None |
 | Create and remove a temporary file or directory | None |
 | Rewrite one document twenty times | One new revision if the final content changed |
-| Rename a resource with `mv` | A move preserving its ID, history and trackers |
+| Rename a resource with `mv` | A move preserving its ID, metadata, history and direct trackers |
+| Assign a file or directory with `nuum assign` | An [out-of-band metadata](resources.md#content-metadata-and-events) update and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |
 
 A tool's internal file operations can obscure its intent. Bashkit's [in-place sed implementation](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/builtins/sed/mod.rs) replaces a file through a temporary rename. An in-place edit must preserve the original resource ID and produce no temporary resources, headstones or intermediate events. A deliberate delete and recreation at the same path changes identity. Record the distinction in the adapter or command handler. A comparison of paths and bytes alone cannot recover it.

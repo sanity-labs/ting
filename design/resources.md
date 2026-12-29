@@ -75,23 +75,28 @@ Short space IDs are unique within an installation. Two independent installations
 
 ## Resources and conventions
 
-Every stored resource has one space, a stable ID, a name and parent, a creator, one owner and a revision. The root has no parent. Folders are resources. A move within the space preserves identity, history, discussion and direct trackers.
-
-- Text files such as `.md` and `.txt` live in the space database. Binary files such as `.jpg` use space-owned filesystem storage with metadata in the database.
-- A `.ch` file conventionally describes a conversation. A `.task` file conventionally describes work. Any ordinary resource can receive messages, assignments and trackers. Renaming a file never creates or discards work.
-- Structured content can use Markdown with YAML front matter. A folder may eventually define conventions or a schema for its contents.
+Every stored resource has a stable ID within its space. Its name and parent locate it in the tree. The root has no parent. A `.ch` file conventionally describes a conversation and a `.task` file describes work. Neither suffix determines what you can do with the resource.
 
 ### Content, metadata and events
 
+**Nuum stores metadata out of band in the space database, keyed by resource ID.** Every resource, including a directory, an empty file or a binary image, supports the same relationships.
+
+| Relationship | Meaning |
+| --- | --- |
+| Owner | One actor responsible for the resource |
+| Assignee | An optional actor responsible for the current work |
+| Trackers | Any number of actors following the resource |
+
 ```sh
-nuum exec 'cat /projects/nuum/review-auth.task'
-nuum meta /projects/nuum/review-auth.task
-nuum track /projects/nuum/review-auth.task
+nuum exec 'cat /projects/nuum/design/auth.md'
+nuum meta /projects/nuum/design/auth.md
+nuum meta /projects/nuum/design
+nuum track /projects/nuum/design
 ```
 
-`cat` reads file content and `stat` reports filesystem attributes. `nuum meta` exposes the resource ID and revision, creator, owner, assignments, visible trackers and custom fields. Ownership records responsibility for the resource. Assignment describes work on it. Whether multiple assignments need independent completion states remains open.
-
-Nuum manages this metadata separately from file content. Writing `owner: iam-def23` into front matter changes the document only. A change to ownership or assignment goes through an authorized Nuum operation. Committed content changes, moves, metadata changes and messages produce events in the same space stream. An edit and a message about it can [commit together](execution.md#from-snapshot-to-commit).
+- **Content.** `cat` reads exactly the stored bytes. Text lives in SQLite and binary content in space-owned filesystem storage. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
+- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, pushes and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and direct trackers.
+- **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
 
@@ -117,7 +122,7 @@ nuum search --assigned-to me --state open '/projects/**/*.task'
 
 In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope. Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [tracking](#tracking-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
 
-Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
+Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
 Maintain a SQLite FTS5 index per space over current names, titles, descriptions and searchable text. Binary files match by metadata only. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
@@ -161,7 +166,7 @@ nuum pull /projects/nuum/design/auth.md
 nuum push auth.md
 ```
 
-The host CLI handles transfers. Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing the source space, resource ID, original path and base revision. Push targets that identity and atomically compares the base revision before replacing content. Preserve the local edit on conflict. Never overwrite a replacement that now occupies the original path. A new upload needs an explicit destination path.
+The host CLI handles transfers. Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing the source space, resource ID, original path and base revision. The sidecar carries checkout information only. Push targets that identity and atomically compares the base revision before replacing content. Preserve the local edit on conflict. Never overwrite a replacement that now occupies the original path. A new upload needs an explicit destination path.
 
 For server-side editing, [execute a script](execution.md) in the space. It reads a snapshot and sees its own staged writes. Nuum automatically validates and commits the final changes together. A script with no persistent effects can finish against its snapshot without edit conflicts.
 
@@ -171,9 +176,9 @@ Keep the current text as long as the resource exists. Keep **every superseded te
 
 ### Writing and reading versions
 
-Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Multiple revisions may share identical text. A move or metadata change need not duplicate the bytes.
+Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Moves and metadata changes leave the current text version and its retention clock untouched.
 
-For each text resource changed by a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
+For each file whose text changes in a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
 
 ```sh
 nuum history /design/auth.md
@@ -199,7 +204,8 @@ The first retention policy covers text files. Binary version retention, handling
 
 ## Checks for implementation
 
-- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Edit front matter and verify that the owner stays unchanged.
+- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and trackers survive both operations.
+- Assign and track a directory, a binary file and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
 - Resolve `/res-7h2k9abc` and `res-7h2k9abc` independently. Move the original file, reuse its path and verify links, a pending edit and an existing thread.
