@@ -13,9 +13,10 @@ Send credentials only to your configured server.
 - `GET /v1/feed/subscriptions?matching=/docs/a.md` lists your current matches.
 - `GET /v1/feed/poll?after=42&wait=30` returns `events` in ascending order
   or null on timeout. Save `next` for your next `after`. Default zero.
-- The leased connector reads `GET /v1/connection/events` and posts
-  `{"through":42}` to `/v1/connection/delivered` after a successful handoff.
-  Only this advances the actor's push cursor.
+- The leased connector starts with `GET /v1/connection/events`. After
+  handoff, `POST` to that path with `{"through":42}` to save progress and
+  fetch more. Use `POST /v1/connection/delivered` with the same body to
+  save progress without polling again.
 
 Use `nuum mcp` or `nuumd mcp` as a local stdio server for read-only guides.
 List resources and read `nuum://skills/send`. Local guides need no credentials.

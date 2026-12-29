@@ -44,6 +44,7 @@ function measure() {
     post: 1000,
     delivery: 14500,
     feed: 5000,
+    confirm: 5000,
     read: 5000,
     subscribe: 5000,
     unsubscribe: 5000,
@@ -56,7 +57,6 @@ function measure() {
       count,
       "Unexpected count for " + op,
     );
-  assert(workload.operations.confirm.count >= 5000);
   const { p95, p99 } = workload.operations.delivery;
   return {
     seconds: workload.seconds,

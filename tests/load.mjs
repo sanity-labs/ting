@@ -234,10 +234,13 @@ async function poll(a) {
   maxPolls = Math.max(maxPolls, active);
   const start = clock();
   try {
+    let confirmation;
     while (a.seen.size < (a.i % groupSize === 0 ? dms : dms + 1)) {
       if (clock() - start > 60000)
         throw new Error("Timed out waiting for actor " + a.i);
-      const batch = await call("poll", a, "GET", "connection/events?wait=1");
+      const batch = await call("poll", a, confirmation ? "POST" : "GET",
+        "connection/events?wait=1", confirmation);
+      confirmation = undefined;
       if (!batch) continue;
       for (const e of batch.events) {
         assert(e.ordinal > a.delivered, "Out-of-order delivery");
@@ -251,11 +254,10 @@ async function poll(a) {
         record("delivery", clock() - sentAt.get(e.tldr));
       }
       assert.equal(batch.next, a.delivered);
-      const confirmed = await call("confirm", a, "POST", "connection/delivered", {
-        through: batch.next,
-      });
-      assert.equal(confirmed.delivered, a.delivered);
+      confirmation = { through: batch.next };
     }
+    const confirmed = await call("confirm", a, "POST", "connection/delivered", confirmation);
+    assert.equal(confirmed.delivered, a.delivered);
   } finally {
     active--;
   }

@@ -196,21 +196,23 @@ pub fn connected(db: &Connection, a: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<()> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM leases
-        WHERE agent_id=? AND token_id=? AND generation=? AND expires>? AND credential IS ?)";
-    let ok: bool = db.prepare_cached(sql)?.query_row(
-        params![a, tid, req.lease, now(), req.auth.fingerprint],
-        |r| r.get(0),
-    )?;
-    if !ok {
-        return Err(Error(
-            409,
-            "stale_lease",
-            "Connection expired or superseded".into(),
-        ));
-    }
-    Ok(())
+// A lease can confirm at most the last feed ordinal offered to it.
+pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<i64> {
+    let sql = "SELECT offered FROM leases
+        WHERE agent_id=? AND token_id=? AND generation=? AND expires>? AND credential IS ?";
+    db.prepare_cached(sql)?
+        .query_row(
+            params![a, tid, req.lease, now(), req.auth.fingerprint],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error(
+                409,
+                "stale_lease",
+                "Connection expired or superseded".into(),
+            )
+        })
 }
 fn touch(db: &Connection, a: &str, only: Option<&str>, policy: &Policy) -> Result<()> {
     if only.is_none() && policy.spaces != policy::Selector::All {

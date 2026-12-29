@@ -223,16 +223,18 @@ pub async fn handle(
         body,
         query,
     });
-    let wait =
-        if req.method == "GET" && matches!(req.path.as_str(), "connection/events" | "feed/poll") {
-            req.param("wait")
-                .unwrap_or("0")
-                .parse::<u64>()
-                .map_err(|_| invalid("Invalid wait"))?
-                .min(30)
-        } else {
-            0
-        };
+    let wait = if matches!(
+        (req.method.as_str(), req.path.as_str()),
+        ("GET" | "POST", "connection/events") | ("GET", "feed/poll")
+    ) {
+        req.param("wait")
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|_| invalid("Invalid wait"))?
+            .min(30)
+    } else {
+        0
+    };
     let mut until = Instant::now() + Duration::from_secs(wait);
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
@@ -338,7 +340,7 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         ("GET", ["feed", "poll"]) => router::manual_poll(app, req, &a),
         ("GET", ["feed", ordinal]) => router::show(app, req, &a, ordinal),
         ("POST", ["connection", "delivered"]) => router::delivered(app, req, &a),
-        ("GET", ["connection", "events"]) => router::poll(app, req, &a),
+        ("GET" | "POST", ["connection", "events"]) => router::poll(app, req, &a),
         _ => Err(missing()),
     }
 }

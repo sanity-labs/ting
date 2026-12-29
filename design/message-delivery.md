@@ -124,7 +124,7 @@ Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has 
 2. **Wake after commit.** A long poll registers under its actor ID before checking for work. The server signals direct targets and matching subscribers. Space join changes wake the affected actor. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router checks historical subscription intervals and writes durable envelopes before offering delivery.
 3. **Offer.** Read a page after the cursor. The current lease records the highest ordinal offered. Fetching the same page again is safe.
 4. **Hand off.** The adapter writes to the messaging socket, submits the queue request or flushes stdout. The daemon cannot tell whether the model has acted on a notice.
-5. **Advance.** Submit `POST /connection/delivered` with `{"through":421}`. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
+5. **Advance.** Post `{"through":421}` to `/connection/events` on the next poll, or `/connection/delivered` on exit. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
 
 ## Evidence and implementation checks
 

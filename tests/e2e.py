@@ -1023,6 +1023,8 @@ sys.exit(17)"""
         self.http("POST", "connection/delivered", {"through": 4}, code=409, **first)
         self.http("POST", "connection/delivered", {"through": 4}, code=409, **second)
         self.assertEqual(self.http("GET", "connection/events", **second), page)
+        resumed = self.http("POST", "connection/events", {"through": 4}, **second)
+        self.assertEqual([e["ordinal"] for e in resumed["events"]], [5, 6])
         for n in [4, 4, 2]:
             result = self.http("POST", "connection/delivered", {"through": n}, **second)
             self.assertEqual(result["delivered"], 4)

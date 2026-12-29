@@ -250,7 +250,7 @@ pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
     page(req, a, rows)
 }
 
-fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<()> {
+fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<i64> {
     let tid = auth::user(reg, req)?;
     sessions::lease(reg, a, &tid, req)
 }
@@ -281,16 +281,16 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
         targets.retain(|(space, ..)| policy.spaces.allows(space));
         targets
     };
-    if targets.is_empty() && !app.routers.exists(a)? {
+    if req.method == "GET" && targets.is_empty() && !app.routers.exists(a)? {
         return Ok(Value::Null);
     }
     let rows = app.routers.run(a, |db| {
+        // Persist a completed handoff before waiting for new work. Long
+        // poll wakeups may repeat the same confirmation, which is harmless.
+        let cursor = cursor(app, db, req, a)?;
         for (space, _, _) in &targets {
             spool::route(app, db, a, space, req, spool::Trigger::Connector)?;
         }
-        let cursor = db
-            .prepare_cached("SELECT delivered FROM identity")?
-            .query_row([], |r| r.get(0))?;
         let rows = forward(db, cursor, None, 4)?;
         let reg = app.db()?;
         check_lease(&reg, req, a)?;
@@ -307,35 +307,35 @@ pub fn poll(app: &App, req: &Call, a: &str) -> Result {
     page(req, a, rows)
 }
 
-pub fn delivered(app: &App, req: &Call, a: &str) -> Result {
+fn cursor(app: &App, db: &Connection, req: &Call, a: &str) -> Result<i64> {
+    let current: i64 = db
+        .prepare_cached("SELECT delivered FROM identity")?
+        .query_row([], |r| r.get(0))?;
+    if req.method == "GET" {
+        return Ok(current);
+    }
     let through = req.body["through"]
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or_else(|| invalid("Expected a positive through ordinal"))?;
-    app.routers.run(a, |db| {
-        // Serialize lease validation and cursor advancement against other
-        // polls for this actor. Never hold the registry during disk writes.
-        let offered: i64 = {
-            let reg = app.db()?;
-            check_lease(&reg, req, a)?;
-            reg.prepare_cached("SELECT offered FROM leases WHERE agent_id=?")?
-                .query_row([a], |r| r.get(0))?
-        };
-        let current: i64 = db
-            .prepare_cached("SELECT delivered FROM identity")?
-            .query_row([], |r| r.get(0))?;
-        if through > current {
-            if through > offered
-                || !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM feed WHERE ordinal=?)",
-                    [through],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
-                return Err(conflict("Ordinal has not been offered to this connector"));
-            }
-            db.execute("UPDATE identity SET delivered=?", [through])?;
-        }
-        Ok(json!({"delivered":current.max(through)}))
-    })
+    // Validate the lease under the actor lock. Release the registry before writing.
+    let offered = check_lease(&*app.db()?, req, a)?;
+    if through <= current {
+        return Ok(current);
+    }
+    if through > offered
+        || !db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM feed WHERE ordinal=?)")?
+            .query_row([through], |r| r.get::<_, bool>(0))?
+    {
+        return Err(conflict("Ordinal has not been offered to this connector"));
+    }
+    db.prepare_cached("UPDATE identity SET delivered=?")?
+        .execute([through])?;
+    Ok(through)
+}
+
+pub fn delivered(app: &App, req: &Call, a: &str) -> Result {
+    app.routers
+        .run(a, |db| Ok(json!({"delivered":cursor(app,db,req,a)?})))
 }

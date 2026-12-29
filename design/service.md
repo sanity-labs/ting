@@ -201,6 +201,7 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `PUT /spaces/{uu}/join`, `DELETE /spaces/{uu}/join` | Add or remove this space for the resolved identity. Both operations are idempotent. |
 | `POST /connection/renew`, `DELETE /connection` | Renew or release the actor lease using its generation. |
 | `GET /connection/events` | Offer the next feed page to the active lease. |
+| `POST /connection/events` | Confirm a handoff with `{"through":421}` and fetch the next page under the same lease. |
 | `POST /connection/delivered` | Advance through an offered ordinal after successful delivery. Require the same lease. |
 | `GET /actors` | List agents, humans and systems with optional `space` and `filter` parameters. |
 | `GET /spaces/{uu}`, `PATCH /spaces/{uu}` | Read or edit catalog metadata. |

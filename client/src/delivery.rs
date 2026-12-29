@@ -202,12 +202,23 @@ fn deliver(
 }
 fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
     let mut renewed = Instant::now();
-    while !STOP.load(Ordering::Relaxed) {
+    let mut delivered = None;
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            if let Some(through) = delivered {
+                client.call("POST", "connection/delivered", json!({"through":through}))?;
+            }
+            return Ok(());
+        }
         if renewed.elapsed() >= Duration::from_secs(10) {
             client.call("POST", "connection/renew", json!({}))?;
             renewed = Instant::now();
         }
-        let page = client.call("GET", "connection/events?wait=1", Value::Null)?;
+        let path = "connection/events?wait=1";
+        let page = match delivered.take() {
+            Some(through) => client.call("POST", path, json!({"through":through}))?,
+            None => client.call("GET", path, Value::Null)?,
+        };
         if page.is_null() {
             continue;
         }
@@ -247,12 +258,12 @@ fn listen(client: &Client, route: &str, actor: &str) -> Result<()> {
                 }
             }
         };
-        client.call("POST", "connection/delivered", json!({"through":through}))?;
         if once {
+            client.call("POST", "connection/delivered", json!({"through":through}))?;
             return Ok(());
         }
+        delivered = Some(through);
     }
-    Ok(())
 }
 pub fn connect(
     mut client: Client,
