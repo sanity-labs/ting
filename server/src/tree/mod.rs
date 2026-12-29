@@ -117,6 +117,7 @@ struct Tree {
     paths: Set<String>,
     observed: Map<String, Option<i64>>,
     addressed: Set<String>,
+    tracked_snapshot: std::cell::Cell<Option<i64>>,
     dirs: Set<String>,
     scopes: Set<String>,
     staged: Map<String, Option<Node>>,
@@ -162,6 +163,7 @@ impl Tree {
             paths: Set::new(),
             observed: Map::new(),
             addressed: Set::new(),
+            tracked_snapshot: Default::default(),
             dirs: Set::new(),
             scopes: Set::new(),
             staged: Map::new(),
@@ -319,6 +321,21 @@ impl Tree {
         }
         if !below(p, "/tmp") && (self.readonly || !self.write) {
             return self.fail("Read-only execution or missing resource.write");
+        }
+        if !virtual_path(p) {
+            let mut ancestor = p;
+            loop {
+                if self
+                    .get(ancestor)?
+                    .is_some_and(|n| n.meta["archived"] == true)
+                {
+                    return self.fail(&format!("Archived resource: {ancestor}"));
+                }
+                if ancestor == "/" {
+                    break;
+                }
+                ancestor = parent(ancestor);
+            }
         }
         Ok(())
     }
@@ -494,6 +511,9 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
         }
         _ => return Err(missing()),
     };
+    if v.to_string().len() > 32 * 1024 * 1024 {
+        return Err(invalid("Result too large. Narrow the request"));
+    }
     tree.finish(req, v)
 }
 

@@ -67,9 +67,15 @@ impl Tree {
         self.addressed.insert(actor.into());
         Ok(actor.into())
     }
+    pub(super) fn track_seq(db: &Connection) -> Result<i64> {
+        Ok(db.query_row("SELECT coalesce(max(seq),0) FROM events WHERE type IN ('resource.track','resource.untrack')",[],|r|r.get(0))?)
+    }
     fn tracking(&self) -> Result<Map<(String, String), bool>> {
+        if self.tracked_snapshot.get().is_none() {
+            self.tracked_snapshot.set(Some(Self::track_seq(&self.db)?));
+        }
         let mut current = Map::new();
-        let mut q=self.db.prepare("SELECT actor_id,resource_id,type='resource.track' FROM events WHERE type IN ('resource.track','resource.untrack') ORDER BY seq")?;
+        let mut q = self.db.prepare("SELECT actor,target,1 FROM trackers")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             current.insert((r.get(0)?, r.get(1)?), r.get(2)?);
@@ -203,7 +209,9 @@ impl Tree {
                     return self
                         .fail("Tracking requires subscription management and writable execution");
                 }
-                let target = if key.contains('*') {
+                let target = if !on && valid(self.local(&key)?, "res-", 8) {
+                    self.local(&key)?.to_string()
+                } else if key.contains('*') {
                     let path = clean(self.local(&key)?)?;
                     pattern(&path)?;
                     path
@@ -257,6 +265,12 @@ impl Tree {
                 };
                 n.meta["state"] = json!("open")
             }
+            Action::Archive { .. } => {
+                if p == "/" {
+                    return Err(invalid("Archive a space by its space ID"));
+                }
+                n.meta["archived"] = json!(true);
+            }
             Action::Complete { .. } => n.meta["state"] = json!("complete"),
             _ => unreachable!(),
         }
@@ -266,6 +280,9 @@ impl Tree {
         self.metadata(&p, &n)
     }
     fn search(&mut self, mut q: Search, key: &str) -> Result {
+        if q.terms.len() > 2 {
+            return Err(invalid("Expected [TEXT] [SCOPE]"));
+        }
         let mut scope_used = q.scope.is_some();
         for term in q.terms {
             if term == key && !scope_used {
@@ -299,13 +316,19 @@ impl Tree {
             let expr = expression(&query)?;
             // Keep the persistent FTS fast path for ordinary reads. A staged
             // edit shadows the base row and is searched in a private FTS table.
-            let sql = "SELECT r.path,bm25(documents,8,6,2,1),snippet(documents,-1,'','','…',14) FROM documents JOIN resources r ON r.rowid=documents.rowid WHERE documents MATCH ?1 AND (r.path=?2 OR substr(r.path,1,length(?3))=?3) LIMIT 8193";
+            let sql = "SELECT r.path,bm25(documents,8,6,2,1),substr(snippet(documents,-1,'','','…',14),1,320) FROM documents JOIN resources r ON r.rowid=documents.rowid WHERE documents MATCH ?1 AND (r.path=?2 OR substr(r.path,1,length(?3))=?3) LIMIT 8193";
             let mut stmt = self.db.prepare(sql)?;
             let mut rows = stmt.query(params![expr, root, child(root, "")])?;
             while let Some(r) = rows.next()? {
                 let p: String = r.get(0)?;
                 if !self.staged.contains_key(&p) {
-                    scores.insert(p, (r.get::<_, f64>(1)?, r.get::<_, String>(2)?));
+                    scores.insert(
+                        p,
+                        (
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        ),
+                    );
                 }
             }
             drop(rows);
@@ -334,7 +357,7 @@ impl Tree {
                         )?;
                     }
                 }
-                let mut stmt=self.db.prepare("SELECT path,bm25(edits,8,6,2,1),snippet(edits,-1,'','','…',14) FROM edits WHERE edits MATCH ?")?;
+                let mut stmt=self.db.prepare("SELECT path,bm25(edits,8,6,2,1),substr(snippet(edits,-1,'','','…',14),1,320) FROM edits WHERE edits MATCH ?")?;
                 let mut rows = stmt.query([expr])?;
                 while let Some(r) = rows.next()? {
                     scores.insert(r.get(0)?, (r.get(1)?, r.get(2)?));

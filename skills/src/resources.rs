@@ -45,7 +45,7 @@ pub struct Search {
 pub enum Action {
     /// Inspect resource metadata or update custom fields
     Meta {
-        /// Absolute path or resource ID, optionally qualified by space:
+        /// Absolute path or resource ID, optionally qualified with a space ID
         target: String,
         /// Set a custom text field, e.g. title=Guide. Repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
@@ -63,6 +63,11 @@ pub enum Action {
         target: String,
         /// Actor ID, me or -
         actor: String,
+    },
+    /// Freeze a file or folder, or archive a space or channel on the host
+    Archive {
+        /// Resource path, resource ID or catalog ID
+        target: String,
     },
     /// Mark work complete
     Complete {
@@ -115,6 +120,7 @@ impl Action {
             }),
             Self::Meta { target, .. }
             | Self::Assign { target, .. }
+            | Self::Archive { target }
             | Self::Complete { target }
             | Self::History { target, .. }
             | Self::Restore { target, .. }

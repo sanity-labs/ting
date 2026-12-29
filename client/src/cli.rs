@@ -314,11 +314,6 @@ pub enum Cmd {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Close a space or channel for everyone and preserve messages
-    Archive {
-        /// Space (uu12345) or channel (ch-12345)
-        id: String,
-    },
     /// Send a DM, post to a channel or reply in a thread
     #[command(
         after_help = "nuum send uu12345 --to iam-7h2k9 --tldr 'Ready?'\nnuum send --channel ch-12345 --tldr 'Results' < report.md\nnuum send --reply 42 --tldr 'Done'\nSee nuum skill send for routing and retries."

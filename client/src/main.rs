@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use cli::*;
 use http::Client;
-use nuum_skills::Audience;
+use nuum_skills::{Audience, resources::Action};
 use rand::{Rng, rngs::OsRng};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read};
@@ -262,12 +262,14 @@ fn main() -> Result<()> {
     let admin = matches!(cli.cmd, Cmd::Token(_));
     let needs_identity = match &cli.cmd {
         Cmd::Create(Create::Channel { space, .. }) => space.is_none(),
+        Cmd::Resource(Action::Archive { target }) => {
+            target.contains(':') || target.starts_with('/') || target.starts_with("res-")
+        }
         Cmd::Read { reference } => reference.contains('.') || reference.parse::<u64>().is_ok(),
         Cmd::Token(_)
         | Cmd::Restricted(_)
         | Cmd::Create(_)
         | Cmd::List { .. }
-        | Cmd::Archive { .. }
         | Cmd::Update { .. } => false,
         _ => true,
     };
@@ -304,6 +306,9 @@ fn main() -> Result<()> {
             dest,
             recursive,
         } => resources::copy(&client, &source, &dest, recursive),
+        Cmd::Resource(Action::Archive { target }) if !needs_identity => {
+            post(&format!("{}/archive", resource(&target)?), json!({}))
+        }
         Cmd::Resource(action) => return resources::action(&client, action, cli.json),
         Cmd::Skill { .. } | Cmd::Mcp => unreachable!(),
         Cmd::Restricted(options) => return options.run(client, cli.identity),
@@ -324,7 +329,6 @@ fn main() -> Result<()> {
         Cmd::List { kind, .. } => get(&kind
             .unwrap_or_else(|| List::Spaces(Visibility::default()))
             .path()?),
-        Cmd::Archive { id } => post(&format!("{}/archive", resource(&id)?), json!({})),
         Cmd::Update {
             id,
             title,

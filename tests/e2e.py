@@ -354,6 +354,15 @@ echo after >>/docs/a.md
         self.assertEqual(run("exec", "cat /saved")["stdout"], "draft text\n")
         self.assertEqual(run("exec", "cat /design/a.md")["stdout"], "other\n")
 
+    def test_resource_archive(self):
+        self.call("join", self.uu, actor="a")
+        self.call("exec", "mkdir /docs; echo kept >/docs/a", actor="a")
+        item = self.call("archive", self.uu + ":/docs", actor="a")
+        self.assertTrue(item["archived"])
+        self.call("exec", "echo edit >/docs/a", actor="a", error="")
+        self.call("send", "--to", "/docs/a", "--tldr", "blocked", actor="a", error="409")
+        self.assertEqual(self.call("exec", "cat /docs/a", actor="a")["stdout"], "kept\n")
+
     def test_tree_transfers(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)

@@ -110,6 +110,11 @@ impl Tree {
         Ok(())
     }
     fn validate(&self, tx: &Connection) -> Result<()> {
+        if let Some(base) = self.tracked_snapshot.get()
+            && base != Self::track_seq(tx)?
+        {
+            return Err(conflict("Subscriptions changed during execution"));
+        }
         let mut q=tx.prepare("SELECT path,resource,revision,actor,created FROM changes JOIN commits ON seq=commit_seq WHERE commit_seq>? ORDER BY seq DESC LIMIT 32769")?;
         let mut rows = q.query([self.base])?;
         let mut conflicts = Map::new();
@@ -238,7 +243,9 @@ impl Tree {
                 .map(|b| &b.1.meta["assignee"])
                 .is_none_or(|prev| prev != &n.meta["assignee"])
                 && n.meta["assignee"].is_string();
-            let kind = if assigned {
+            let kind = if n.meta["archived"] == true {
+                "resource.archived"
+            } else if assigned {
                 "resource.assigned"
             } else if restored {
                 "resource.restored"
@@ -259,8 +266,19 @@ impl Tree {
             match op {
                 Effect::Restore(_) => {}
                 Effect::Track(key, on) => {
-                    if !key.starts_with('/') {
+                    if *on && !key.starts_with('/') {
                         Self::live(tx, key)?;
+                    }
+                    if *on {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO trackers VALUES(?,?)",
+                            params![self.actor, key],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM trackers WHERE actor=? AND target=?",
+                            params![self.actor, key],
+                        )?;
                     }
                     tx.execute("INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
                         params![id("evt-",12),if *on{"resource.track"}else{"resource.untrack"},self.actor,at,key])?;
@@ -302,8 +320,20 @@ impl Tree {
         Ok(())
     }
     fn live(tx: &Connection, rid: &str) -> Result<String> {
-        tx.query_row("SELECT path FROM resources WHERE id=?", [rid], |r| r.get(0))
-            .map_err(|_| conflict("A staged target disappeared"))
+        let p: String = tx
+            .query_row("SELECT path FROM resources WHERE id=?", [rid], |r| r.get(0))
+            .map_err(|_| conflict("A staged target disappeared"))?;
+        let mut ancestor = p.as_str();
+        loop {
+            if Self::lookup(tx, ancestor)?.is_some_and(|n| n.meta["archived"] == true) {
+                return Err(conflict("Target archived"));
+            }
+            if ancestor == "/" {
+                break;
+            }
+            ancestor = parent(ancestor);
+        }
+        Ok(p)
     }
 
     pub(super) fn receipt(&self, db: &Connection, req: &Call) -> Result<Option<Value>> {
