@@ -9,6 +9,9 @@ feed. Combine the connection confirmation, space instructions, current work
 and catch-up. Then listen for new events. A long absence should cost one
 notification and give the agent enough information to decide what to open.
 
+Use the shared [intelligible output convention](service.md#intelligible-and-structured-output)
+for actor attribution throughout the brief and subsequent notices.
+
 ## What it looks like
 
 A quiet reconnect takes four lines.

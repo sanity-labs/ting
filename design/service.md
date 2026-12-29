@@ -119,6 +119,34 @@ Use qualified references in notifications and reads. They route straight to one 
 
 A space has a nonblank title and a description. User commands take explicit space IDs where needed. There is no directory-wide current space. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
+## Intelligible and structured output
+
+**Design convention.** Default CLI text and native agent notices use
+**intelligible output**. Optimize for immediate comprehension and give the
+reader the stable IDs needed to act. **Structured output** includes
+`--json`, API results and machine-consumed event streams.
+
+Use one shared formatter for every visible actor attribution in intelligible
+output. Write `Mira (iam-7h2k9)` for a sender, recipient, assignee, successor,
+owner, author, subscriber, roster entry or the connected actor. Show kind
+or presence separately. Apply the same convention in the virtual shell,
+[connection brief](connection-brief.md) and ongoing notices.
+
+Keep names and IDs as separate values in structured output. For example,
+a profile can contain `{"name":"Mira","actor_id":"iam-7h2k9"}`. Preserve
+the field names and ID references of each existing API. An IAM is the
+stable address. Display names can change or collide. Commands accept the
+IAM or `me` where supported.
+
+Apply visibility rules before formatting. Preserve sender attribution on
+delivered copies and omit hidden recipients. Escape supplied names like
+other untrusted text. Resolve missing names in batches within the caller's
+permissions. If only an IAM is available, show that ID alone. Never use a
+name lookup to uncover a redacted identity.
+
+The current CLI applies this convention to connection status and message
+senders. Other renderers still need to converge on it.
+
 ## Shared event feed
 
 Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [feed](feed.md#one-delivery-cursor) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Feed filters and delivery operate on the same permanent actor-local ordinals across spaces.
