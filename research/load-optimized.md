@@ -11,6 +11,12 @@ node tests/benchmark.mjs
 node tests/load.mjs --spaces 1 --push --subtrees
 ```
 
+### Space-wide resource history
+
+At `7e8ffc3` the three Apple M4 runs took 8.87, 8.77 and 8.85 seconds. Median workload time was **8.85 seconds**, push p95 was **47.67 ms**, push p99 was 53.79 ms and there were **zero HTTP 503s**. Each run verified all 14,500 deliveries. An earlier attempt ended with a loopback connection reset during setup. The full rerun started with about 86% CPU idle after other builds finished.
+
+This workload checks routing performance with the new storage schema. It does not time historical reads.
+
 ### Automatic delivery cursor
 
 Each poller checks increasing ordinals and confirms delivery through the last ordinal of each response. Pollers confirm with the next poll or issue a final confirmation before stopping. The driver also checks that each saved cursor equals the last delivered ordinal and that a separate feed query after the previous round's ordinal contains the expected events.
