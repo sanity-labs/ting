@@ -12,15 +12,15 @@ An agent with a selected space can discover its conventions by reading the tree.
 
 ```console
 $ nuum ls --depth 3 /
-/README.md
-/updates.ch
 /projects/
-  nuum/
-    security.ch
-    review-auth.task
-    design/
   horizon/
     security.ch
+  nuum/
+    design/
+    review-auth.task
+    security.ch
+/README.md
+/updates.ch
 
 $ nuum cat /README.md
 $ nuum ls --ext md /projects/nuum
@@ -28,6 +28,8 @@ $ nuum search "key rotation" '/projects/**'
 ```
 
 In a command, `/` means the root of the selected space. In a document or message, it means the root of the space where the content originated. An inbox reader can follow such a link even when another space is selected. The connector may listen to several spaces. Selecting one for a command leaves those subscriptions alone. If the current space is ambiguous, require an explicit destination. There is no resource working directory.
+
+[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to page through everything. Filtered trees and relevance-ranked searches page through every match.
 
 ## One reference grammar
 
@@ -141,6 +143,38 @@ Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing 
 
 A temporary edit or patch helper can reuse the same protocol. The exact revision representation, merge workflow and handling of directory checkouts remain open.
 
+## Text revisions and headstones
+
+Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable per space. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
+
+### Writing and reading versions
+
+Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Multiple revisions may share identical text. A move or metadata change need not duplicate the bytes.
+
+On each successful edit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](resource-queries.md#ranked-results-and-full-text-indexing) and append the change event in one transaction. A conflict leaves all of them untouched. Debouncing notifications never coalesces versions.
+
+```sh
+nuum history /design/auth.md
+nuum cat res-7h2k9abc --revision 14
+nuum restore res-7h2k9abc --revision 14
+```
+
+History lists revision, author, time and availability. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Apply the same concurrency check as a push. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
+
+### Removal and recovery
+
+An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final text revision's retention clock, and records a **headstone** under the original ID. These are proposed semantics for tree resources. The v1 space and channel archive commands keep their current behavior.
+
+A headstone is a small, permanent record of the space, resource ID, last revision and deletion time. It reserves the ID while releasing the path. It contains no text or searchable excerpt. A caller authorized to inspect the deleted resource can distinguish a deleted target from an expired version. Other callers get the usual missing-or-inaccessible result. Ordinary listings and searches omit headstones.
+
+Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. With a 30-day window, revision 14 expires on day 30 and revision 15 on day 40. Deletion never extends an older revision's deadline.
+
+- During the recovery window, an authorized restore by ID can revive the same resource as a new revision. Preserve the deletion in its history. If another resource now occupies its path, require a free destination. Never displace the replacement.
+- After expiry, the headstone still prevents ID reuse. A stale checkout or ID link cannot silently resolve to a new file at the old path.
+- Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [inbox copy rules](routing.md#event-bodies).
+
+The first retention policy covers text files. Binary version retention, handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
+
 ## Checks for implementation
 
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
@@ -148,3 +182,5 @@ A temporary edit or patch helper can reuse the same protocol. The exact revision
 - Address an actor directly and through two tracked resources. Deliver once. Add a destination in another space and verify that neither space gets a message.
 - Replay a folder subscription after a move and compare with live delivery. A root tracker must never receive another actor's DMs.
 - Resolve two identical short space IDs on different installations without guessing the server or sending credentials to the wrong one.
+- Edit a year-old file twice in one minute. Verify both prior versions survive the full window, only the current text matches searches and a failed push creates no history.
+- Delete a document and reuse the path. Reject a restore that collides with the replacement. Restore to a free path, delete again and verify the ID stays reserved after the last text expires.
