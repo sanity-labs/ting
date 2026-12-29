@@ -2,14 +2,25 @@
 
 The same single-space push workload went from 19.23 seconds to 8.52 seconds. The server returned zero HTTP 503s in all five final runs. Each run checked the exact expected recipients, message bodies, read marks and subscription gaps.
 
-## Tracked files, single-space push
+## File subscriptions, single-space push
 
-The current benchmark scenario is `push-1-tracked-files`. It preserves the original scale and thresholds. Each group of ten tracks an ordinary file. Each round covers 1,000 tracks, 2,000 DMs, 100 mixed posts, 1,000 untracks, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one tracker to verify deduplication. A separate subtree workload uses the same counts with `/group-N/**` tracking `/group-N/notes`.
+The current benchmark scenario is `push-1-subscribed-files`. It preserves the scale and thresholds of `push-1-tracked-files`. Each group of ten subscribes to an ordinary file. Each round covers 1,000 subscriptions, 2,000 DMs, 100 mixed posts, 1,000 cancellations by subscription ID, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one subscriber to verify deduplication. The subtree workload uses the same counts with `/group-N/**` matching `/group-N/notes`.
 
 ```sh
 node tests/benchmark.mjs
 node tests/load.mjs --spaces 1 --push --subtrees
 ```
+
+### Feed and subscription history
+
+At `04cc3c7` on Apple M4, the three literal-path runs took 9.07, 8.83 and 8.84 seconds. Each run verified 11,000 messages and 14,500 deliveries. No other project jobs were running. The host was about 86% idle before the run.
+
+| Selector | Runs | Workload | Push p95 | Push p99 | HTTP 503s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Literal file path | 3, median | 8.84 s | 47.41 ms | 51.06 ms | 0 |
+| Subtree glob | 1 | 8.91 s | 48.7 ms | 60.3 ms | 0 |
+
+This measures storing matching IDs during routing and paging the feed. Fetching the private explanations on demand is covered separately by the end-to-end tests.
 
 ### First tracked-resource results
 
