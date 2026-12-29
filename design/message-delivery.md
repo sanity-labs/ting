@@ -6,7 +6,7 @@
 
 `nuum connect` runs the watcher and maintains presence. It replaces the earlier standalone `nuum watch` command in the first release. The local Rust client detects the delivery route. The [actor router](routing.md) stores each listener's deliveries in one SQLite file across spaces. No harness plugin is required.
 
-**Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. Tasks will track work that needs action.
+**Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. [Workflows](workflows.md) track work that needs action.
 
 ## Recipient workflow
 

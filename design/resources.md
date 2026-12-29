@@ -96,8 +96,8 @@ Defer binary and larger files to a future storage layer. Keep those files out of
 | Relationship | Meaning |
 | --- | --- |
 | Owner | One actor responsible for the resource |
-| Assignee | An optional actor responsible for the current work |
-| Trackers | Any number of actors following the resource |
+| Active [workflow](workflows.md) | At most one task currently coordinating work |
+| Subscribers | Any number of actors following the resource |
 
 ```sh
 nuum exec 'cat /projects/nuum/design/auth.md'
@@ -107,8 +107,8 @@ nuum feed subscribe /projects/nuum/design
 ```
 
 - **Content.** `cat` reads exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
-- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible subscribers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based subscribers.
-- **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
+- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, active workflow, visible subscribers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based subscribers.
+- **Events.** Content changes, moves, metadata changes and messages share the space event stream. Starting a workflow on a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
 
@@ -129,12 +129,12 @@ Use `rg` for matching lines and `nuum search` for ranked resources, excerpts and
 nuum search 'rotation' /projects/nuum/design/auth.md
 nuum search '"key rotation"' '/projects/nuum/*' --owner iam-def23
 nuum search 'key rotation' '/projects/**' --ext md --updated-since 7d
-nuum search --assigned-to me --state open '/projects/**/*.task'
+nuum search --assigned-to me --state pending '/projects/**/*.task'
 ```
 
 In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope, including a [space-qualified reference](#one-reference-grammar). Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [subscriptions](#subscriptions-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
 
-Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
+Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate assignment and state filters against the active workflow. Evaluate relationship filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
 Maintain a SQLite FTS5 index per space over names, titles, descriptions and the complete current text of every stored file. Exclude previous versions, private messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
@@ -194,7 +194,7 @@ Use the same [global references](#one-reference-grammar) as everywhere else. Onl
 
 Use `-r` for directories, including empty ones. An existing destination directory receives the source under its basename. The last example creates or merges `/archive/design` if `/archive` exists. An absent destination names the copy itself. Leave unrelated entries alone and reject file/directory mismatches.
 
-Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, subscribers, discussion and history. The source's relationships never travel with the bytes. Links stay literal. After a copy to another space, `[[/README.md]]` resolves in the destination and `[[uu12345:/README.md]]` still points to `uu12345`. A download creates ordinary local files with no hidden Nuum state.
+Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, active workflow, subscribers, discussion and history. The source's relationships never travel with the bytes. Links stay literal. After a copy to another space, `[[/README.md]]` resolves in the destination and `[[uu12345:/README.md]]` still points to `uu12345`. A download creates ordinary local files with no hidden Nuum state.
 
 ### One client, independent spaces
 
@@ -272,7 +272,7 @@ Handling a change to the configured window and the permissions for inspecting de
 
 ## Checks for implementation
 
-- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and subscribers survive both operations.
+- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, active workflow and subscribers survive both operations.
 - Round-trip an empty file and a 65,536-byte file with multibyte text and CRLF line endings. Verify a term at the very end is searchable. Reject 65,537 bytes, invalid UTF-8 and embedded NULs, even in a `.md` file.
 - Upload two 40 KiB files together. Repeat with one invalid file in a nested directory and verify the error names it and leaves the whole destination unchanged.
 - Copy a tree containing an empty directory, a text file without an extension and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.

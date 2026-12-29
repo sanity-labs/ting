@@ -45,7 +45,7 @@ BASH
 
 - Mount the selected space at `/` through a permission-aware virtual filesystem. Read [text files](resources.md#text-files-in-sqlite) from the space database on demand. Never materialize the whole tree for a script.
 - Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
-- Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum assign`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
+- Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum workflow start`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
 - Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
 - Keep connector control, [client transfers with `nuum cp`](resources.md#copying-between-hosts-and-spaces), token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
 
@@ -120,7 +120,7 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Copy with `cp` to a new path | A fresh resource with its own ID and metadata |
 | Copy with `cp` over an existing file | Update destination content while preserving its ID and metadata |
 | Rename a resource with `mv` | A move preserving its ID, metadata, history and direct subscribers |
-| Assign a file or directory with `nuum assign` | An [out-of-band metadata](resources.md#content-metadata-and-events) update and an event, with no content write |
+| Assign a file or directory with `nuum workflow start` | A [workflow](workflows.md) and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |
 
 A tool's internal file operations can obscure its intent. Bashkit's [in-place sed implementation](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/builtins/sed/mod.rs) replaces a file through a temporary rename. An in-place edit must preserve the original resource ID and produce no temporary resources, headstones or intermediate events. A deliberate delete and recreation at the same path changes identity. The adapter uses Bashkit's direct-replacement fallback for its reserved sed temporary names. A comparison of paths and bytes alone cannot recover it.
@@ -133,7 +133,7 @@ Validate dependencies **only when committing persistent effects**. A send or ass
 
 ```sh
 nuum exec 'if rg -q "^Status: approved$" /design/auth.md; then
-  nuum complete /tasks/review.task
+  nuum workflow update wf-abc123xy --state in-progress:completed
 fi'
 ```
 
