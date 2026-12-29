@@ -1,6 +1,6 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
 mod mcp;
-pub use mcp::serve;
+pub use mcp::{serve, serve_queries};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
@@ -47,6 +47,8 @@ topics! {
     Spaces => "spaces",
     Identity => "identity",
     Restricted => "restricted",
+    Messages => "messages",
+    Live => "live",
     Api => "api",
     Admin => "admin",
 }
@@ -69,10 +71,10 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, Workflow, History, Send, Feed, Connect, Spaces, Identity,
-                Restricted,
+                Start, Resources, Workflow, History, Send, Messages, Feed, Connect, Spaces,
+                Identity, Restricted, Api, Live,
             ],
-            Self::Server => &[Admin, Api, Restricted],
+            Self::Server => &[Admin, Api, Live, Messages, Restricted],
         }
     }
 

@@ -187,6 +187,9 @@ fn display(v: &Value) {
         println!("{line}");
     } else if v["tldr"].is_string() || v["subscriptions"].is_array() {
         if v["tldr"].is_string() {
+            if v["seq"].is_number() && !v["ordinal"].is_number() {
+                println!("#{}  {} ms", v["seq"], v["created_ms"]);
+            }
             println!("{}", delivery::summary(v));
         }
         if let Some(subscriptions) = v["subscriptions"].as_array() {
@@ -258,7 +261,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
-        Cmd::Mcp => return Ok(nuum_skills::serve(Audience::Client)?),
+        Cmd::Mcp { queries: false } => return Ok(nuum_skills::serve(Audience::Client)?),
         _ => {}
     }
     let admin = matches!(cli.cmd, Cmd::Token(_));
@@ -318,7 +321,23 @@ fn main() -> Result<()> {
             post(&format!("{}/archive", space_path(&target)?), json!({}))
         }
         Cmd::Resource(action) => return resources::action(&client, action, cli.json),
-        Cmd::Skill { .. } | Cmd::Mcp => unreachable!(),
+        Cmd::Skill { .. } => unreachable!(),
+        Cmd::Mcp { queries: true } => {
+            return Ok(nuum_skills::serve_queries(
+                Audience::Client,
+                Some(&|q| post("query", q).map_err(|e| format!("{e:#}"))),
+            )?);
+        }
+        Cmd::Mcp { queries: false } => unreachable!(),
+        Cmd::Query { query } => {
+            let body = if query == "-" {
+                serde_json::from_reader(io::stdin().lock())?
+            } else {
+                serde_json::from_str(&query)?
+            };
+            println!("{}", post("query", body)?);
+            return Ok(());
+        }
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {
             Token::Mint { label } => post("admin/tokens", json!({"label":label})),
@@ -403,6 +422,48 @@ fn main() -> Result<()> {
                 .with_context(|| {
                     format!("Send failed. Retry the same message with --request-id {key}")
                 })
+        }
+        Cmd::Messages {
+            space,
+            from,
+            to,
+            thread,
+            search,
+            since,
+            until,
+            before,
+            after,
+            limit,
+            bodies,
+        } => {
+            let named = to.as_deref().and_then(nuum_skills::resources::qualifier);
+            let uu = resources::space(&client, space.as_deref().or(named))?;
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in [
+                ("from", from),
+                ("to", to),
+                ("thread", thread),
+                ("search", search),
+                ("since", since),
+                ("until", until),
+                ("before", before.map(|n| n.to_string())),
+                ("after", after.map(|n| n.to_string())),
+            ] {
+                if let Some(v) = v {
+                    q.append_pair(k, &v);
+                }
+            }
+            q.append_pair("limit", &limit.to_string())
+                .append_pair("bodies", &bodies.to_string());
+            let page = get(&format!("{}/messages?{}", space_path(&uu)?, q.finish()))?;
+            if !cli.json && page["more"] == true {
+                if after.is_some() {
+                    eprintln!("More with --after {}", page["through"]);
+                } else {
+                    eprintln!("More with --before {}", page["items"][0]["seq"]);
+                }
+            }
+            Ok(page)
         }
         Cmd::Feed {
             action: Some(op), ..

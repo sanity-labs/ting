@@ -9,6 +9,8 @@ CREATE TABLE events(
  reply_to TEXT REFERENCES events(id), tldr TEXT,
  CHECK(type != 'message' OR (thread_id IS NOT NULL AND tldr IS NOT NULL))
 ) STRICT;
+CREATE INDEX event_sender ON events(actor_id,seq);
+CREATE INDEX message_positions ON events(seq) WHERE type='message';
 CREATE INDEX event_threads ON events(thread_id) WHERE thread_id IS NOT NULL;
 CREATE TABLE event_bodies(
  event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL,

@@ -105,6 +105,7 @@ pub fn create(app: &App, req: &Call) -> Result {
     }
     let result = metadata(&db, &uu)?;
     db.commit()?;
+    app.live.registry();
     if let Some(a) = creator {
         app.waits.wake(&a)
     }

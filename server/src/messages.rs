@@ -51,8 +51,23 @@ fn participant(db: &Connection, mid: &str, actor: &str) -> Result<(String, Strin
     })?)
 }
 
-pub(crate) fn reply_address(db: &Connection, mid: &str, actor: &str) -> Result<Address> {
-    let (sender, thread) = participant(db, mid, actor)?;
+pub(crate) fn reply_address(
+    db: &Connection,
+    mid: &str,
+    actor: &str,
+    policy: &policy::Policy,
+) -> Result<Address> {
+    // Tree::open already required a live join. Send-only actors still need participation.
+    let (sender, thread): (String, String) = if policy.actions.allows("resource.read") {
+        db.query_row(
+            "SELECT actor_id,thread_id FROM events WHERE id=? AND type='message'",
+            [mid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        participant(db, mid, actor)?
+    };
+    policy::require(sender == actor || policy.users.allows(&sender))?;
     let mut direct: BTreeSet<_> = direct_targets(db, mid)?.into_iter().collect();
     direct.insert(sender);
     direct.remove(actor);
@@ -146,13 +161,18 @@ pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
     sessions::target(&*app.db()?, uu, false)?;
     let copy = router::copy(app, a, uu, mid)?;
     let from_feed = copy.is_some();
+    let mut ledger_access = false;
     let mut msg = app.workers.run(uu, |db| {
         let mut event = match copy {
             Some(copy) => copy,
             None => {
                 let mut event = envelope(db, uu, mid)?;
                 if event.value["type"] == "message" {
-                    participant(db, mid, a)?;
+                    ledger_access = req.auth.policy.actions.allows("resource.read")
+                        && sessions::joined(&*app.db()?, a)?.iter().any(|s| s == uu);
+                    if !ledger_access {
+                        participant(db, mid, a)?;
+                    }
                 } else if event.value["sender"] != a {
                     return Err(missing());
                 }
@@ -169,6 +189,9 @@ pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
     {
         let reg = app.db()?;
         auth::user(&reg, req)?;
+        if ledger_access {
+            policy::require(sessions::joined(&reg, a)?.iter().any(|s| s == uu))?;
+        }
         if !from_feed {
             source(&reg, req, a, uu, &msg)?
         }

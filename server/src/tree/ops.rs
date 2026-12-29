@@ -118,6 +118,15 @@ impl Tree {
         Ok(actors)
     }
     fn metadata(&mut self, p: &str, n: &Node) -> Result {
+        self.describe(p, n, true, true)
+    }
+    pub(super) fn describe(
+        &mut self,
+        p: &str,
+        n: &Node,
+        workflow: bool,
+        subscribers: bool,
+    ) -> Result {
         let mut v = n.meta.clone();
         for field in ["owner", "creator"] {
             if let Some(a) = v[field].as_str()
@@ -126,8 +135,12 @@ impl Tree {
                 v[field] = Value::Null;
             }
         }
-        v["workflow"] = json!(self.active_work(&n.id)?.map(|r| r.value(self, p)));
-        v["subscribers"] = json!(self.subscribers(p, n)?);
+        if workflow {
+            v["workflow"] = json!(self.active_work(&n.id)?.map(|r| r.value(self, p)));
+        }
+        if subscribers {
+            v["subscribers"] = json!(self.subscribers(p, n)?);
+        }
         v["id"] = json!(n.id);
         v["path"] = json!(p);
         v["reference"] = json!(format!("{}:{p}", self.space));

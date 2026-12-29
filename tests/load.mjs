@@ -23,6 +23,7 @@ const { values } = parseArgs({
     json: { type: "boolean", default: false },
     restricted: { type: "boolean", default: false },
     subtrees: { type: "boolean", default: false },
+    live: { type: "boolean", default: false },
   },
 });
 const log = values.json ? () => {} : console.log;
@@ -87,7 +88,7 @@ const record = (op, ms) => {
 function report(label, start) {
   const elapsed = (clock() - start) / 1000;
   const count = [...samples].reduce(
-    (n, [k, v]) => n + (k === "delivery" ? 0 : v.length),
+    (n, [k, v]) => n + (k === "delivery" || k === "live" ? 0 : v.length),
     0,
   );
   const failures = [...retries.values()].reduce((a, b) => a + b, 0);
@@ -422,6 +423,55 @@ async function round(r) {
   });
   log("round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
 }
+// Optional extra app per space. Timestamp at the space writer includes
+// transaction, coalescing, wire time and parsing on the same host.
+async function observe(space, i) {
+  const app = { i: "viewer-" + i };
+  await call("view-join", app, "PUT", "spaces/" + space + "/join", {});
+  const ws = new WebSocket("ws://127.0.0.1:" + port + "/v1/live");
+  await once(ws, "open");
+  let seq = 0, count = 0;
+  const views = {
+    ledger: { type: "messages", space, bodies: true },
+    tree: { type: "resources", space, path: "/*", include: ["messages", "workflow"] },
+    board: { type: "workflows", space },
+  };
+  const snapshots = new Set();
+  ws.onmessage = ({ data }) => {
+    try {
+      const batch = JSON.parse(data);
+      assert.equal(batch.space, space, data.slice(0, 200));
+      for (const change of batch.changes) {
+        assert(!change.error, change.message);
+        if (change.snapshot) snapshots.add(change.view);
+        if (change.view !== "ledger") continue;
+        for (const row of change.append || []) {
+          assert(row.seq > seq);
+          seq = row.seq;
+          if (!workflows) assert.equal(row.body, row.tldr + " " + "x".repeat(512));
+          record("live", Date.now() - row.created_ms);
+          count++;
+        }
+      }
+    } catch (error) { fatal = error; }
+  };
+  ws.send(JSON.stringify({ token, identity: "codex:load-" + app.i }));
+  ws.send(JSON.stringify({ replace: views }));
+  const deadline = clock() + 5000;
+  while (!fatal && clock() < deadline && snapshots.size < 3) await sleep(5);
+  if (fatal) throw fatal;
+  assert.deepEqual(snapshots, new Set(Object.keys(views)));
+  return async () => {
+    const expected = leaders.filter(a => a.space === space).length *
+      (workflows ? groupSize : dms * groupSize + 2) * rounds;
+    const deadline = clock() + 5000;
+    while (!fatal && clock() < deadline && count < expected) await sleep(5);
+    ws.close();
+    if (fatal) throw fatal;
+    assert.equal(count, expected, "Missing live messages");
+  };
+}
+
 async function run() {
   const [ready] = await Promise.race([
     once(lines, "line"),
@@ -496,6 +546,7 @@ async function run() {
   assert.equal(new Set(agents.map((a) => a.id)).size, size);
   await all(agents, (a) => call("warmup", a, "GET", "connection/events"));
   resources();
+  const observers = values.live ? await Promise.all(ids.map(observe)) : [];
   const setup = report("setup", init);
   const start = clock();
   let renewAt = init + 10000;
@@ -512,6 +563,7 @@ async function run() {
   }
   const messages = (workflows ? size : dms * size + 2 * leaders.length) * rounds;
   const delivered = (workflows ? 6 * size : (dms + 1) * size - leaders.length) * rounds;
+  await Promise.all(observers.map(finish => finish()));
   const workload = report("workload", start);
   const { seconds } = workload;
   log(

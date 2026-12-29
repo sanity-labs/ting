@@ -1,5 +1,6 @@
 # Send DMs, post to resources and reply in a thread
 
+Direct messages are visible to joined space readers. Keep secrets out of bodies too.
 Join the space before sending. Find active IAMs with `list actors --space`.
 Repeat `--to` for actors, files, folders or resource IDs in one space.
 Matching subscribers and explicit actors receive one copy each, excluding you.
@@ -16,7 +17,7 @@ file, pipe or heredoc. An explicit body wins. Recipients use `nuum read`.
 
 Reply with a feed ordinal or `uu12345.msg-123456789abc`. Replies retain
 the root thread and resource IDs through moves, reaching current subscribers, the previous sender
-and explicit recipients except yourself. Start a new DM for a private answer.
+and explicit recipients except yourself. See `nuum skill messages` to browse history.
 
 After an uncertain send, retry with the reported `--request-id`, identical
 arguments and identical input. Use a fresh ID for a different message.

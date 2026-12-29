@@ -113,7 +113,7 @@ nuum exec 'ls /.actors/ && cat /.actors/iam-def23'
 nuum send --to iam-def23 --tldr "Can you review the rotation procedure?"
 ```
 
-The profile and the address refer to the same actor. A message addressed only to that actor is private. A subscription to `/**` never grants access to anyone's direct messages.
+The profile and the address refer to the same actor. A message addressed only to that actor is visible in the [space ledger](live.md). A subscription to `/**` delivers only posts with resource targets.
 
 ## Indexed search
 
@@ -130,7 +130,7 @@ In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects s
 
 Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate assignment and state filters against the active workflow. Evaluate relationship filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
-Maintain a SQLite FTS5 index per space over names, titles, descriptions and current inline text. Exclude previous versions, private messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
+Maintain a SQLite FTS5 index per space over names, titles, descriptions and current inline text. Exclude previous versions, messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
 Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
@@ -145,7 +145,7 @@ nuum send --to iam-def23 \
 
 Resolve paths to stable destination IDs at send time. Check every destination before publishing. All resource destinations, direct actor eligibility and the thread belong to one space for this operation. Reject a mixed-space send in full. To point at material elsewhere, put a link in the message body.
 
-Append one message event with one ID and one thread. Its audience is the union of explicit actors and eligible subscribers of the addressed resources, including matching folder subscriptions. Exclude the sender and deduplicate overlapping matches. An explicit actor on a multi-destination post receives the shared message. Use a separate DM for a private aside.
+Append one message event with one ID and one thread. Its audience is the union of explicit actors and eligible subscribers of the addressed resources, including matching folder subscriptions. Exclude the sender and deduplicate overlapping matches. An explicit actor on a multi-destination post receives the shared message. A direct-only message appears in the space ledger too.
 
 Replies retain the root's resource destinations and thread ID, even after a move. Apply the existing reply rules for direct participants and recheck permissions on each send. A path reused by a new resource cannot redirect an old thread.
 

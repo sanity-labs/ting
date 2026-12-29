@@ -3,6 +3,10 @@
 Send `Authorization: Bearer <NUUM_TOKEN>` to `NUUM_URL`. Use JSON except for raw file data. Use `X-Nuum-Identity` for actor operations unless the token fixes it.
 Send credentials only to your configured server.
 
+- `POST /v1/query` reads any view. `/v1/live` tracks a set over one WebSocket.
+  Use `nuum skill live` for payloads, incremental updates and reconnects.
+- `GET /v1/spaces/uu12345/messages?limit=20&bodies=true` reads correspondence,
+  including direct posts. See `nuum skill messages` for filtering and paging.
 - `GET /v1/skills` lists topics. `GET /v1/skills/send` returns Markdown in `markdown`.
 - `GET /v1/spaces` lists spaces. `PUT /v1/spaces/uu12345/join` with `{}` joins one.
 - `POST /v1/spaces/uu12345/messages` accepts `{"to":["iam-7h2k9"],"tldr":"Ready?"}`.

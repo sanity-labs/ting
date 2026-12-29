@@ -240,7 +240,16 @@ pub enum Cmd {
         topic: Option<nuum_skills::Topic>,
     },
     /// Serve built-in guides as read-only MCP resources over stdio
-    Mcp,
+    Mcp {
+        /// Also expose the authenticated nuum_query read tool
+        #[arg(long)]
+        queries: bool,
+    },
+    /// Run a one-off application query. See nuum skill live
+    Query {
+        /// JSON query object, or - for stdin
+        query: String,
+    },
     /// Inspect or edit your actor profile without connecting
     #[command(after_help = "See nuum skill identity for stable identities and harness selection.")]
     Iam(Profile),
@@ -295,6 +304,42 @@ pub enum Cmd {
         /// New description, empty to clear
         #[arg(long)]
         description: Option<String>,
+    },
+    /// Browse space correspondence including direct messages (nuum skill messages)
+    Messages {
+        /// Space ID (or NUUM_SPACE, or the only joined space)
+        #[arg(long)]
+        space: Option<String>,
+        /// Sender IAM
+        #[arg(long)]
+        from: Option<String>,
+        /// Explicit IAM recipient, resource ID, path or quoted glob
+        #[arg(long)]
+        to: Option<String>,
+        /// Root message ID
+        #[arg(long)]
+        thread: Option<String>,
+        /// Literal substring in TLDR
+        #[arg(long)]
+        search: Option<String>,
+        /// Inclusive UTC date, RFC3339, epoch ms or age (2h)
+        #[arg(long)]
+        since: Option<String>,
+        /// Exclusive end time in the same format
+        #[arg(long)]
+        until: Option<String>,
+        /// Older than this space sequence
+        #[arg(long,value_parser=clap::value_parser!(i64).range(1..),conflicts_with="after")]
+        before: Option<i64>,
+        /// Scan forward from this exclusive sequence
+        #[arg(long,value_parser=clap::value_parser!(i64).range(0..))]
+        after: Option<i64>,
+        /// Latest N unless scanning forward
+        #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u16).range(1..=500))]
+        limit: u16,
+        /// Include full message bodies
+        #[arg(long)]
+        bodies: bool,
     },
     /// Send a DM, post to a resource or reply in a thread
     #[command(

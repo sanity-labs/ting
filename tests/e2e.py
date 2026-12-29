@@ -478,7 +478,7 @@ nuum --json workflow list --assigned-to me | jq -r '.items[].state'
                 if event["tldr"]=="before":
                     self.assertEqual(info["subscriptions"][0]["id"], sub["id"])
         self.call("send", "--reply", left[1]["reference"], "--tldr", "reply", actor="b")
-        self.call("send", "--reply", right[1]["reference"], "--tldr", "late", actor="b",error="404")
+        self.call("send", "--reply", right[1]["reference"], "--tldr", "late", actor="b")
         run("workflow", "start", "/new", "--assign", b, "--state", "completed")
         self.send("/new", "outside")
         tail = self.call("feed","poll","--after",str(left[-1]["ordinal"]),"--wait","0",actor="b")
@@ -1350,16 +1350,10 @@ sys.exit(17)"""
         self.assertEqual(evt["sender_name"], "Luca")
         self.assertEqual(self.call("read", root["reference"], actor="b")["body"], body)
         self.call("join", u, actor="outsider")
+        self.assertEqual(self.call("read", root["reference"], actor="outsider")["body"], body)
+        self.assertEqual(self.call("feed", "poll", actor="outsider"), None)
+        self.call("leave",u,actor="outsider")
         self.call("read", root["reference"], actor="outsider", error="404")
-        self.call(
-            "send",
-            "--reply",
-            root["reference"],
-            "--tldr",
-            "Oops",
-            actor="outsider",
-            error="404",
-        )
         reply = self.call(
             "send",
             "--reply",
@@ -1397,6 +1391,78 @@ sys.exit(17)"""
         self.assertEqual(self.call("status", actor="a")["joined"], [])
         self.assertEqual(self.call("read", root["reference"], actor="b")["body"], body)
         self.send(b, error="409")
+
+    def test_message_ledger(self):
+        u = self.uu
+        a, b, c = [self.call("join", u, actor=i)["actor_id"] for i in "abc"]
+        self.call("exec", "mkdir /d; echo hi >/d/one; echo hi >/d/two", actor="a")
+        self.connect("b")
+        res = self.call("meta","/d/one",actor="a")["id"]
+        root = self.send(b, "before",data="direct")
+        self.call("send","--to","/d/one","--to","/d/two","--to",b,"--tldr","HELLO world",actor="a",data="resource")
+        self.call("exec","mv /d/one /elsewhere",actor="a")
+        self.send("/elsewhere","moved")
+        reply = self.call("send","--reply",root["reference"],"--tldr","joined",actor="c")
+        def messages(*args):
+            return self.call("messages",*args,actor="c")
+        rows = messages("--bodies", "--since","2020-01-01","--until","2100-01-01")["items"]
+        self.assertEqual([r["tldr"] for r in rows],["before","HELLO world","moved","joined"])
+        self.assertEqual([r["body"] for r in rows],["direct","resource",None,None])
+        self.assertEqual(rows[-1]["id"],reply["id"])
+        self.assertEqual(set(rows[-1]["to"]),{a,b})
+        self.assertEqual(len(messages("--to",b,"--from",a)["items"]),2)
+        self.assertEqual(len(messages("--thread",root["id"])["items"]),2)
+        self.assertEqual(len(messages("--to",res)["items"]),2)
+        self.assertEqual(len(messages("--to",u+":/d/**","--search","hello world","--since","2h")["items"]),1)
+        self.assertEqual(len(messages("--to","/d/one")["items"]),1)
+        tail = messages("--limit","2")
+        self.assertTrue(tail["more"])
+        self.assertNotIn("body",tail["items"][0])
+        older = messages("--before",str(tail["items"][0]["seq"]))
+        self.assertFalse(older["more"])
+        first = messages("--after","0","--limit","2")
+        self.assertEqual(first["items"],older["items"])
+        self.assertEqual(messages("--after",str(first["through"]))["items"],tail["items"])
+        self.assertEqual(self.call("feed","poll",actor="c"),None)
+        limited = self.restrict(identity="codex:c",spaces=[u],actions=["resource.read"],users=[a])
+        path = f"spaces/{u}/messages"
+        visible = self.http("GET",path,token=limited)["items"]
+        self.assertEqual([r["to"] for r in visible], [[],[],[],[a]])
+        self.assertEqual(len(visible),4)
+        self.http("GET",path+"?to="+b,token=limited,code=403)
+        self.http("GET",path+"?before=1&after=2",identity="codex:c",code=422)
+        self.http("GET",path+"?until=bad",identity="codex:c",code=422)
+        self.http("GET",path,token=self.restrict(identity="codex:c",spaces=[u],actions=["message.send"]),code=403)
+
+    def test_query_interfaces(self):
+        self.call("join",self.uu,actor="a")
+        self.call("workflow","create","/a","--assign","me",actor="a",data="hey")
+        self.call("exec","echo hey >/b",actor="a")
+        q={"type":"resources","space":self.uu,"path":"/*","kind":"file","owner":"me","limit":1}
+        result=self.call("query","-",data=json.dumps(q),actor="a")
+        self.assertEqual(result["items"][0]["path"],"/a")
+        self.assertTrue(result["more"])
+        self.assertEqual(self.call("query",json.dumps(dict(q,start="/a")),actor="a")["items"][0]["path"],"/b")
+        pending=self.http("POST","query",dict(q,state="pending",assigned_to="me"),identity="codex:a")
+        self.assertEqual(pending["items"],result["items"])
+        self.assertFalse(pending["more"])
+        frames=[
+            {"id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}},
+            {"method":"notifications/initialized"},
+            {"id":2,"method":"tools/list"},
+            {"id":3,"method":"tools/call","params":{"name":"nuum_query","arguments":{"query":q}}},
+        ]
+        p=subprocess.run([BIN/"nuum","mcp","--queries"],env=dict(self.env,NUUM_IDENTITY="codex:a"),
+            input="".join(json.dumps(dict(v,jsonrpc="2.0"))+"\n" for v in frames),
+            capture_output=True,text=True,timeout=5,check=True)
+        init,listing,read=[json.loads(s)["result"] for s in p.stdout.splitlines()]
+        self.assertIn("tools", init["capabilities"])
+        self.assertEqual(listing["tools"][0]["name"],"nuum_query")
+        self.assertEqual(read["structuredContent"],result)
+        self.assertNotIn("cacheScope",read)
+
+    def test_live(self):
+        subprocess.run(["node", ROOT / "tests/live.mjs", self.uu],env=self.env,check=True,timeout=25)
 
     def test_single_cursor_and_stale_connector(self):
         u = self.uu
@@ -2079,7 +2145,7 @@ echo text >'/docs/[draft].md'
         )
         self.call("feed", "unsubscribe", sid, actor="c")
         self.call("feed", "subscribe", path, actor="e")
-        self.call("read", root["reference"], actor="e", error="404")
+        self.assertEqual(self.call("read", root["reference"], actor="e")["body"], "details")
         self.assertEqual(root, self.call(*args, data="details", actor="a"))
         self.assertEqual(feed("e"), [])
         reply = self.call(
@@ -2092,7 +2158,7 @@ echo text >'/docs/[draft].md'
             self.call("read", reply["reference"], actor="e")["reply_to"],
             root["reference"],
         )
-        self.call("read", reply["reference"], actor="c", error="404")
+        self.assertEqual(self.call("read", reply["reference"], actor="c")["tldr"], "Done")
         self.call("send", "--to", path, "--tldr", "Public", actor="a")
         self.assertEqual([len(feed(actor)) for actor in "abcde"], [1, 3, 1, 1, 2])
         self.call("archive", path, actor="a")
@@ -2133,7 +2199,7 @@ echo text >'/docs/[draft].md'
         )
         # A subscriber joining after the root can reply to a delivered child.
         self.call("feed", "subscribe", target, actor="c")
-        self.call("read", root["reference"], actor="c", error="404")
+        self.assertEqual(self.call("read", root["reference"], actor="c")["tldr"], "Root")
         parent = root
         for actor in ("b", "c", "a", "b"):
             message = self.call(

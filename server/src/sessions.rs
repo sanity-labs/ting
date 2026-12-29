@@ -403,6 +403,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     db.commit()?;
     drop(guard);
+    app.live.registry();
     if notify {
         app.waits.wake(&a)
     }
@@ -427,10 +428,10 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_nuums j WHERE j.agent_id=a.agent_id AND j.nuum_id=?2)))
         FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.nuum_id=?2)
-        WHERE (?2 IS NULL OR p.agent_id IS NOT NULL)
+        WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
     let mut q = db.prepare(sql)?;
-    let mut r = q.query(params![t, space])?;
+    let mut r = q.query(params![t, space, req.param("id")])?;
     let mut rows = vec![];
     while let Some(row) = r.next()? {
         let last: Option<i64> = row.get(4)?;

@@ -25,6 +25,7 @@ stored values. Catalog management, subscription management and content access
 are separate grants. Only regular tokens can issue restricted tokens.
 
 Resource commands require a joined identity, space visibility and
-`resource.read`. Add `resource.write` to edit text or metadata, `message.send`
+`resource.read`. This also grants ledger access, including direct messages
+from visible senders. Add `resource.write` to edit text or metadata, `message.send`
 to publish and `--manage-subscriptions` to change subscriptions. A script's
 `--read-only` flag further forbids every persistent action.

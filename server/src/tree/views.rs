@@ -1,0 +1,336 @@
+//! Read a group of application views at one committed space position.
+use super::*;
+use nuum_skills::workflow::Workflow;
+use query::{Include, Page, Query, Read, Stream};
+
+pub(crate) fn read(
+    app: &App,
+    req: &Call,
+    space: &str,
+    a: &str,
+    queries: &[Read<'_>],
+) -> Result<Vec<Result<Page>>> {
+    policy::require(req.auth.policy.actions.allows("resource.read"))?;
+    let mut tree = Tree::open(app, req, space, a, true)?;
+    let head = tree
+        .db
+        .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+    let mut bytes = 0;
+    let pages = queries
+        .iter()
+        .map(|(q, after)| {
+            if bytes >= 32 * 1024 * 1024 {
+                return Err(invalid("Batch exceeds 32 MiB. Narrow the views"));
+            }
+            let p = tree.view(req, q, *after, head)?;
+            for item in &p.items {
+                bytes += item.to_string().len();
+            }
+            if bytes > 32 * 1024 * 1024 {
+                return Err(invalid("Batch exceeds 32 MiB. Narrow the views"));
+            }
+            Ok(p)
+        })
+        .collect();
+    tree.db.execute_batch("ROLLBACK")?;
+    app.workers.recycle(tree.space, tree.db);
+    access(&*app.db()?, req, space, a)?;
+    Ok(pages)
+}
+
+fn time(s: &str, now: i64) -> Result<i64> {
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc()
+            .timestamp_millis());
+    }
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(d.timestamp_millis());
+    }
+    if let Ok(ms) = s.parse::<i64>() {
+        return Ok(ms);
+    }
+    router::duration(s)
+        .map(|age| now.saturating_sub(age))
+        .map_err(|_| invalid("Use UTC date, RFC3339, epoch milliseconds or duration (2h)"))
+}
+
+impl Tree {
+    fn view(&mut self, req: &Call, q: &Query, after: Option<i64>, head: i64) -> Result<Page> {
+        let limit = q.limit();
+        let mut results = match q {
+            Query::Messages(s) | Query::Events(s) => {
+                return self.ledger(req, s, after, head, matches!(q, Query::Messages(_)));
+            }
+            Query::History(s) => return self.versions_window(s, after),
+            Query::Resource {
+                id, path, include, ..
+            } => {
+                let key = id.as_ref().or(path.as_ref()).ok_or_else(missing)?;
+                let item = self.resolve(key).and_then(|p| self.detail(&p, include));
+                let items = match item {
+                    Ok(v) => vec![v],
+                    Err(Error(404, ..)) => vec![],
+                    Err(e) => return Err(e),
+                };
+                return Ok(Page::state(items, 1));
+            }
+            Query::Resources {
+                path,
+                include,
+                start,
+                kind,
+                owner,
+                assigned_to,
+                state,
+                ..
+            } => {
+                let pattern = clean(self.local(path)?)?;
+                ops::pattern(&pattern)?;
+                let first = pattern.find(ops::META).unwrap_or(pattern.len());
+                let prefix = &pattern[..first];
+                let start = start.as_deref().unwrap_or("");
+                let actor = |v: &Option<String>| -> Result<Option<String>> {
+                    match v.as_deref() {
+                        None => Ok(None),
+                        Some("me") => Ok(Some(self.actor.clone())),
+                        Some(id) if valid(id, "iam-", 5) && self.visible(id) => {
+                            Ok(Some(id.to_string()))
+                        }
+                        _ => Err(invalid("Expected me or a visible actor ID")),
+                    }
+                };
+                // Direct children have an index. Bound other glob scans by their literal prefix.
+                let direct = &pattern[first..] == "*" && prefix.ends_with('/');
+                let predicate = if direct {
+                    "r.parent=?1"
+                } else {
+                    "r.path>=?1 AND substr(r.path,1,length(?1))=?1 AND nuum_match(?2,r.path)"
+                };
+                let paths=strings(&self.db,&format!(
+                    "SELECT r.path FROM resources r WHERE {predicate} AND r.path>?3
+                    AND (?4 IS NULL OR r.meta->>'owner'=?4)
+                    AND (?5 IS NULL OR (r.content_rev IS NULL)=(?5='folder'))
+                    AND ((?6 IS NULL AND ?7 IS NULL) OR EXISTS(
+                        SELECT 1 FROM workflow_versions w WHERE w.resource=r.id AND w.next_seq IS NULL AND NOT w.terminal
+                        AND (?6 IS NULL OR w.assignee=?6) AND (?7 IS NULL OR w.state=?7)))
+                    ORDER BY r.path LIMIT ?8"),
+                    params![if direct{parent(&pattern)}else{prefix},pattern,start,actor(owner)?,kind,actor(assigned_to)?,state,limit+1])?;
+                let mut items = vec![];
+                let mut bytes = 0;
+                for p in paths.iter().take(limit) {
+                    let item = self.detail(p, include)?;
+                    bytes += item.to_string().len();
+                    if bytes > BUDGET {
+                        return Err(invalid(
+                            "Tree exceeds 8 MiB. Lower limit or request fewer fields",
+                        ));
+                    }
+                    items.push(item);
+                }
+                return Ok(Page {
+                    items,
+                    more: paths.len() > limit,
+                    through: None,
+                });
+            }
+            Query::Search { text, path, .. } => self.action(Action::Search(Box::new(Search {
+                text: Some(text.clone()),
+                scope: path.clone(),
+                ..Default::default()
+            })))?,
+            Query::Workflows {
+                path,
+                state,
+                assigned_to,
+                unassigned,
+                all,
+                ..
+            } => self.workflow(Workflow::List {
+                glob: path.clone(),
+                state: state.clone(),
+                assigned_to: assigned_to.clone(),
+                unassigned: *unassigned,
+                all: *all,
+            })?,
+            _ => return Err(invalid("Expected space query")),
+        };
+        Ok(Page::state(
+            std::mem::take(results["items"].as_array_mut().ok_or_else(unavailable)?),
+            limit,
+        ))
+    }
+
+    fn senders(&self) -> Option<String> {
+        if let policy::Selector::Ids(allowed) = &self.policy.users {
+            let mut ids = allowed.clone();
+            ids.insert(self.actor.clone());
+            Some(json!(ids).to_string())
+        } else {
+            None
+        }
+    }
+
+    fn detail(&mut self, p: &str, include: &[Include]) -> Result {
+        if virtual_path(p) {
+            return Err(invalid("Use actors for presence and profiles"));
+        }
+        let n = self.node(p)?;
+        let mut row = self.describe(
+            p,
+            &n,
+            include.contains(&Include::Workflow),
+            include.contains(&Include::Subscribers),
+        )?;
+        if include.contains(&Include::Content) && n.file.as_ref().is_some_and(|f| !f.blob()) {
+            row["content"] =
+                json!(String::from_utf8(self.content(&n)?).map_err(|_| unavailable())?);
+        }
+        if include.contains(&Include::Children) && n.dir() {
+            row["children"] = json!(
+                self.db
+                    .prepare_cached("SELECT count(*) FROM resources WHERE parent=?")?
+                    .query_row([p], |r| r.get::<_, i64>(0))?
+            );
+        }
+        if include.contains(&Include::Messages) {
+            row["messages"]=self.db.prepare_cached("SELECT count(*),max(e.created_ms),max(e.seq) FROM event_targets t JOIN events e USING(seq)
+                WHERE t.resource=?1 AND e.type='message' AND (?2 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?2)))")?
+                .query_row(params![n.id,self.senders()],|r|Ok(json!({"count":r.get::<_,i64>(0)?,"latest_ms":r.get::<_,Option<i64>>(1)?,"seq":r.get::<_,Option<i64>>(2)?})))?;
+        }
+        Ok(row)
+    }
+
+    fn versions_window(&self, s: &Stream, after: Option<i64>) -> Result<Page> {
+        let order = if after.is_some() { "ASC" } else { "DESC" };
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT c.seq,c.id,c.actor,c.created,c.message,
+            (SELECT count(*) FROM changes WHERE commit_seq=c.seq) AS n FROM commits c
+            WHERE c.seq>? AND c.seq<? AND n>0 ORDER BY c.seq {order} LIMIT ?"
+        ))?;
+        let mut items=stmt.query_map(params![after.unwrap_or(0),s.before.unwrap_or(i64::MAX),s.limit+1],|r|{
+            let a:String=r.get(2)?;
+            Ok(json!({"version":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"actor":self.visible(&a).then_some(a),
+                "created_ms":r.get::<_,i64>(3)?,"message":r.get::<_,Option<String>>(4)?,"changes":r.get::<_,i64>(5)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = items.len() > s.limit;
+        items.truncate(s.limit);
+        Page::stream(items, more, after, self.base, "version")
+    }
+
+    fn ledger(
+        &self,
+        req: &Call,
+        s: &Stream,
+        after: Option<i64>,
+        head: i64,
+        messages_only: bool,
+    ) -> Result<Page> {
+        let since = s.since.as_deref().map(|v| time(v, self.at)).transpose()?;
+        let until = s.until.as_deref().map(|v| time(v, self.at)).transpose()?;
+        if since.zip(until).is_some_and(|(a, b)| a >= b) {
+            return Err(invalid("since must precede until"));
+        }
+        if let Some(from) = &s.from {
+            policy::require(self.visible(from))?;
+        }
+        let mut sql = String::from("SELECT seq,id FROM events WHERE seq>? AND seq<?");
+        use rusqlite::types::Value as Arg;
+        let mut args = vec![
+            Arg::Integer(after.unwrap_or(0)),
+            Arg::Integer(s.before.unwrap_or(i64::MAX)),
+        ];
+        sql.push_str(if messages_only {
+            " AND type='message'"
+        } else {
+            " AND type NOT IN ('subscription.started','subscription.ended')"
+        });
+        if let Some(ids) = self.senders() {
+            sql.push_str(" AND actor_id IN (SELECT value FROM json_each(?))");
+            args.push(ids.into());
+        }
+        for (value, clause) in [
+            (&s.from, " AND actor_id=?"),
+            (&s.thread, " AND thread_id=?"),
+            (&s.search, " AND instr(lower(tldr),lower(?))>0"),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(clause);
+                args.push(value.clone().into());
+            }
+        }
+        if let Some(n) = since {
+            sql.push_str(" AND created_ms>=?");
+            args.push(n.into());
+        }
+        if let Some(n) = until {
+            sql.push_str(" AND created_ms<?");
+            args.push(n.into());
+        }
+        if let Some(to) = s.to.as_deref() {
+            let to = self.local(to)?;
+            if valid(to, "iam-", 5) {
+                policy::require(self.visible(to))?;
+                sql.push_str(
+                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE actor_id=? AND event_seq>?1 AND event_seq<?2)",
+                );
+                args.push(to.to_string().into());
+            } else if valid(to, "res-", 8) {
+                sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)");
+                args.push(to.to_string().into());
+            } else {
+                let p = clean(to)?;
+                if p.contains(ops::META) {
+                    ops::pattern(&p)?;
+                    sql.push_str(" AND EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND nuum_match(?,t.path))");
+                } else {
+                    sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)");
+                }
+                args.push(p.into());
+            }
+        }
+        sql.push_str(if after.is_some() {
+            " ORDER BY seq LIMIT ?"
+        } else {
+            " ORDER BY seq DESC LIMIT ?"
+        });
+        args.push(((s.limit + 1) as i64).into());
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let mut items = vec![];
+        let mut more = false;
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            if items.len() == s.limit || bytes >= BUDGET {
+                more = true;
+                break;
+            }
+            let event = messages::envelope(
+                &self.db,
+                &self.space,
+                row.get_ref(1)?.as_str().map_err(|_| unavailable())?,
+            )?;
+            let mut v = event.value;
+            v["seq"] = json!(row.get::<_, i64>(0)?);
+            if s.bodies {
+                v["body"] = messages::body(&self.db, event.body_id)?;
+            }
+            let size = v.to_string().len();
+            if !items.is_empty() && bytes + size > BUDGET {
+                more = true;
+                break;
+            }
+            bytes += size;
+            items.push(v);
+        }
+        messages::recipients(req, &self.actor, &mut items);
+        {
+            let reg = self.app.db()?;
+            for v in &mut items {
+                messages::attribute(&reg, v)?;
+            }
+        }
+        Page::stream(items, more, after, head, "seq")
+    }
+}

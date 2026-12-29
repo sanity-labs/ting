@@ -53,3 +53,59 @@ Registry changes and lease expiry drive presence. Committed operations appear
 in activity streams. Check access on refresh and terminate access on expiry or
 revocation. The actor ledger may ingest visible spaces on demand without moving
 the connector cursor. Personal reasons never appear in space activity.
+
+## Example app
+
+A sidebar, conversation and roster can share one socket. The application names
+each view and can combine spaces in one map.
+
+```json
+{"generation":1,"replace":{
+  "sidebar":{"type":"resources","space":"uu12345","path":"/*","include":["children","workflow","messages"]},
+  "chat":{"type":"messages","space":"uu12345","to":"/docs/**","limit":50,"bodies":true},
+  "team":{"type":"actors","space":"uu67890","filter":"connected"}
+}}
+```
+
+The first space yields one batch. The team roster arrives separately from
+the registry. An empty conversation still gets a frontier.
+
+```json
+{"generation":1,"space":"uu12345","changes":[
+  {"view":"chat","snapshot":[],"through":234,"more":false},
+  {"view":"sidebar","snapshot":[],"more":false}
+]}
+```
+
+Open the selected file while leaving other views alone.
+
+```json
+{"generation":2,"open":{"doc":{"type":"resource","space":"uu12345","id":"res-7h2k9abc","include":["content"]}}}
+```
+
+Process batches in socket order, including changes for retained views during
+a transition. A generation tags the whole active set. A malformed control frame
+leaves the set intact. A failed read closes the affected view with an error.
+Discard inaccessible rows on closure. Resume streams with their last applied
+`through` and the same filters and credential. Deduplicate by space and sequence
+or by personal feed ordinal.
+
+For a stream snapshot, `more` means older rows are available. Ask for `before`
+the oldest row in a separate HTTP call. For a forward scan it means newer rows
+remain. The socket sends these automatically. A state view and a stream can
+describe the same SQLite snapshot while the stream still has rows to transmit.
+Apply each batch together and allow for this catch-up.
+
+## Implementation boundaries
+
+A bounded in-memory broadcast carries registry and space wakeups. Each socket
+coalesces for 15 ms and groups affected views by source. A lagged receiver
+refreshes from durable state. Each space group shares one reader transaction.
+The first implementation compares bounded state windows per socket. Repeated
+queries across sockets can be shared later if measurement warrants it.
+
+The registry owns presence and saved joins. Activity means committed messages,
+workflow transitions and resource operations. There is no in-flight operation
+telemetry. Activity excludes subscription bookkeeping. The optional client MCP
+tool uses the HTTP query endpoint with local credentials. Data responses
+do not inherit public caching hints from documentation.

@@ -34,10 +34,12 @@ pub fn summary(v: &Value) -> String {
     if let Some(n) = v["ordinal"].as_i64() {
         s += &format!("  (#{n})");
     }
-    if let Some(to) = v["to"]
-        .as_array()
-        .filter(|t| t.len() > 1 || (!t.is_empty() && v["resources"].is_array()))
-    {
+    if let Some(to) = v["to"].as_array().filter(|t| {
+        t.len() > 1
+            || (!t.is_empty()
+                && (v["resources"].is_array()
+                    || (v["seq"].is_number() && !v["ordinal"].is_number())))
+    }) {
         s += &format!(
             "\nTo       {}",
             to.iter().map(safe).collect::<Vec<_>>().join(", ")

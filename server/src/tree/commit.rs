@@ -470,6 +470,7 @@ impl Tree {
                     self.app.waits.wake(&actor);
                 }
             }
+            self.app.live.space(&self.space);
             Ok(out)
         })
     }

@@ -250,6 +250,40 @@ pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
     page(req, a, rows)
 }
 
+// A live feed is a manual consumer. Never touch the connector's offered/delivered cursor.
+pub(crate) fn window(
+    app: &App,
+    req: &Call,
+    a: &str,
+    s: &query::Stream,
+    after: Option<i64>,
+) -> Result<query::Page> {
+    let mut call = req.clone();
+    call.query.clear();
+    if let Some(u) = &s.space {
+        call.query.insert("space".into(), u.clone());
+    }
+    let spaces = ingest_spaces(app, &call, a, true)?;
+    actor(app, &call, a, |db| {
+        for u in spaces {
+            spool::route(app, db, a, &u, &call, spool::Trigger::ManualPoll)?;
+        }
+        let head = db.query_row("SELECT coalesce(max(ordinal),0) FROM feed", [], |r| {
+            r.get(0)
+        })?;
+        let mut rows = if let Some(n) = after {
+            forward(db, n, s.space.as_deref(), s.limit + 1)?
+        } else {
+            let mut stmt=db.prepare_cached(&format!("SELECT {COLS} FROM feed WHERE ordinal<?1 AND (?2 IS NULL OR space=?2) ORDER BY ordinal DESC LIMIT ?3"))?;
+            events(stmt.query(params![s.before.unwrap_or(i64::MAX), s.space, s.limit + 1])?)?
+        };
+        let more = rows.len() > s.limit;
+        rows.truncate(s.limit);
+        messages::recipients(&call, a, &mut rows);
+        query::Page::stream(rows, more, after, head, "ordinal")
+    })
+}
+
 fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<i64> {
     let tid = auth::user(reg, req)?;
     sessions::lease(reg, a, &tid, req)

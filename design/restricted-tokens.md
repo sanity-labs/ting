@@ -96,7 +96,7 @@ A token may authorize a catalog operation without selecting an actor. An identit
 | List actors | No for a fixed filter | `users` and any requested space filter |
 | Inspect own profile, status or saved joins | Yes | Identity and applicable visibility filters |
 | Browse or search the feed, resolve an ordinal | Yes | The resolved IAM owns the copy. Preserve its recorded attribution. |
-| Read a qualified message, including its body | Yes | Check for the recipient's copy or independent participant access. Knowing the ID is insufficient. |
+| Read a qualified message, including its body | Yes | Check for a recipient copy, joined ledger access or independent participant access. Knowing the ID is insufficient. |
 | Poll or push | Yes | Only the active connector lease can advance the actor’s delivery cursor |
 
 This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the restricted-token filters applied. A catalog grant alone cannot expose rosters, message summaries, bodies or feeds.
@@ -151,7 +151,7 @@ The `nuum_` prefix wraps base64url-encoded [V2 macaroon JSON](https://github.com
 
 The signing root is derived in memory from the admin credential with a Nuum-specific label. Restart with the same key to keep grants valid. Changing the key invalidates outstanding restricted credentials. Revoking the parent or using revoke-all disables descendants even if an old signing key returns. The server checks the parent on every request and binds a restricted lease to the presented credential. The deadline caps the lease and any long poll. Regular user tokens currently last until revoked.
 
-The single user scope is the management boundary for `manage.spaces`. Grant this only to a manager trusted with the entire space catalog. Visibility permits reading subject to participation. The recipient copy is an independent read path. Other people's direct addresses in a response follow current user visibility. Sender attribution on a delivered copy remains intact.
+The single user scope is the management boundary for `manage.spaces`. Grant this only to a manager trusted with the entire space catalog. Joined readers with `resource.read` can browse the entire [message ledger](live.md) from visible senders, including direct addresses and bodies. Filter hidden recipients. The recipient copy is an independent read path. Other people's direct addresses in a response follow current user visibility. Sender attribution on a delivered copy remains intact.
 
 Replacing joins only changes visible spaces. Routing uses separate checkpoints for DM-only and resource-enabled routing. A broader credential can recover skipped history on reconnect. Existing rows stay unique by space and source sequence. A separate password, per-feed history limits, and recursive delegation remain outside this release.
 

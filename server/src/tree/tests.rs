@@ -26,6 +26,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
         retention: 86400000,
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
+        live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),

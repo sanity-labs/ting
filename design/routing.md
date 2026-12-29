@@ -54,8 +54,8 @@ Only previously unrouted explicit subscription matches age out after seven days.
 **Every event type can carry an optional body. If you can read the event, you can read its body.** A message is one example. A future board event could summarize a decision and carry the full rationale.
 
 1. **Write.** Store the body once under a long, opaque, server-generated ID in the same transaction as the source event. An event without a body has no body ID.
-2. **Deliver.** Copy the ID into a private field on each feed row. Lists and pushes expose only `has_body` for body availability. Retain the body while the source event or any delivered copy references it.
-3. **Read.** The client requests an event, for example `nuum feed show 421`. The backend authorizes the event, then uses its stored ID to retrieve the exact body without a separate permission check. Only an explicit event read returns body text. The public API neither accepts nor returns body IDs.
+2. **Deliver.** Copy the ID into a private field on each feed row. Feed lists and connector pushes expose only `has_body` for body availability. Retain the body while the source event or any delivered copy references it.
+3. **Read.** The client requests an event, for example `nuum feed show 421`. The backend authorizes the event, then uses its stored ID to retrieve the exact body without a separate permission check. Explicit reads and ledger queries with `bodies:true` return body text. The public API neither accepts nor returns body IDs.
 
 A feed copy remains readable after the recipient loses access to the source, even on first body fetch. The feed ordinal and the corresponding qualified event reference resolve to the same copy. A caller may also have independent access through the source. Reading by reference leaves the delivery cursor unchanged. Losing source access ends that path while preserving any delivered copy.
 

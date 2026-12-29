@@ -1,4 +1,4 @@
-//! Read-only MCP resources over stdio. No Nuum client, server or credential needed.
+//! Offline skill resources, with an optional authenticated query tool for the client.
 use super::*;
 use std::io::{BufRead, Read};
 
@@ -19,8 +19,14 @@ enum State {
     Ready,
 }
 
+type Handler<'a> = &'a dyn Fn(Value) -> Result<Value, String>;
 impl State {
-    fn handle(&mut self, audience: Audience, request: Value) -> Option<Value> {
+    fn handle(
+        &mut self,
+        audience: Audience,
+        request: Value,
+        handler: Option<Handler<'_>>,
+    ) -> Option<Value> {
         let method = request["method"].as_str();
         let id = &request["id"];
         let params = &request["params"];
@@ -56,10 +62,14 @@ impl State {
         }
         let info = || json!({"name":"nuum-skills","version":env!("CARGO_PKG_VERSION")});
         let method = method?;
+        let mut capabilities = json!({"resources":{}});
+        if handler.is_some() {
+            capabilities["tools"] = json!({});
+        }
         let mut result = match method {
             "server/discover" if modern => json!({
                 "supportedVersions":VERSIONS,
-                "capabilities":{"resources":{}},
+                "capabilities":capabilities,
                 "instructions":audience.intro()
             }),
             "ping" => json!({}),
@@ -74,12 +84,27 @@ impl State {
                     LEGACY
                 };
                 *self = Self::Initializing;
-                json!({"protocolVersion":version, "capabilities":{"resources":{}},
+                json!({"protocolVersion":version, "capabilities":capabilities,
                     "instructions":audience.intro(), "serverInfo":info()})
             }
             "initialize" => return Some(error(id, -32600, "Already initialized")),
             _ if !modern && !matches!(self, Self::Ready) => {
                 return Some(error(id, -32600, "Initialize first"));
+            }
+            "tools/list" if handler.is_some() => json!({"tools":[{
+                "name":"nuum_query","description":"Read a Nuum view. See nuum://skills/live for query objects. Feed reads may ingest deliveries.",
+                "inputSchema":{"type":"object","properties":{"query":{"type":"object","required":["type"]}},"required":["query"],"additionalProperties":false}
+            }]}),
+            "tools/call" if handler.is_some() => {
+                if params["name"] != "nuum_query" || !params["arguments"]["query"].is_object() {
+                    return Some(error(id, -32602, "Expected nuum_query with a query object"));
+                }
+                match handler?(params["arguments"]["query"].clone()) {
+                    Ok(page) => {
+                        json!({"content":[{"type":"text","text":page.to_string()}],"structuredContent":page})
+                    }
+                    Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}),
+                }
             }
             "resources/list" => {
                 let resources = audience
@@ -113,7 +138,7 @@ impl State {
         if modern {
             result["resultType"] = json!("complete");
             result["_meta"]["io.modelcontextprotocol/serverInfo"] = info();
-            if method != "ping" {
+            if !matches!(method, "ping" | "tools/call") {
                 result["ttlMs"] = json!(300_000);
                 result["cacheScope"] = json!("public");
             }
@@ -123,6 +148,10 @@ impl State {
 }
 
 pub fn serve(audience: Audience) -> io::Result<()> {
+    serve_queries(audience, None)
+}
+
+pub fn serve_queries(audience: Audience, handler: Option<Handler<'_>>) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut state = State::default();
@@ -143,7 +172,7 @@ pub fn serve(audience: Audience) -> io::Result<()> {
             ));
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => state.handle(audience, request),
+            Ok(request) => state.handle(audience, request, handler),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(value) = response {

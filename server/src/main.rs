@@ -1,8 +1,10 @@
 mod api;
 mod auth;
 mod catalog;
+mod live;
 mod messages;
 mod policy;
+mod query;
 mod restricted;
 mod router;
 mod sessions;
@@ -83,6 +85,7 @@ struct App {
     workers: workers::Pool,
     routers: workers::Pool,
     admin: [u8; 32],
+    live: live::Signals,
     waits: api::Waits,
     transfers: tree::Transfers,
     dispatch: Arc<Semaphore>,
@@ -92,6 +95,7 @@ impl App {
         self.registry.lock().map_err(|_| unavailable())
     }
     fn wake(&self) {
+        self.live.registry();
         self.waits.all();
     }
 }
@@ -242,6 +246,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         workers: pool,
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
         admin: hash(&token),
+        live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
@@ -265,6 +270,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
             "/v1/spaces/{space}/transfers/{id}/data",
             axum::routing::get(tree::raw).patch(tree::raw),
         )
+        .route("/v1/live", axum::routing::get(live::upgrade))
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(args.max_request_bytes))
         .with_state(app);

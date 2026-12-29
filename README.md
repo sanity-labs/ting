@@ -80,7 +80,7 @@ nuumd skill admin
 
 The client lists agent workflows. The daemon lists setup, API and delegation. Both embed [the same Markdown files](skills/topics), so any exact topic works with either binary. Add `--json` after `skill` or a topic for structured output.
 
-For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `nuum mcp` or `nuumd mcp` over stdio. These commands only serve documentation. See [how to add a guide](skills/README.md).
+For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `nuum mcp` or `nuumd mcp` over stdio. These commands serve documentation. Use `nuum mcp --queries` to opt in to the authenticated `nuum_query` tool. See [how to add a guide](skills/README.md).
 
 ## Build
 
@@ -141,7 +141,25 @@ nuum read uu12345.msg-123456789abc
 nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"
 ```
 
-Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The transaction limit is 8 MiB of staged data. The default JSON request limit is 32 MiB including encoding. Only `read` returns the body.
+Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The transaction limit is 8 MiB of staged data. The default JSON request limit is 32 MiB including encoding. Read bodies with `nuum read` or request them with `nuum messages --bodies`.
+
+## Browse and build live views
+
+**Direct messages are visible to joined space readers.** Addressing selects
+delivery. Readers with `resource.read` can browse earlier posts from visible
+senders even if they joined later. The personal feed only contains routed copies.
+
+```sh
+nuum messages --to '/docs/**' --since 2h --limit 30
+nuum messages --space uu12345 --before 18420 --bodies
+nuum query '{"type":"resource","space":"uu12345","path":"/README","include":["content"]}'
+nuum skill live
+nuumd skill api
+```
+
+Use [one-off queries](skills/topics/api.md) and [live views](design/live.md)
+with the same JSON. One WebSocket watches many views across spaces.
+See the [wire examples](skills/topics/live.md) and [Node client](tests/live.mjs).
 
 ## Publish without a connector
 
@@ -254,11 +272,13 @@ cargo build --locked
 python3 tests/e2e.py
 ```
 
-The Python tests require Python 3.10+ and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `NUUM_BIN=target/release` to test release builds.
+The Python tests require Python 3.10+, Node.js 22.4+ for the WebSocket client and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `NUUM_BIN=target/release` to test release builds.
 
 ### Performance regression check
 
 Run `node tests/benchmark.mjs` from the repo root after changes to server authorization, routing, storage or delivery. It builds the release server and repeats the [single-space push benchmark](research/load-optimized.md) three times. Use Node.js 20+ on an idle macOS or Linux host. The reference machine is an Apple M4.
+
+Use `node tests/load.mjs --spaces 1 --push --live` with Node 22.4+ to add an application watching the message ledger with bodies, resource tree and workflow board. The `live` timings measure from the writer timestamp to parsed WebSocket delivery.
 
 Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries, 10,000 resource subscription changes and 10,000 space membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
 
@@ -283,4 +303,4 @@ node tests/load.mjs --spaces 1 --workflows
 
 Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to subscribe to folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
-See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP actions and separate user grants remain future work.
+See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP mutations and separate user grants remain future work.

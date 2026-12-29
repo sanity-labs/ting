@@ -19,6 +19,7 @@ struct Caveat {
     i: String,
 }
 
+#[derive(Clone)]
 pub struct Grant {
     pub parent: Option<String>,
     pub policy: Policy,

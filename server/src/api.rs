@@ -61,6 +61,7 @@ impl Drop for Wait {
     }
 }
 
+#[derive(Clone)]
 pub struct Call {
     pub method: String,
     pub path: String,
@@ -71,7 +72,7 @@ pub struct Call {
     pub lease: String,
     pub key: String,
     pub body: Value,
-    query: BTreeMap<String, String>,
+    pub(crate) query: BTreeMap<String, String>,
 }
 impl Call {
     #[cfg(test)]
@@ -285,6 +286,11 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
     if path.first() == Some(&"nuums") {
         path[0] = "spaces";
     }
+    match (req.method.as_str(), path.as_slice()) {
+        ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
+        ("GET", ["spaces", uu, "messages"]) => return query::messages(app, req, uu),
+        _ => {}
+    }
     if let ["admin", rest @ ..] = path.as_slice() {
         return auth::admin(app, req, rest);
     }
@@ -305,7 +311,9 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
                 return catalog::read(&db, req, id);
             }
             ("PATCH", ["spaces", id]) => {
-                return catalog::update(&db, req, id);
+                let row = catalog::update(&db, req, id)?;
+                app.live.registry();
+                return Ok(row);
             }
             ("GET", ["spaces", uu, "members" | "actors"]) => {
                 return sessions::actors(&db, req, Some(uu));

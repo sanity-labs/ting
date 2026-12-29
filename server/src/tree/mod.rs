@@ -17,6 +17,7 @@ mod subscriptions;
 pub use subscriptions::{explanation, list};
 mod transfer;
 mod vfs;
+pub(crate) mod views;
 mod workflow;
 
 const FILE: usize = 65536;
@@ -469,7 +470,7 @@ impl Tree {
                 return Err(invalid("Cannot combine to and reply"));
             }
             let p = messages::parent(&self.space, reference)?;
-            let addr = messages::reply_address(&self.db, &p, &self.actor)?;
+            let addr = messages::reply_address(&self.db, &p, &self.actor, &self.policy)?;
             direct = addr.direct;
             thread = addr.thread;
             for rid in strings(
