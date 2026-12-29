@@ -64,7 +64,7 @@ pub enum History {
     },
     /// List touched resources once, including moves, deletions and metadata
     Changed(Range),
-    /// Print a unified text diff between two versions
+    /// Compare versions with text hunks and blob summaries
     Diff(Range),
     /// Read the file occupying a path or ID at a space version
     Show {
@@ -103,26 +103,26 @@ pub enum Action {
         /// Resource path, resource ID or catalog ID
         target: String,
     },
-    /// Review space changes or list a file's text versions
+    /// Review space changes or list a file's content versions
     #[command(
         args_conflicts_with_subcommands = true,
         arg_required_else_help = true,
-        after_help = "Use nuum history /file.md for text revisions. See nuum skill history for incremental reviews."
+        after_help = "Use nuum history /file.md for file revisions. See nuum skill history for incremental reviews."
     )]
     History {
         #[command(subcommand)]
         query: Option<History>,
         /// File path or stable ID
         target: Option<String>,
-        /// Return text from this exact revision of the file
+        /// Return inline text or a blob download command for this revision
         #[arg(long, requires = "target")]
         revision: Option<i64>,
     },
-    /// Recover retained text as a new revision
+    /// Recover a retained file as a new revision
     Restore {
         /// File path or stable ID, including a deleted ID
         target: String,
-        /// Text revision to restore
+        /// Content revision to restore
         #[arg(long)]
         revision: i64,
         /// Free path when recovering a deleted resource
@@ -213,6 +213,13 @@ pub fn render(v: &Value) -> String {
     if let Some(text) = v["content"].as_str() {
         return text.into();
     }
+    if let Some(cmd) = v["download"].as_str() {
+        return format!(
+            "{} bytes ({})  {cmd}\n",
+            v["size"],
+            v["format"].as_str().unwrap_or("file")
+        );
+    }
     if let Some(items) = v["items"].as_array() {
         return items
             .iter()
@@ -240,4 +247,15 @@ pub fn render(v: &Value) -> String {
             .collect();
     }
     format!("{v}\n")
+}
+
+/// Files appear in stream order. Only a lone piped file may omit its length.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub path: String,
+    #[serde(default)]
+    pub dir: bool,
+    pub size: Option<u64>,
+    pub digest: Option<String>,
 }

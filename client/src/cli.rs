@@ -211,13 +211,19 @@ pub enum Cmd {
         request_id: Option<String>,
     },
     /// Copy between local paths, :/paths and uu12345:/paths
+    #[command(
+        after_help = "Examples\n  nuum cp -r ./assets :/assets\n  nuum cp --at 42 :/clip.mp4 ./clip.mp4\n  nuum cp :/report.pdf - | pdftotext - -\n\nCopies preserve bytes. Overwriting a space file keeps its ID. Use - for one file only."
+    )]
     Cp {
         /// Copy directories recursively
         #[arg(short = 'r', long)]
         recursive: bool,
-        /// Source path
+        /// Read the space source at this historical version
+        #[arg(long)]
+        at: Option<i64>,
+        /// Source path or - for stdin
         source: String,
-        /// Destination path
+        /// Destination path or - for stdout
         dest: String,
     },
     #[command(flatten)]

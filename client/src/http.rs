@@ -81,7 +81,8 @@ impl Client {
             http: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(5))
-                .timeout(Duration::from_secs(40))
+                .timeout_read(Duration::from_secs(90))
+                .timeout_write(Duration::from_secs(90))
                 .build(),
             token,
             base,
@@ -177,6 +178,18 @@ impl Client {
         body: Option<&str>,
         key: Option<&str>,
     ) -> Result<Value> {
+        let req = self.raw(method, path, key).timeout(Duration::from_secs(40));
+        let result = match body {
+            Some(json) => req
+                .set("Content-Type", "application/json")
+                .send_string(json),
+            None => req.call(),
+        };
+        Ok(serde_json::from_reader(
+            self.response(result)?.into_reader(),
+        )?)
+    }
+    pub fn raw(&self, method: &str, path: &str, key: Option<&str>) -> ureq::Request {
         let mut req = self
             .http
             .request(method, &format!("{}/v1/{path}", self.base))
@@ -196,12 +209,12 @@ impl Client {
         for (name, v) in &self.page {
             req = req.query(name, v)
         }
-        let result = match body {
-            Some(json) => req
-                .set("Content-Type", "application/json")
-                .send_string(json),
-            None => req.call(),
-        };
+        req
+    }
+    pub fn response(
+        &self,
+        result: std::result::Result<ureq::Response, ureq::Error>,
+    ) -> Result<ureq::Response> {
         match result {
             Ok(response) => {
                 ensure!(
@@ -209,7 +222,7 @@ impl Client {
                     "Unexpected response (HTTP {})",
                     response.status()
                 );
-                Ok(serde_json::from_reader(response.into_reader())?)
+                Ok(response)
             }
             Err(ureq::Error::Status(code, response)) => {
                 let v = response.into_json::<Value>().unwrap_or_default();

@@ -646,16 +646,25 @@ echo after >>/docs/a.md
         (root / "big").write_bytes(data)
         run("cp", "-r", str(root), ":/docs")
         self.assertEqual(len(run("search", "terminal")["items"]), 1)
-        run("exec", "echo y >>/docs/big", error="65536")
-        run("exec", r"printf 'a\0b' >/docs/plain", error="NUL")
+        before = run("meta", "/docs/big")
+        run("exec", "echo y >>/docs/big")
+        after = run("meta", "/docs/big")
+        self.assertEqual(before["id"], after["id"])
+        self.assertEqual((before["storage"], after["storage"]), ("inline", "blob"))
+        self.assertEqual(run("search", "terminal")["items"], [])
+        self.assertIn("terminal!y", run("exec", "rg terminal /docs/big")["stdout"])
         dst = Path(self.tmp) / "export"
-        run("cp", "-r", ":/docs", str(dst))
+        run("cp", "-r", "--at", str(before["revision"]), ":/docs", str(dst))
         self.assertEqual((dst / "big").read_bytes(), data)
         self.assertTrue((dst / "empty").is_dir())
-        for bad in (b"\xff", b"\0", data + b"!"):
-            (root / "invalid").write_bytes(bad)
-            run("cp", "-r", str(root), ":/reject", error="invalid")
-            run("meta", "/reject", error="404")
+        run("restore", before["id"], "--revision", str(before["revision"]))
+        self.assertEqual(len(run("search", "terminal")["items"]), 1)
+        for i, raw in enumerate((b"\xff", b"\0", data + b"!")):
+            (root / str(i)).write_bytes(raw)
+        run("cp", "-r", str(root), ":/docs2")
+        run("cp", "-r", ":/docs2", str(dst))
+        for i in range(3):
+            self.assertEqual((dst / "docs2" / str(i)).read_bytes(), (root / str(i)).read_bytes())
         other = self.call("create", "space", "--title", "Copy")["id"]
         run("join", other)
         run("meta", "/", error="Select one")
@@ -667,6 +676,122 @@ echo after >>/docs/a.md
         self.assertEqual(b["id"], run("meta", b["reference"])["id"])
         run("cp", "-r", other + ":/copy", other + ":/copy/x", error="itself")
         run("exec", "--space", other, "nuum meta " + a["reference"], error="")
+
+    def test_blob_lifecycle(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        def pipe(src, dst, data=b""):
+            p = subprocess.run([BIN / "nuum", "cp", src, dst], input=data,
+                               env=dict(self.env, CODEX_THREAD_ID="a"), capture_output=True, timeout=15)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+
+        run("join", self.uu)
+        raw = bytes(range(256)) * 35000
+        pipe("-", ":/asset", raw)
+        first = run("meta", "/asset")
+        self.assertEqual((first["format"], first["size"]), ("binary", len(raw)))
+        self.assertEqual(pipe(":/asset", "-"), raw)
+        result = self.http("POST", f"spaces/{self.uu}/exec", {"script": "echo no >/x; cat /asset"}, identity="codex:a")
+        self.assertNotEqual(result["exit_code"], 0)
+        self.assertIn("binary", result["stderr"])
+        self.assertIn("nuum cp", result["stderr"])
+        run("meta", "/x", error="404")
+        run("exec", "cp /asset /duplicate && mv /asset /renamed")
+        self.assertEqual(run("meta", "/renamed")["id"], first["id"])
+        self.assertNotEqual(run("meta", "/duplicate")["id"], first["id"])
+        self.assertEqual(len(list((Path(self.tmp) / "nuums" / self.uu / "blobs").glob("*/*"))), 1)
+        run("workflow", "start", "/renamed", "--assign", "me")
+        pipe("-", ":/renamed", b"edited\n")
+        self.assertEqual(run("meta", "/renamed")["workflow"]["state"], "pending")
+        self.assertIn("Blob changed", run("history", "diff", "/**", "--since", str(first["revision"]))["diff"])
+        old = run("history", "show", "/asset", "--at", str(first["revision"]))
+        self.assertEqual(old["blake3"], first["blake3"])
+        self.assertIn("--at", old["download"])
+        run("restore", first["id"], "--revision", str(first["revision"]))
+        self.assertEqual(pipe(":/renamed", "-"), raw)
+        other = self.call("create", "space", "--title", "Archive")["id"]
+        run("join", other)
+        run("cp", self.uu + ":/renamed", other + ":/copy")
+        self.assertEqual(pipe(other + ":/copy", "-"), raw)
+        stop(self.server)
+        self.start_server()
+        self.assertEqual(pipe(self.uu + ":/renamed", "-"), raw)
+
+    def test_transfer_protocol(self):
+        base = f"spaces/{self.uu}/transfers"
+        who = "codex:a"
+        self.call("join", self.uu, actor="a")
+        self.call("join", self.uu, actor="b")
+        self.call("exec", "printf 'aøbc' >/source", actor="a")
+        data = "aøbc".encode()
+        digest = self.call("meta", "/source", actor="a")["blake3"]
+
+        def prepare(**body):
+            return self.http("POST", base, body, identity=who)["id"]
+
+        def raw(tid, method, status, data=None, actor=who, **headers):
+            conn = http.client.HTTPConnection(self.env["NUUM_URL"].split("//")[1], timeout=5)
+            try:
+                headers.update({"X-Nuum-Identity": actor, "Authorization": "Bearer " + self.env["NUUM_TOKEN"]})
+                conn.request(method, f"/v1/{base}/{tid}/data", data, headers)
+                reply = conn.getresponse()
+                body = reply.read()
+                self.assertEqual(reply.status, status, body)
+                return body, reply.headers
+            finally:
+                conn.close()
+
+        src = prepare(source="/source")
+        self.call("exec", "echo newer >/source", actor="b")
+        raw(src, "GET", 404, actor="codex:b")
+        self.assertEqual(raw(src, "GET", 206, Range="bytes=1-2")[0], data[1:3])
+        self.assertEqual(raw(src, "GET", 206, Range="bytes=-2")[0], b"bc")
+        raw(src, "GET", 416, Range="bytes=5-")
+        self.assertEqual(raw(src, "GET", 200)[0], data)
+        manifest = [{"path": "", "size": len(data)}]
+        self.http("POST", base, {"dest": "/dst", "entries": manifest},
+                  token=self.restrict(identity=who, spaces=[self.uu], actions=["resource.read"]), code=403)
+        up = prepare(dest="/dst", entries=manifest)
+        raw(up, "PATCH", 200, data[:2], **{"Upload-Offset": "0"})
+        raw(up, "PATCH", 409, data, **{"Upload-Offset": "0"})
+        self.assertEqual(raw(up, "HEAD", 200)[1]["Upload-Offset"], "2")
+        self.call("meta", "/dst", actor="a", error="404")
+        raw(up, "PATCH", 200, data[2:], **{"Upload-Offset": "2"})
+
+        def commit(tid, code=200, expected=digest):
+            return self.http("POST", f"{base}/{tid}/commit", {"digests": [expected], "size": len(data)},
+                             identity=who, code=code, **{"Idempotency-Key": tid})
+
+        commit(up, 409, "bogus")
+        self.call("meta", "/dst", actor="a", error="404")
+        saved = commit(up)
+        self.assertEqual(self.call("meta", "/dst", actor="a")["format"], "text")
+        race = prepare(dest="/dst", entries=manifest)
+        self.call("exec", "echo newer >/dst", actor="b")
+        raw(race, "PATCH", 200, data, **{"Upload-Offset": "0"})
+        commit(race, 409)
+        self.assertEqual(self.call("exec", "cat /dst", actor="a")["stdout"], "newer\n")
+        stop(self.server)
+        self.start_server()
+        self.assertEqual(commit(up), saved)
+        raw(src, "GET", 404)
+
+    def test_large_shell_budget(self):
+        self.call("join", self.uu, actor="a")
+        src = Path(self.tmp) / "log"
+        with src.open("wb") as f:
+            for _ in range(33):
+                f.write(b"line 42\n" * 131072)
+        self.call("cp", str(src), ":/huge", actor="a")
+        for op in ("rg -q line /huge", "head /huge", "cat /huge"):
+            result = self.http("POST", f"spaces/{self.uu}/exec", {"script": "echo no >/x; " + op},
+                               identity="codex:a")
+            self.assertNotEqual(result["exit_code"], 0)
+            for hint in ("/huge", "32 MiB", "nuum cp"):
+                self.assertIn(hint, result["stderr"])
+        self.call("meta", "/x", actor="a", error="404")
 
     def test_feed_subscription_attribution(self):
         u = self.uu

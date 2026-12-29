@@ -1,61 +1,159 @@
+//! Manifest construction and tree operations shared by local and HTTP copies.
 use super::*;
-use serde::{Deserialize, Serialize};
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    path: String,
-    content: Option<String>,
+use nuum_skills::resources::Entry;
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub entries: Vec<Entry>,
+    pub files: Vec<FileData>,
+    pub total: u64,
+    inline: u64,
+}
+impl Snapshot {
+    fn add(&mut self, path: String, file: Option<FileData>) -> Result<()> {
+        if self.entries.len() >= ITEMS {
+            return Err(invalid("Copy exceeds 8192 entries. Split the tree."));
+        }
+        self.entries.push(Entry {
+            path,
+            dir: file.is_none(),
+            size: file.as_ref().map(|f| f.size),
+            digest: file.as_ref().map(|f| f.digest.clone()),
+        });
+        if let Some(f) = file {
+            if !f.blob() {
+                self.inline += f.size;
+                if self.inline > BUDGET as u64 {
+                    return Err(invalid(
+                        "Copy exceeds 8 MiB of inline text. Split the tree.",
+                    ));
+                }
+            }
+            self.total = self
+                .total
+                .checked_add(f.size)
+                .ok_or_else(|| invalid("Transfer size overflow"))?;
+            self.files.push(f);
+        }
+        Ok(())
+    }
+}
+pub(super) fn version(v: &Value) -> Result<Option<i64>> {
+    v.get("at")
+        .filter(|a| !a.is_null())
+        .map(|a| {
+            a.as_i64()
+                .ok_or_else(|| invalid("Expected integer version"))
+        })
+        .transpose()
 }
 impl Tree {
-    fn export(&mut self, p: &str, recursive: bool) -> Result<Vec<Entry>> {
-        if self.node(p)?.dir() && !recursive {
-            return Err(invalid("Use -r for directories"));
+    pub(super) fn export(&mut self, p: &str, recursive: bool, at: Option<i64>) -> Result<Snapshot> {
+        if virtual_path(p) {
+            return Err(invalid("Virtual transfer path"));
         }
-        let mut nodes = vec![];
-        self.walk(p, &mut nodes)?;
-        let mut size = 0;
-        nodes
-            .into_iter()
-            .map(|(path, n)| {
-                size += n.size.unwrap_or(0) + path.len();
-                if size > BUDGET {
-                    return Err(invalid("Transfer exceeds 8 MiB"));
-                }
-                let content = if n.dir() {
+        let mut out = Snapshot::default();
+        let relative = |path: &str| path[p.len()..].trim_start_matches('/').to_string();
+        if let Some(at) = at {
+            self.check_version(at)?;
+            let dir = p == "/" || self.at_path(p, at)?.2;
+            if dir && !recursive {
+                return Err(invalid("Use -r for directories"));
+            }
+            if p == "/" {
+                out.add(String::new(), None)?;
+            }
+            let mut stmt=self.db.prepare("SELECT resource,path,directory FROM changes c WHERE commit_seq<=?1
+             AND (path=?2 OR substr(path,1,length(?3))=?3)
+             AND commit_seq=(SELECT max(commit_seq) FROM changes WHERE resource=c.resource AND commit_seq<=?1)
+             ORDER BY path LIMIT 8193")?;
+            let mut rows = stmt.query(params![at, p, child(p, "")])?;
+            while let Some(r) = rows.next()? {
+                let path: String = r.get(1)?;
+                let id: String = r.get(0)?;
+                let f = if r.get(2)? {
                     None
                 } else {
-                    Some(text(&path, &self.content(&n)?)?.into())
+                    Some(self.version(&id, self.content_revision(&id, at)?)?)
                 };
-                Ok(Entry {
-                    path: path[p.len()..].trim_start_matches('/').into(),
-                    content,
-                })
-            })
-            .collect()
-    }
-    fn import(&mut self, p: &str, files: Vec<Entry>) -> Result<()> {
-        if files.is_empty() || files.len() > ITEMS || !files[0].path.is_empty() {
-            return Err(invalid("Invalid transfer root"));
+                out.add(relative(&path), f)?;
+            }
+        } else {
+            if self.node(p)?.dir() && !recursive {
+                return Err(invalid("Use -r for directories"));
+            }
+            let mut nodes = Vec::new();
+            self.walk(p, &mut nodes)?;
+            for (path, n) in nodes {
+                let file = if n.dir() { None } else { Some(self.file(&n)?) };
+                out.add(relative(&path), file)?;
+            }
         }
+        Ok(out)
+    }
+    pub(super) fn dest(&mut self, dest: &str, base: &str) -> Result<String> {
+        let mut dst = clean(dest)?;
+        if base.contains('/') || matches!(base, "." | "..") {
+            return Err(invalid("Invalid source filename"));
+        }
+        if self.get(&dst)?.is_some_and(|n| n.dir()) {
+            if base.is_empty() {
+                return Err(invalid("Specify a destination filename"));
+            }
+            dst = clean(&child(&dst, base))?;
+        }
+        if virtual_path(&dst) {
+            return Err(invalid("Virtual transfer path"));
+        }
+        Ok(dst)
+    }
+    // A dry run resolves the same paths before any network bytes arrive.
+    pub(super) fn import(
+        &mut self,
+        p: &str,
+        entries: &[Entry],
+        files: Option<&[FileData]>,
+    ) -> Result<()> {
+        if entries.is_empty() || entries.len() > ITEMS || !entries[0].path.is_empty() {
+            return Err(invalid("Expected one copy root and at most 8192 entries"));
+        }
+        let mut dirs = Set::new();
         let mut seen = Set::new();
-        for Entry { path, content } in files {
-            let target = if path.is_empty() {
-                p.into()
+        let mut i = 0;
+        for entry in entries {
+            let target = if entry.path.is_empty() {
+                p.to_string()
             } else {
-                child(p, &path)
+                child(p, &entry.path)
             };
             if !seen.insert(target.clone())
                 || clean(&target)? != target
-                || !below(&target, p)
                 || virtual_path(&target)
+                || (target != p && !dirs.contains(parent(&target)))
             {
-                return Err(invalid("Invalid transfer path"));
+                return Err(invalid(
+                    "Expected unique paths under the copy root, parents first",
+                ));
             }
-            if let Some(content) = content {
-                text(&target, content.as_bytes())?;
-                self.put(&target, content.as_bytes())?
+            if entry.dir {
+                if entry.size.is_some() {
+                    return Err(invalid("Directory has a byte length"));
+                }
+                self.mkdir(&target, true)?;
+                dirs.insert(target);
             } else {
-                self.mkdir(&target, true)?
+                if entry.size.is_none() && entries.len() != 1 {
+                    return Err(invalid("Missing file length"));
+                }
+                let f = match files {
+                    Some(files) => files
+                        .get(i)
+                        .ok_or_else(|| invalid("Incomplete upload"))?
+                        .clone(),
+                    None => FileData::new(&[]),
+                };
+                self.install_file(&target, f)?;
+                i += 1;
             }
         }
         Ok(())
@@ -66,47 +164,36 @@ impl Tree {
         }
         if !recursive {
             let n = self.node(src)?;
-            let bytes = self.content(&n)?;
-            return self.put(dst, &bytes);
+            let f = self.file(&n)?;
+            if f.blob()
+                && let Some(bytes) = &f.data
+            {
+                return self.put(dst, bytes);
+            }
+            return self.install_file(dst, f);
         }
-        let list = self.export(src, true)?;
-        self.import(dst, list)
+        self.copy_at(src, dst, true, None)
+    }
+    fn copy_at(&mut self, src: &str, dst: &str, recursive: bool, at: Option<i64>) -> Result<()> {
+        if below(dst, src) {
+            return Err(invalid("Cannot copy resource into itself"));
+        }
+        let batch = self.export(src, recursive, at)?;
+        self.import(dst, &batch.entries, Some(&batch.files))
     }
     pub(super) fn transfer(&mut self, v: &Value) -> Result {
-        let src = v["source"].as_str().map(clean).transpose()?;
-        let recursive = v["recursive"] == true;
-        let Some(dest) = v["dest"].as_str() else {
-            let p = src.ok_or_else(|| invalid("Expected source"))?;
-            if virtual_path(&p) {
-                return Err(invalid("Virtual transfer path"));
-            }
-            return Ok(json!({"entries":self.export(&p,recursive)?,"name":name(&p)}));
-        };
-        let mut dst = clean(dest)?;
-        let base = src
-            .as_deref()
-            .map(name)
-            .or(v["name"].as_str())
-            .unwrap_or("");
-        if base.is_empty() || base.contains('/') || matches!(base, "." | "..") {
-            return Err(invalid("Expected a source filename"));
-        }
-        if self.get(&dst)?.is_some_and(|n| n.dir()) {
-            dst = clean(&child(&dst, base))?
-        }
-        if virtual_path(&dst) {
-            return Err(invalid("Virtual transfer path"));
-        }
-        if let Some(src) = src {
-            if virtual_path(&src) {
-                return Err(invalid("Virtual transfer path"));
-            }
-            self.copy(&src, &dst, recursive)?
-        } else {
-            let entries = serde_json::from_value(v["entries"].clone())
-                .map_err(|_| invalid("Expected transfer entries"))?;
-            self.import(&dst, entries)?
-        }
+        let src = clean(
+            v["source"]
+                .as_str()
+                .ok_or_else(|| invalid("Expected source"))?,
+        )?;
+        let dst = self.dest(
+            v["dest"]
+                .as_str()
+                .ok_or_else(|| invalid("Expected destination"))?,
+            name(&src),
+        )?;
+        self.copy_at(&src, &dst, v["recursive"] == true, version(v)?)?;
         Ok(json!({"reference":format!("{}:{dst}",self.space)}))
     }
 }

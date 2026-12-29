@@ -133,18 +133,46 @@ impl Tree {
         v["reference"] = json!(format!("{}:{p}", self.space));
         v["revision"] = json!((!self.staged.contains_key(p)).then_some(n.rev));
         v["kind"] = json!(if n.dir() { "folder" } else { "file" });
+        if let Some(f) = &n.file {
+            f.describe(&mut v);
+            v["content_revision"] = json!(n.content_rev);
+        }
         v["updated_ms"] = json!(n.updated);
         Ok(v)
     }
-    pub(super) fn version(&self, rid: &str, rev: i64) -> Result<String> {
+    pub(super) fn version(&self, rid: &str, rev: i64) -> Result<FileData> {
         self.db
             .prepare_cached(
-                "SELECT content FROM versions WHERE id=? AND revision=?
-             AND content IS NOT NULL AND (expires IS NULL OR expires>?)",
+                "SELECT size,digest,binary,CAST(content AS BLOB) FROM versions
+        WHERE id=? AND revision=? AND retained=1 AND (expires IS NULL OR expires>?)",
             )?
-            .query_row(params![rid, rev, self.at], |r| r.get(0))
+            .query_row(params![rid, rev, self.at], |r| {
+                let mut f = FileData::row(r, 0)?;
+                f.data = r.get::<_, Option<Vec<u8>>>(3)?.map(Into::into);
+                Ok(f)
+            })
             .optional()?
-            .ok_or_else(|| invalid(format!("Unknown or expired text revision {rev} for {rid}")))
+            .ok_or_else(|| invalid(format!("Unknown or expired file revision {rev} for {rid}")))
+    }
+    pub(super) fn version_value(&self, id: &str, rev: i64) -> Result {
+        let f = self.version(id, rev)?;
+        let mut v = json!({"id":id,"revision":rev,"space":self.space});
+        f.describe(&mut v);
+        if let Some(text) = f.inline() {
+            v["content"] = json!(text)
+        } else {
+            let path: String = self.db.query_row(
+                "SELECT path FROM changes WHERE resource=? AND commit_seq=?",
+                params![id, rev],
+                |r| r.get(0),
+            )?;
+            v["download"] = json!(format!(
+                "nuum cp --at {rev} '{}:{}' ./download",
+                self.space,
+                path.replace('\'', "'\\''")
+            ));
+        }
+        Ok(v)
     }
     fn history(
         &mut self,
@@ -161,11 +189,18 @@ impl Tree {
             Err(e) if e.0 == 404 => {
                 let rid = self.local(target)?;
                 let (p, n) = self.db.query_row(
-                    "SELECT id,revision,deleted,meta,0,path FROM deleted WHERE id=?",
+                    "SELECT id,revision,deleted,meta,NULL,path FROM deleted WHERE id=?",
                     [rid],
                     |r| Ok((r.get::<_, String>(5)?, Node::row(r)?)),
                 )?;
-                (p, n, true)
+                (
+                    p,
+                    Node {
+                        file: Some(FileData::new(&[])),
+                        ..n
+                    },
+                    true,
+                )
             }
             Err(e) => return Err(e),
         };
@@ -173,9 +208,8 @@ impl Tree {
             return Err(invalid("Expected a file"));
         }
         if let Some(rev) = rev {
-            let content = self.version(&n.id, rev)?;
             if !restore {
-                return Ok(json!({"id":n.id,"revision":rev,"content":content}));
+                return self.version_value(&n.id, rev);
             }
             if dest.is_some() && !deleted {
                 return Err(invalid("--dest requires a deleted resource"));
@@ -195,14 +229,14 @@ impl Tree {
                 self.create(&path, false)?;
                 self.stage(&path, Some(n.clone()))?;
             }
-            self.put(&path, content.as_bytes())?;
+            self.install_file(&path, self.version(&n.id, rev)?)?;
             self.actions.push(Effect::Restore(n.id.clone()));
             n = self.node(&path)?;
             return self.metadata(&path, &n);
         }
         let mut list = vec![];
         let mut q = self.db.prepare(
-            "SELECT revision,c.actor,c.created,content IS NOT NULL AND (expires IS NULL OR expires>?),message
+            "SELECT revision,c.actor,c.created,retained=1 AND (expires IS NULL OR expires>?),message,size,binary
              FROM versions v JOIN commits c ON c.seq=v.revision
              WHERE v.id=? ORDER BY revision DESC LIMIT 8193"
         )?;
@@ -214,6 +248,7 @@ impl Tree {
                 "author":self.visible(&a).then_some(a),
                 "created_ms":r.get::<_,i64>(2)?,
                 "available":r.get::<_,bool>(3)?,
+                "size":r.get::<_,u64>(5)?,"format":if r.get::<_,bool>(6)?{"binary"}else{"text"},
                 "message":r.get::<_,Option<String>>(4)?
             }));
         }
@@ -343,10 +378,10 @@ impl Tree {
                         && !virtual_path(&p)
                     {
                         let fields = &n.meta["fields"];
-                        let data = if n.dir() {
-                            None
+                        let data = if n.file.as_ref().is_some_and(|f| !f.blob()) {
+                            Some(String::from_utf8(self.content(&n)?).map_err(|_| unavailable())?)
                         } else {
-                            Some(String::from_utf8_lossy(&self.content(&n)?).into_owned())
+                            None
                         };
                         self.db.execute(
                             "INSERT INTO edits VALUES(?,?,?,?,?)",

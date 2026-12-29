@@ -177,9 +177,17 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
         .block_on(bash.exec(script))
         .map_err(|e| invalid(e.to_string()))?;
     if r.stdout_truncated || r.stderr_truncated {
-        return Err(invalid("Output limit exceeded. No changes committed."));
+        return Err(invalid(
+            "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use nuum cp. No changes committed.",
+        ));
     }
-    let out = json!({"stdout":r.stdout.to_string(),"stderr":r.stderr.to_string(),"exit_code":r.exit_code});
+    let mut stderr = r.stderr.to_string();
+    if let Some(reason) = &fs.0.lock().map_err(|_| unavailable())?.failed
+        && !stderr.contains(reason)
+    {
+        stderr = format!("{reason} No changes committed.\n");
+    }
+    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
     if r.exit_code != 0 {
         return Ok(out);
     }

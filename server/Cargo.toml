@@ -25,7 +25,10 @@ bashkit={version="=0.25.0",default-features=false,features=["jq"]}
 async-trait="0.1"
 globset="0.4"
 similar="2.7"
+blake3 = "1"
+tempfile = "3"
+fs2 = "0.4"
+tokio-stream = "0.1"
 
 [dev-dependencies]
 shlex.workspace=true
-tempfile="3"

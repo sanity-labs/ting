@@ -1,10 +1,10 @@
 # Binary and large files
 
-**Proposed next layer** · [Resource model](resources.md) · [Execution](execution.md) · [Grants](restricted-tokens.md)
+**Storage and transfer protocol** · [Resource model](resources.md) · [Execution](execution.md) · [Grants](restricted-tokens.md)
 
 A 12 GiB video is one ordinary file. It has a path, ID, owner, history, discussion, subscriptions and one slot for an active workflow. A move, same-space copy, restore or metadata edit must cost roughly the same as for a 12 KiB document. Only an operation that consumes or supplies bytes should pay for their size.
 
-The shipped limits still apply until this layer lands. Message attachments are separate future work.
+Message attachments are separate future work.
 
 ## Using files
 
@@ -22,7 +22,7 @@ nuum workflow start /reviews/working.mp4 --description "Review the intro"
 
 Keep [copy and overwrite semantics](resources.md#copying-between-hosts-and-spaces). A new copy has a fresh identity. An overwrite keeps the destination identity and relationships. Resolve `--at` on the source space using the same historical path bindings as `history show`. A same-space copy from history creates or updates a destination. Use `restore` to recover the original ID.
 
-A lone `-` means stdin or stdout for one file. Require an explicit file path opposite stdin. Emit only raw bytes to stdout, with diagnostics on stderr. Reject conflicting options such as `-r` with a pipe. On a local download, verify a temporary file beside the destination before renaming it into place. Report completed files on recursive failure. A pipe can expose a prefix before failure. EOF on stdin ends the input, so callers that require a successful producer should generate a local file first.
+A lone `-` means stdin or stdout for one file. Require an explicit file path opposite stdin. Emit only raw bytes to stdout, with diagnostics on stderr. Reject conflicting options such as `-r` with a pipe. On a local download, verify a temporary file beside the destination before renaming it into place. A recursive download reports partial failure and leaves previously installed files in place. A pipe can expose a prefix before failure. EOF on stdin ends the input, so callers that require a successful producer should generate a local file first.
 
 ## One immutable version per content change
 
@@ -56,30 +56,30 @@ Keep the protocol independent of file size. Use checked 64-bit lengths and offse
 
 ## HTTP and recovery
 
-Proposed endpoints under `/v1/spaces/{space}/transfers`. A transfer ID is private, short-lived and bound to its space, direction, actor and credential. Check normal [tree permissions](restricted-tokens.md) on every request. Check expiry and revocation during long streams at bounded intervals and again at publication. Stop on lost authority.
+Endpoints under `/v1/spaces/{space}/transfers`. A transfer ID is private, short-lived and bound to its space, direction, actor and credential. Check normal [tree permissions](restricted-tokens.md) on every request. Check expiry and revocation during long streams at bounded intervals and again at publication. Stop on lost authority.
 
 | Request | Result |
 | --- | --- |
-| `POST /` | Prepare an upload or download and return ID, manifest and expiry |
+| `POST` | Return the ID, idle timeout and, for downloads, the manifest |
 | `PATCH /{id}/data` | Stream raw bytes at the required `Upload-Offset` |
-| `HEAD /{id}/data` | Report the next accepted offset and transfer state |
+| `HEAD /{id}/data` | Report the next accepted offset for an upload |
 | `GET /{id}/data` | Stream the pinned snapshot, optionally one HTTP byte range |
 | `POST /{id}/commit` | Verify the final lengths and digests, then publish once |
 | `DELETE /{id}` | Cancel uncommitted work or release a download |
 
-Use a dedicated streaming route alongside the [buffered JSON handler](../server/src/api.rs). Keep JSON limits on control requests. Bound data as it arrives, including requests without Content-Length. Use bounded buffers and await downstream capacity before reading more. Limit transfer concurrency separately from SQLite dispatch. Never hold a registry lock, SQLite transaction, worker slot or dispatch permit while waiting for network bytes. Use connect and idle-progress timeouts in place of the client's current 40-second total deadline. A reverse proxy must allow streaming in both directions.
+Use a [dedicated streaming route](../server/src/tree/stream.rs) alongside the [buffered JSON handler](../server/src/api.rs). Keep JSON limits on control requests. Bound data as it arrives, including requests without Content-Length. Use bounded buffers and await downstream capacity before reading more. Limit the service to 16 live transfers, each idle for at most 15 minutes. Each upload accepts up to 1 TiB. Streams time out after 90 seconds without I/O progress. Never hold a registry lock, SQLite transaction, worker slot or dispatch permit while waiting for network bytes. Use connect and idle-progress timeouts in place of the client's current 40-second total deadline. A reverse proxy must allow streaming in both directions.
 
 Allow one appender per upload. A stale offset gets a conflict with the accepted position. After a disconnect a seekable source can query that position and continue the same transfer. Keep incremental hashing state with the accepted prefix. Verify the whole file at the end, including before a resumed download replaces a local file. Bind ranges to the prepared snapshot. Never resume against a newly resolved path. Fail clearly for non-replayable input or output. A failed relay must never commit a partial prefix as a complete file.
 
-Start with live transfers that survive a connection drop. Expire idle transfers and discard unfinished staging after daemon restart. Committed receipts survive restart. Retry commit with the same idempotency key and manifest digest, checking the receipt before requiring live staging. Persisting partial uploads across process restarts can be added separately.
+The CLI can retry interrupted file transfers within the same invocation. When resuming a local upload it rereads the prefix to rebuild the digest and sends only the remainder. Expire idle transfers and discard unfinished staging after daemon restart. Committed receipts survive restart. Retry commit with the same idempotency key and manifest digest, checking the receipt before requiring live staging. Persisting partial uploads across process restarts can be added separately.
 
 ## Reclamation and recovery
 
 SQLite determines reachability. Index live blob references in the version table. Prune expired references in bounded batches even in quiet spaces. A crash before SQLite commit can leave an unreferenced file. A committed reference must always resolve.
 
-Coordinate collection with the single daemon that owns the data directory. Protect snapshot acquisition through pin registration, and blob installation through registration, against concurrent removal. Cover shell snapshots too, including lazy reads of older versions. A collector can enumerate candidates outside the critical section. Before unlinking, exclude new pins and installations for that candidate, check existing pins and recheck references in a fresh database view. A stale scan alone never justifies deletion. Release pins on completion, cancellation, failure or expiry. Sweep abandoned staging separately. Keep slow filesystem operations outside the space writer.
+Coordinate collection with the single daemon that owns the data directory. Protect snapshot acquisition through pin registration, and blob installation through registration, against concurrent removal. Cover shell snapshots too, including lazy reads of older versions. The collector checks every five minutes. Each active tree snapshot or transfer pins its entire space, so a busy space may retain unreachable files longer. A collector can enumerate candidates outside the critical section. Before unlinking, exclude new pins and installations for that candidate, check existing pins and recheck references in a fresh database view. A stale scan alone never justifies deletion. Release pins on completion, cancellation, failure or expiry. Sweep abandoned staging separately. Keep slow filesystem operations outside the space writer.
 
-Account for partial uploads, retained history and orphaned bytes. Enforce a free-space reserve and bounded staging per space, even for unknown-length streams. Fail cleanly on disk-full or sync errors. A missing or corrupt referenced blob is a storage error. Never substitute an empty file. A backup needs a consistent database snapshot and every blob reachable from it, pinned until copied.
+Account for partial uploads, retained history and orphaned bytes. Check a 64 MiB free-space reserve while writing, including unknown-length streams. The periodic check allows for some variation in free space. Concurrent writers can still run out of space. Fail cleanly on disk-full or sync errors. A missing or corrupt referenced blob is a storage error. Never substitute an empty file. A backup needs a consistent database snapshot and every blob reachable from it, pinned until copied.
 
 ## Shell, search and history
 
@@ -87,6 +87,8 @@ Account for partial uploads, retained history and orphaned bytes. Enforce a free
 - Bashkit 0.25.0 delegates copies to the [filesystem adapter](../server/src/tree/vfs.rs). Its `head`, `tail`, `cat`, `rg` and `sed` paths can request a whole file as a byte vector. Check sizes **before** allocation. Permit text processing within existing shell budgets. Make inaccessible content explicit on an attempted read and direct callers to `nuum cp`. Never return truncated text as a successful read. Use the raw range endpoint for efficient large previews until the shell supports bounded reads.
 - Keep text writes within shell staging limits. Apply the same storage decision to final bytes, including edits that cross 64 KiB. Use raw transfers for binary data. Keep binary bytes out of JSON and terminal-oriented history output.
 - `meta` and history expose byte size, classification and content revision. `history changed` covers every resource. `history diff` gives ordinary hunks for inline text. If either endpoint is a blob, summarize changed content with path, type and old/new sizes, without opening it. `history show` for a blob gives its descriptor and an exact historical download command. Respect historical access and expiry throughout.
+
+The [embedded API guide](../skills/topics/api.md) gives the manifest and commit shapes. For measured streaming checks, build release binaries and run `NUUM_BIN=target/release python3 -B tests/large_files.py`. The default run uses a little over 12 GiB of temporary disk and samples client and daemon RSS during each leg.
 
 ## Acceptance checks
 

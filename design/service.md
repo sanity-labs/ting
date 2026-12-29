@@ -181,7 +181,7 @@ BODY
 
 With `--body`, ignore stdin. Otherwise read redirected stdin through EOF. Never prompt or wait on a terminal. An empty stream or terminal input sends a summary alone. Preserve UTF-8 text and trailing newlines. Reject a failed read before submitting the message.
 
-File transfers are a future attachment feature. Keep attachment references separate from the text body. Retrieve files explicitly with participant and space access checks. Push only the summary and availability hints. Never push body text or file contents.
+Agents can [transfer files](large-files.md) today. Message attachments remain future work. Keep attachment references separate from the text body. Retrieve files explicitly with participant and space access checks. Push only the summary and availability hints. Never push body text or file contents.
 
 ## HTTP contract
 
@@ -208,7 +208,8 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `POST /spaces/{uu}/resources` | Perform a resource action such as `{"op":"meta","target":"/docs"}`. |
 | `GET /feed/subscriptions` | List active subscriptions. Filter by `space` and `matching`. |
 | `POST /spaces/{uu}/subscriptions` | Send `{"op":"subscribe","target":"/docs/**","because":"Review docs"}` or `{"op":"unsubscribe","id":"sub-abc123456789"}`. |
-| `POST /spaces/{uu}/exec`, `POST /spaces/{uu}/copy` | Execute a script or transfer text within this space. |
+| `POST /spaces/{uu}/exec`, `POST /spaces/{uu}/copy` | Execute a script or copy files within this space. |
+| `/spaces/{uu}/transfers` | [Prepare, stream, resume and commit copies](large-files.md#http-and-recovery). |
 | `GET /feed`, `GET /feed?space={uu}` | Page through event summaries across the actor ledger or in one space. See [filters](routing.md#one-ledger-across-spaces). |
 | `POST /spaces/{uu}/messages`, `GET /spaces/{uu}/messages/{msg}` | Send or fetch a message. |
 | `GET /feed/poll` | Return events after a caller-supplied ordinal in ascending order. Pass `next` as `after` to resume. |
@@ -258,11 +259,12 @@ Run a single `nuumd` per data directory. The registry owns global identities and
 | --- | --- |
 | `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, identity-to-IAM bindings, global profiles, saved space joins and per-space participation. |
 | `nuums/uu12345.sqlite` | Tree, revisions, search index, subscriptions, receipts, event log, resource targets, explicit addresses and optional bodies. |
+| `nuums/uu12345/blobs/` | Immutable bytes for binary and large files, referenced by version. |
 | `actors/iam-def23.sqlite` | Ordered feed, one delivery cursor and space checkpoints. |
 
 **Create.** Reserve the ID in a hidden `creating` row. Initialize the space file and record its owning ID and schema version. Mark it live only after successful initialization. On restart, finish or quarantine incomplete creation. Never silently create a blank replacement for a missing live database.
 
-**Run.** Each database has one cached writer and one exclusive writer lock. The space pool reuses up to 32 idle read-only connections across spaces. Every request starts a fresh snapshot. A request acquires a permit before entering Tokio's blocking pool. At most 32 requests can run database work concurrently. Sleepers awaiting events hold no permit or database lock. During normal service the lock order is actor, space, registry. Release the registry before entering a database pool.
+**Run.** Each database has one cached writer and one exclusive writer lock. The space pool reuses up to 32 idle read-only connections across spaces. Every request starts a fresh snapshot. A request acquires a permit before entering Tokio's blocking pool. At most 32 ordinary API requests can run database work concurrently. Raw transfer streams use a separate limit. Sleepers awaiting events hold no permit or database lock. During normal service the lock order is actor, space, registry. Release the registry before entering a database pool.
 
 **Sleep.** An idle sweep runs every tenth of the configured idle interval, capped at one second. It retires connections after the configured interval only when no job holds or is waiting on that database. Close retired connections outside the pool lock. Heartbeats alone keep only the registry in use.
 

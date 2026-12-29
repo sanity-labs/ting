@@ -1,0 +1,531 @@
+//! HTTP transfers hold descriptors, never a long-lived SQLite transaction.
+use super::*;
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path as Route, State},
+    http::{HeaderMap, Method, Uri},
+};
+use nuum_skills::resources::Entry;
+use std::{io::SeekFrom, time::Instant};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use transfer::Snapshot;
+
+const IDLE: Duration = Duration::from_secs(15 * 60);
+const IO_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_BYTES: u64 = 1 << 40;
+const BLOCK: usize = 128 * 1024;
+
+#[derive(Default, Clone)]
+pub(crate) struct Transfers {
+    active: Arc<Mutex<Map<String, Arc<Mutex<Session>>>>>,
+    pins: Arc<Mutex<Map<String, Arc<()>>>>,
+}
+struct Session {
+    space: String,
+    actor: String,
+    token: [u8; 32],
+    used: Instant,
+    _pin: Arc<()>,
+    data: Data,
+}
+enum Data {
+    Receive(Box<Upload>),
+    Send(Arc<Snapshot>),
+}
+struct Upload {
+    dest: String,
+    entries: Vec<Entry>,
+    base: i64,
+    observed: Map<String, Option<i64>>,
+    lengths: Vec<Option<u64>>,
+    files: Vec<FileData>,
+    inline: u64,
+    offset: u64,
+    current: blob::Spool,
+    failed: bool,
+}
+impl Upload {
+    fn finish_file(&mut self, dir: &Path) -> Result<()> {
+        let f = std::mem::take(&mut self.current).finish(dir)?;
+        if !f.blob() {
+            self.inline += f.size;
+            if self.inline > BUDGET as u64 {
+                return Err(invalid("More than 8 MiB of inline text. Split the copy."));
+            }
+        }
+        self.files.push(f);
+        Ok(())
+    }
+    fn write(&mut self, dir: &Path, mut bytes: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(conflict("Failed transfer. Start a new upload."));
+        }
+        self.failed = true;
+        if bytes.len() as u64 > MAX_BYTES - self.offset {
+            return Err(invalid("Upload exceeds 1 TiB. Split the transfer."));
+        }
+        while let Some(&length) = self.lengths.get(self.files.len()) {
+            let n = length.map_or(bytes.len(), |size| {
+                (size - self.current.len).min(bytes.len() as u64) as usize
+            });
+            if n > 0 {
+                self.current.append(dir, &bytes[..n])?;
+                self.offset += n as u64;
+                bytes = &bytes[n..];
+            }
+            if Some(self.current.len) == length {
+                self.finish_file(dir)?
+            } else {
+                break;
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(invalid("More data than declared in the manifest"));
+        }
+        self.failed = false;
+        Ok(())
+    }
+    fn publish(&mut self, t: &mut Tree, req: &Call) -> Result {
+        if self.failed || req.body["size"].as_u64() != Some(self.offset) {
+            return Err(conflict("Incomplete upload or wrong byte count"));
+        }
+        let dir = t.blob_dir();
+        self.write(&dir, &[])?;
+        if self.lengths == [None] && self.files.is_empty() {
+            self.failed = true;
+            self.finish_file(&dir)?;
+            self.failed = false;
+        }
+        let hashes = req.body["digests"]
+            .as_array()
+            .ok_or_else(|| invalid("Expected file digests"))?;
+        if self.files.len() != self.lengths.len()
+            || hashes.len() != self.files.len()
+            || self
+                .files
+                .iter()
+                .zip(hashes)
+                .any(|(f, h)| h.as_str() != Some(&f.digest))
+        {
+            return Err(conflict(
+                "Incomplete file or BLAKE3 mismatch. Restart the copy.",
+            ));
+        }
+        t.base = self.base;
+        t.observed.clone_from(&self.observed);
+        t.paths.extend(self.observed.keys().cloned());
+        t.validate(&t.db)?;
+        t.import(&self.dest, &self.entries, Some(&self.files))?;
+        t.finish(req, json!({"reference":format!("{}:{}",t.space,self.dest)}))
+    }
+}
+impl Transfers {
+    pub(super) fn pin(&self, space: &str) -> Result<Arc<()>> {
+        Ok(self
+            .pins
+            .lock()
+            .map_err(|_| unavailable())?
+            .entry(space.into())
+            .or_default()
+            .clone())
+    }
+    fn session(&self, id: &str) -> Result<Arc<Mutex<Session>>> {
+        self.active
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(id)
+            .cloned()
+            .ok_or_else(missing)
+    }
+    fn remove(&self, id: &str) -> Result<()> {
+        self.active.lock().map_err(|_| unavailable())?.remove(id);
+        Ok(())
+    }
+    pub(crate) fn start(&self, pool: &workers::Pool) -> std::io::Result<()> {
+        let pool = pool.clone();
+        let transfers = self.clone();
+        // Exclusive data-directory lock is already held. Live uploads never survive startup.
+        for space in spaces(&pool)? {
+            let root = pool.dir.join(space);
+            let trash = root.join("reclaim");
+            if trash.exists() {
+                fs::remove_file(trash)?;
+            }
+            let dir = root.join("stage");
+            if dir.is_dir() {
+                fs::remove_dir_all(dir)?;
+            }
+        }
+        std::thread::Builder::new()
+            .name("blob-cleanup".into())
+            .spawn(move || {
+                let mut cycle = 0;
+                loop {
+                    if let Ok(mut map) = transfers.active.lock() {
+                        map.retain(|_, s| s.try_lock().map_or(true, |s| s.used.elapsed() < IDLE));
+                    }
+                    if cycle % 30 == 0
+                        && let Ok(names) = spaces(&pool)
+                    {
+                        for space in names {
+                            if let Err(e) = transfers.collect(&pool, &space) {
+                                eprintln!("Failed to reclaim {space}: {e:?}");
+                            }
+                        }
+                    }
+                    cycle += 1;
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            })?;
+        Ok(())
+    }
+    pub(super) fn collect(&self, pool: &workers::Pool, space: &str) -> Result<()> {
+        pool.run(space,|db|{
+            db.execute("UPDATE versions SET content=NULL,retained=0 WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND retained=1 LIMIT 256)",[now()])?;
+            Ok(())
+        })?;
+        let root = pool.dir.join(space).join("blobs");
+        if !root.is_dir() {
+            return Ok(());
+        }
+        let db = pool.reader(space)?;
+        let mut query=db.prepare("SELECT EXISTS(SELECT 1 FROM versions WHERE digest=? AND retained=1 AND content IS NULL)")?;
+        for bucket in fs::read_dir(root).map_err(blob::storage)? {
+            for item in
+                fs::read_dir(bucket.map_err(blob::storage)?.path()).map_err(blob::storage)?
+            {
+                let item = item.map_err(blob::storage)?;
+                let digest = item.file_name().to_string_lossy().into_owned();
+                if query.query_row([&digest], |r| r.get::<_, bool>(0))? {
+                    continue;
+                }
+                // No tree can acquire a snapshot or publish a digest between
+                // the final reference check and detaching this candidate.
+                let pins = self.pins.lock().map_err(|_| unavailable())?;
+                if pins.get(space).is_some_and(|p| Arc::strong_count(p) > 1) {
+                    continue;
+                }
+                if !query.query_row([&digest], |r| r.get::<_, bool>(0))? {
+                    let trash = pool.dir.join(space).join("reclaim");
+                    fs::rename(item.path(), &trash).map_err(blob::storage)?;
+                    drop(pins);
+                    fs::remove_file(trash).map_err(blob::storage)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn spaces(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
+    let mut result = vec![];
+    for e in fs::read_dir(&pool.dir)? {
+        let path = e?.path();
+        if let Some(name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            && valid(name, "uu", 5)
+        {
+            result.push(name.into())
+        }
+    }
+    Ok(result)
+}
+
+impl Session {
+    fn check(&mut self, req: &Call, uu: &str, actor: &str) -> Result<()> {
+        if self.space != uu
+            || self.actor != actor
+            || self.token != hash(&req.token)
+            || self.used.elapsed() >= IDLE
+        {
+            return Err(missing());
+        }
+        self.used = Instant::now();
+        Ok(())
+    }
+}
+fn busy() -> Error {
+    Error(429, "busy", "Transfer busy. Retry shortly.".into())
+}
+
+pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str]) -> Result {
+    policy::require(req.auth.policy.actions.allows("resource.read"))?;
+    let mut tree = Tree::open(app, req, uu, actor, false)?;
+    match (req.method.as_str(), rest) {
+        ("POST", []) => {
+            let v = &req.body;
+            let id = secret();
+            let mut result = json!({"id":id,"idle_seconds":IDLE.as_secs()});
+            let data = if let Some(dest) = v["dest"].as_str() {
+                policy::require(tree.write)?;
+                let dest = tree.dest(dest, v["name"].as_str().unwrap_or_default())?;
+                let entries: Vec<Entry> = serde_json::from_value(v["entries"].clone())
+                    .map_err(|_| invalid("Expected file manifest"))?;
+                if entries.iter().any(|e| {
+                    e.digest
+                        .as_ref()
+                        .is_some_and(|s| blake3::Hash::from_hex(s).is_err())
+                }) {
+                    return Err(invalid("Expected 64 hexadecimal digits per BLAKE3 digest"));
+                }
+                tree.import(&dest, &entries, None)?;
+                let lengths: Vec<_> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
+                if lengths.iter().flatten().map(|n| *n as u128).sum::<u128>() > MAX_BYTES as u128 {
+                    return Err(invalid("Upload exceeds 1 TiB. Split the transfer."));
+                }
+                Data::Receive(Box::new(Upload {
+                    dest,
+                    entries,
+                    base: tree.base,
+                    observed: tree.observed,
+                    lengths,
+                    files: vec![],
+                    inline: 0,
+                    offset: 0,
+                    current: Default::default(),
+                    failed: false,
+                }))
+            } else {
+                let src = clean(
+                    v["source"]
+                        .as_str()
+                        .ok_or_else(|| invalid("Expected source or dest"))?,
+                )?;
+                let snap = tree.export(&src, v["recursive"] == true, transfer::version(v)?)?;
+                result["entries"] = json!(snap.entries);
+                result["name"] = json!(name(&src));
+                result["size"] = json!(snap.total);
+                Data::Send(Arc::new(snap))
+            };
+            let session = Session {
+                space: uu.into(),
+                actor: actor.into(),
+                token: hash(&req.token),
+                used: Instant::now(),
+                _pin: tree.pin,
+                data,
+            };
+            let mut map = app.transfers.active.lock().map_err(|_| unavailable())?;
+            if map.len() >= 16 {
+                return Err(busy());
+            }
+            map.insert(id, Arc::new(Mutex::new(session)));
+            Ok(result)
+        }
+        ("POST", [id, "commit"]) => {
+            check_text(&req.key, 160, "Idempotency-Key")?;
+            policy::require(tree.write)?;
+            if let Some(receipt) = tree.receipt(&tree.db, req)? {
+                return Ok(receipt);
+            }
+            let handle = app.transfers.session(id)?;
+            let mut s = handle.try_lock().map_err(|_| busy())?;
+            s.check(req, uu, actor)?;
+            let Data::Receive(upload) = &mut s.data else {
+                return Err(missing());
+            };
+            let out = upload.publish(&mut tree, req)?;
+            app.transfers.remove(id)?;
+            Ok(out)
+        }
+        ("DELETE", [id]) => {
+            let handle = app.transfers.session(id)?;
+            let mut s = handle.try_lock().map_err(|_| busy())?;
+            s.check(req, uu, actor)?;
+            app.transfers.remove(id)?;
+            Ok(json!({}))
+        }
+        _ => Err(missing()),
+    }
+}
+
+fn authorize(app: &App, req: &Call, uu: &str, upload: bool) -> Result<String> {
+    let actor = {
+        let db = app.db()?;
+        auth::user(&db, req)?;
+        sessions::resolve(&db, req, false)?.0
+    };
+    let p = access(&*app.db()?, req, uu, &actor)?;
+    policy::require(
+        p.actions.allows("resource.read") && (!upload || p.actions.allows("resource.write")),
+    )?;
+    Ok(actor)
+}
+
+pub(crate) async fn raw(
+    State(app): State<App>,
+    Route((uu, id)): Route<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response> {
+    let req = api::parse(&app, method.clone(), uri, headers.clone(), Map::new(), &[])?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut respond = Some(tx);
+        let run = || -> Result<Response> {
+            let actor = authorize(&app, &req, &uu, method == Method::PATCH)?;
+            let handle = app.transfers.session(&id)?;
+            let mut session = handle.try_lock().map_err(|_| busy())?;
+            session.check(&req, &uu, &actor)?;
+            // Even a multi-hour stream gets the full idle window after disconnect.
+            struct Active<'a>(&'a mut Session);
+            impl Drop for Active<'_> {
+                fn drop(&mut self) {
+                    self.0.used = Instant::now();
+                }
+            }
+            let active = Active(&mut session);
+            let dir = app.workers.dir.join(&uu);
+            let rt = tokio::runtime::Handle::current();
+            let mut checked = Instant::now();
+            let mut recheck = || -> Result<()> {
+                if checked.elapsed() >= Duration::from_secs(1) {
+                    if authorize(&app, &req, &uu, method == Method::PATCH)? != actor {
+                        return Err(missing());
+                    }
+                    checked = Instant::now();
+                }
+                Ok(())
+            };
+            match (&mut active.0.data, method.as_str()) {
+                (Data::Receive(up), "HEAD") => {
+                    Ok([("Upload-Offset", up.offset.to_string())].into_response())
+                }
+                (Data::Receive(up), "PATCH") => {
+                    if headers
+                        .get("upload-offset")
+                        .and_then(|v| v.to_str().ok()?.parse().ok())
+                        != Some(up.offset)
+                    {
+                        return Err(conflict(&format!("Expected Upload-Offset {}", up.offset)));
+                    }
+                    let mut stream = body.into_data_stream();
+                    while let Some(frame) = rt
+                        .block_on(timeout(IO_TIMEOUT, stream.next()))
+                        .map_err(|_| invalid("Upload stalled for 90 seconds"))?
+                    {
+                        let bytes = frame.map_err(|_| {
+                            invalid("Upload interrupted. Check the accepted offset.")
+                        })?;
+                        for buf in bytes.chunks(BLOCK) {
+                            recheck()?;
+                            up.write(&dir, buf)?;
+                        }
+                    }
+                    Ok(Json(json!({"offset":up.offset})).into_response())
+                }
+                (Data::Send(batch), "GET" | "HEAD") => {
+                    let (start, end) = range(&headers, batch.total)?;
+                    let mut response = Response::builder()
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Accept-Ranges", "bytes")
+                        .header("Content-Length", end - start)
+                        .header("Cache-Control", "no-store");
+                    if headers.contains_key("range") {
+                        response = response.status(206).header(
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", end - 1, batch.total),
+                        );
+                    }
+                    let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(2);
+                    let body = Body::from_stream(ReceiverStream::new(receiver));
+                    let response = response.body(body).map_err(|_| unavailable())?;
+                    if method == Method::HEAD {
+                        return Ok(response);
+                    }
+                    respond
+                        .take()
+                        .unwrap()
+                        .send(Ok(response))
+                        .map_err(|_| unavailable())?;
+                    let result = download(batch, &dir, start, end, |bytes| {
+                        recheck()?;
+                        rt.block_on(timeout(IO_TIMEOUT, sender.send(Ok(bytes))))
+                            .map_err(|_| unavailable())?
+                            .map_err(|_| unavailable())
+                    });
+                    if let Err(e) = result {
+                        let _ = sender.try_send(Err(std::io::Error::other(e.2)));
+                    }
+                    Ok(StatusCode::OK.into_response())
+                }
+                _ => Err(missing()),
+            }
+        };
+        let result = run();
+        if let Some(tx) = respond {
+            let _ = tx.send(result);
+        }
+    });
+    rx.await.map_err(|_| unavailable())?
+}
+fn range(headers: &HeaderMap, total: u64) -> Result<(u64, u64)> {
+    let Some(range) = headers.get("range") else {
+        return Ok((0, total));
+    };
+    let bad = || {
+        Error(
+            416,
+            "range",
+            "Expected a single byte range within the transfer".into(),
+        )
+    };
+    let (a, b) = range
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix("bytes=")?.split_once('-'))
+        .ok_or_else(bad)?;
+    let (start, end) = if a.is_empty() {
+        (total.saturating_sub(b.parse().map_err(|_| bad())?), total)
+    } else {
+        (
+            a.parse().map_err(|_| bad())?,
+            if b.is_empty() {
+                total
+            } else {
+                b.parse::<u64>()
+                    .map_err(|_| bad())?
+                    .saturating_add(1)
+                    .min(total)
+            },
+        )
+    };
+    if start >= end {
+        return Err(bad());
+    }
+    Ok((start, end))
+}
+fn download(
+    batch: &Snapshot,
+    dir: &Path,
+    start: u64,
+    end: u64,
+    mut send: impl FnMut(Bytes) -> Result<()>,
+) -> Result<()> {
+    let mut base = 0;
+    for f in &batch.files {
+        if base >= end {
+            break;
+        }
+        if base + f.size > start && f.size > 0 {
+            let mut reader = f.reader(dir)?;
+            let skip = start.saturating_sub(base);
+            if skip != 0 {
+                reader.seek(SeekFrom::Start(skip)).map_err(blob::storage)?;
+            }
+            let mut left = (end - base).min(f.size) - skip;
+            while left > 0 {
+                let mut buf = vec![0; left.min(BLOCK as u64) as usize];
+                reader.read_exact(&mut buf).map_err(blob::storage)?;
+                left -= buf.len() as u64;
+                send(buf.into())?;
+            }
+        }
+        base += f.size;
+    }
+    Ok(())
+}

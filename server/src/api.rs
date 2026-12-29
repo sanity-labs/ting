@@ -133,6 +133,60 @@ pub async fn handle(
     Query(query): Query<BTreeMap<String, String>>,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
+    let req = Arc::new(parse(&app, method, uri, headers, query, &bytes)?);
+
+    let wait = if matches!(
+        (req.method.as_str(), req.path.as_str()),
+        ("GET" | "POST", "connection/events") | ("GET", "feed/poll")
+    ) {
+        req.param("wait")
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|_| invalid("Invalid wait"))?
+            .min(30)
+    } else {
+        0
+    };
+    let mut until = Instant::now() + Duration::from_secs(wait);
+    if let Some(expiry) = req.auth.expires {
+        until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
+    }
+    loop {
+        // Bound active SQLite work, never the number of sleeping listeners.
+        let permit = app
+            .dispatch
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable())?;
+        let (a, q) = (app.clone(), req.clone());
+        let (result, listener) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut listener = None;
+            let result = dispatch(&a, &q, wait != 0, &mut listener)?;
+            Ok::<_, Error>((result, listener))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let Some(listener) = listener.filter(|_| result.is_null()) else {
+            return Ok(Json(result));
+        };
+        if Instant::now() >= until || timeout_at(until, listener.signal.notified()).await.is_err() {
+            if req.auth.expires.is_some_and(|t| now() >= t) {
+                return Err(auth::denied());
+            }
+            return Ok(Json(Value::Null));
+        }
+    }
+}
+pub(crate) fn parse(
+    app: &App,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    query: BTreeMap<String, String>,
+    bytes: &[u8],
+) -> Result<Call> {
     let header = |key: &str| {
         headers
             .get(key)
@@ -147,7 +201,7 @@ pub async fn handle(
     let body: Value = if bytes.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid JSON"))?
+        serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
     };
     if !body.is_object() {
         return Err(invalid("Expected a JSON object"));
@@ -160,10 +214,10 @@ pub async fn handle(
     if path == "tokens/restrict" && !bytes.is_empty() {
         // Typed deserialization detects duplicate fields before the JSON
         // object used for signing has a chance to collapse them.
-        serde_json::from_slice::<policy::Policy>(&bytes)
+        serde_json::from_slice::<policy::Policy>(bytes)
             .map_err(|_| invalid("Unknown, duplicate or malformed restriction"))?;
     }
-    let auth = restricted::Grant::parse(&app, &token, path.starts_with("admin/"))?;
+    let auth = restricted::Grant::parse(app, &token, path.starts_with("admin/"))?;
     for key in [
         "authorization",
         "x-nuum-identity",
@@ -211,7 +265,7 @@ pub async fn handle(
     if body.get("body_id").is_some() {
         return Err(invalid("Body IDs are private"));
     }
-    let req = Arc::new(Call {
+    Ok(Call {
         auth,
         identity,
         method: method.to_string(),
@@ -222,50 +276,7 @@ pub async fn handle(
         key: header("idempotency-key"),
         body,
         query,
-    });
-    let wait = if matches!(
-        (req.method.as_str(), req.path.as_str()),
-        ("GET" | "POST", "connection/events") | ("GET", "feed/poll")
-    ) {
-        req.param("wait")
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|_| invalid("Invalid wait"))?
-            .min(30)
-    } else {
-        0
-    };
-    let mut until = Instant::now() + Duration::from_secs(wait);
-    if let Some(expiry) = req.auth.expires {
-        until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
-    }
-    loop {
-        // Bound active SQLite work, never the number of sleeping listeners.
-        let permit = app
-            .dispatch
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable())?;
-        let (a, q) = (app.clone(), req.clone());
-        let (result, listener) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut listener = None;
-            let result = dispatch(&a, &q, wait != 0, &mut listener)?;
-            Ok::<_, Error>((result, listener))
-        })
-        .await
-        .map_err(|_| unavailable())??;
-        let Some(listener) = listener.filter(|_| result.is_null()) else {
-            return Ok(Json(result));
-        };
-        if Instant::now() >= until || timeout_at(until, listener.signal.notified()).await.is_err() {
-            if req.auth.expires.is_some_and(|t| now() >= t) {
-                return Err(auth::denied());
-            }
-            return Ok(Json(Value::Null));
-        }
-    }
+    })
 }
 
 fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> Result {
@@ -324,6 +335,9 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         }
     };
     match op {
+        ("POST" | "DELETE", ["spaces", uu, "transfers", rest @ ..]) => {
+            tree::control(app, req, uu, &a, rest)
+        }
         (
             "POST",
             [

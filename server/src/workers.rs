@@ -17,7 +17,7 @@ struct Reader {
 
 #[derive(Clone)]
 pub struct Pool {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     idle: Duration,
     actors: bool,
     readers: Arc<Mutex<Vec<Reader>>>,
@@ -139,7 +139,8 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 9 || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+    if version != 10
+        || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
     }

@@ -49,7 +49,7 @@ fn skill_examples_parse() {
                 shell = line == "```sh";
             } else if shell && line.split_whitespace().next() == Some(binary) {
                 let mut argv = shlex::split(line).expect("Unbalanced shell quoting");
-                if let Some(i) = argv.iter().position(|s| s == "<") {
+                if let Some(i) = argv.iter().position(|s| s == "<" || s == "|") {
                     argv.truncate(i);
                 }
                 if let Err(error) = Cli::try_parse_from(argv) {

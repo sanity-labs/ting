@@ -44,13 +44,13 @@ struct Cli {
     /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
-    /// Days to retain superseded text revisions
+    /// Days to retain superseded file revisions
     #[arg(long, default_value_t = 30)]
     retention_days: u32,
     /// Close idle database connections after this many seconds
     #[arg(long, default_value_t = 60)]
     idle_seconds: u64,
-    /// Maximum HTTP request body size including JSON encoding
+    /// Maximum JSON request size in bytes. Raw transfers stream separately
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     max_request_bytes: usize,
     #[command(subcommand)]
@@ -84,6 +84,7 @@ struct App {
     routers: workers::Pool,
     admin: [u8; 32],
     waits: api::Waits,
+    transfers: tree::Transfers,
     dispatch: Arc<Semaphore>,
 }
 impl App {
@@ -242,6 +243,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
         admin: hash(&token),
         waits: Default::default(),
+        transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
     };
     let pools = [app.workers.clone(), app.routers.clone()];
@@ -257,7 +259,12 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
                 }
             }
         })?;
+    app.transfers.start(&app.workers)?;
     let router = Router::new()
+        .route(
+            "/v1/spaces/{space}/transfers/{id}/data",
+            axum::routing::get(tree::raw).patch(tree::raw),
+        )
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(args.max_request_bytes))
         .with_state(app);

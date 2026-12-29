@@ -19,4 +19,4 @@ CREATE TABLE event_recipients(
  PRIMARY KEY(event_seq,actor_id)
 ) STRICT;
 CREATE INDEX by_recipient ON event_recipients(actor_id,event_seq);
-PRAGMA user_version=9;
+PRAGMA user_version=10;

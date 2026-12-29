@@ -5,6 +5,10 @@ use nuum_skills::resources::{Action, Search, Subscription, qualifier};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 
+mod blob;
+mod stream;
+use blob::FileData;
+pub(crate) use stream::{Transfers, control, raw};
 mod commit;
 mod history;
 mod ops;
@@ -77,8 +81,8 @@ struct Node {
     rev: i64,
     updated: i64,
     meta: Value,
-    size: Option<usize>,     // None for directories
-    data: Option<Arc<[u8]>>, // None until the first write
+    file: Option<FileData>,
+    content_rev: Option<i64>,
 }
 impl Node {
     fn new(actor: &str, dir: bool) -> Self {
@@ -87,12 +91,12 @@ impl Node {
             rev: 0,
             updated: now(),
             meta: json!({"owner":actor,"creator":actor,"fields":{}}),
-            size: (!dir).then_some(0),
-            data: (!dir).then(|| Arc::from([])),
+            file: (!dir).then(|| FileData::new(&[])),
+            content_rev: None,
         }
     }
     fn dir(&self) -> bool {
-        self.size.is_none()
+        self.file.is_none()
     }
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -101,13 +105,18 @@ impl Node {
             updated: r.get(2)?,
             meta: serde_json::from_str(&r.get::<_, String>(3)?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
-            size: r.get(4)?,
-            data: None,
+            content_rev: r.get(4)?,
+            file: if r.get::<_, Option<i64>>(4)?.is_some() {
+                Some(FileData::row(r, 5)?)
+            } else {
+                None
+            },
         })
     }
 }
 struct Tree {
     db: Connection,
+    pin: Arc<()>,
     space: String,
     actor: String,
     at: i64,
@@ -142,6 +151,7 @@ fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::
 impl Tree {
     fn open(app: &App, req: &Call, space: &str, a: &str, readonly: bool) -> Result<Self> {
         let policy = access(&*app.db()?, req, space, a)?;
+        let pin = app.transfers.pin(space)?;
         let db = app.workers.reader(space)?;
         db.execute_batch("BEGIN")?;
         let base = db
@@ -149,6 +159,7 @@ impl Tree {
             .query_row([], |r| r.get(0))?;
         Ok(Self {
             db,
+            pin,
             actor: a.into(),
             space: space.into(),
             at: now(),
@@ -220,8 +231,7 @@ impl Tree {
             }
             let Some(profile)=self.app.db()?.query_row("SELECT display_name,description,kind FROM agents WHERE agent_id=?",[a],|r|Ok(json!({"id":a,"name":r.get::<_,String>(0)?,"description":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}))).optional()? else{return Ok(None)};
             let bytes = format!("{profile}\n");
-            n.size = Some(bytes.len());
-            n.data = Some(Arc::from(bytes.as_bytes()));
+            n.file = Some(FileData::new(bytes.as_bytes()));
         }
         Ok(Some(n))
     }
@@ -229,7 +239,8 @@ impl Tree {
         Self::lookup(&self.db, p)
     }
     fn lookup(db: &Connection, p: &str) -> Result<Option<Node>> {
-        Ok(db.prepare_cached("SELECT id,revision,updated,meta,length(CAST(content AS BLOB)) FROM resources WHERE path=?")?.query_row([p],Node::row).optional()?)
+        Ok(db.prepare_cached("SELECT r.id,r.revision,updated,meta,content_rev,v.size,v.digest,v.binary
+        FROM resources r LEFT JOIN versions v ON v.id=r.id AND v.revision=r.content_rev WHERE path=?")?.query_row([p],Node::row).optional()?)
     }
     fn get(&mut self, p: &str) -> Result<Option<Node>> {
         if self.paths.len() > ITEMS * 4 {
@@ -253,19 +264,36 @@ impl Tree {
     fn node(&mut self, p: &str) -> Result<Node> {
         self.get(p)?.ok_or_else(missing)
     }
+    fn blob_dir(&self) -> PathBuf {
+        self.app.workers.dir.join(&self.space)
+    }
+    fn file(&self, n: &Node) -> Result<FileData> {
+        let mut f = n.file.clone().ok_or_else(|| invalid("Is a directory"))?;
+        if !f.blob() && f.data.is_none() {
+            f.data = Some(
+                self.db
+                    .prepare_cached(
+                        "SELECT CAST(content AS BLOB) FROM versions WHERE id=? AND revision=?",
+                    )?
+                    .query_row(params![n.id, n.content_rev], |r| r.get::<_, Vec<u8>>(0))?
+                    .into(),
+            );
+        }
+        Ok(f)
+    }
     fn content(&mut self, n: &Node) -> Result<Vec<u8>> {
-        let size = n.size.ok_or_else(|| invalid("Is a directory"))?;
-        self.reads += size;
-        if self.reads > BUDGET * 4 {
-            return self.fail("Execution read limit exceeded");
+        self.read_file(n, &n.id)
+    }
+    fn read_file(&mut self, n: &Node, p: &str) -> Result<Vec<u8>> {
+        let f = n.file.as_ref().ok_or_else(|| invalid("Is a directory"))?;
+        if f.binary {
+            return self.fail(&format!("{p} is binary. Download with nuum cp instead."));
         }
-        if let Some(data) = &n.data {
-            return Ok(data.to_vec());
+        if f.size > (BUDGET * 4).saturating_sub(self.reads) as u64 {
+            return self.fail(&format!("{p} ({} bytes) exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use nuum cp.", f.size,self.reads));
         }
-        Ok(self
-            .db
-            .prepare_cached("SELECT CAST(content AS BLOB) FROM resources WHERE id=?")?
-            .query_row([&n.id], |r| r.get(0))?)
+        self.reads += f.size as usize;
+        self.file(n)?.read(&self.blob_dir())
     }
     fn fail<T>(&mut self, msg: &str) -> Result<T> {
         self.failed = Some(msg.into());
@@ -308,7 +336,9 @@ impl Tree {
             }
         }
         if paths.len() > ITEMS {
-            return self.fail("Directory exceeds execution limit");
+            return self.fail(&format!(
+                "{p} exceeds the 8192 entry listing limit. Use a narrower directory."
+            ));
         }
         Ok(paths.into_iter().collect())
     }
@@ -339,7 +369,7 @@ impl Tree {
     fn stage(&mut self, p: &str, n: Option<Node>) -> Result<()> {
         self.writable(p)?;
         if self.staged.len() >= ITEMS {
-            return self.fail("Too many changes");
+            return self.fail("More than 8192 staged paths. Split the operation.");
         }
         self.paths.insert(p.into());
         self.staged.insert(p.into(), n);
@@ -356,15 +386,33 @@ impl Tree {
         self.writable(p)?;
         self.bytes += data.len();
         if self.bytes > BUDGET {
-            return self.fail("Staged data exceeds 8 MiB");
+            return self.fail(&format!(
+                "{p} exceeds the 8 MiB shell staging limit. Use nuum cp or split the script."
+            ));
         }
+        self.put_file(p, FileData::new(data))
+    }
+    fn install_file(&mut self, p: &str, file: FileData) -> Result<()> {
+        if !file.blob() {
+            self.bytes += file.size as usize;
+            if self.bytes > BUDGET {
+                return self.fail(&format!(
+                    "{p}: more than 8 MiB of inline text. Split the copy."
+                ));
+            }
+        }
+        self.put_file(p, file)
+    }
+    fn put_file(&mut self, p: &str, f: FileData) -> Result<()> {
         let mut n = match self.get(p)? {
             Some(n) if n.dir() => return Err(invalid("Is a directory")),
             Some(n) => n,
             None => self.create(p, false)?,
         };
-        n.size = Some(data.len());
-        n.data = Some(Arc::from(data));
+        if n.file.as_ref().is_none_or(|old| old.digest != f.digest) {
+            n.content_rev = None;
+        }
+        n.file = Some(f);
         self.stage(p, Some(n))
     }
     fn mkdir(&mut self, p: &str, recursive: bool) -> Result<()> {
@@ -460,7 +508,9 @@ impl Tree {
         }
         self.bytes += body.as_ref().map_or(0, String::len) + tldr.len();
         if self.bytes > BUDGET {
-            return self.fail("Staged data exceeds 8 MiB");
+            return self.fail(
+                "Staged data exceeds 8 MiB. Split the operation or transfer the file with nuum cp.",
+            );
         }
         let result = json!({"id":mid,"reference":format!("{}.{mid}",self.space),"thread_id":thread,"reply_to":reply,"resources":resources});
         self.actions.push(commit::Effect::Send {

@@ -1,0 +1,449 @@
+//! One manifest and a bounded byte stream for host and inter-space copies.
+use super::*;
+use nuum_skills::resources::Entry;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+struct Transfer<'a> {
+    client: &'a Client,
+    url: String,
+}
+impl<'a> Transfer<'a> {
+    fn start(client: &'a Client, uu: &str, body: Value) -> Result<(Self, Value)> {
+        let url = format!("spaces/{uu}/transfers");
+        let v = client.call("POST", &url, body)?;
+        let id = part(v["id"].as_str().context("Missing transfer ID")?)?;
+        Ok((
+            Self {
+                client,
+                url: format!("{url}/{id}"),
+            },
+            v,
+        ))
+    }
+    fn data(&self, method: &str) -> ureq::Request {
+        self.client.raw(method, &format!("{}/data", self.url), None)
+    }
+    fn offset(&self) -> Result<u64> {
+        let response = self.client.response(self.data("HEAD").call())?;
+        Ok(response
+            .header("Upload-Offset")
+            .context("Missing accepted byte offset")?
+            .parse()?)
+    }
+    fn commit(mut self, size: u64, digests: &[String]) -> Result<Value> {
+        let id = key();
+        let send = || {
+            self.client.send(
+                &format!("{}/commit", self.url),
+                json!({"size":size,"digests":digests}),
+                &id,
+            )
+        };
+        let result = match send() {
+            Err(e) if !e.is::<http::HttpError>() => send(),
+            result => result,
+        };
+        if result.is_ok() {
+            self.url.clear();
+        }
+        result
+    }
+}
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        if self.url.is_empty() {
+            return;
+        }
+        let _ = self
+            .client
+            .raw("DELETE", &self.url, None)
+            .timeout(std::time::Duration::from_secs(2))
+            .call();
+    }
+}
+
+struct Remote<'a> {
+    transfer: Transfer<'a>,
+    offset: u64,
+    total: u64,
+    body: Option<Box<dyn Read + Send + Sync>>,
+    retries: u8,
+}
+impl Remote<'_> {
+    fn connect(&mut self) -> Result<()> {
+        let mut req = self.transfer.data("GET");
+        if self.offset != 0 {
+            req = req.set("Range", &format!("bytes={}-", self.offset));
+        }
+        let r = self.transfer.client.response(req.call())?;
+        ensure!(
+            self.offset == 0 || r.status() == 206,
+            "Server declined the requested range"
+        );
+        ensure!(
+            r.header("Content-Length").and_then(|s| s.parse().ok())
+                == Some(self.total - self.offset),
+            "Unexpected download length"
+        );
+        self.body = Some(r.into_reader());
+        Ok(())
+    }
+}
+impl Read for Remote<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.offset == self.total || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.body.is_none() {
+                self.connect().map_err(io::Error::other)?
+            }
+            match self.body.as_mut().unwrap().read(buf) {
+                Ok(0) | Err(_) if self.retries < 2 => {
+                    self.body = None;
+                    self.retries += 1;
+                }
+                Ok(0) => return Err(io::Error::other("Incomplete download")),
+                Ok(n) => {
+                    self.offset += n as u64;
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+struct Source {
+    path: PathBuf,
+    meta: fs::Metadata,
+}
+fn gather(
+    root: &Path,
+    p: &Path,
+    recurse: bool,
+    entries: &mut Vec<Entry>,
+    files: &mut Vec<Source>,
+) -> Result<()> {
+    let meta = p
+        .symlink_metadata()
+        .with_context(|| format!("Cannot inspect {}", p.display()))?;
+    let path = p
+        .strip_prefix(root)?
+        .to_str()
+        .context("Expected UTF-8 filenames")?
+        .to_owned();
+    ensure!(
+        path.len() <= 2048 && entries.len() < 8192,
+        "Copy exceeds 8192 entries or 2048 path bytes. Split the tree."
+    );
+    ensure!(
+        meta.is_file() || meta.is_dir(),
+        "Unsupported file {}",
+        p.display()
+    );
+    entries.push(Entry {
+        path,
+        dir: meta.is_dir(),
+        size: meta.is_file().then_some(meta.len()),
+        digest: None,
+    });
+    if meta.is_dir() {
+        ensure!(recurse, "Use -r to copy directories");
+        for child in p.read_dir()? {
+            gather(root, &child?.path(), true, entries, files)?
+        }
+    } else {
+        files.push(Source {
+            path: p.into(),
+            meta,
+        });
+    }
+    Ok(())
+}
+impl Source {
+    fn verify(&self, f: &fs::File) -> io::Result<()> {
+        let m = f.metadata()?;
+        let mut same =
+            m.is_file() && m.len() == self.meta.len() && m.modified()? == self.meta.modified()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            same &= m.dev() == self.meta.dev() && m.ino() == self.meta.ino();
+        }
+        if !same {
+            return Err(io::Error::other(format!(
+                "{} changed during upload",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+struct Local<'a> {
+    sources: &'a [Source],
+    current: Option<fs::File>,
+    stdin: bool,
+    digests: Vec<String>,
+    hash: blake3::Hasher,
+    size: u64,
+    failure: Option<String>,
+}
+impl Local<'_> {
+    fn next(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = if self.stdin {
+                io::stdin().read(b)?
+            } else {
+                let Some(source) = self.sources.get(self.digests.len()) else {
+                    return Ok(0);
+                };
+                if self.current.is_none() {
+                    let f = fs::File::open(&source.path)?;
+                    source.verify(&f)?;
+                    self.current = Some(f);
+                }
+                let f = self.current.as_mut().unwrap();
+                let n = f.read(b)?;
+                if n == 0 {
+                    source.verify(f)?;
+                    self.current = None;
+                }
+                n
+            };
+            if n > 0 {
+                self.hash.update(&b[..n]);
+                self.size += n as u64;
+                return Ok(n);
+            }
+            self.digests.push(self.hash.finalize().to_hex().to_string());
+            self.hash.reset();
+            if self.stdin {
+                self.stdin = false;
+                return Ok(0);
+            }
+        }
+    }
+}
+impl Read for Local<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if b.is_empty() {
+            return Ok(0);
+        }
+        self.next(b)
+            .inspect_err(|e| self.failure = Some(e.to_string()))
+    }
+}
+fn component(v: &str) -> Result<()> {
+    ensure!(
+        !v.is_empty() && v != "." && v != ".." && !v.contains(['/', '\\', ':', '\0']),
+        "Unsafe transfer name"
+    );
+    Ok(())
+}
+fn download(dst: &str, name: &str, entries: &[Entry], input: &mut Remote<'_>) -> Result<Value> {
+    let stdout = dst == "-";
+    ensure!(
+        !entries.is_empty() && entries[0].path.is_empty(),
+        "Missing transfer root"
+    );
+    ensure!(
+        !stdout || (entries.len() == 1 && !entries[0].dir),
+        "Expected a single file on stdout"
+    );
+    let dest = Path::new(dst);
+    let root = if !stdout && dest.is_dir() {
+        component(name)?;
+        dest.join(name)
+    } else {
+        dest.into()
+    };
+    let mut buf = vec![0; 128 * 1024];
+    for entry in entries {
+        let mut p = root.clone();
+        if !stdout {
+            ensure!(!p.is_symlink(), "Refusing destination symlink");
+            if !entry.path.is_empty() {
+                for segment in entry.path.split('/') {
+                    component(segment)?;
+                    p.push(segment);
+                    ensure!(!p.is_symlink(), "Refusing destination symlink");
+                }
+            }
+        }
+        if entry.dir {
+            fs::create_dir_all(&p)?;
+            continue;
+        }
+        let temp = p.with_file_name(format!(".nuum-{}", key()));
+        let mut out: Box<dyn Write> = if stdout {
+            Box::new(io::stdout().lock())
+        } else {
+            ensure!(!p.exists() || p.is_file(), "Expected file destination");
+            Box::new(fs::File::create_new(&temp)?)
+        };
+        let result = (|| -> Result<()> {
+            let mut left = entry.size.context("Missing file size")?;
+            let mut hash = blake3::Hasher::new();
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                input.read_exact(&mut buf[..n])?;
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            out.flush()?;
+            drop(out);
+            ensure!(
+                entry.digest.as_deref() == Some(hash.finalize().to_hex().as_str()),
+                "BLAKE3 mismatch downloading {}",
+                p.display()
+            );
+            if !stdout {
+                fs::rename(&temp, &p)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() && !stdout {
+            let _ = fs::remove_file(temp);
+        }
+        result?;
+    }
+    ensure!(input.offset == input.total, "Unexpected trailing bytes");
+    Ok(json!({"destination":dst}))
+}
+
+pub fn run(
+    c: &Client,
+    source: &str,
+    dest: &str,
+    recursive: bool,
+    at: Option<i64>,
+    json: bool,
+) -> Result<Value> {
+    let src = resources::endpoint(c, source)?;
+    let dst = resources::endpoint(c, dest)?;
+    ensure!(
+        src.is_some() || dst.is_some(),
+        "Mark a Nuum path with :/ or uu12345:/"
+    );
+    ensure!(
+        src.is_some() || at.is_none(),
+        "--at requires a space source"
+    );
+    ensure!(
+        !recursive || (source != "-" && dest != "-"),
+        "Pipes require a single file"
+    );
+    ensure!(!json || dest != "-", "Omit --json for raw stdout");
+    let mut files = vec![];
+    let mut remote = None;
+    let entries: Vec<Entry>;
+    let name: String;
+    if let Some((uu, p)) = src {
+        if let Some((to, d)) = &dst
+            && *to == uu
+        {
+            return c.send(
+                &format!("spaces/{uu}/copy"),
+                json!({"source":p,"dest":d,"recursive":recursive,"at":at}),
+                &key(),
+            );
+        }
+        let (transfer, v) =
+            Transfer::start(c, &uu, json!({"source":p,"recursive":recursive,"at":at}))?;
+        name = v["name"].as_str().context("Missing name")?.into();
+        entries = serde_json::from_value(v["entries"].clone())?;
+        let mut input = Remote {
+            transfer,
+            offset: 0,
+            total: v["size"].as_u64().context("Missing size")?,
+            body: None,
+            retries: 0,
+        };
+        if dst.is_none() {
+            return download(dest, &name, &entries, &mut input)
+                .context("Download failed. Earlier files or stdout may be incomplete");
+        }
+        remote = Some(input);
+    } else if source == "-" {
+        name = String::new();
+        entries = vec![Entry {
+            path: String::new(),
+            dir: false,
+            size: None,
+            digest: None,
+        }];
+    } else {
+        let root = Path::new(source);
+        name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Expected filename")?
+            .into();
+        let mut list = vec![];
+        gather(root, root, recursive, &mut list, &mut files)?;
+        entries = list;
+    }
+    let (uu, p) = dst.context("Missing destination")?;
+    let (upload, _) = Transfer::start(c, &uu, json!({"name":name,"dest":p,"entries":entries}))?;
+    let mut offset = 0;
+    let mut attempts = 0;
+    loop {
+        let mut local = Local {
+            sources: &files,
+            current: None,
+            stdin: source == "-",
+            digests: vec![],
+            hash: blake3::Hasher::new(),
+            size: 0,
+            failure: None,
+        };
+        let reader: &mut dyn Read = if let Some(input) = &mut remote {
+            input.offset = offset;
+            input.body = None;
+            input
+        } else {
+            if offset != 0 {
+                // Rebuild digests on retry without resending the accepted prefix.
+                ensure!(
+                    io::copy(&mut local.by_ref().take(offset), &mut io::sink())? == offset,
+                    "Source truncated"
+                );
+            }
+            &mut local
+        };
+        let sent = upload
+            .data("PATCH")
+            .set("Upload-Offset", &offset.to_string())
+            .set("Content-Type", "application/octet-stream")
+            .send(reader);
+        if let Some(error) = local.failure {
+            bail!("Upload failed. {error}")
+        }
+        if matches!(sent, Err(ureq::Error::Transport(_))) && attempts < 2 && source != "-" {
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            offset = upload.offset()?;
+            continue;
+        }
+        let reply: Value = c.response(sent)?.into_json()?;
+        let (size, digests) = if let Some(input) = remote {
+            ensure!(input.offset == input.total, "Incomplete relay");
+            (
+                input.total,
+                entries
+                    .into_iter()
+                    .filter_map(|e| e.digest)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (local.size, local.digests)
+        };
+        ensure!(reply["offset"] == size, "Unexpected upload offset");
+        return upload.commit(size, &digests);
+    }
+}

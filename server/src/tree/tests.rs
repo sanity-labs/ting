@@ -27,6 +27,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
         waits: Default::default(),
+        transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
     };
     app.workers.initialize(UU, Some(A)).unwrap();
@@ -251,4 +252,68 @@ fn concurrent_reviews_and_replacements() {
         .unwrap()["content"],
         "a"
     );
+}
+
+#[test]
+fn blob_collection_waits_for_readers_and_last_retained_copy() {
+    let (_dir, mut app, req) = setup();
+    app.retention = 0;
+    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let collect = || app.transfers.collect(&app.workers, UU).unwrap();
+    let raw = vec![b'a'; FILE + 1];
+    let mut seed = open();
+    seed.put("/a", &raw).unwrap();
+    commit(&mut seed, &req).unwrap();
+    drop(seed);
+    let path = app.workers.dir.join(UU).join("blobs");
+    let count = || {
+        fs::read_dir(&path)
+            .unwrap()
+            .map(|d| fs::read_dir(d.unwrap().path()).unwrap().count())
+            .sum::<usize>()
+    };
+    let mut t = open();
+    t.copy("/a", "/copy", false).unwrap();
+    t.put("/a", b"inline").unwrap();
+    commit(&mut t, &req).unwrap();
+    drop(t);
+    collect();
+    assert_eq!(count(), 1);
+    let mut reader = open();
+    let old = reader.node("/copy").unwrap();
+    let mut t = open();
+    t.stage("/copy", None).unwrap();
+    commit(&mut t, &req).unwrap();
+    drop(t);
+    collect();
+    assert_eq!(reader.content(&old).unwrap(), raw);
+    drop(reader);
+    collect();
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn classification_across_chunks_and_thresholds() {
+    let dir = tempfile::tempdir().unwrap();
+    for bytes in [
+        vec![],
+        vec![b'x'; FILE - 1],
+        vec![b'x'; FILE],
+        vec![b'x'; FILE + 1],
+        "ø🙂".as_bytes().repeat(12000),
+        vec![b'a', 0, b'b'],
+        vec![0xf0, 0x90],
+        vec![0xc2, 0xc2],
+    ] {
+        let mut spool = blob::Spool::default();
+        for chunk in bytes.chunks(5) {
+            spool.append(dir.path(), chunk).unwrap();
+        }
+        let f = spool.finish(dir.path()).unwrap();
+        let expected = FileData::new(&bytes);
+        assert_eq!(f.digest, expected.digest);
+        assert_eq!(f.binary, expected.binary);
+        assert_eq!(f.data.is_none(), expected.blob());
+        assert_eq!(f.read(dir.path()).unwrap(), bytes);
+    }
 }

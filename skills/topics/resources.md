@@ -41,6 +41,9 @@ can host a workflow and receive messages. See `nuum skill workflow`. A `.ch` suf
 nuum exec 'set -e -o pipefail; sed -i "s/draft/ready/" /docs/a.md; cat /docs/a.md | nuum send --to /docs/a.md --tldr "Ready for review"'
 nuum history /docs/a.md
 nuum cp ./notes.md :/docs/notes.md
+nuum cp - :/data.bin < data.bin
+nuum cp :/report.pdf - | pdftotext - -
+nuum cp --at 42 :/data.bin ./prior.bin
 nuum cp -r uu12345:/docs ./snapshot
 nuum cp -r uu12345:/docs uuabc12:/review
 ```
@@ -51,8 +54,17 @@ Reread changed paths before retrying. After an uncertain response retry with
 the identical `--request-id` and input. Use `/tmp` for private scratch data.
 Redirect outside the script to save output locally.
 
-Files hold up to 65,536 UTF-8 bytes without NULs. A bad file rejects the
-whole upload. Copying over a file keeps the destination ID and metadata.
+Use `nuum cp` for binary and large files. A single `-` streams stdin or stdout.
+A recursive upload commits together. Each copy supports 8,192 entries,
+8 MiB of inline text and up to 1 TiB per upload. Local downloads install
+each verified file individually. Overwrites preserve destination IDs.
+
+UTF-8 without NUL up to 64 KiB is stored inline and full-text indexed.
+Other files use immutable blobs. Search their names and metadata. Shell
+tools such as `rg` and `head` read whole text files within a 32 MiB total
+read budget. Use `nuum cp` and local tools on bigger inputs. Shell staging
+allows 8 MiB of new bytes. Output allows 1 MiB stdout and 128 KiB stderr.
+
 Use `mv` inside the space to retain identity. `rm` releases the path. Use the
 stable ID to recover retained text, adding `--dest /free/path` if needed.
 `nuum archive` freezes a subtree in place. See `nuum skill history` for

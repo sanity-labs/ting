@@ -1,4 +1,5 @@
 mod cli;
+mod copy;
 mod delivery;
 mod http;
 mod resources;
@@ -305,7 +306,14 @@ fn main() -> Result<()> {
             source,
             dest,
             recursive,
-        } => resources::copy(&client, &source, &dest, recursive),
+            at,
+        } => {
+            let result = copy::run(&client, &source, &dest, recursive, at, cli.json)?;
+            if dest == "-" {
+                return Ok(());
+            }
+            Ok(result)
+        }
         Cmd::Resource(Action::Archive { target }) if !needs_identity => {
             post(&format!("{}/archive", space_path(&target)?), json!({}))
         }

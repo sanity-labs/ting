@@ -81,13 +81,7 @@ Every stored resource has a stable ID within its space. Its name and parent loca
 
 ### Text files in SQLite
 
-The first resource layer supports directories and **text files up to 64 KiB (65,536 bytes) each**. Store current content, retained revisions, metadata, the full-text index and events in the space's SQLite database. One transaction publishes them together.
-
-Accept empty files and valid UTF-8 without NUL bytes, regardless of filename or extension. Count the exact bytes to be stored, including line endings. Preserve them without normalization, replacement characters or truncation. Treat invalid UTF-8 or a NUL byte as binary input.
-
-The server applies the same check to every file being committed through the API, `nuum cp` or [`nuum exec`](execution.md#from-snapshot-to-commit). Report the offending path and reason. Reject the whole commit, including any staged messages. A recursive upload never silently skips an unsupported file. The cap applies per file, independently of aggregate transfer limits, scratch space, shell output and message bodies.
-
-The [binary and large file design](large-files.md) turns 64 KiB into an inline storage threshold. It describes how to stream multi-GiB files, retain immutable versions and keep blob content out of full-text search. The limits above describe the current implementation.
+Store valid UTF-8 without NUL up to 64 KiB (65,536 bytes) inline. Empty files count as text. Classify every write by its exact bytes, independent of extension. Larger text and binary files use [immutable blobs](large-files.md). A resource keeps its identity when storage changes. The space database publishes the current version pointer, metadata, index and events together.
 
 ### Content, metadata and events
 
@@ -106,7 +100,7 @@ nuum meta /projects/nuum/design
 nuum feed subscribe /projects/nuum/design
 ```
 
-- **Content.** `cat` reads exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
+- **Content.** `nuum cp` transfers exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
 - **Metadata.** `nuum meta` reports the ID, revision, creator, owner, active workflow, visible subscribers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based subscribers.
 - **Events.** Content changes, moves, metadata changes and messages share the space event stream. Starting a workflow on a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
@@ -136,7 +130,7 @@ In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects s
 
 Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate assignment and state filters against the active workflow. Evaluate relationship filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
-Maintain a SQLite FTS5 index per space over names, titles, descriptions and the complete current text of every stored file. Exclude previous versions, private messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
+Maintain a SQLite FTS5 index per space over names, titles, descriptions and current inline text. Exclude previous versions, private messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
 Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
@@ -198,7 +192,7 @@ Copy bytes and directory structure only. A new resource gets a fresh ID and norm
 
 ### One client, independent spaces
 
-For a copy between spaces, the CLI buffers a bounded snapshot from the source into a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
+For a copy between spaces, the CLI streams a pinned source snapshot to a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
 
 1. The source authorizes reads and supplies one consistent snapshot. The client uses each endpoint's own credentials. Neither service needs access to the other.
 2. The destination validates [file contents](#text-files-in-sqlite), write permissions, path bindings and revisions. Publish the entire upload and its events in one bounded [space commit](execution.md#from-snapshot-to-commit). A failed read, denied write, conflict or exceeded limit aborts staging without publishing a partial tree.
@@ -217,9 +211,9 @@ nuum exec 'cp /design/auth.md /design/review.md &&
 
 Each transfer stands alone. Copying a file back can overwrite edits made since the download. For a change that depends on existing content, read and edit in the same execution so [conflict detection](execution.md#conflict-detection) covers both steps.
 
-## Text revisions and headstones
+## File revisions and headstones
 
-Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable on the daemon with `--retention-days`. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
+Keep current content as long as the resource exists. Keep **every superseded file revision for 30 days** by default, configurable on the daemon with `--retention-days`. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
 
 ### Space versions and incremental review
 
@@ -235,8 +229,8 @@ nuum history show /docs/auth.md --at 1842
 Save the upper bound **after** processing succeeds. On the next pass use it as the exclusive lower bound. Start at 0 for a fresh review. Omitting `--until` uses the request snapshot. JSON includes both bounds, so a single request can also establish the next checkpoint. Reject negative, reversed or future bounds. A checkpoint belongs to one space and does not extend text retention.
 
 - `changed` lists each stable ID touched in the interval once, including metadata edits and reverted edits. Match either side of each transition using [subscription glob syntax](#subscriptions-and-replay). Report additions, modifications, deletions, renames and transient resources created and deleted between snapshots. Preserve both identities when a path is reused.
-- `diff` compares the text trees selected by the glob at the two endpoints. A move within scope retains its identity. Moving into scope adds the file and moving out removes it. Metadata, directories and intermediate edits produce no text hunks. Fail the whole request if a required text has expired. A curator can still enumerate changes and rebuild from a fresh snapshot.
-- `show --at` resolves the path or stable ID at that instant and returns its latest text at or before the requested version. Deletion leaves a gap until restoration. The file may have moved or been replaced since then. Historical reads inside `exec` see committed history at the script's starting snapshot.
+- `diff` summarizes blobs by size and type and compares the text trees selected by the glob at the two endpoints. A move within scope retains its identity. Moving into scope adds the file and moving out removes it. Metadata, directories and intermediate edits produce no text hunks. Fail the whole request if a required text has expired. A curator can still enumerate changes and rebuild from a fresh snapshot.
+- `show --at` resolves the path or stable ID at that instant and returns its latest inline text or blob descriptor at or before the requested version. Deletion leaves a gap until restoration. The file may have moved or been replaced since then. Historical reads inside `exec` see committed history at the script's starting snapshot.
 
 Retain a compact change ledger indefinitely. Store one transition per changed resource with its old and new path (either can be absent), kind and commit sequence. Use it for both conflict detection and history. Index by resource and path for historical lookup. The ledger holds no text. Check current space access for every query.
 
@@ -244,9 +238,9 @@ Retain a compact change ledger indefinitely. Store one transition per changed re
 
 ### Writing and reading versions
 
-Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the latest resource revision on the resource and identify the current text by its open retention window. Moves and metadata changes leave the current text version and its retention clock untouched.
+Store file versions by resource ID and revision. Each links to the author and commit time and holds inline text or an immutable blob reference. Store the latest resource revision on the resource and store `content_rev` as its current file version. Moves and metadata changes leave that version and its retention clock untouched.
 
-For each file whose text changes in a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
+For each file whose content changes in a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
 
 ```sh
 nuum history /design/auth.md
@@ -254,11 +248,11 @@ nuum history res-7h2k9abc --revision 14
 nuum restore res-7h2k9abc --revision 14
 ```
 
-File history lists revision, author and commit message. JSON also includes time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Validate the target ID and current revision at commit. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
+File history lists revision, author and commit message. JSON also includes time and availability. With `--revision` it returns inline text or a blob descriptor and download command. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old content and the restoring actor's attribution. Validate the target ID and current revision at commit. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
 
 ### Removal and recovery
 
-An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final text revision's retention clock, and records a **headstone** under the original ID. Archiving a directory freezes writes and posts throughout its subtree. Catalog archives are separate operations.
+An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final content revision's retention clock, and records a **headstone** under the original ID. Archiving a directory freezes writes and posts throughout its subtree. Catalog archives are separate operations.
 
 A headstone is a small, permanent record of the space, resource ID, last revision and deletion time. It reserves the ID while releasing the path. It contains no text or searchable excerpt. A caller authorized to inspect the deleted resource can distinguish a deleted target from an expired version. Other callers get the usual missing-or-inaccessible result. Ordinary listings and searches omit headstones.
 
@@ -266,14 +260,14 @@ Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. W
 
 - During the recovery window, an authorized restore by ID can revive the same resource as a new revision. Preserve the deletion in its history. If another resource now occupies its path, require a free destination. Never displace the replacement.
 - After expiry, the headstone still prevents ID reuse. A stale ID link cannot silently resolve to a new file at the old path.
-- Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [feed copy rules](routing.md#event-bodies).
+- Prune expired content in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [feed copy rules](routing.md#event-bodies).
 
 Handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
 
 ## Checks for implementation
 
 - Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, active workflow and subscribers survive both operations.
-- Round-trip an empty file and a 65,536-byte file with multibyte text and CRLF line endings. Verify a term at the very end is searchable. Reject 65,537 bytes, invalid UTF-8 and embedded NULs, even in a `.md` file.
+- Round-trip an empty file and a 65,536-byte file with multibyte text and CRLF line endings. Verify a term at the very end is searchable. Store 65,537 bytes, invalid UTF-8 and embedded NULs as blobs, even in a `.md` file.
 - Upload two 40 KiB files together. Repeat with one invalid file in a nested directory and verify the error names it and leaves the whole destination unchanged.
 - Copy a tree containing an empty directory, a text file without an extension and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
 - Copy between two explicit spaces with no default. Repeat using `:/` for one endpoint. Verify independent grants, destination-only events and no partial publication after a source read fails. Resolve both endpoints to the same space and reject a recursive self-copy.

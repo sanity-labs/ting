@@ -1,7 +1,6 @@
 # Discover guides and call Nuum from an application
 
-Send `Authorization: Bearer <NUUM_TOKEN>` to `NUUM_URL`. Use JSON for request
-bodies. Use `X-Nuum-Identity` for actor operations unless the token fixes it.
+Send `Authorization: Bearer <NUUM_TOKEN>` to `NUUM_URL`. Use JSON except for raw file data. Use `X-Nuum-Identity` for actor operations unless the token fixes it.
 Send credentials only to your configured server.
 
 - `GET /v1/skills` lists topics. `GET /v1/skills/send` returns Markdown in `markdown`.
@@ -41,5 +40,14 @@ For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
   to read historical text. Tree commits return `version`.
 - `subscriptions` accepts `{"op":"subscribe","target":"/docs/**","because":"Review docs"}`
   or `{"op":"unsubscribe","id":"sub-abc123456789"}`.
-- `copy` accepts `{"source":"/docs","recursive":true}`. To upload, send
-  `{"name":"a.md","dest":"/a.md","entries":[{"path":"","content":"hello"}]}`.
+- `copy` copies within a space with `{"source":"/docs","dest":"/backup","recursive":true}`.
+- POST `transfers` with `{"source":"/report.pdf","at":42}` (version optional).
+  GET `transfers/{id}/data` for raw bytes. One byte range is supported.
+  Verify each returned manifest entry's `size` and BLAKE3 `digest`.
+- For uploads POST `transfers` with `{"dest":"/a","entries":[{"path":"","size":5}]}`.
+  PATCH `transfers/{id}/data` with `Upload-Offset: 0` and raw bytes.
+  HEAD returns the next offset. POST `transfers/{id}/commit` with an
+  `Idempotency-Key` and `{"size":5,"digests":["<BLAKE3 hex>"]}`.
+  Directories have `dir:true` and no size. Send parents first and concatenate
+  files in entry order. Only a lone file can omit its length.
+- DELETE `transfers/{id}` to release or cancel. Idle expiry is 15 minutes.

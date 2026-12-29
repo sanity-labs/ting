@@ -21,7 +21,7 @@ fn meta(n: Node) -> Metadata {
         } else {
             FileType::File
         },
-        size: n.size.unwrap_or(0) as u64,
+        size: n.file.as_ref().map_or(0, |f| f.size),
         modified: date,
         created: date,
         mode: if n.dir() { 0o755 } else { 0o644 },
@@ -76,8 +76,9 @@ impl FileSystemExt for Fs {}
 impl FileSystem for Fs {
     async fn read_file(&self, p: &Path) -> FsResult<Vec<u8>> {
         self.run(|t| {
-            let n = t.node(&path(p)?)?;
-            t.content(&n)
+            let p = path(p)?;
+            let n = t.node(&p)?;
+            t.read_file(&n, &p)
         })
     }
     async fn read_file_bounded(&self, p: &Path, charge: ReadCharge<'_>) -> FsResult<Vec<u8>> {
@@ -117,7 +118,7 @@ impl FileSystem for Fs {
         self.run(|t| {
             let p = path(p)?;
             let mut bytes = if let Some(n) = t.get(&p)? {
-                t.content(&n)?
+                t.read_file(&n, &p)?
             } else {
                 vec![]
             };

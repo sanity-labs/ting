@@ -51,7 +51,7 @@ impl Tree {
             History::Diff(range) => self.range(range, true),
         }
     }
-    fn check_version(&self, at: i64) -> Result<()> {
+    pub(super) fn check_version(&self, at: i64) -> Result<()> {
         if !(0..=self.base).contains(&at) {
             return Err(invalid(format!(
                 "Expected a space version from 0 through {}",
@@ -60,12 +60,12 @@ impl Tree {
         }
         Ok(())
     }
-    fn text_revision(&self, id: &str, at: i64) -> Result<i64> {
+    pub(super) fn content_revision(&self, id: &str, at: i64) -> Result<i64> {
         Ok(self.db.prepare_cached(
             "SELECT revision FROM versions WHERE id=? AND revision<=? ORDER BY revision DESC LIMIT 1"
         )?.query_row(params![id,at],|r|r.get(0))?)
     }
-    fn show_at(&self, target: &str, at: i64) -> Result {
+    pub(super) fn at_path(&self, target: &str, at: i64) -> Result<(String, String, bool)> {
         self.check_version(at)?;
         let target = self.local(target)?;
         let (id, expected) = if target.starts_with('/') {
@@ -89,13 +89,18 @@ impl Tree {
         let path = path
             .filter(|p| expected.as_ref().is_none_or(|e| p == e))
             .ok_or_else(missing)?;
+        Ok((id, path, dir))
+    }
+    fn show_at(&self, target: &str, at: i64) -> Result {
+        let (id, path, dir) = self.at_path(target, at)?;
         if dir {
             return Err(invalid("Expected a file"));
         }
-        let revision = self.text_revision(&id, at)?;
-        let content = self.version(&id, revision)?;
-        Ok(json!({"space":self.space,"id":id,"path":path,"at":at,
-            "revision":revision,"content":content}))
+        let revision = self.content_revision(&id, at)?;
+        let mut result = self.version_value(&id, revision)?;
+        result["path"] = json!(path);
+        result["at"] = json!(at);
+        Ok(result)
     }
 
     fn range(&mut self, range: Range, diff: bool) -> Result {
@@ -126,32 +131,51 @@ impl Tree {
                 let before = change.before.as_deref().filter(|p| matcher.is_match(p));
                 let after = change.after.as_deref().filter(|p| matcher.is_match(p));
                 let old = before
-                    .map(|_| self.text_revision(&change.id, since))
+                    .map(|_| self.content_revision(&change.id, since))
                     .transpose()?;
                 let new = after
-                    .map(|_| self.text_revision(&change.id, until))
+                    .map(|_| self.content_revision(&change.id, until))
                     .transpose()?;
                 if old == new && before == after {
                     continue;
                 }
-                let read = |rev: Option<i64>| -> Result<String> {
-                    match rev {
-                        Some(r) => self.version(&change.id, r),
-                        None => Ok(String::new()),
-                    }
-                };
-                let (a, b) = if old == new {
-                    (String::new(), String::new())
+                let read = |rev: Option<i64>| rev.map(|r| self.version(&change.id, r)).transpose();
+                let (left, right) = if old == new {
+                    (None, None)
                 } else {
                     (read(old)?, read(new)?)
                 };
+                let a = left.as_ref().and_then(FileData::inline).unwrap_or_default();
+                let b = right
+                    .as_ref()
+                    .and_then(FileData::inline)
+                    .unwrap_or_default();
                 self.reads += a.len() + b.len();
                 if self.reads > BUDGET * 4 || Instant::now() >= deadline {
                     return Err(invalid(
                         "Diff exceeds execution limit. Narrow the glob or version range",
                     ));
                 }
-                append_diff(&mut output, before, after, &a, &b, deadline);
+                if [left.as_ref(), right.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(FileData::blob)
+                {
+                    let label = |f: Option<&FileData>| {
+                        f.map(|v| format!("{} ({} bytes)", v.kind(), v.size))
+                            .unwrap_or_else(|| "absent".into())
+                    };
+                    output.push_str(&format!(
+                        "diff --nuum {} {}\nBlob changed: {} → {}\n",
+                        before.unwrap_or("/dev/null"),
+                        after.unwrap_or("/dev/null"),
+                        label(left.as_ref()),
+                        label(right.as_ref())
+                    ));
+                } else {
+                    append_diff(&mut output, before, after, a, b, deadline);
+                }
+
                 if output.len() > BUDGET {
                     return Err(invalid(
                         "Diff exceeds 8 MiB. Narrow the glob or version range",

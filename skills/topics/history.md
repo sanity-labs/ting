@@ -25,7 +25,9 @@ nuum history res-7h2k9abc --revision 14
 nuum restore res-7h2k9abc --revision 14
 ```
 
-`show --at` finds the file and text in effect then. `--revision` requires an
-exact text revision. Superseded text expires after 30 days by default. If a
+`show --at` resolves the historical path. `--revision` selects an exact
+content revision. Both print inline text or a blob download command.
+Use `nuum cp --at 1842 :/clip.mp4 ./prior.mp4` to fetch exact bytes.
+Diff summarizes blobs by type and size. Old content expires after 30 days by default. If a
 diff needs expired text it fails. Rebuild from a fresh checkpoint using
 `changed --since 0` and `show --at` on live files.

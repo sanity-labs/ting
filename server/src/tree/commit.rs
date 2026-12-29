@@ -46,16 +46,16 @@ fn change(
     }
     Ok(())
 }
-fn index(tx: &Connection, n: &Node, p: &str, data: Option<&str>) -> Result<()> {
+fn index(tx: &Connection, n: &Node, p: &str) -> Result<()> {
     let fields = &n.meta["fields"];
     tx.execute(
         "INSERT INTO documents(rowid,name,title,description,content)
-        SELECT rowid,?,?,?,? FROM resources WHERE id=?",
+        SELECT r.rowid,?,?,?,v.content FROM resources r LEFT JOIN versions v
+            ON r.id=v.id AND r.content_rev=v.revision WHERE r.id=?",
         params![
             name(p),
             fields["title"].as_str(),
             fields["description"].as_str(),
-            data,
             n.id
         ],
     )?;
@@ -73,36 +73,33 @@ impl Tree {
     // Only the net change matters. Recovering old content explicitly always
     // creates a version, even if its bytes already match the current file.
     fn reduce(&mut self) -> Result<()> {
-        for (p, new) in std::mem::take(&mut self.staged) {
+        for (p, mut new) in std::mem::take(&mut self.staged) {
             if virtual_path(&p) {
                 continue;
             }
             let old = self.original(&p)?;
-            if let Some(n) = &new
-                && let Some(data) = &n.data
-            {
-                text(&p, data)?;
-            }
-            if old == new {
-                continue;
-            }
             if let (Some(o), Some(n)) = (&old, &new)
                 && o.id == n.id
                 && o.meta == n.meta
-                && o.size == n.size
+                && o.file.as_ref().map(|f| &f.digest) == n.file.as_ref().map(|f| &f.digest)
                 && !self
                     .actions
                     .iter()
-                    .any(|e| matches!(e,Effect::Restore(i) if *i==n.id))
-                && (n.dir() || self.content(o)? == self.content(n)?)
+                    .any(|e| matches!(e, Effect::Restore(i) if *i==n.id))
             {
                 continue;
+            }
+            if old.is_none() && new.is_none() {
+                continue;
+            }
+            if let Some(file) = new.as_mut().and_then(|n| n.file.as_mut()) {
+                file.install(&self.blob_dir())?;
             }
             self.staged.insert(p, new);
         }
         Ok(())
     }
-    fn validate(&self, tx: &Connection) -> Result<()> {
+    pub(super) fn validate(&self, tx: &Connection) -> Result<()> {
         self.workflow_reads.validate(self, tx)?;
         if let Some(base) = self.subscription_snapshot.get()
             && base != Self::subscription_seq(tx)?
@@ -192,23 +189,7 @@ impl Tree {
         for (p, new) in &self.staged {
             let Some(n) = new else { continue };
             let before = old.get(&n.id);
-            // Kept files still have a current version. Fetch a single
-            // original at a time, even for a large directory move.
-            let original: Option<String> = if before.is_some() && !n.dir() {
-                Some(
-                    tx.prepare_cached(
-                        "SELECT content FROM versions WHERE id=? AND expires IS NULL",
-                    )?
-                    .query_row([&n.id], |r| r.get(0))?,
-                )
-            } else {
-                None
-            };
-            let old_text = original.as_deref();
-            let data = match &n.data {
-                Some(d) => Some(text(p, d)?),
-                None => old_text,
-            };
+            let data = n.file.as_ref().and_then(FileData::inline);
             let restored = self
                 .actions
                 .iter()
@@ -222,6 +203,20 @@ impl Tree {
                     return Err(conflict("Resource already restored"));
                 }
             }
+            let mut revision = None;
+            if let Some(file) = &n.file {
+                if let Some((_, old)) = before
+                    && !restored
+                    && old.file.as_ref().is_some_and(|f| f.digest == file.digest)
+                {
+                    revision = old.content_rev;
+                } else {
+                    expire(tx, &n.id, expiry)?;
+                    tx.execute("INSERT INTO versions(id,revision,content,size,digest,binary) VALUES(?,?,?,?,?,?)",
+                        params![n.id,seq,data,file.size,file.digest,file.binary])?;
+                    revision = Some(seq);
+                }
+            }
             tx.execute(
                 "INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)",
                 params![
@@ -232,23 +227,14 @@ impl Tree {
                     at,
                     a,
                     n.meta.to_string(),
-                    data
+                    revision
                 ],
             )?;
             tx.execute(
                 "INSERT INTO changes VALUES(?,?,?,?,?)",
                 params![seq, n.id, before.map(|b| b.0), p, n.dir()],
             )?;
-            index(tx, n, p, data)?;
-            if let Some(content) = data
-                && (Some(content) != old_text || restored)
-            {
-                expire(tx, &n.id, expiry)?;
-                tx.execute(
-                    "INSERT INTO versions VALUES(?,?,?,NULL)",
-                    params![n.id, seq, content],
-                )?;
-            }
+            index(tx, n, p)?;
             let moved = before.map(|b| b.0).filter(|old| *old != p);
             let kind = if n.meta["archived"] == true {
                 "resource.archived"
@@ -280,7 +266,7 @@ impl Tree {
                 return Err(conflict(&format!("Finish {wf} before archiving {p}")));
             }
         }
-        tx.execute("UPDATE versions SET content=NULL WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND content IS NOT NULL LIMIT 256)",[at])?;
+        tx.execute("UPDATE versions SET content=NULL,retained=0 WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND retained=1 LIMIT 256)",[at])?;
         Ok(())
     }
     fn effects(&self, tx: &Connection, reg: &Connection, at: i64) -> Result<()> {
@@ -389,7 +375,7 @@ impl Tree {
         self.reduce()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
-        if self.actions.is_empty() && self.staged.is_empty() {
+        if self.actions.is_empty() && self.staged.is_empty() && !req.path.ends_with("/commit") {
             access(&*self.app.db()?, req, &self.space, &self.actor)?;
             return Ok(out);
         }

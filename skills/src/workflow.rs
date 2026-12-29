@@ -26,7 +26,7 @@ pub struct StartOptions {
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Workflow {
-    /// Create a new text file from stdin and start work atomically
+    /// Create a new text file (up to 64 KiB) from stdin and start work atomically
     Create {
         /// Unused absolute file path in an existing directory
         target: String,

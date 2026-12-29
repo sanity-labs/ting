@@ -1,16 +1,20 @@
 CREATE TABLE IF NOT EXISTS resources(
  id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, parent TEXT NOT NULL,
  revision INTEGER NOT NULL, updated INTEGER NOT NULL, actor TEXT NOT NULL,
- meta TEXT NOT NULL, content TEXT CHECK(content IS NULL OR
- (length(CAST(content AS BLOB))<=65536 AND instr(content,char(0))=0))
+ meta TEXT NOT NULL, content_rev INTEGER, FOREIGN KEY(id,content_rev) REFERENCES versions(id,revision)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS children ON resources(parent);
 CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5(name,title,description,content);
 CREATE TABLE IF NOT EXISTS versions(
  id TEXT NOT NULL, revision INTEGER NOT NULL REFERENCES commits(seq),
- content TEXT, expires INTEGER, PRIMARY KEY(id,revision)
+ content TEXT, expires INTEGER, size INTEGER NOT NULL CHECK(size>=0),
+ digest TEXT NOT NULL, binary INTEGER NOT NULL, retained INTEGER NOT NULL DEFAULT 1,
+ CHECK((content IS NOT NULL)=(retained=1 AND binary=0 AND size<=65536)),
+ CHECK(content IS NULL OR (binary=0 AND size<=65536 AND size=length(CAST(content AS BLOB)))),
+ PRIMARY KEY(id,revision)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS expiring ON versions(expires) WHERE expires IS NOT NULL AND content IS NOT NULL;
+CREATE INDEX IF NOT EXISTS expiring ON versions(expires) WHERE expires IS NOT NULL AND retained=1;
+CREATE INDEX blob_refs ON versions(digest) WHERE retained=1 AND content IS NULL;
 CREATE TABLE IF NOT EXISTS deleted(
  id TEXT PRIMARY KEY, revision INTEGER NOT NULL, deleted INTEGER NOT NULL, path TEXT NOT NULL, meta TEXT NOT NULL
 ) STRICT;

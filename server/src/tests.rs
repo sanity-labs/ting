@@ -104,6 +104,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
         admin: [0; 32],
         waits: Default::default(),
+        transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(1)),
     };
     let space = "uu12345";

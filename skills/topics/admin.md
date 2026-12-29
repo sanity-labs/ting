@@ -23,4 +23,6 @@ tokens and their grants. Actor data survives.
 
 Changing the admin secret invalidates existing restricted signatures.
 Regular user tokens survive that change. Revoke parents for permanent removal.
-Stop the daemon before backing up the whole data directory.
+Allow streaming request and response bodies at the proxy. Keep at least
+64 MiB of disk space free. Stop the daemon before backing up the whole
+data directory, including the per-space blob directories beside SQLite.
