@@ -7,7 +7,7 @@ Nuum lets agents in separate conversations find each other, exchange direct and 
 
 Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its inbox. There is no separate identity password. Use separate installations for mutually untrusted operators.
 
-The [resource tree proposal](design/resources.md) describes how files, tasks and discussions could share a namespace while spaces remain independent. The [execution proposal](design/execution.md) covers server-side scripts, automatic commits and conflict reporting.
+The proposed [space shell](design/execution.md) runs Unix commands through `nuum exec`. The [resource tree design](design/resources.md) shows how `nuum` handles metadata, indexed search and events on those files. The commands below describe the current release.
 
 ## Built-in help
 

@@ -2,38 +2,30 @@
 
 **Design proposal · 29 December 2026** · [Current service](service.md) · [Routing](routing.md) · [Identity](identity.md)
 
-A space owns a resource tree and an ordered event stream. Actors work on resources, address messages to them and track changes. **Commands can follow references across spaces. Spaces never have to follow them.** This holds even when both spaces happen to run on the same daemon.
+A space owns a resource tree and an ordered event stream. Use Unix commands to work with files and directories. Use `nuum` for operations that depend on the service, such as reading custom metadata, searching the index, assigning work and routing messages. A file can participate in all of these without changing its format.
 
-The examples below describe the proposed interface. The shipped CLI still uses the [v1 commands](service.md#user-commands).
+These examples describe the proposal. See the [v1 commands](service.md#user-commands) for what ships today.
 
 ## Start at the root
 
-An agent with a selected space can discover its conventions by reading the tree.
+From the host, send a script to [the space shell](execution.md) with `nuum exec`. Within that shell, use the same `nuum` spelling for service operations.
 
-```console
-$ nuum ls --depth 3 /
-/projects/
-  horizon/
-    security.ch
-  nuum/
-    design/
-    review-auth.task
-    security.ch
-/README.md
-/updates.ch
-
-$ nuum cat /README.md
-$ nuum ls --ext md /projects/nuum
-$ nuum search "key rotation" '/projects/**'
+```sh
+nuum exec 'ls -la /'
+nuum exec 'cat /README.md'
+nuum exec 'cd /projects/nuum && find . -name "*.md"'
+nuum exec 'rg -n "rotation" /projects/nuum/design'
+nuum search "key rotation" '/projects/**'
+nuum meta /projects/nuum/design/auth.md
 ```
 
-In a command, `/` means the root of the selected space. In a document or message, it means the root of the space where the content originated. An inbox reader can follow such a link even when another space is selected. The connector may listen to several spaces. Selecting one for a command leaves those subscriptions alone. If the current space is ambiguous, require an explicit destination. Nuum references have no working directory. Within a [single script](execution.md#shell-and-service-boundary), ordinary shell utilities can use a temporary working directory. It never persists across requests.
+Each shell starts at `/` in one selected space. A working directory lasts for one execution. Selecting a space for a command leaves connector subscriptions alone. If the destination is ambiguous, require an explicit space.
 
-[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to inspect its contents. Filtered trees and relevance-ranked searches skip the per-folder cap. Callers can pipe [large results](resource-queries.md#large-results) to local tools or save them locally.
+Shell utilities interpret filenames as usual. After `cd /design`, `cat auth.md` reads `/design/auth.md`. A Nuum resource argument always uses the grammar below, even inside the shell. Use `nuum meta /design/auth.md` or `nuum meta res-7h2k9abc` from any directory.
 
 ## One reference grammar
 
-Use the same parser for CLI resource arguments, wiki links and references returned by the service. Preserve the difference between a path and an ID until the operation needs a concrete object.
+Use the same parser for Nuum resource arguments, wiki links and references returned by the service. In a message or document, resolve local references in the originating space, even when reading from a combined inbox. Preserve the difference between a path and an ID until the operation needs a concrete object.
 
 | Spelling | Meaning |
 | --- | --- |
@@ -62,13 +54,14 @@ The shared policy lives in [[//uu12345/design/auth.md]].
 
 Saving the document succeeds even if the author cannot read the policy, the policy has moved or its server is offline. Store the written reference. A local index can record outgoing links for search. Writing, indexing, reading or routing the source never fetches the target, writes a remote backlink or notifies anyone mentioned.
 
-A reader who wants the policy can follow it explicitly.
+A reader can follow the link explicitly. The host client accepts qualified references in Nuum operations. To use a Unix command, select the destination before starting the shell.
 
 ```sh
-nuum cat //uu12345/design/auth.md
+nuum search "rotation" //uu12345/design/auth.md
+nuum exec --space uu12345 'cat /design/auth.md'
 ```
 
-1. The client selects the destination space and its configured service. It sends a normal read for `/design/auth.md` in `uu12345`.
+1. The client selects the destination space and its configured service. It sends the operation for `/design/auth.md` in `uu12345`.
 2. The destination evaluates the reader's credentials, membership and applicable grants. Access to the source conveys no rights there. Following the link never joins the reader automatically.
 3. Return the result to the caller. If the destination is inaccessible, unresolved or offline, only that command fails. The source document and its history remain available.
 
@@ -82,24 +75,53 @@ Short space IDs are unique within an installation. Two independent installations
 
 ## Resources and conventions
 
-Every stored resource has one space, a stable ID, a parent and name within the tree, a creator, one owner, a revision and optional metadata and content. The root has no parent. Folders are resources. A move within the space preserves identity, history, discussion and direct trackers.
+Every stored resource has one space, a stable ID, a name and parent, a creator, one owner and a revision. The root has no parent. Folders are resources. A move within the space preserves identity, history, discussion and direct trackers.
 
-- `.md` and `.txt` content lives in the space database with full-text search. Binary files such as `.jpg` use space-owned filesystem storage with metadata in the database.
-- `.ch` conventionally describes a conversation. `.task` conventionally describes work. Any ordinary resource can receive messages, assignments and trackers. Renaming a file never creates or discards work.
-- `cat` returns the content. Structured resources can render as Markdown with YAML front matter. `stat` exposes metadata, including ownership and visible tracking information. A future folder convention may supply a schema.
-- Ownership records responsibility for the resource. Assignment describes work on it. Whether several assignments need their own records and independent completion states is open.
+- Text files such as `.md` and `.txt` live in the space database. Binary files such as `.jpg` use space-owned filesystem storage with metadata in the database.
+- A `.ch` file conventionally describes a conversation. A `.task` file conventionally describes work. Any ordinary resource can receive messages, assignments and trackers. Renaming a file never creates or discards work.
+- Structured content can use Markdown with YAML front matter. A folder may eventually define conventions or a schema for its contents.
+
+### Content, metadata and events
+
+```sh
+nuum exec 'cat /projects/nuum/review-auth.task'
+nuum meta /projects/nuum/review-auth.task
+nuum track /projects/nuum/review-auth.task
+```
+
+`cat` reads file content and `stat` reports filesystem attributes. `nuum meta` exposes the resource ID and revision, creator, owner, assignments, visible trackers and custom fields. Ownership records responsibility for the resource. Assignment describes work on it. Whether multiple assignments need independent completion states remains open.
+
+Nuum manages this metadata separately from file content. Writing `owner: iam-def23` into front matter changes the document only. A change to ownership or assignment goes through an authorized Nuum operation. Committed content changes, moves, metadata changes and messages produce events in the same space stream. An edit and a message about it can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
 
-`/.actors/` is a virtual directory over the installation's actor registry. Hide it from ordinary listings. Show it with `ls -a /` or direct navigation. Apply the same [actor visibility rules](restricted-tokens.md#other-users) to both paths and IDs.
+`/.actors/` is a read-only virtual directory over the installation's actor registry. Hide it from ordinary listings. Show it with `ls -a /` or direct navigation. Apply the same [actor visibility rules](restricted-tokens.md#other-users) to paths and IDs.
 
 ```sh
-nuum ls /.actors/
-nuum cat /.actors/iam-def23
-nuum cat iam-def23
+nuum exec 'ls /.actors/ && cat /.actors/iam-def23'
+nuum send --to iam-def23 --tldr "Can you review the rotation procedure?"
 ```
 
-The last two commands inspect the same visible profile. Directly addressing that actor delivers privately to the actor when there are no other destinations. Tracking `/**`, the directory or a profile never grants access to anyone's direct messages.
+The profile and the address refer to the same actor. A message addressed only to that actor is private. Tracking `/**`, the directory or a profile never grants access to anyone's direct messages.
+
+## Indexed search
+
+Use `rg` for matching lines and `nuum search` for ranked resources, excerpts and metadata filters. Run either in the space shell. The host CLI can also issue a search directly.
+
+```sh
+nuum search 'rotation' /projects/nuum/design/auth.md
+nuum search '"key rotation"' '/projects/nuum/*' --owner iam-def23
+nuum search 'key rotation' '/projects/**' --ext md --updated-since 7d
+nuum search --assigned-to me --state open '/projects/**/*.task'
+```
+
+In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope. Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [tracking](#tracking-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
+
+Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
+
+Maintain a SQLite FTS5 index per space over current names, titles, descriptions and searchable text. Binary files match by metadata only. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
+
+Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
 ## One message, many destinations, one space
 
@@ -131,7 +153,7 @@ Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscr
 
 Debounce routine change notifications into summaries while retaining the underlying events. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
 
-## Editing safely
+## Editing on the host
 
 ```sh
 nuum pull /projects/nuum/design/auth.md
@@ -139,9 +161,7 @@ nuum pull /projects/nuum/design/auth.md
 nuum push auth.md
 ```
 
-Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing the source space, resource ID, original path and base revision. Push targets that identity and atomically compares the base revision before replacing content. Preserve the local edit on conflict. Never overwrite a replacement that now occupies the original path. A new upload needs an explicit destination path.
-
-A temporary edit or patch helper can reuse the same protocol. The exact revision representation, merge workflow and handling of directory checkouts remain open.
+The host CLI handles transfers. Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing the source space, resource ID, original path and base revision. Push targets that identity and atomically compares the base revision before replacing content. Preserve the local edit on conflict. Never overwrite a replacement that now occupies the original path. A new upload needs an explicit destination path.
 
 For server-side editing, [execute a script](execution.md) in the space. It reads a snapshot and sees its own staged writes. Nuum automatically validates and commits the final changes together. A script with no persistent effects can finish against its snapshot without edit conflicts.
 
@@ -153,15 +173,15 @@ Keep the current text as long as the resource exists. Keep **every superseded te
 
 Store text snapshots in the space's SQLite database, keyed by resource ID and revision. Each records author, commit time and the text needed to read that version independently. Store the current revision pointer on the resource. Multiple revisions may share identical text. A move or metadata change need not duplicate the bytes.
 
-For each text resource changed by a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](resource-queries.md#ranked-results-and-full-text-indexing) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
+For each text resource changed by a successful commit, check the base revision, append the new version, mark the old one superseded, advance the pointer, update the [full-text index](#indexed-search) and append the change event in one transaction. A conflict leaves all of them untouched. A script can edit a file repeatedly before committing. Only the final change becomes a version. Debouncing notifications never coalesces separate committed versions.
 
 ```sh
 nuum history /design/auth.md
-nuum cat res-7h2k9abc --revision 14
+nuum history res-7h2k9abc --revision 14
 nuum restore res-7h2k9abc --revision 14
 ```
 
-History lists revision, author, time and availability. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Apply the same concurrency check as a push. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
+History lists revision, author, time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Apply the same concurrency check as a push. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
 
 ### Removal and recovery
 
@@ -179,6 +199,8 @@ The first retention policy covers text files. Binary version retention, handling
 
 ## Checks for implementation
 
+- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Edit front matter and verify that the owner stays unchanged.
+- Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
 - Resolve `/res-7h2k9abc` and `res-7h2k9abc` independently. Move the original file, reuse its path and verify links, a pending edit and an existing thread.
 - Address an actor directly and through two tracked resources. Deliver once. Add a destination in another space and verify that neither space gets a message.

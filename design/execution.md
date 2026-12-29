@@ -1,6 +1,6 @@
 # Executing commands in a space
 
-**Design proposal · 29 December 2026** · [Resource trees](resources.md) · [Queries and results](resource-queries.md) · [Current service](service.md)
+**Design proposal · 29 December 2026** · [Resource trees](resources.md) · [Indexed search](resources.md#indexed-search) · [Current service](service.md)
 
 **Run a script against one consistent view. Commit automatically if it has persistent effects.** An execution that only reads can finish against its snapshot even if every file it saw has since changed.
 
@@ -31,13 +31,43 @@ The recipient gets the line from the edited document as the message body. The ed
 
 ## Shell and service boundary
 
-Run a fresh [Bashkit](https://github.com/everruns/bashkit) interpreter in `nuumd` for each request. The lightweight client sends a script and receives a result. Direct CLI and API operations remain available. They call the same Rust service functions as the shell.
+Run a fresh [Bashkit](https://github.com/everruns/bashkit) interpreter in `nuumd` for each request. The lightweight client sends a script and receives a result. Inside the script, use Unix commands for files and a single virtual `nuum` command for service operations.
+
+```sh
+nuum exec --read-only <<'BASH'
+cd /design || exit 1
+ls -la
+sed -n '40,80p' auth.md
+nuum meta /design/auth.md
+nuum search 'rotation' '/design/**'
+BASH
+```
 
 - Mount the selected space at `/` through a permission-aware virtual filesystem. Read SQLite text and immutable blob content on demand. Never materialize the whole tree for a script.
-- Use familiar shell commands for traversal, pipes, redirection, line selection and editing. Commands such as `rg` and `sed` use Bashkit's supported syntax. Nuum's indexed `search` returns ranked documents and excerpts.
-- Register domain operations as [Clap builtins](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Share argument definitions, help and [embedded guides](../skills/README.md) with the CLI. Expose a virtual `nuum` with commands such as `send`, `assign` and `track`. Short names can call the same handlers. Pass data through virtual stdin and stdout.
-- Bind the space, actor and credential outside the interpreter. Do not expose credentials, identity overrides, admin operations, subprocesses, host files or network access. A shell path cannot select a different space. Resolve [cross-space references](resources.md#a-link-is-passive) in the client before starting a separate request.
-- Give each script a private writable `/tmp`, including in read-only executions. Discard it on exit. It creates no revisions or events. Callers can [save output locally](resource-queries.md#large-results) for later use.
+- Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
+- Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum assign`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
+- Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
+- Keep connector control, local transfers, token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
+
+### Output and redirection
+
+Send results to stdout and diagnostics to stderr. The location of a redirect determines where the bytes go.
+
+```sh
+# Save the result on the host for later turns.
+nuum search 'rotation' '/projects/**' > findings.txt
+sed -n '80,120p' findings.txt
+
+# Limit output before it crosses the network.
+nuum exec --read-only 'tree -L 2 /projects | head -n 40'
+
+# Stage an ordinary file in the space.
+nuum exec 'nuum search "rotation" /projects > /reports/rotation.txt'
+```
+
+Within a script, `/tmp` is private, writable scratch space even in read-only mode. Discard it on exit without revisions or events. Redirecting to an ordinary space path requires write access and stages an edit. Defer server-managed `/.tmp` results until clients need reuse across requests.
+
+Keep pipelines and redirected output free of display cutoffs and preview banners. If a hard limit interrupts a result, report incomplete output on stderr and return a nonzero status. The [inbox](routing.md#one-ledger-across-spaces) keeps its own paging contract.
 
 ### Allow only commands needed for space work
 
@@ -48,7 +78,7 @@ Keep one explicit allowlist in Nuum. A Bashkit upgrade must never silently expos
 | Inspect resources | `ls`, `tree`, `find`, `stat`, `cat`, `head`, `tail`, `wc` |
 | Process text and pipelines | `rg`, `sed`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
 | Edit the virtual tree | `mkdir`, `cp`, `mv`, `rm` and redirection through the staged filesystem |
-| Nuum operations | Approved subcommands of `nuum` and their explicit aliases, subject to the same commit rules |
+| Nuum operations | Approved subcommands of `nuum`, subject to the same commit rules |
 
 Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` builtin. Use it to filter JSON inside the space before returning results to the client. For example, list the slugs of available guides.
 
@@ -64,7 +94,7 @@ Compare the effective command inventory with the reviewed list on upgrades. Gene
 
 ### Permissions and limits
 
-Enforce read-only access at the filesystem and service boundaries. Reject changes to space resources through redirection, `sed -i`, renames and domain actions such as `send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
+Enforce read-only access at the filesystem and service boundaries. Reject changes to space resources through redirection, `sed -i`, renames and domain actions such as `nuum send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
 
 Bound execution time, commands, memory, filesystem reads, staged bytes, result bytes and concurrent executions. Keep those limits in the Nuum filesystem adapter too. Bashkit's [configuration guide](https://github.com/everruns/bashkit/blob/main/docs/configuration.md) describes the limits a custom filesystem must supply.
 
@@ -141,6 +171,8 @@ A disposable Bashkit 0.25.0 probe used an in-memory filesystem and a mock Clap c
 
 Before enabling mutations, test these cases against real space storage.
 
+- Compare a search run on the host with the same `nuum search` inside the shell. Check that shell help lists only permitted operations and that a qualified reference cannot escape the selected space.
+- Redirect output locally, to scratch and to a space path. Only the space path creates a revision. Force an output limit and verify a nonzero status and no commit.
 - Hold a reader open across another commit. Its two reads agree and it returns without a conflict. Repeat with a net-zero edit.
 - Race two independent edits and then two edits to the same file. Both independent edits succeed. Only one competing edit succeeds.
 - Change two files read by a script that only sends a message. Report both conflicts and deliver nothing. Repeat with a newly matching file in a formerly empty glob.
