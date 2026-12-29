@@ -33,7 +33,7 @@ Tasks
   In progress  wf-abc123xy  /release.md  "Verify the rollback procedure"
   Pending      wf-7h2k9abc  /docs/cli.md
   Completed    wf-6p7k9abc  /checklist.md
-  Reassigned   wf-4k3j2abc  /deploy.md → Mira
+  Reassigned   wf-4k3j2abc  /deploy.md → Mira (iam-7h2k9)
 
 Catch-up · 420 → 1665 · 1,245 events
 
@@ -95,7 +95,9 @@ Use the current [workflow](workflows.md) snapshot for active work and the
 existing assignment intervals for transitions. Deduplicate by workflow ID.
 If a task comes back, show its current state once. Otherwise show the last
 relevant transition. A task handed off and later completed by someone else
-stays a handoff for the former assignee. Show the successor only if visible.
+stays a handoff for the former assignee. When the successor is visible,
+show both their display name and IAM, as in `Mira (iam-7h2k9)`. Otherwise
+omit both fields.
 Never infer responsibility from an ordinary subscription.
 
 When empty, say `No tasks assigned`. If all rows are historical, add
