@@ -96,6 +96,7 @@ struct Edit {
 
 struct View {
     query: Query,
+    forward: Option<Query>,
     // Streams retain only a forward position. State views retain a bounded window.
     seen: Option<i64>,
     state: Option<Vec<Value>>,
@@ -144,7 +145,8 @@ impl Views {
         // Validate the whole edit before replacing any view.
         self.map.retain(|k, v| wanted.get(k) == Some(&v.query));
         for (id, query) in wanted {
-            self.map.entry(id).or_insert(View {
+            self.map.entry(id).or_insert_with(|| View {
+                forward: query.stream().map(|_| query.forward_batch()),
                 query,
                 seen: None,
                 state: None,
@@ -182,10 +184,13 @@ impl Views {
                 .iter()
                 .map(|name| {
                     let v = &self.map[name];
-                    (
-                        &v.query,
-                        v.seen.or_else(|| v.query.stream().and_then(|s| s.after)),
-                    )
+                    let after = v.seen.or_else(|| v.query.stream().and_then(|s| s.after));
+                    let read = if after.is_some() {
+                        v.forward.as_ref().unwrap_or(&v.query)
+                    } else {
+                        &v.query
+                    };
+                    (read, after)
                 })
                 .collect::<Vec<_>>();
             let pages = match query::batch(app, req, &group, &reads) {
@@ -358,7 +363,7 @@ async fn run(
             },
             event=rx.recv(),if !dirty.pending()=>{
                 dirty.mark(event.unwrap_or(None));
-                sleep(Duration::from_millis(15)).await;
+                sleep(Duration::from_millis(10)).await;
                 for _ in 0..512{
                     match rx.try_recv(){
                         Ok(e)=>dirty.mark(e),

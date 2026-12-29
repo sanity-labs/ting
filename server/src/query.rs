@@ -102,6 +102,15 @@ impl Query {
             _ => None,
         }
     }
+    // A viewport may start with just one row. Forward delivery should drain
+    // a burst in bounded batches independent of that initial window.
+    pub fn forward_batch(&self) -> Self {
+        let mut q = self.clone();
+        if let Self::Messages(s) | Self::Events(s) | Self::History(s) | Self::Feed(s) = &mut q {
+            s.limit = 500;
+        }
+        q
+    }
     pub fn group(&self) -> &str {
         match self {
             Self::Spaces { .. } | Self::Actors { .. } => "registry",

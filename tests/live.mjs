@@ -110,17 +110,17 @@ await call("spaces/"+other+"/messages",{to:["/"],tldr:"second space"});
 let second=await next();
 if (!second.space) second=await next();
 assert.equal(index(second).other.append[0].tldr,"second space");
-const script=Array.from({length:9},(_,i)=>"nuum send --to /b --tldr row"+i).join("; ");
+const script=Array.from({length:509},(_,i)=>"nuum send --to /b --tldr row"+i).join("; ");
 await call(base+"/exec",{script});
 const rows=[];
 let position;
-while (rows.length<9) {
+while (rows.length<509) {
   const changes=index(await next());
   assert.deepEqual(Object.keys(changes),["ledger"]);
   rows.push(...changes.ledger.append);
   position=changes.ledger.through;
 }
-assert.deepEqual(rows.map(r=>r.tldr),Array.from({length:9},(_,i)=>"row"+i));
+assert.deepEqual(rows.map(r=>r.tldr),Array.from({length:509},(_,i)=>"row"+i));
 const latest=await call("query",ledger);
 assert.deepEqual(latest.items,rows.slice(-2));
 const older=await call("query",{...ledger,before:latest.items[0].seq});

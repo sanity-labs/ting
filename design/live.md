@@ -92,14 +92,14 @@ or by personal feed ordinal.
 
 For a stream snapshot, `more` means older rows are available. Ask for `before`
 the oldest row in a separate HTTP call. For a forward scan it means newer rows
-remain. The socket sends these automatically. A state view and a stream can
+remain. The socket sends these automatically in batches of up to 500 rows, independent of the initial window. A state view and a stream can
 describe the same SQLite snapshot while the stream still has rows to transmit.
 Apply each batch together and allow for this catch-up.
 
 ## Implementation boundaries
 
 A bounded in-memory broadcast carries registry and space wakeups. Each socket
-coalesces for 15 ms and groups affected views by source. A lagged receiver
+coalesces for 10 ms and groups affected views by source. A lagged receiver
 refreshes from durable state. Each space group shares one reader transaction.
 The first implementation compares bounded state windows per socket. Repeated
 queries across sockets can be shared later if measurement warrants it.
