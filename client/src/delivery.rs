@@ -50,8 +50,12 @@ pub fn summary(v: &Value) -> String {
         }
     }
     s += &format!("\nTLDR     {}", v["tldr"]);
-    if v["has_body"] == true && qualified(reference).is_ok() {
-        s += &format!("\nRead more  nuum read {reference}")
+    if v["has_body"] == true && v.get("body").is_none() && qualified(reference).is_ok() {
+        if let Some(n) = v["ordinal"].as_i64() {
+            s += &format!("\nRead more  nuum feed show {n}")
+        } else {
+            s += &format!("\nRead more  nuum read {reference}")
+        }
     }
     s
 }
@@ -66,7 +70,7 @@ pub fn render(batch: &Value) -> String {
     let uu = text(&batch["space"]);
     let bid = text(&batch["batch_id"]);
     if part(uu).is_ok() && part(bid).is_ok() {
-        out += &format!("\nMark read  nuum events ack {uu} {bid}")
+        out += &format!("\nMark read  nuum feed ack {bid}")
     }
     out
 }
@@ -219,7 +223,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
                 Ok(false) => break,
                 Err(e) => {
                     eprintln!(
-                        "{route} delivery failed: {e}. Batch remains unread. Use nuum events {}",
+                        "{route} delivery failed: {e}. Batch remains unread. Use nuum feed poll --space {}",
                         safe(&batch["space"])
                     );
                     if route == "stdout" {

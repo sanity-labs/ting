@@ -38,16 +38,18 @@ fn actor<T>(
 }
 
 const COLS: &str = "ordinal,envelope,batch_id,read_at_ms,routed_ms";
+fn delivery(r: &rusqlite::Row) -> Result {
+    let mut v: Value = serde_json::from_str(&r.get::<_, String>(1)?).map_err(|_| unavailable())?;
+    v["ordinal"] = json!(r.get::<_, i64>(0)?);
+    v["batch_id"] = json!(r.get::<_, Option<String>>(2)?);
+    v["read_at_ms"] = json!(r.get::<_, Option<i64>>(3)?);
+    v["routed_ms"] = json!(r.get::<_, i64>(4)?);
+    Ok(v)
+}
 fn events(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Value>> {
     let mut out = vec![];
     while let Some(r) = rows.next()? {
-        let mut v: Value =
-            serde_json::from_str(&r.get::<_, String>(1)?).map_err(|_| unavailable())?;
-        v["ordinal"] = json!(r.get::<_, i64>(0)?);
-        v["batch_id"] = json!(r.get::<_, Option<String>>(2)?);
-        v["read_at_ms"] = json!(r.get::<_, Option<i64>>(3)?);
-        v["routed_ms"] = json!(r.get::<_, i64>(4)?);
-        out.push(v)
+        out.push(delivery(r)?)
     }
     Ok(out)
 }
@@ -58,7 +60,7 @@ pub fn copy(app: &App, a: &str, space: &str, id: &str) -> Result<Option<messages
     }
     app.routers.run(a, |db| {
         let mut q = db.prepare_cached(
-            "SELECT envelope,body_id FROM inbox WHERE space=? AND envelope->>'id'=?",
+            "SELECT envelope,body_id FROM feed WHERE space=? AND envelope->>'id'=?",
         )?;
         let mut rows = q.query(params![space, id])?;
         let Some(row) = rows.next()? else {
@@ -76,22 +78,58 @@ fn ordinal(s: &str) -> Result<i64> {
     s.parse()
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("Expected a positive inbox ordinal"))
+        .ok_or_else(|| invalid("Expected a positive feed ordinal"))
 }
-pub fn lookup(app: &App, req: &Call, a: &str, key: &str) -> Result {
+pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
     let ord = ordinal(key)?;
     if !app.routers.exists(a)? {
         return Err(missing());
     }
-    let mut row = actor(app, req, a, move |db| {
-        let mut q = db.prepare(&format!("SELECT {COLS} FROM inbox WHERE ordinal=?"))?;
-        events(q.query([ord])?)?.pop().ok_or_else(missing)
-    })?;
-    messages::recipients(req, a, std::slice::from_mut(&mut row));
-    Ok(row)
+    let view = req.param("view");
+    if !matches!(view, None | Some("subscriptions" | "reference")) {
+        return Err(invalid("Unknown feed view"));
+    }
+    actor(app, req, a, |db| {
+        let mut q = db.prepare_cached(&format!(
+            "SELECT {COLS},space,body_id,subscription_ids FROM feed WHERE ordinal=?"
+        ))?;
+        let mut rows = q.query([ord])?;
+        let row = rows.next()?.ok_or_else(missing)?;
+        let mut v = delivery(row)?;
+        if view == Some("reference") {
+            return Ok(json!({"reference":v["reference"]}));
+        }
+        let space: String = row.get(5)?;
+        let ids: String = row.get(7)?;
+        let direct = v["to"]
+            .as_array()
+            .is_some_and(|to| to.iter().any(|id| id == a));
+        let body: Option<String> = if view == Some("subscriptions") {
+            v = json!({});
+            None
+        } else {
+            messages::recipients(req, a, std::slice::from_mut(&mut v));
+            v["body"] = Value::Null;
+            row.get(6)?
+        };
+        v["direct"] = json!(direct);
+        v["subscriptions"] = json!([]);
+        if ids != "[]" || body.is_some() {
+            app.workers.run(&space, |source| {
+                if ids != "[]" {
+                    v["subscriptions"] = tree::explanation(source, a, &space, &ids)?;
+                }
+                if body.is_some() {
+                    v["body"] = messages::body(source, body)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(v)
+    })
 }
-pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>) -> Result {
-    let space = one.or(req.param("space")).map(str::to_owned);
+pub fn feed(app: &App, req: &Call, a: &str) -> Result {
+    let space = req.param("space").map(str::to_owned);
     let live = {
         let db = app.db()?;
         if let Some(n) = &space {
@@ -123,7 +161,7 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>) -> Result {
             .ok_or_else(|| invalid("Invalid cursor"))?;
         before = ordinal(n)?;
         if sig != tag(before) {
-            return Err(invalid("Stale or mismatched inbox cursor"));
+            return Err(invalid("Stale or mismatched feed cursor"));
         }
     }
     if live.is_empty() && !app.routers.exists(a)? {
@@ -132,11 +170,11 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>) -> Result {
     let mut rows = actor(app, req, a, move |db| {
         for n in live {
             if space.as_ref().is_none_or(|s| s == &n) {
-                spool::route(app, db, a, &n, req)?
+                spool::route(app, db, a, &n, req, spool::Trigger::Connector)?
             }
         }
         let sql = format!(
-            "SELECT {COLS} FROM inbox WHERE ordinal>?1 AND ordinal<?2
+            "SELECT {COLS} FROM feed WHERE ordinal>?1 AND ordinal<?2
             AND (?3 IS NULL OR space=?3) AND (NOT ?4 OR read_at_ms IS NULL)
             AND (?5 IS NULL OR envelope->>'sender'=?5)
             AND (?6 IS NULL OR envelope->>'thread_id'=?6)
@@ -197,16 +235,16 @@ pub fn mark(app: &App, req: &Call, a: &str) -> Result {
         let tx = db.transaction()?;
         let count = if let Some(n) = through {
             tx.execute(
-                "UPDATE inbox SET read_at_ms=? WHERE ordinal<=? AND read_at_ms IS NULL",
+                "UPDATE feed SET read_at_ms=? WHERE ordinal<=? AND read_at_ms IS NULL",
                 params![now(), n],
             )?
         } else {
             let mut count = 0;
             for n in ordinals {
                 let sql = if read {
-                    "UPDATE inbox SET read_at_ms=coalesce(read_at_ms,?1) WHERE ordinal=?2"
+                    "UPDATE feed SET read_at_ms=coalesce(read_at_ms,?1) WHERE ordinal=?2"
                 } else {
-                    "UPDATE inbox SET read_at_ms=?1,batch_id=NULL WHERE ordinal=?2"
+                    "UPDATE feed SET read_at_ms=?1,batch_id=NULL WHERE ordinal=?2"
                 };
                 if tx.execute(sql, params![read.then(now), n])? == 0 {
                     return Err(missing());
@@ -219,20 +257,19 @@ pub fn mark(app: &App, req: &Call, a: &str) -> Result {
         Ok(json!({"marked":count,"read":read}))
     })
 }
-pub fn ack(app: &App, req: &Call, a: &str, uu: &str, batch: &str) -> Result {
+pub fn ack(app: &App, req: &Call, a: &str, batch: &str) -> Result {
     if !app.routers.exists(a)? {
         return Err(missing());
     }
-    let (n, b) = (uu.to_owned(), batch.to_owned());
-    actor(app, req, a, move |db| {
+    actor(app, req, a, |db| {
         let count = db.execute(
-            "UPDATE inbox SET read_at_ms=coalesce(read_at_ms,?) WHERE space=? AND batch_id=?",
-            params![now(), n, b],
+            "UPDATE feed SET read_at_ms=coalesce(read_at_ms,?) WHERE batch_id=?",
+            params![now(), batch],
         )?;
         if count == 0 {
             return Err(missing());
         }
-        Ok(json!({"batch_id":b,"read":count}))
+        Ok(json!({"batch_id":batch,"read":count}))
     })
 }
 
@@ -252,49 +289,57 @@ fn batch(
         }
     }
     let mut rows = actor(app, req, a, move |db| {
-        spool::route(app, db, a, uu, req)?;
-        let tx = db.transaction()?;
-        let first_sql = "SELECT batch_id FROM inbox WHERE space=?1 AND read_at_ms IS NULL
-            AND ordinal>?2 AND (?3 IS NULL OR offered_to IS NOT ?3) ORDER BY ordinal LIMIT 1";
-        let first = tx
-            .query_row(first_sql, params![uu, after, offer], |r| {
-                r.get::<_, Option<String>>(0)
-            })
-            .optional()?;
-        let Some(existing) = first else {
-            return Ok(vec![]);
-        };
-        let bid = if let Some(b) = existing {
-            b
-        } else {
-            let b = id("batch_", 24);
-            let assign = "UPDATE inbox SET batch_id=?1 WHERE ordinal IN
-                (SELECT ordinal FROM inbox WHERE space=?2 AND read_at_ms IS NULL AND ordinal>?3
-                AND batch_id IS NULL AND (?4 IS NULL OR offered_to IS NOT ?4)
-                ORDER BY ordinal LIMIT 4)";
-            tx.execute(assign, params![b, uu, after, offer])?;
-            b
-        };
-        let out = {
-            let sql = format!(
-                "SELECT {COLS} FROM inbox WHERE space=? AND batch_id=?
-                AND read_at_ms IS NULL ORDER BY ordinal"
-            );
-            let mut q = tx.prepare_cached(&sql)?;
-            events(q.query(params![uu, bid])?)?
-        };
-        if let Some(tag) = offer {
-            tx.execute(
-                "UPDATE inbox SET offered_to=? WHERE space=? AND batch_id=?",
-                params![tag, uu, bid],
-            )?;
-        }
-        tx.commit()?;
-        Ok(out)
+        spool::route(app, db, a, uu, req, spool::Trigger::Connector)?;
+        take_batch(db, uu, after, offer)
     })?;
     sessions::target(&*app.db()?, uu, true)?;
     messages::recipients(req, a, &mut rows);
     Ok(rows)
+}
+fn take_batch(
+    db: &mut Connection,
+    uu: &str,
+    after: i64,
+    offer: Option<String>,
+) -> Result<Vec<Value>> {
+    let tx = db.transaction()?;
+    let first_sql = "SELECT batch_id FROM feed WHERE space=?1 AND read_at_ms IS NULL
+            AND ordinal>?2 AND (?3 IS NULL OR offered_to IS NOT ?3) ORDER BY ordinal LIMIT 1";
+    let first = tx
+        .query_row(first_sql, params![uu, after, offer], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?;
+    let Some(existing) = first else {
+        return Ok(vec![]);
+    };
+    let bid = if let Some(b) = existing {
+        b
+    } else {
+        let b = id("batch_", 24);
+        let assign = "UPDATE feed SET batch_id=?1 WHERE ordinal IN
+                (SELECT ordinal FROM feed WHERE space=?2 AND read_at_ms IS NULL AND ordinal>?3
+                AND batch_id IS NULL AND (?4 IS NULL OR offered_to IS NOT ?4)
+                ORDER BY ordinal LIMIT 4)";
+        tx.execute(assign, params![b, uu, after, offer])?;
+        b
+    };
+    let out = {
+        let sql = format!(
+            "SELECT {COLS} FROM feed WHERE space=? AND batch_id=?
+                AND read_at_ms IS NULL ORDER BY ordinal"
+        );
+        let mut q = tx.prepare_cached(&sql)?;
+        events(q.query(params![uu, bid])?)?
+    };
+    if let Some(tag) = offer {
+        tx.execute(
+            "UPDATE feed SET offered_to=? WHERE space=? AND batch_id=?",
+            params![tag, uu, bid],
+        )?;
+    }
+    tx.commit()?;
+    Ok(out)
 }
 fn package(rows: Vec<Value>) -> Value {
     if rows.is_empty() {
@@ -302,8 +347,31 @@ fn package(rows: Vec<Value>) -> Value {
     }
     json!({"space":rows[0]["space"],"batch_id":rows[0]["batch_id"],"events":rows})
 }
-pub fn pull(app: &App, req: &Call, a: &str, uu: &str) -> Result {
-    Ok(package(batch(app, req, uu, a, 0, None)?))
+pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
+    let spaces = sessions::feed_spaces(app, req, a, None)?;
+    if spaces.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut rows = actor(app, req, a, |db| {
+        for space in &spaces {
+            spool::route(app, db, a, space, req, spool::Trigger::ManualPoll)?;
+        }
+        // Batches remain space-local so a scoped poll or connector can resume one.
+        let first: Option<String> = db
+            .query_row(
+                "SELECT space FROM feed WHERE read_at_ms IS NULL
+            AND space IN (SELECT value FROM json_each(?)) ORDER BY ordinal LIMIT 1",
+                [json!(spaces).to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match first {
+            Some(space) => take_batch(db, &space, 0, None),
+            None => Ok(vec![]),
+        }
+    })?;
+    messages::recipients(req, a, &mut rows);
+    Ok(package(rows))
 }
 pub fn poll(app: &App, req: &Call, a: &str) -> Result {
     // Round-robin across spaces. Each leave/rejoin changes epoch, even when

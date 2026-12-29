@@ -27,9 +27,9 @@ pub struct Search {
     /// Assignee IAM or me
     #[arg(long)]
     pub assigned_to: Vec<String>,
-    /// Tracker IAM or me
+    /// Subscriber IAM or me
     #[arg(long)]
-    pub tracked_by: Vec<String>,
+    pub subscribed_by: Vec<String>,
     /// Work state, e.g. open or complete
     #[arg(long)]
     pub state: Vec<String>,
@@ -74,16 +74,6 @@ pub enum Action {
         /// File or folder
         target: String,
     },
-    /// Track a location, quoted glob or stable resource ID
-    Track {
-        /// Paths stay in place. IDs follow moves. Quote globs like '/docs/**/[ab]?.md'
-        target: String,
-    },
-    /// Stop following an object or pattern
-    Untrack {
-        /// Same target or pattern supplied to track
-        target: String,
-    },
     /// List text versions or print one retained revision
     History {
         /// File path or stable ID
@@ -123,11 +113,27 @@ impl Action {
             | Self::Archive { target }
             | Self::Complete { target }
             | Self::History { target, .. }
-            | Self::Restore { target, .. }
-            | Self::Track { target }
-            | Self::Untrack { target } => Some(target),
+            | Self::Restore { target, .. } => Some(target),
         }
     }
+}
+
+#[derive(Subcommand, Serialize, Deserialize, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Subscription {
+    /// Follow a location, quoted glob or stable resource ID
+    Subscribe {
+        /// Paths stay in place. IDs follow moves. Quote globs like '/docs/**/[ab]?.md'
+        target: String,
+        /// Private reason for this subscription, up to 1024 characters
+        #[arg(long)]
+        because: Option<String>,
+    },
+    /// Stop future deliveries from one subscription
+    Unsubscribe {
+        /// Qualified subscription ID or short sub-… in the default space
+        id: String,
+    },
 }
 
 pub fn qualifier(s: &str) -> Option<&str> {

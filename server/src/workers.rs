@@ -139,7 +139,7 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 6 || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+    if version != 7 || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
     }
@@ -154,7 +154,7 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
             db.execute_batch(include_str!("actor.sql"))?;
             db.execute("INSERT INTO identity VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
-        } else if version != 2
+        } else if version != 3
             || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
         {
             return Err(unavailable());

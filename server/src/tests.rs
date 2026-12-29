@@ -122,9 +122,12 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
             log.execute_batch(
                 "
             INSERT INTO events(seq,id,type,actor_id,resource_id,created_ms) VALUES
-                (1,'start','resource.track','iam-abcde','res-abcdefgh',0),
-                (135,'stop','resource.untrack','iam-abcde','res-abcdefgh',0),
-                (9000,'again','resource.track','iam-abcde','/docs/**',0);
+                (1,'start','subscription.started','iam-abcde','res-abcdefgh',0),
+                (135,'stop','subscription.ended','iam-abcde','res-abcdefgh',0),
+                (9000,'again','subscription.started','iam-abcde','/docs/**',0);
+            INSERT INTO subscriptions VALUES
+                ('sub-a','iam-abcde','res-abcdefgh',0,NULL,1,135),
+                ('sub-b','iam-abcde','/docs/**',1,NULL,9000,NULL);
             WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<140)
             INSERT INTO events(seq,id,type,actor_id,resource_id,created_ms,tldr,thread_id)
                 SELECT i,'msg-'||i,'message','iam-other','res-abcdefgh',unixepoch()*1000,'post','msg-'||i
@@ -140,10 +143,17 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     app.routers
         .run(who, |actor| {
             for _ in 0..2 {
-                router::spool::route(&app, actor, who, space, &req)?;
+                router::spool::route(
+                    &app,
+                    actor,
+                    who,
+                    space,
+                    &req,
+                    router::spool::Trigger::Connector,
+                )?;
             }
             let actual = actor
-                .prepare("SELECT source_seq FROM inbox ORDER BY ordinal")?
+                .prepare("SELECT source_seq FROM feed ORDER BY ordinal")?
                 .query_map([], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(actual, (2..135).chain([137, 140, 9001]).collect::<Vec<_>>());

@@ -36,7 +36,7 @@ pub struct Options {
     /// List, create, edit and archive space metadata
     #[arg(long)]
     manage_spaces: bool,
-    /// Manage space joins and resource tracking
+    /// Manage space joins and resource subscriptions
     #[arg(long)]
     manage_subscriptions: bool,
     /// UTC timestamp or duration such as 30m, 24h or 7d

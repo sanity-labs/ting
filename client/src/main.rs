@@ -170,8 +170,22 @@ fn display(v: &Value) {
         if !events.is_empty() {
             println!("{}", delivery::render(v))
         }
-    } else if v["tldr"].is_string() {
-        println!("{}", delivery::summary(v));
+    } else if v["target"].is_string() && v["id"].as_str().is_some_and(|id| id.starts_with("sub-")) {
+        let mut line = format!("{}  {}", safe(&v["reference"]), safe(&v["target"]));
+        if v["path"].is_string() {
+            line += &format!("  → {}", safe(&v["path"]));
+        }
+        if v["because"].is_string() {
+            line += &format!("  because {}", safe(&v["because"]));
+        }
+        if v["unsubscribed"] == true {
+            line += "  (unsubscribed)";
+        }
+        println!("{line}");
+    } else if v["tldr"].is_string() || v["subscriptions"].is_array() {
+        if v["tldr"].is_string() {
+            println!("{}", delivery::summary(v));
+        }
         if v.get("read_at_ms").is_some() {
             println!(
                 "  {}",
@@ -181,6 +195,22 @@ fn display(v: &Value) {
                     "Read"
                 }
             )
+        }
+        if let Some(subscriptions) = v["subscriptions"].as_array() {
+            if v["ordinal"].is_number() {
+                println!(
+                    "{}  created {} ms  routed {} ms",
+                    safe(&v["type"]),
+                    v["created_ms"],
+                    v["routed_ms"]
+                );
+            }
+            if v["direct"] == true {
+                println!("Direct delivery");
+            }
+            for sub in subscriptions {
+                display(sub);
+            }
         }
         if let Some(body) = v["body"].as_str() {
             println!("\n{body}")
@@ -243,7 +273,7 @@ fn main() -> Result<()> {
         Cmd::Resource(Action::Archive { target }) => {
             target.contains(':') || target.starts_with('/') || target.starts_with("res-")
         }
-        Cmd::Read { reference } => reference.contains('.') || reference.parse::<u64>().is_ok(),
+        Cmd::Read { reference } => reference.contains('.'),
         Cmd::Token(_)
         | Cmd::Restricted(_)
         | Cmd::Create(_)
@@ -257,7 +287,7 @@ fn main() -> Result<()> {
     let delete = |path: &str| client.call("DELETE", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
-            let row = get(&format!("inbox/{n}"))?;
+            let row = get(&format!("feed/{n}?view=reference"))?;
             Ok(row["reference"]
                 .as_str()
                 .context("Expected message reference")?
@@ -374,9 +404,47 @@ fn main() -> Result<()> {
                     format!("Send failed. Retry the same message with --request-id {key}")
                 })
         }
-        Cmd::Inbox {
+        Cmd::Feed {
+            action: Some(op), ..
+        } => match op {
+            FeedAction::Show {
+                ordinal,
+                subscriptions,
+            } => {
+                let view = if subscriptions {
+                    "?view=subscriptions"
+                } else {
+                    ""
+                };
+                get(&format!("feed/{ordinal}{view}"))
+            }
+            FeedAction::Mark(mark) => post("feed/mark", mark.body()),
+            FeedAction::Ack { batch } => post(&format!("feed/ack/{}", part(&batch)?), json!({})),
+            FeedAction::Poll { space, wait } => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("wait", &wait.to_string());
+                if let Some(space) = space {
+                    query.append_pair("space", &space);
+                }
+                get(&format!("feed/poll?{}", query.finish()))
+            }
+            FeedAction::Change(op) => resources::subscribe(&client, op),
+            FeedAction::Subscriptions {
+                space, matching, ..
+            } => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(space) = space {
+                    query.append_pair("space", &space);
+                }
+                if let Some(target) = matching {
+                    query.append_pair("matching", &target);
+                }
+                get(&format!("feed/subscriptions?{}", query.finish()))
+            }
+        },
+        Cmd::Feed {
+            action: None,
             page: _,
-            id,
             space,
             from,
             thread,
@@ -386,10 +454,6 @@ fn main() -> Result<()> {
             after,
             unread,
         } => {
-            let prefix = id
-                .map(|s| space_path(&s).map(|x| x + "/"))
-                .transpose()?
-                .unwrap_or_default();
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
                 ("space", space),
@@ -404,11 +468,13 @@ fn main() -> Result<()> {
                     query.append_pair(k, &s);
                 }
             }
-            get(&format!("{prefix}inbox?unread={unread}&{}", query.finish()))
+            get(&format!("feed?unread={unread}&{}", query.finish()))
         }
-        Cmd::Mark(mark) => post("inbox/mark", mark.body()),
         Cmd::Read { reference } => {
-            let reference = resolve(reference)?;
+            ensure!(
+                reference.parse::<u64>().is_err(),
+                "For a feed ordinal use nuum feed show {reference}"
+            );
             if !reference.contains('.') {
                 get(&space_path(&reference)?)
             } else {
@@ -416,17 +482,6 @@ fn main() -> Result<()> {
                 get(&format!("{}/events/{mid}", space_path(uu)?))
             }
         }
-        Cmd::Events {
-            action: Some(Events::Ack { space, batch }),
-            ..
-        } => post(
-            &format!("{}/events/{}/ack", space_path(&space)?, part(&batch)?),
-            json!({}),
-        ),
-        Cmd::Events { space, wait, .. } => get(&format!(
-            "{}/events?wait={wait}",
-            space_path(&space.context("Missing space")?)?
-        )),
     }?;
     if out["joined"].is_array() {
         out["identity_source"] = json!(client.source);

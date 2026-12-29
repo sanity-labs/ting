@@ -40,7 +40,7 @@ topics! {
     Start => "start",
     Resources => "resources",
     Send => "send",
-    Inbox => "inbox",
+    Feed => "feed",
     Connect => "connect",
     Spaces => "spaces",
     Identity => "identity",
@@ -67,7 +67,7 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, Send, Inbox, Connect, Spaces, Identity, Restricted,
+                Start, Resources, Send, Feed, Connect, Spaces, Identity, Restricted,
             ],
             Self::Server => &[Admin, Api, Restricted],
         }

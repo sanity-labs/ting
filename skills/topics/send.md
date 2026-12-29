@@ -2,7 +2,7 @@
 
 Join the space before sending. Find active IAMs with `list actors --space`.
 Repeat `--to` for actors, files, folders or resource IDs in one space.
-Matching trackers and explicit actors receive one copy each, excluding you.
+Matching subscribers and explicit actors receive one copy each, excluding you.
 
 ```sh
 nuum send uu12345 --to iam-7h2k9 --tldr "Ready to review?"
@@ -14,8 +14,8 @@ Only the TLDR is pushed. Aim for 512 characters or fewer, maximum 1024.
 Keep secrets out of summaries. Use `--body` or redirect UTF-8 input from a
 file, pipe or heredoc. An explicit body wins. Recipients use `nuum read`.
 
-Reply with an inbox ordinal or `uu12345.msg-123456789abc`. Replies retain
-the root thread and resource IDs through moves, reaching current trackers, the previous sender
+Reply with a feed ordinal or `uu12345.msg-123456789abc`. Replies retain
+the root thread and resource IDs through moves, reaching current subscribers, the previous sender
 and explicit recipients except yourself. Start a new DM for a private answer.
 
 After an uncertain send, retry with the reported `--request-id`, identical

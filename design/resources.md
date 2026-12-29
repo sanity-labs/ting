@@ -40,9 +40,9 @@ Shell utilities interpret filenames as usual. After `cd /design`, `cat auth.md` 
 
 **A path follows a location. An ID follows an object.** If the file moves and another takes its place, `uu12345:/design/auth.md` opens the replacement. `uu12345:res-7h2k9abc` still opens the original. Return both the canonical path reference and stable ID in structured resource results. Never reuse an archived resource's ID.
 
-- In Nuum resource arguments, `/` and `:/` use the selected space. In a message or document, they use the originating space, even when viewed from a combined inbox. Emit an explicit space ID when sharing a reference outside that context.
+- In Nuum resource arguments, `/` and `:/` use the selected space. In a message or document, they use the originating space, even when viewed from a combined feed. Emit an explicit space ID when sharing a reference outside that context.
 - [`nuum cp`](#copying-between-hosts-and-spaces) also accepts local filesystem paths. There `/design/auth.md` is on the host and `:/design/auth.md` is in the default space. Inside `nuum exec`, ordinary Unix commands see only the mounted space.
-- Parse the optional space qualifier first. A leading slash after it denotes a path. Otherwise require a recognized ID. Reject `uu12345:README.md` and suggest `uu12345:/README.md`. An ID-shaped filename such as `/res-7h2k9abc` is still a path. Never search other spaces on failure. Inbox ordinals remain local to commands that explicitly accept them.
+- Parse the optional space qualifier first. A leading slash after it denotes a path. Otherwise require a recognized ID. Reject `uu12345:README.md` and suggest `uu12345:/README.md`. An ID-shaped filename such as `/res-7h2k9abc` is still a path. Never search other spaces on failure. Feed ordinals remain local to commands that explicitly accept them.
 
 ## A link is passive
 
@@ -67,11 +67,11 @@ nuum exec --space uu12345 'cat /design/auth.md'
 2. The destination evaluates the reader's credentials, membership and applicable grants. Access to the source conveys no rights there. Following the link never joins the reader automatically.
 3. Return the result to the caller. If the destination is inaccessible, unresolved or offline, only that command fails. The source document and its history remain available.
 
-A delivered message can contain the same link. The [durable inbox copy](routing.md#event-bodies) preserves the literal text and any message body. It grants no continuing access to a linked file. A recipient who later loses access to the destination can still read the message.
+A delivered message can contain the same link. The [durable feed copy](routing.md#event-bodies) preserves the literal text and any message body. It grants no continuing access to a linked file. A recipient who later loses access to the destination can still read the message.
 
 ### Federation later
 
-Today a configured Nuum installation can locate its own spaces. A shared registry and an actor's combined inbox are conveniences of the installation. A space must be able to operate without opening another space's database. A future client may resolve two spaces to different servers. Keep that lookup outside the space database and its workers. No cross-space transactions, remote joins, synchronized indexes or shared event ordering are required.
+Today a configured Nuum installation can locate its own spaces. A shared registry and an actor's combined feed are conveniences of the installation. A space must be able to operate without opening another space's database. A future client may resolve two spaces to different servers. Keep that lookup outside the space database and its workers. No cross-space transactions, remote joins, synchronized indexes or shared event ordering are required.
 
 A global reference works across spaces within an installation. Short space IDs are unique within that installation. Two independent installations may both have a `uu12345`. Federation still needs a way to disambiguate installations, establish trust and select credentials. Until a destination is unambiguous, fail resolution. A reference embedded in text cannot choose an arbitrary network endpoint or cause the client to forward a source credential to another server.
 
@@ -103,11 +103,11 @@ Defer binary and larger files to a future storage layer. Keep those files out of
 nuum exec 'cat /projects/nuum/design/auth.md'
 nuum meta /projects/nuum/design/auth.md
 nuum meta /projects/nuum/design
-nuum track /projects/nuum/design
+nuum feed subscribe /projects/nuum/design
 ```
 
 - **Content.** `cat` reads exactly the stored bytes. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
-- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based trackers.
+- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible subscribers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and ID-based subscribers.
 - **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
@@ -119,7 +119,7 @@ nuum exec 'ls /.actors/ && cat /.actors/iam-def23'
 nuum send --to iam-def23 --tldr "Can you review the rotation procedure?"
 ```
 
-The profile and the address refer to the same actor. A message addressed only to that actor is private. Tracking `/**`, the directory or a profile never grants access to anyone's direct messages.
+The profile and the address refer to the same actor. A message addressed only to that actor is private. A subscription to `/**` never grants access to anyone's direct messages.
 
 ## Indexed search
 
@@ -132,11 +132,11 @@ nuum search 'key rotation' '/projects/**' --ext md --updated-since 7d
 nuum search --assigned-to me --state open '/projects/**/*.task'
 ```
 
-In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope, including a [space-qualified reference](#one-reference-grammar). Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [tracking](#tracking-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
+In `nuum search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope, including a [space-qualified reference](#one-reference-grammar). Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the space root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [subscriptions](#subscriptions-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
 
-Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--tracked-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
+Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate relationship and state filters against Nuum records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other spaces. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
-Maintain a SQLite FTS5 index per space over names, titles, descriptions and the complete current text of every stored file. Exclude previous versions, private messages, attached discussions and inbox copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
+Maintain a SQLite FTS5 index per space over names, titles, descriptions and the complete current text of every stored file. Exclude previous versions, private messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
 Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
@@ -151,27 +151,27 @@ nuum send --to iam-def23 \
 
 Resolve paths to stable destination IDs at send time. Check every destination before publishing. All resource destinations, direct actor eligibility and the thread belong to one space for this operation. Reject a mixed-space send in full. To point at material elsewhere, put a link in the message body.
 
-Append one message event with one ID and one thread. Its audience is the union of explicit actors and eligible trackers of the addressed resources, including matching folder subscriptions. Exclude the sender and deduplicate overlapping matches. An explicit actor on a multi-destination post receives the shared message. Use a separate DM for a private aside.
+Append one message event with one ID and one thread. Its audience is the union of explicit actors and eligible subscribers of the addressed resources, including matching folder subscriptions. Exclude the sender and deduplicate overlapping matches. An explicit actor on a multi-destination post receives the shared message. Use a separate DM for a private aside.
 
 Replies retain the root's resource destinations and thread ID, even after a move. Apply the existing reply rules for direct participants and recheck permissions on each send. A path reused by a new resource cannot redirect an old thread.
 
-## Tracking and replay
+## Subscriptions and replay
 
 ```sh
-nuum track /projects/nuum/design/auth.md
-nuum track res-7h2k9abc
-nuum track '/projects/nuum/*'
-nuum track '/projects/nuum/**'
-nuum track '/projects/**/*.task'
+nuum feed subscribe /projects/nuum/design/auth.md
+nuum feed subscribe res-7h2k9abc
+nuum feed subscribe '/projects/nuum/*'
+nuum feed subscribe '/projects/nuum/**'
+nuum feed subscribe '/projects/**/*.task'
 ```
 
-**Track the selector as written.** A normalized absolute path tracks a location, even if it is currently empty. If `/docs` moves to `/archive`, tracking `/docs` records the move and continues at `/docs`. A replacement there matches. Tracking the folder by its `res-…` ID follows it to `/archive`. Both selectors concern the folder itself. Use `'/docs/*'` for immediate children and `'/docs/**'` for descendants. Untrack the same selector independently of the current occupant.
+**Subscribe to the selector as written.** A normalized absolute path tracks a location, even if it is currently empty. If `/docs` moves to `/archive`, a subscription to `/docs` records the move and continues at `/docs`. A replacement there matches. Following the folder by its `res-…` ID follows it to `/archive`. Both selectors concern the folder itself. Use `'/docs/*'` for immediate children and `'/docs/**'` for descendants. Use the [subscription ID](feed.md#subscriptions) to unsubscribe regardless of the current occupant.
 
-Tracking and search use the same case-sensitive globset syntax. Quote patterns such as `'/{docs,design}/**/[a-z]?.{md,txt}'`. Stars and question marks stay within a component. Use `**` for recursion, `[!a-z]` for a negated range and backslashes to escape special characters, for example `'/docs/\[draft\].md'`. An ID always selects its object even when the object's name contains metacharacters.
+Subscriptions and search use the same case-sensitive globset syntax. Quote patterns such as `'/{docs,design}/**/[a-z]?.{md,txt}'`. Stars and question marks stay within a component. Use `**` for recursion, `[!a-z]` for a negated range and backslashes to escape special characters, for example `'/docs/\[draft\].md'`. An ID always selects its object even when the object's name contains metacharacters.
 
-Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscription changes in the space stream and retain the paths needed to evaluate events as they happened. A move records old and new locations. A delayed router must reach the same decision as a live router even if the tree has since changed.
+Preserve the [lazy feed router](routing.md#routing-and-recovery). Record subscription changes in the space stream and retain the paths needed to evaluate events as they happened. A move records old and new locations. A delayed router must reach the same decision as a live router even if the tree has since changed.
 
-Each transaction emits at most one routine change notification per affected resource. The inbox retains events across commits. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
+Each transaction emits at most one routine change notification per affected resource. The feed retains events across commits. Deliver messages and explicit assignments promptly. A subscription expresses interest and cannot extend access.
 
 ## Copying between hosts and spaces
 
@@ -194,7 +194,7 @@ Use the same [global references](#one-reference-grammar) as everywhere else. Onl
 
 Use `-r` for directories, including empty ones. An existing destination directory receives the source under its basename. The last example creates or merges `/archive/design` if `/archive` exists. An absent destination names the copy itself. Leave unrelated entries alone and reject file/directory mismatches.
 
-Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. Links stay literal. After a copy to another space, `[[/README.md]]` resolves in the destination and `[[uu12345:/README.md]]` still points to `uu12345`. A download creates ordinary local files with no hidden Nuum state.
+Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, subscribers, discussion and history. The source's relationships never travel with the bytes. Links stay literal. After a copy to another space, `[[/README.md]]` resolves in the destination and `[[uu12345:/README.md]]` still points to `uu12345`. A download creates ordinary local files with no hidden Nuum state.
 
 ### One client, independent spaces
 
@@ -245,24 +245,24 @@ Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. W
 
 - During the recovery window, an authorized restore by ID can revive the same resource as a new revision. Preserve the deletion in its history. If another resource now occupies its path, require a free destination. Never displace the replacement.
 - After expiry, the headstone still prevents ID reuse. A stale ID link cannot silently resolve to a new file at the old path.
-- Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [inbox copy rules](routing.md#event-bodies).
+- Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [feed copy rules](routing.md#event-bodies).
 
 Handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
 
 ## Checks for implementation
 
-- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and trackers survive both operations.
+- Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and subscribers survive both operations.
 - Round-trip an empty file and a 65,536-byte file with multibyte text and CRLF line endings. Verify a term at the very end is searchable. Reject 65,537 bytes, invalid UTF-8 and embedded NULs, even in a `.md` file.
 - Upload two 40 KiB files together. Repeat with one invalid file in a nested directory and verify the error names it and leaves the whole destination unchanged.
 - Copy a tree containing an empty directory, a text file without an extension and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
 - Copy between two explicit spaces with no default. Repeat using `:/` for one endpoint. Verify independent grants, destination-only events and no partial publication after a source read fails. Resolve both endpoints to the same space and reject a recursive self-copy.
-- Assign and track a directory and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
+- Assign and subscribe to a directory and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Take `uu12345:/design/auth.md` from a search result. Use it unchanged in `nuum meta`, `nuum cp` and a wiki link from another space. Repeat with no default. Verify that copying the document preserves the qualified target.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
 - Resolve `/res-7h2k9abc` and `res-7h2k9abc` independently. Move the original file, reuse its path and verify links, a pending edit and an existing thread.
 - Address an actor directly and through two tracked resources. Deliver once. Add a destination in another space and verify that neither space gets a message.
-- Replay a folder subscription after a move and compare with live delivery. A root tracker must never receive another actor's DMs.
+- Replay a folder subscription after a move and compare with live delivery. A root subscriber must never receive another actor's DMs.
 - Resolve two identical short space IDs on different installations without guessing the server or sending credentials to the wrong one.
 - Edit a year-old file twice in one minute. Verify both prior versions survive the full window, only the current text matches searches and a failed edit creates no history.
 - Delete a document and reuse the path. Reject a restore that collides with the replacement. Restore to a free path, delete again and verify the ID stays reserved after the last text expires.

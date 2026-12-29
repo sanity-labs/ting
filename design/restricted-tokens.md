@@ -45,7 +45,7 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `actions` | Action names or `"*"` | No actions |
 | `expires` | Absolute UTC deadline | Inherit the parent's deadline |
 
-The resource tree requires a joined identity with space visibility and `resource.read`. File and metadata edits also require `resource.write`. Posting requires `message.send` and tracking requires `manage.subscriptions`. These permissions cover the space tree. Resource ownership and assignment record responsibility without granting access.
+The resource tree requires a joined identity with space visibility and `resource.read`. File and metadata edits also require `resource.write`. Posting requires `message.send` and changing subscriptions requires `manage.subscriptions`. These permissions cover the space tree. Resource ownership and assignment record responsibility without granting access.
 
 The CLI flags `--manage-spaces` and `--manage-subscriptions` enable the corresponding permissions. Expiry only shortens the validity of existing grants. An omitted expiry adds no authority. The CLI can translate a relative duration such as `24h` into a deadline at issuance.
 
@@ -95,33 +95,33 @@ A token may authorize a catalog operation without selecting an actor. An identit
 | List or inspect space metadata | No, unless visibility depends on subscriptions | Catalog management or visibility for the resource |
 | List actors | No for a fixed filter | `users` and any requested space filter |
 | Inspect own profile, status or saved joins | Yes | Identity and applicable visibility filters |
-| Browse or search the inbox, resolve an ordinal | Yes | The resolved IAM owns the copy. Preserve its recorded attribution. |
+| Browse or search the feed, resolve an ordinal | Yes | The resolved IAM owns the copy. Preserve its recorded attribution. |
 | Read a qualified message, including its body | Yes | Check for the recipient's copy or independent participant access. Knowing the ID is insufficient. |
-| Pull, push, mark or acknowledge | Yes | Actor, authorized inbox entries and the relevant batch or lease checks |
+| Pull, push, mark or acknowledge | Yes | Actor, authorized feed entries and the relevant batch or lease checks |
 
-This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the restricted-token filters applied. A catalog grant alone cannot expose rosters, message summaries, bodies or inboxes.
+This reflects the [current API dispatch](../server/src/api.rs) and [participant check](../server/src/messages.rs), with the restricted-token filters applied. A catalog grant alone cannot expose rosters, message summaries, bodies or feeds.
 
 ## Other users
 
 `identity` selects who is acting. `users` controls which other IAMs the token may discover and address. The caller can still inspect its own IAM. Repeat `--users` for individual IAMs or pass `--users '*'` to allow all otherwise eligible users. Omitting `users` or giving an empty list denies discovery and direct addressing of other users.
 
-Apply the allowlist to rosters, lookups, direct recipients and explicit targets on resource posts. Resolve reply recipients on the server and check every derived direct address. Reject the entire send if any are forbidden. A resource is a destination in its own right. The `users` selector limits which trackers appear in metadata.
+Apply the allowlist to rosters, lookups, direct recipients and explicit targets on resource posts. Resolve reply recipients on the server and check every derived direct address. Reject the entire send if any are forbidden. A resource is a destination in its own right. The `users` selector limits which subscribers appear in metadata.
 
-## The inbox holds the recipient's copy
+## The feed holds the recipient's copy
 
-An authorized delivery gives the receiving IAM a durable copy. Untracking a resource, losing access to the space or losing visibility of the sender later does not retract it. Preserve the delivered attribution in inbox listings, search results and subsequent reads. Record the sender IAM and display name at delivery so later profile edits leave the copy unchanged.
+An authorized delivery gives the receiving IAM a durable copy. Unsubscribing from a resource, losing access to the space or losing visibility of the sender later does not retract it. Preserve the delivered attribution in feed listings, search results and subsequent reads. Record the sender IAM and display name at delivery so later profile edits leave the copy unchanged.
 
 The right to read any event includes its [optional body](routing.md#event-bodies), even on first fetch after leaving. The backend resolves the private body ID from the authorized event. A parent or thread reference grants no additional messages.
 
-For example, Bea receives Luca's message as item 421. Bea later loses access to that space. Bea can still run `nuum read 421`, see Luca's original attribution and mark the item read. The copy grants no access to Luca's current profile, the tracker list or later posts. `nuum send --reply 421` is a new send. Recheck the root resources and all derived recipients.
+For example, Bea receives Luca's message as item 421. Bea later loses access to that space. Bea can still run `nuum feed show 421`, see Luca's original attribution and mark the item read. The copy grants no access to Luca's current profile, the subscriber list or later posts. `nuum send --reply 421` is a new send. Recheck the root resources and all derived recipients.
 
-The copy belongs to the IAM. Access still requires a valid credential authorized to use that inbox. Revocation ends use of that credential. The [routing rules](routing.md#routing-and-recovery) still govern messages awaiting initial delivery.
+The copy belongs to the IAM. Access still requires a valid credential authorized to use that feed. Revocation ends use of that credential. The [routing rules](routing.md#routing-and-recovery) still govern messages awaiting initial delivery.
 
 ## Management and content
 
 A credential such as `{"manage":{"spaces":true}}` can list space metadata, create a space and archive one within its management boundary. It needs no identity. A creation response includes the new ID so the manager can operate on it. The new space remains inaccessible for content unless a separate visibility grant permits it.
 
-A catalog manager can run without an inbox, a connector or any membership. Creation alone never changes a visibility allowlist. This separation lets an application administer spaces while a different credential participates in them.
+A catalog manager can run without a feed, a connector or any membership. Creation alone never changes a visibility allowlist. This separation lets an application administer spaces while a different credential participates in them.
 
 ## Subscription control
 
@@ -137,9 +137,9 @@ Subscription management is independent of catalog management and content access.
 }
 ```
 
-1. The application uses its regular credential with the worker's identity to join spaces and track resources. No separate actor provisioning or delegation chain is needed.
-2. The worker runs `nuum connect` to resume its saved set. With `manage.subscriptions` absent or false, reject track changes, joins, leaves and any explicit replacement set on connect. The same rule applies to HTTP clients.
-3. A `"subscribed"` selector resolves against that identity's current saved joins on the server. It requires an identity. This selector applies to spaces. Tracking controls delivery within a space and grants no access. Removing a join ends live access through this selector. The [recipient’s existing copies](#the-inbox-holds-the-recipients-copy) remain readable.
+1. The application uses its regular credential with the worker's identity to join spaces and subscribe to resources. No separate actor provisioning or delegation chain is needed.
+2. The worker runs `nuum connect` to resume its saved set. With `manage.subscriptions` absent or false, reject subscription changes, joins, leaves and any explicit replacement set on connect. The same rule applies to HTTP clients.
+3. A `"subscribed"` selector resolves against that identity's current saved joins on the server. It requires an identity. This selector applies to spaces. A subscription controls delivery within a space and grants no access. Removing a join ends live access through this selector. The [recipient’s existing copies](#the-feed-holds-the-recipients-copy) remain readable.
 4. With `manage.subscriptions` enabled, changes apply only to the acting identity. For an existing resource, require an independent grant to add it. A caller cannot make an arbitrary ID visible by guessing it and joining it. An application with broader authority can add the subscription.
 5. Auto-join a created space only for an identified creator with `manage.spaces`, `manage.subscriptions` and `"subscribed"` space visibility. An explicit allowlist never grows on creation.
 
@@ -153,7 +153,7 @@ The signing root is derived in memory from the admin credential with a Nuum-spec
 
 The single user scope is the management boundary for `manage.spaces`. Grant this only to a manager trusted with the entire space catalog. Visibility permits reading subject to participation. The recipient copy is an independent read path. Other people's direct addresses in a response follow current user visibility. Sender attribution on a delivered copy remains intact.
 
-Replacing joins only changes visible spaces. Routing uses separate checkpoints for DM-only and resource-enabled routing. A broader credential can recover skipped history on reconnect. Existing rows stay unique by space and source sequence. A separate password, per-inbox history limits, and recursive delegation remain outside this release.
+Replacing joins only changes visible spaces. Routing uses separate checkpoints for DM-only and resource-enabled routing. A broader credential can recover skipped history on reconnect. Existing rows stay unique by space and source sequence. A separate password, per-feed history limits, and recursive delegation remain outside this release.
 
 ## Acceptance checks
 
@@ -161,7 +161,7 @@ Replacing joins only changes visible spaces. Routing uses separate checkpoints f
 - A token bound to a fresh identity gets the same IAM across harness changes. A forged identity header fails.
 - A management-only credential can create, list and archive a space. It cannot read the contents, see the participants or acquire a subscription through creation.
 - A token with no `users` cannot list other users or send a DM, even by guessing an IAM. Reply expansion cannot bypass this rule.
-- An identity-free credential cannot read an inbox or a qualified message. An identity grant covers marks on existing copies. It cannot mark a skipped event that has never been delivered.
+- An identity-free credential cannot read a feed or a qualified message. An identity grant covers marks on existing copies. It cannot mark a skipped event that has never been delivered.
 - No public response includes a body ID. A caller cannot supply one to retrieve a body or attach someone else's body to a new event.
 - Removing resource access preserves existing deliveries, including attribution and the first body read. A reply requires fresh authorization.
 - A restricted token cannot mint another token. Revoking the original user token stops its issued credentials.

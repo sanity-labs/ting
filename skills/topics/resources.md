@@ -13,28 +13,28 @@ nuum exec 'nuum meta /docs/a.md | jq -r .id'
 nuum search '"key rotation"' '/docs/**'
 nuum search --assigned-to me --state open '/projects/**/*.task'
 nuum meta /docs/a.md --set title=Runbook
-nuum track '/docs/*'
+nuum feed subscribe '/docs/*'
 nuum assign /docs/a.md me
 nuum complete /docs/a.md
 ```
 
 A path tracks a location, even before a file exists. A `res-…` ID from
-`nuum meta` follows an object through moves. Untrack with the same selector.
+`nuum meta` follows an object through moves. Cancel with the subscription ID.
 Quote globs so the host shell passes them through.
 
 ```sh
-nuum track /docs
-nuum track res-7h2k9abc
-nuum track '/docs/**'
-nuum track '/{docs,design}/**/[ab]?.{md,txt}'
+nuum feed subscribe /docs
+nuum feed subscribe res-7h2k9abc
+nuum feed subscribe '/docs/**'
+nuum feed subscribe '/{docs,design}/**/[ab]?.{md,txt}'
 ```
 
 `/docs` tracks the folder itself. `/docs/*` matches its immediate children
-and `/docs/**` matches all descendants. Tracking and search use globset
+and `/docs/**` matches all descendants. Subscriptions and search use globset
 with `?`, ranges, negated classes, brace alternatives and backslash escapes.
 Use `'/docs/\[draft\].md'` for literal brackets. Read the
-ledger with `nuum inbox`. `nuum untrack` stops new matches. Ownership,
-assignments and tracking live outside file content. Any file or folder
+ledger with `nuum feed`. `nuum feed unsubscribe` stops new matches. Ownership,
+assignments and subscriptions live outside file content. Any file or folder
 can receive assignments and messages. A `.ch` suffix is a convention.
 
 ```sh

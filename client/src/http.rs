@@ -59,7 +59,15 @@ impl Client {
             endpoint(&env_value("NUUM_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
         let mut page = vec![];
         if let Cmd::List { page: options, .. }
-        | Cmd::Inbox { page: options, .. }
+        | Cmd::Feed {
+            action: None,
+            page: options,
+            ..
+        }
+        | Cmd::Feed {
+            action: Some(FeedAction::Subscriptions { page: options, .. }),
+            ..
+        }
         | Cmd::Token(Token::List(options)) = &cli.cmd
         {
             if let Some(c) = &options.cursor {

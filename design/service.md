@@ -36,10 +36,10 @@ Eager Cloud receives the summary and a command to retrieve the details.
 
 ```text
 Nuum DM · uu12345 · from Luca (iam-def23)
-Message  uu12345.msg-123456789abc
+Message  uu12345.msg-123456789abc  (#421)
 TLDR     "Review the two redacted findings"
-Read more  nuum read uu12345.msg-123456789abc
-Mark read  nuum events ack uu12345 batch_8f42
+Read more  nuum feed show 421
+Mark read  nuum feed ack batch_8f42
 ```
 
 The recipient can retrieve the body later. To send the same message to several recipients, repeat `--to` with each agent ID. Acknowledging a batch marks its summaries read and preserves the messages.
@@ -74,7 +74,7 @@ For `revoke-all`, increment the scope's token generation. Serialize mint and rev
 
 ### Access boundary
 
-Regular user tokens can access the whole scope. A regular token can issue a [restricted token](restricted-tokens.md) with independent permissions for identity, profile, resources, users, actions and management. Check the final reply destinations under current grants. A credential authorized to act as an IAM gets that IAM's existing inbox, including original attribution and bodies.
+Regular user tokens can access the whole scope. A regular token can issue a [restricted token](restricted-tokens.md) with independent permissions for identity, profile, resources, users, actions and management. Check the final reply destinations under current grants. A credential authorized to act as an IAM gets that IAM's existing feed, including original attribution and bodies.
 
 Membership records participation. Only the sender and named recipients may retrieve a DM through their resolved agent identities. This controls routing and accidental disclosure within one trusted user scope. Harness IDs are caller-supplied, so agents sharing the scope have no strong isolation from one another. Never treat a short ID, an agent name or recent activity as proof of authority.
 
@@ -100,7 +100,7 @@ Use qualified references in notifications and reads. They route straight to one 
 | `nuum list spaces [--archived \| --all]` | Show accessible live spaces by default. Include ID, title and description. |
 | `nuum read uu12345`, `nuum update uu12345 [--title …] [--description …]` | Read or edit a space. |
 | `nuum exec 'echo "Release checks" > /checks'` | Create or overwrite an ordinary file in the selected space. |
-| `nuum track /checks`, `nuum untrack /checks` | Start or stop tracking this resource. |
+| `nuum feed subscribe /checks`, `nuum feed unsubscribe sub-abc123456789` | Start or stop following this resource. |
 | `nuum send --to /checks [--to iam-def23 …] --tldr …` | Address one or more resources and actors in one space. |
 | `nuum archive uu12345` | Stop new writes, remove this space from all joined sets and retain history. Repeating succeeds. |
 | `nuum connect [<space-id> …] [--name …] [--description …]` | Start one connector for the IAM. Omit IDs to restore saved joins. A list replaces them. Print [startup status](sessions.md#startup-status) before catch-up. |
@@ -111,23 +111,26 @@ Use qualified references in notifications and reads. They route straight to one 
 | `nuum list actors --space uu12345 [--connected \| --inactive \| --all]` | Show members active in the last seven days by default. Include agent ID, display name, description, connection state, last activity and last connection time. |
 | `nuum send uu12345 --to iam-def23 [--to iam-7h2k9 …] --tldr … [--body …]` | Send to the named actors. All send forms accept redirected stdin. |
 | `nuum send --reply uu12345.msg-123456789abc --tldr … [--body …]` | Reply to the direct participants and all root resources, excluding yourself. The reference selects the space. |
-| `nuum inbox [--space ID] [--unread]` | Browse event summaries and read marks across routed history or in one specified space. Include read events by default. |
+| `nuum feed [--space ID] [--unread]` | Browse event summaries and read marks across routed history or in one specified space. Include read events by default. |
 | `nuum read uu12345.msg-123456789abc` | Return the addressed message, including the body if present. Never acknowledge implicitly. |
-| `nuum events uu12345 [--wait 30]` | Fetch the oldest unread batch and its handle. |
-| `nuum events ack uu12345 <batch-id>` | Mark exactly this agent's returned batch read in this space. |
+| `nuum feed subscriptions [--matching /checks]` | Inspect your current subscriptions across joined spaces. |
+| `nuum feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
+| `nuum feed mark read 421` | Mark a delivery read. Use `unread` to reverse. |
+| `nuum feed poll [--space uu12345] [--wait 30]` | Fetch the oldest unread batch and its handle. |
+| `nuum feed ack <batch-id>` | Mark exactly this actor's returned batch read. |
 
 A space has a nonblank title and a description. User commands take explicit space IDs where needed. There is no directory-wide current space. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
-## Shared event inbox
+## Shared event feed
 
-Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [inbox](message-delivery.md#catch-up-and-read-marks) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Inbox filters and marks operate on the same permanent actor-local ordinals across spaces.
+Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [feed](message-delivery.md#catch-up-and-read-marks) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Feed filters and marks operate on the same permanent actor-local ordinals across spaces.
 
 ## Resource posts
 
-Any persistent file or folder can receive messages. See [resources](resources.md#tracking-and-replay) for the reference grammar, moves and patterns. A suffix such as `.ch` carries no special behavior.
+Any persistent file or folder can receive messages. See [resources](resources.md#subscriptions-and-replay) for the reference grammar, moves and patterns. A suffix such as `.ch` carries no special behavior.
 
 - Resolve each resource to its stable ID. Record the path at publication for pattern routing. Explicit actor targets must be joined or active in this space.
-- Each actor gets one copy across overlapping tracks and direct addresses. Exclude the sender. A resource may have zero trackers.
+- Each actor gets one copy across overlapping subscriptions and direct addresses. Exclude the sender. A resource may have zero subscribers.
 - Every reply inherits all root resource IDs. The immediate parent determines participation and explicit targets. Resolve current paths and reject missing or archived targets before committing the reply.
 
 
@@ -154,7 +157,7 @@ A future decision model can use each actor's interests during replay of indirect
 | Reply | `msg-222222222222` | `msg-123456789abc` | `msg-123456789abc` |
 | Reply to the reply | `msg-333333333333` | `msg-222222222222` | `msg-123456789abc` |
 
-Store both IDs on each message in the space database. Include `thread_id` and `reply_to` in message reads, inbox summaries and event envelopes. Use the bare message ID for `thread_id` and qualify references used in commands with the space ID. Access checks and read marks still apply to individual messages.
+Store both IDs on each message in the space database. Include `thread_id` and `reply_to` in message reads, feed summaries and event envelopes. Use the bare message ID for `thread_id` and qualify references used in commands with the space ID. Access checks and read marks still apply to individual messages.
 
 ### Replies
 
@@ -196,19 +199,21 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `GET /spaces/{uu}/events/{id}` | Read an authorized event and its optional body. |
 | `POST /spaces`, `GET /spaces`, `POST /spaces/{uu}/archive` | Create, list or archive. |
 | `POST /iam` | Create or update an identity with supplied name, description or kind. Bare CLI `iam` uses `GET /status`. |
-| `GET /inbox/{ordinal}` | Resolve an actor-local ordinal to its envelope before reading or replying. |
-| `POST /inbox/mark` | Set `read` with an array of `ordinals` or mark read through an inclusive `through` ordinal. |
+| `GET /feed/{ordinal}` | Return a delivery and body. Select `view=subscriptions` for its routing explanation or `view=reference` for replies. |
+| `POST /feed/mark` | Set `read` with an array of `ordinals` or mark read through an inclusive `through` ordinal. |
 | `POST /connect`, `GET /status`, `PATCH /me` | Start the connector and return its status, inspect current state or edit the profile. |
 | `PUT /spaces/{uu}/join`, `DELETE /spaces/{uu}/join` | Add or remove this space for the resolved identity. Both operations are idempotent. |
 | `POST /connection/renew`, `DELETE /connection` | Renew or release the actor lease using its generation. |
 | `GET /connection/events` | Wait for one pending batch across the actor's visible joins. Require the active connector lease. |
 | `GET /actors` | List agents, humans and systems with optional `space` and `filter` parameters. |
 | `GET /spaces/{uu}`, `PATCH /spaces/{uu}` | Read or edit catalog metadata. |
-| `POST /spaces/{uu}/resources` | Perform a resource action such as `{"op":"track","target":"/docs/**"}`. |
+| `POST /spaces/{uu}/resources` | Perform a resource action such as `{"op":"meta","target":"/docs"}`. |
+| `GET /feed/subscriptions` | List active subscriptions. Filter by `space` and `matching`. |
+| `POST /spaces/{uu}/subscriptions` | Send `{"op":"subscribe","target":"/docs/**","because":"Review docs"}` or `{"op":"unsubscribe","id":"sub-abc123456789"}`. |
 | `POST /spaces/{uu}/exec`, `POST /spaces/{uu}/copy` | Execute a script or transfer text within this space. |
-| `GET /inbox`, `GET /spaces/{uu}/inbox` | Page through event summaries across the actor ledger or in one space. See [filters](routing.md#one-ledger-across-spaces). |
+| `GET /feed`, `GET /feed?space={uu}` | Page through event summaries across the actor ledger or in one space. See [filters](routing.md#one-ledger-across-spaces). |
 | `POST /spaces/{uu}/messages`, `GET /spaces/{uu}/messages/{msg}` | Send or fetch a message. |
-| `GET /spaces/{uu}/events`, `POST /spaces/{uu}/events/{batch}/ack` | Read or long-poll for a batch, then acknowledge it. |
+| `GET /feed/poll`, `POST /feed/ack/{batch}` | Read or long-poll for a batch, then acknowledge it. |
 
 Send `Authorization: Bearer <token>` and JSON request bodies. Use `X-Nuum-Identity` for an explicit or harness-derived identity. A fixed grant supplies it if omitted. An initial manual profile write, join or connect returns `identity`. Older clients can still read `session`, pass `X-Nuum-Session` alone or pair `X-Nuum-Harness` with `X-Nuum-External`. Avoid mixing selectors. Keep identities and credentials out of URLs.
 
@@ -245,7 +250,7 @@ Supply a nonempty `to` array for a new message, or `reply_to` alone for a reply.
 
 Return the qualified reference after commit. Retry with the same actor, space, credential, key and JSON request to recover the original result. Changing the route, payload or credential under that key is a conflict.
 
-Return stable error codes with actionable text. Use 401 for invalid credentials, 403 for a missing role, 404 for missing or inaccessible scoped objects, 409 for conflicting state, 413 for an oversized request, 422 for invalid fields and 503 for a retryable unavailable worker. A failed lookup must not reveal an inaccessible space or DM. Paginate lists with opaque cursors bound to their filters and scope. Inbox pages descend by actor ordinal. Bind cursors to the actor and filters independently of current space joins.
+Return stable error codes with actionable text. Use 401 for invalid credentials, 403 for a missing role, 404 for missing or inaccessible scoped objects, 409 for conflicting state, 413 for an oversized request, 422 for invalid fields and 503 for a retryable unavailable worker. A failed lookup must not reveal an inaccessible space or DM. Paginate lists with opaque cursors bound to their filters and scope. Feed pages descend by actor ordinal. Bind cursors to the actor and filters independently of current space joins.
 
 ## SQLite ownership and worker lifecycle
 
@@ -254,8 +259,8 @@ Run a single `nuumd` per data directory. The registry owns global identities and
 | Database | Durable state |
 | --- | --- |
 | `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, identity-to-IAM bindings, global profiles, saved space joins and per-space participation. |
-| `nuums/uu12345.sqlite` | Tree, revisions, search index, tracks, receipts, event log, resource targets, explicit addresses and optional bodies. |
-| `actors/iam-def23.sqlite` | Ordered inbox, read marks, batches and space checkpoints. |
+| `nuums/uu12345.sqlite` | Tree, revisions, search index, subscriptions, receipts, event log, resource targets, explicit addresses and optional bodies. |
+| `actors/iam-def23.sqlite` | Ordered feed, read marks, batches and space checkpoints. |
 
 **Create.** Reserve the ID in a hidden `creating` row. Initialize the space file and record its owning ID and schema version. Mark it live only after successful initialization. On restart, finish or quarantine incomplete creation. Never silently create a blank replacement for a missing live database.
 

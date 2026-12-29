@@ -34,10 +34,10 @@ pub struct Cli {
 #[derive(Args)]
 pub struct Page {
     /// Continue with the previous page's next value and the same filters
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub cursor: Option<String>,
     /// Rows per page, 1 to 500 (default 100)
-    #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(1..=500))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
     pub limit: Option<u16>,
 }
 
@@ -129,7 +129,7 @@ pub enum List {
 pub enum Mark {
     /// Mark items read by number or through a cutoff
     Read {
-        /// Inbox numbers from nuum inbox
+        /// Feed numbers from nuum feed
         #[arg(value_name = "ORDINAL", required_unless_present = "through", value_parser = clap::value_parser!(i64).range(1..))]
         ordinals: Vec<i64>,
         /// Include every item up to this ordinal across all spaces
@@ -138,7 +138,7 @@ pub enum Mark {
     },
     /// Restore specific items to unread
     Unread {
-        /// Inbox numbers from nuum inbox
+        /// Feed numbers from nuum feed
         #[arg(value_name = "ORDINAL", required = true, value_parser = clap::value_parser!(i64).range(1..))]
         ordinals: Vec<i64>,
     },
@@ -155,13 +155,45 @@ impl Mark {
 }
 
 #[derive(Subcommand)]
-pub enum Events {
+pub enum FeedAction {
+    /// Inspect one delivery, including body and routing details
+    Show {
+        /// Feed ordinal
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        ordinal: i64,
+        /// Only show direct delivery and subscriptions that matched at publication
+        #[arg(long)]
+        subscriptions: bool,
+    },
+    /// Change read marks across spaces
+    #[command(subcommand)]
+    Mark(Mark),
+    /// Fetch the oldest unread batch, even without a connector
+    Poll {
+        /// Only this joined space
+        #[arg(long)]
+        space: Option<String>,
+        /// Long poll for up to 30 seconds
+        #[arg(long,value_name="SECONDS",default_value_t=0,value_parser=clap::value_parser!(u64).range(0..=30))]
+        wait: u64,
+    },
     /// Mark exactly one delivered batch read. Safe to repeat
     Ack {
-        /// Space ID from the batch
-        space: String,
-        /// Batch ID from events or connect
+        /// Batch ID from feed poll or connect
         batch: String,
+    },
+    #[command(flatten)]
+    Change(nuum_skills::resources::Subscription),
+    /// List your active subscriptions across joined spaces
+    Subscriptions {
+        /// Only this joined space
+        #[arg(long)]
+        space: Option<String>,
+        /// Select subscriptions covering a path or resource ID now
+        #[arg(long, value_name = "RESOURCE")]
+        matching: Option<String>,
+        #[command(flatten)]
+        page: Page,
     },
 }
 
@@ -253,7 +285,7 @@ pub enum Cmd {
     },
     /// Add a space to saved joins without restarting
     Join {
-        /// Space ID (uu12345). Use nuum track for files and folders
+        /// Space ID (uu12345). Use nuum feed subscribe for files and folders
         id: String,
         #[command(flatten)]
         profile: Profile,
@@ -264,7 +296,8 @@ pub enum Cmd {
         id: String,
     },
     /// List spaces (default) or actors
-    #[command(after_help = "See nuum skill spaces for membership and visibility.")]
+    #[command(after_help = "See nuum skill spaces for membership and visibility.",
+        mut_arg("cursor", |arg|arg.global(true)),mut_arg("limit",|arg|arg.global(true)))]
     List {
         #[command(flatten)]
         page: Page,
@@ -297,7 +330,7 @@ pub enum Cmd {
         /// Actor, file, folder or stable resource ID. Repeat for multiple targets
         #[arg(long, value_name = "TARGET", required_unless_present = "reply")]
         to: Vec<String>,
-        /// Inbox ordinal or qualified message. Keeps the thread and its resources
+        /// Feed ordinal or qualified message. Keeps the thread and its resources
         #[arg(long, conflicts_with = "to", value_name = "REFERENCE")]
         reply: Option<String>,
         /// Pushed summary. Aim for 512 characters, maximum 1024
@@ -312,13 +345,14 @@ pub enum Cmd {
     },
     /// Search your deliveries across spaces, newest first
     #[command(
-        after_help = "See nuum skill inbox for paging, reading bodies and marking deliveries."
+        args_conflicts_with_subcommands = true,
+        after_help = "See nuum skill feed for paging, reading bodies and marking deliveries."
     )]
-    Inbox {
+    Feed {
+        #[command(subcommand)]
+        action: Option<FeedAction>,
         #[command(flatten)]
         page: Page,
-        #[arg(hide = true, conflicts_with = "space")]
-        id: Option<String>,
         /// Only this space
         #[arg(long)]
         space: Option<String>,
@@ -334,10 +368,10 @@ pub enum Cmd {
         /// Maximum message age, e.g. 2h or 3d
         #[arg(long, value_name = "AGE")]
         since: Option<String>,
-        /// Older than this inbox number
+        /// Older than this feed number
         #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
         before: Option<i64>,
-        /// Newer than this inbox number
+        /// Newer than this feed number
         #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
         after: Option<i64>,
         /// Only unread deliveries
@@ -346,27 +380,8 @@ pub enum Cmd {
     },
     /// Fetch an event with its body or inspect a space
     Read {
-        /// Ordinal, uu12345.msg-123456789abc, space ID
+        /// Qualified event such as uu12345.msg-123456789abc or a space ID. For ordinals use feed show
         reference: String,
-    },
-    /// Change inbox read marks explicitly
-    #[command(subcommand)]
-    Mark(Mark),
-    /// Pull the oldest unread batch for one space or acknowledge it
-    #[command(
-        args_conflicts_with_subcommands = true,
-        subcommand_negates_reqs = true,
-        after_help = "Use nuum events ack <SPACE> <BATCH> after processing. See nuum skill connect."
-    )]
-    Events {
-        /// Space to poll for unread summaries
-        #[arg(required = true)]
-        space: Option<String>,
-        /// Long poll for up to 30 seconds
-        #[arg(long, value_name = "SECONDS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=30))]
-        wait: u64,
-        #[command(subcommand)]
-        action: Option<Events>,
     },
     /// Issue a restricted token or run a child with it
     #[command(
@@ -396,23 +411,29 @@ mod tests {
     #[test]
     fn reject_invalid_combinations_before_connecting() {
         for args in [
-            "events ack",
-            "events ack uu12345 batch_1 --wait 0",
-            "events uu12345 extra",
-            "events uu12345 --wait 31",
-            "mark unread --through 1",
-            "mark read 1 --through 2",
-            "mark read 0",
-            "mark unread",
+            "feed ack",
+            "feed ack uu12345 batch_1 --wait 0",
+            "feed poll --space uu12345 extra",
+            "feed poll --space uu12345 --wait 31",
+            "feed mark unread --through 1",
+            "feed mark read 1 --through 2",
+            "feed mark read 0",
+            "feed mark unread",
             "send --reply 1 --to iam-12345 --tldr bad",
             "send uu12345 --tldr bad",
             "send --channel ch-12345 --tldr old",
             "list channels",
             "create channel --title old",
             "restricted --manage-channels",
-            "inbox --channel ch-12345",
+            "feed --channel ch-12345",
+            "feed show 0",
+            "feed show 1 --limit 2",
+            "feed --unread poll",
+            "feed unsubscribe",
+            "feed subscribe /x --space uu12345",
+            "feed subscriptions --limit 0",
             "update uu12345",
-            "inbox --limit 501",
+            "feed --limit 501",
             "list actors --limit 0",
             "list actors --all --inactive",
             "status --limit 10",

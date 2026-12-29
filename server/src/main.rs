@@ -222,7 +222,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 6),
+        matches!(version, 0 | 7),
         "Incompatible registry schema. Start nuumd with a fresh data directory."
     );
     db.execute_batch(include_str!("registry.sql"))?;

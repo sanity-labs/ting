@@ -253,13 +253,13 @@ async function poll(a) {
     active--;
   }
 }
-async function track(a, on) {
-  const op = on ? "track" : "untrack";
-  const result = await call(op, a, "POST", "spaces/" + a.space + "/resources", {
-    op,
-    target: a.track,
-  });
-  assert.equal(result.tracking, on);
+async function subscription(a, on) {
+  const op = on ? "subscribe" : "unsubscribe";
+  const body = on ? { op, target: a.selector } : { op, id: a.subscription };
+  const result = await call(op, a, "POST", "spaces/" + a.space + "/subscriptions", body);
+  assert.equal(result.target, a.selector);
+  if (on) a.subscription = result.id;
+  else assert.equal(result.id, a.subscription);
 }
 const sentAt = new Map();
 async function round(r) {
@@ -267,7 +267,7 @@ async function round(r) {
   sentAt.clear();
   await all(agents, async (a) => {
     a.seen = new Set();
-    await track(a, true);
+    await subscription(a, true);
   });
   // Keep senders independent of the pool of long-polling connections.
   const listeners = push ? Promise.all(agents.map(poll)) : Promise.resolve();
@@ -296,10 +296,10 @@ async function round(r) {
     const leader = leaders[a.group];
     if (leader !== a) expected.add(leader.post.id);
     if (push) assert.deepEqual(a.seen, expected);
-    const inbox = await call("inbox", a, "GET", "inbox?unread=true");
-    assert.equal(inbox.items.length, expected.size);
-    assert.deepEqual(new Set(inbox.items.map((e) => e.id)), expected);
-    assert(inbox.items.every((e) => !("body" in e) && e.space === a.space));
+    const feed = await call("feed", a, "GET", "feed?unread=true");
+    assert.equal(feed.items.length, expected.size);
+    assert.deepEqual(new Set(feed.items.map((e) => e.id)), expected);
+    assert(feed.items.every((e) => !("body" in e) && e.space === a.space));
     const msg = await call(
       "read",
       a,
@@ -307,15 +307,15 @@ async function round(r) {
       "spaces/" + a.space + "/messages/" + sender.sent[0].id,
     );
     assert.equal(msg.body, "one-" + r + "-" + sender.i + " " + "x".repeat(512));
-    const mark = await call("mark", a, "POST", "inbox/mark", {
+    const mark = await call("mark", a, "POST", "feed/mark", {
       read: true,
-      through: inbox.items[0].ordinal,
+      through: feed.items[0].ordinal,
     });
     assert.equal(mark.marked, expected.size);
-    assert(inbox.items.every((e) => Number.isSafeInteger(e.ordinal)));
-    await track(a, false);
+    assert(feed.items.every((e) => Number.isSafeInteger(e.ordinal)));
+    await subscription(a, false);
   });
-  // No tracker should see a post published in this interval.
+  // No subscriber should see a post published in this interval.
   await all(leaders, (a) => send(a, "gap-" + r + "-" + a.i, true));
   await all(agents, async (a) => {
     const left = await call(
@@ -371,7 +371,7 @@ async function run() {
   );
   await all(agents, async (a) => {
     const group = "/group-" + a.group;
-    a.track = values.subtrees ? group + "/**" : group;
+    a.selector = values.subtrees ? group + "/**" : group;
     a.resource = values.subtrees ? group + "/notes" : group;
     a.space = ids[a.group % spaces];
     if (values.restricted) {
@@ -436,7 +436,7 @@ async function run() {
   );
   const check = clock();
   await all(agents, async (a) => {
-    const result = await call("verify", a, "GET", "inbox?unread=true");
+    const result = await call("verify", a, "GET", "feed?unread=true");
     assert.deepEqual(result.items, []);
     const status = await call("disconnect", a, "DELETE", "connection");
     assert.equal(status.connected, false);

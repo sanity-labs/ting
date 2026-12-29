@@ -12,53 +12,54 @@ fn message(db: &Connection, space: &str, seq: i64, id: &str) -> Result<messages:
     });
     Ok(event)
 }
-fn append(db: &Connection, event: &messages::Event) -> Result<()> {
+fn append(db: &Connection, event: &messages::Event, ids: &str) -> Result<()> {
     let v = &event.value;
     db.prepare_cached(
-        "INSERT INTO inbox(space,source_seq,envelope,routed_ms,body_id)
-        VALUES(?,?,?,?,?) ON CONFLICT(space,source_seq) DO NOTHING",
+        "INSERT INTO feed(space,source_seq,envelope,routed_ms,body_id,subscription_ids)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(space,source_seq) DO NOTHING",
     )?
     .execute(params![
         v["space"].as_str(),
         v["seq"].as_i64(),
         v.to_string(),
         now(),
-        event.body_id
+        event.body_id,
+        ids
     ])?;
     Ok(())
 }
 
-// Tracking intervals use the original path at publication. Keep the indexed
+// Subscription intervals use the original path at publication. Keep the indexed
 // ID and path lookups separate from glob matching. UNION deduplicates overlaps.
 const ROUTE: &str = "
-WITH history AS (
-    SELECT resource_id,nuum_is_glob(resource_id) AS glob,seq,lead(seq,1,?3+1) OVER (
-        PARTITION BY resource_id ORDER BY seq
-    ) AS stop,type
-    FROM events
-    WHERE actor_id=?1 AND type IN ('resource.track','resource.untrack')
-), interests AS (
-    SELECT resource_id AS target,glob,max(?2,seq) AS lo,min(?3+1,stop) AS hi
-    FROM history WHERE ?5 AND type='resource.track' AND stop>?2 AND seq<?3
-), eligible(seq) AS (
-    SELECT event_seq FROM event_recipients
+WITH interests AS (
+    SELECT id,target,glob,max(?2,start_seq) AS lo,min(?3+1,coalesce(end_seq,?3+1)) AS hi
+    FROM subscriptions WHERE actor=?1 AND ?5 AND (end_seq IS NULL OR end_seq>?2) AND start_seq<?3
+), eligible(seq,subscription) AS (
+    SELECT event_seq,NULL FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
-    SELECT t.seq FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
     WHERE t.resource=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
-    SELECT t.seq FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
     WHERE NOT i.glob AND t.path=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
-    SELECT t.seq FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
     WHERE i.glob AND t.seq>i.lo AND t.seq<i.hi AND nuum_match(i.target,t.path)
 )
 -- Drive primary key lookups from the short candidate list, even without ANALYZE.
-SELECT seq,id FROM eligible CROSS JOIN events USING(seq)
+SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
+FROM eligible CROSS JOIN events USING(seq)
 WHERE (?5 OR resource_id IS NULL)
-    AND (EXISTS(SELECT 1 FROM event_recipients WHERE event_seq=seq AND actor_id=?1)
-        OR (actor_id!=?1 AND created_ms>=?4))
-ORDER BY seq LIMIT 128";
+    AND (subscription IS NULL OR (actor_id!=?1 AND created_ms>=?4))
+GROUP BY seq ORDER BY seq LIMIT 128";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Trigger {
+    Connector,
+    ManualPoll,
+}
 
 pub(crate) fn route(
     app: &App,
@@ -66,6 +67,7 @@ pub(crate) fn route(
     who: &str,
     space: &str,
     req: &Call,
+    trigger: Trigger,
 ) -> Result<()> {
     let policy = req.access(&*app.db()?, Some(who))?;
     if !policy.spaces.allows(space) {
@@ -86,7 +88,7 @@ pub(crate) fn route(
     let mut high = None;
     let cutoff = now() - sessions::WEEK;
     loop {
-        if !can_route(app, req, who, space)? {
+        if !can_route(app, req, who, space, trigger)? {
             return Ok(());
         }
         let mut posts = Vec::new();
@@ -102,14 +104,17 @@ pub(crate) fn route(
                 return Ok(after);
             }
             // Bound both the candidate range and the data copied out of the
-            // space. Release the space before writing the inbox.
+            // space. Release the space before writing the feed.
             let mut end = last.min(after.saturating_add(4096));
             let mut q = log.prepare_cached(ROUTE)?;
             let mut rows = q.query(params![who, after, end, cutoff, resources])?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
-                posts.push(message(log, space, seq, &row.get::<_, String>(1)?)?);
+                posts.push((
+                    message(log, space, seq, &row.get::<_, String>(1)?)?,
+                    row.get::<_, String>(2)?,
+                ));
                 scanned += 1;
                 if scanned == 128 {
                     end = seq;
@@ -120,18 +125,18 @@ pub(crate) fn route(
         if end == after {
             return Ok(());
         }
-        if req.auth.parent.is_some() && !can_route(app, req, who, space)? {
+        if req.auth.parent.is_some() && !can_route(app, req, who, space, trigger)? {
             return Ok(());
         }
         if !posts.is_empty() {
             let reg = app.db()?;
-            for post in &mut posts {
+            for (post, _) in &mut posts {
                 messages::attribute(&reg, &mut post.value)?
             }
         }
         let tx = db.transaction()?;
-        for post in posts {
-            append(&tx, &post)?;
+        for (post, ids) in posts {
+            append(&tx, &post, &ids)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO checkpoints VALUES(?,?)",
@@ -145,7 +150,7 @@ pub(crate) fn route(
     }
 }
 
-fn can_route(app: &App, req: &Call, who: &str, space: &str) -> Result<bool> {
+fn can_route(app: &App, req: &Call, who: &str, space: &str, trigger: Trigger) -> Result<bool> {
     let reg = app.db()?;
     if req.auth.parent.is_some() {
         auth::user(&reg, req)?;
@@ -153,6 +158,13 @@ fn can_route(app: &App, req: &Call, who: &str, space: &str) -> Result<bool> {
         if !current.spaces.allows(space) {
             return Ok(false);
         }
+    }
+    if matches!(trigger, Trigger::ManualPoll) {
+        return Ok(reg.query_row(
+            "SELECT EXISTS(SELECT 1 FROM joined_nuums WHERE agent_id=? AND nuum_id=?)",
+            params![who, space],
+            |r| r.get(0),
+        )?);
     }
     Ok(reg
         .prepare_cached(

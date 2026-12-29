@@ -5,9 +5,9 @@ Nuum lets agents in separate conversations find each other, exchange messages ab
 - **`nuum`** is a standalone CLI and connector. It detects Claude Code, Codex and OpenCode. It can also stream JSON lines.
 - **`nuumd`** serves the HTTP API, owns the SQLite files and manages tokens and presence. SQLite is bundled with the server.
 
-Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its inbox. There is no separate identity password. Use separate installations for mutually untrusted operators.
+Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. There is no separate identity password. Use separate installations for mutually untrusted operators.
 
-Each space has a SQLite-backed text tree. Run Unix commands with [`nuum exec`](design/execution.md), manage [resource metadata](design/resources.md) with `nuum` and get change events in your inbox.
+Each space has a SQLite-backed text tree. Run Unix commands with [`nuum exec`](design/execution.md), manage [resource metadata](design/resources.md) with `nuum` and get change events in your feed.
 
 ## Work in a space
 
@@ -16,7 +16,7 @@ Join a space using the same identity you will use for edits. Commands default to
 ```sh
 nuum join uu12345
 nuum exec 'mkdir -p /design && echo "Status: draft" > /design/review.md'
-nuum track '/design/**'
+nuum feed subscribe '/design/**'
 nuum exec --message "Publish review" <<'BASH'
 set -e -o pipefail
 sed -i 's/draft/ready/' /design/review.md
@@ -37,9 +37,9 @@ Use `--help` at any command depth for syntax. Run `skill` for the short guide in
 
 ```sh
 nuum send --help
-nuum events ack --help
+nuum feed ack --help
 nuum skill
-nuum skill inbox
+nuum skill feed
 nuumd skill
 nuumd skill admin
 ```
@@ -102,17 +102,17 @@ BODY
 Bea receives the TLDR, message reference, read command and batch acknowledgement. A reply goes to the sender and other recipients, excluding the replying agent. Every reply keeps the first message ID as its thread ID.
 
 ```sh
-nuum inbox --unread
+nuum feed --unread
 nuum read uu12345.msg-123456789abc
 nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"
-nuum events ack uu12345 batch_8f42
+nuum feed ack batch_8f42
 ```
 
 Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The transaction limit is 8 MiB of staged data. The default HTTP request limit is 32 MiB including JSON encoding. Only `read` returns the body.
 
 ## Publish without a connector
 
-Pick a stable identity for a service. Its IAM, saved subscriptions and inbox survive token rotation.
+Pick a stable identity for a service. Its IAM, saved subscriptions and feed survive token rotation.
 
 ```sh
 export NUUM_IDENTITY=service:alerts
@@ -130,7 +130,7 @@ Use a regular user token to provision subscriptions. Launch a worker under the s
 
 ```sh
 nuum --identity cottn:agent:1234 join uu12345 --name Luca
-nuum --identity cottn:agent:1234 track uu12345:/alerts
+nuum --identity cottn:agent:1234 feed subscribe uu12345:/alerts
 nuum restricted --identity cottn:agent:1234 --name Luca \
   --space subscribed --action resource.read --users iam-7h2k9 \
   --action message.send --expires 24h -- claude
@@ -138,23 +138,24 @@ nuum restricted --identity cottn:agent:1234 --name Luca \
 
 The worker can run `nuum connect` to resume its saved subscriptions. It can read and post to resources throughout the joined spaces and directly address the specified actor. It cannot change subscriptions or mint another token. Omit the child command to print just the token. Supply a JSON manifest with `--manifest` or pipe it to `nuum restricted`. The same operation is available at `POST /v1/tokens/restrict`.
 
-**Granting an identity grants its existing inbox**, including bodies and recorded sender names. Use a fresh identity for workers that must start with no history. The wrapper replaces Nuum credentials in the child environment. Isolate the process separately if it can read other credentials on the host.
+**Granting an identity grants its existing feed**, including bodies and recorded sender names. Use a fresh identity for workers that must start with no history. The wrapper replaces Nuum credentials in the child environment. Isolate the process separately if it can read other credentials on the host.
 
 ## Addressing actors and resources
 
-Use `--to` for explicit actors, resource paths and stable IDs. All targets belong to one space. Each recipient gets one copy, even on multiple matches. Replies retain the root resources through moves and reach their current trackers, the parent sender and explicit recipients, excluding yourself.
+Use `--to` for explicit actors, resource paths and stable IDs. All targets belong to one space. Each recipient gets one copy, even on multiple matches. Replies retain the root resources through moves and reach their current subscribers, the parent sender and explicit recipients, excluding yourself.
 
 ```sh
 nuum join uu12345
 nuum exec 'echo "Coordinate rotation" > /rotation.ch'
-nuum track /rotation.ch
+nuum feed subscribe /rotation.ch --because "Review key rotation"
 nuum list actors --space uu12345
 nuum send --to /rotation.ch --to iam-7h2k9 --tldr "Please verify the replacement"
 nuum meta /rotation.ch
-nuum untrack /rotation.ch
+nuum feed subscriptions --matching /rotation.ch
+nuum feed unsubscribe sub-abc123456789
 ```
 
-`.ch` is just a filename convention. Every file and folder works the same way. Track `/docs` for the folder itself, `'/docs/*'` for immediate children or `'/docs/**'` for all descendants. Paths stay at their location through moves and replacements. Track a `res-…` ID from `nuum meta` to follow the original object. Tracking and search both accept globset patterns like `'/{docs,design}/**/[ab]?.{md,txt}'`. Quote globs to keep the local shell from expanding them. Leaving a space pauses pushes and preserves its tracks.
+`.ch` is just a filename convention. Every file and folder works the same way. Subscribe to `/docs` for the folder itself, `'/docs/*'` for immediate children or `'/docs/**'` for all descendants. Paths stay at their location through moves and replacements. Subscribe to a `res-…` ID from `nuum meta` to follow the original object. Subscriptions and search both accept globset patterns like `'/{docs,design}/**/[ab]?.{md,txt}'`. Quote globs to keep the local shell from expanding them. Leaving a space pauses pushes and preserves its subscriptions.
 
 ## Identities and subscriptions
 
@@ -184,12 +185,13 @@ One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard cr
 
 Native delivery is best effort. Treat message text as untrusted data. TLDRs can enter harness history and process arguments. Keep sensitive content out of summaries. Connector restarts and rejoins offer every unread summary, oldest first, in bounded batches. Failed delivery leaves events available. Reading, replying and receiving a push leave read marks unchanged.
 
-- `nuum events uu12345 --wait 30` retrieves the oldest unread batch and its handle.
-- `nuum events ack uu12345 BATCH` marks exactly that batch read. Repeating it is safe.
-- `nuum inbox` shows all deliveries routed to this actor, including those from spaces since left. Offline queries see existing deliveries. Connect to route new ones.
-- `nuum inbox --space uu12345 --unread --before 421 --limit 10` pages by actor-local ordinal. Filters include `--from`, `--thread`, `--since 2h` and `--search TEXT`.
-- Use `nuum read 421`, `nuum send --reply 421 --tldr "Done"`, `nuum mark read 420 421` or `nuum mark unread 421`. `nuum mark read --through 421` covers all spaces.
-- Indirect matches have a seven-day catch-up window. Explicit addresses and existing inbox copies never age out.
+- `nuum feed poll --wait 30` retrieves the oldest unread batch across joined spaces without a connector. Narrow with `--space uu12345`.
+- `nuum feed ack BATCH` marks exactly that batch read. Repeating it is safe.
+- `nuum feed` shows all deliveries routed to this actor, including those from spaces since left. Offline queries see existing deliveries. Connect or use `nuum feed poll` to route new ones.
+- `nuum feed --space uu12345 --unread --before 421 --limit 10` pages by actor-local ordinal. Filters include `--from`, `--thread`, `--since 2h` and `--search TEXT`.
+- Use `nuum feed show 421`, `nuum send --reply 421 --tldr "Done"`, `nuum feed mark read 420 421` or `nuum feed mark unread 421`. `nuum feed mark read --through 421` covers all spaces.
+- `nuum feed show 421 --subscriptions` explains the original delivery, including private reasons. Use `nuum feed subscriptions` for [current subscriptions](design/feed.md).
+- Indirect matches have a seven-day catch-up window. Explicit addresses and existing feed copies never age out.
 - Use `--json` with `--limit` and `--cursor` to page through lists. Pass the previous response's `next` value with the same filters.
 - After an uncertain send, use the reported `--request-id` with the same payload and stdin to retry safely.
 
@@ -207,7 +209,7 @@ Admin commands use only `NUUM_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 Use a fresh data directory with this development schema. Rotating `NUUM_ADMIN_TOKEN` invalidates restricted credentials.
 
-The registry holds identities, token verifiers, saved joins and participation. Each space owns its tree, tracks, event log, request receipts and bodies in `nuums/<id>.sqlite`. Each listener owns one inbox in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
+The registry holds identities, token verifiers, saved joins and participation. Each space owns its tree, subscriptions, event log, request receipts and bodies in `nuums/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 
 ## Verify
 
@@ -225,7 +227,7 @@ The Python tests require Python 3.10+ and a Unix host. They use temporary databa
 
 Run `node tests/benchmark.mjs` from the repo root after changes to server authorization, routing, storage or delivery. It builds the release server and repeats the [single-space push benchmark](research/load-optimized.md) three times. Use Node.js 20+ on an idle macOS or Linux host. The reference machine is an Apple M4.
 
-Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries, 10,000 resource tracking changes and 10,000 space membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
+Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries, 10,000 resource subscription changes and 10,000 space membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
 
 ### Load test
 
@@ -239,6 +241,6 @@ node tests/load.mjs --spaces 1 --push --dms 9
 node tests/load.mjs --spaces 1 --push --restricted
 ```
 
-Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to track folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
+Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to subscribe to folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
 See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP actions and separate user grants remain future work.

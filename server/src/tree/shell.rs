@@ -16,6 +16,9 @@ struct Inside {
 enum Command {
     #[command(flatten)]
     Resource(Action),
+    /// Manage subscriptions in this space
+    #[command(subcommand)]
+    Feed(Subscription),
     /// Post to actors and resources in this transaction
     Send {
         /// Path, resource ID or IAM. Repeat for multiple recipients
@@ -65,6 +68,7 @@ impl Builtin for Fs {
                 }
                 Ok(topic.map_or_else(nuum_skills::index, nuum_skills::Topic::document))
             }
+            Command::Feed(op) => t.change(op),
             Command::Resource(op) => t.action(op),
             Command::Send {
                 to,

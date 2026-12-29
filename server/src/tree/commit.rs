@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) enum Effect {
-    Track(String, bool),
+    Subscription(subscriptions::Record, bool),
     Send {
         mid: String,
         direct: Set<String>,
@@ -107,8 +107,8 @@ impl Tree {
         Ok(())
     }
     fn validate(&self, tx: &Connection) -> Result<()> {
-        if let Some(base) = self.tracked_snapshot.get()
-            && base != Self::track_seq(tx)?
+        if let Some(base) = self.subscription_snapshot.get()
+            && base != Self::subscription_seq(tx)?
         {
             return Err(conflict("Subscriptions changed during execution"));
         }
@@ -265,20 +265,11 @@ impl Tree {
         for op in &self.actions {
             match op {
                 Effect::Restore(_) => {}
-                Effect::Track(key, on) => {
-                    if *on && !key.starts_with('/') {
-                        Self::live(tx, key)?;
+                Effect::Subscription(record, on) => {
+                    if *on && !record.target.starts_with('/') {
+                        Self::live(tx, &record.target)?;
                     }
-                    let sql = if *on {
-                        "INSERT OR IGNORE INTO trackers VALUES(?1,?2,nuum_is_glob(?2))"
-                    } else {
-                        "DELETE FROM trackers WHERE actor=? AND target=?"
-                    };
-                    if tx.execute(sql, params![self.actor, key])? == 0 {
-                        continue;
-                    }
-                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
-                        params![id("evt-",12),if *on{"resource.track"}else{"resource.untrack"},self.actor,at,key])?;
+                    record.apply(tx, &self.actor, at, *on)?;
                 }
                 Effect::Send {
                     mid,
@@ -459,16 +450,16 @@ impl Tree {
 
 // IDs and literal paths share an index. Only patterns need to match paths.
 // Deduplicate after the range scans to avoid a full scan in actor order.
-// Replay checks tracking at the event sequence.
+// Replay checks subscriptions at the event sequence.
 fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
     strings(
         db,
         "SELECT DISTINCT actor_id FROM (
          SELECT actor_id FROM event_recipients WHERE event_seq>?1
-         UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
-            WHERE t.seq>?1 AND s.glob=0 AND s.target IN (t.resource,t.path)
-         UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
-            WHERE t.seq>?1 AND s.glob=1 AND nuum_match(s.target,t.path))",
+         UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
+            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=0 AND s.target IN (t.resource,t.path)
+         UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
+            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND nuum_match(s.target,t.path))",
         [after],
     )
 }

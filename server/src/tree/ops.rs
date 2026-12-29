@@ -72,17 +72,18 @@ impl Tree {
         self.addressed.insert(actor.into());
         Ok(actor.into())
     }
-    pub(super) fn track_seq(db: &Connection) -> Result<i64> {
-        Ok(db.query_row("SELECT coalesce(max(seq),0) FROM events WHERE type IN ('resource.track','resource.untrack')",[],|r|r.get(0))?)
+    pub(super) fn subscription_seq(db: &Connection) -> Result<i64> {
+        Ok(db.query_row("SELECT coalesce(max(seq),0) FROM events WHERE type IN ('subscription.started','subscription.ended')",[],|r|r.get(0))?)
     }
-    fn tracking(&self, p: &str, id: &str) -> Result<Map<(String, String), bool>> {
-        if self.tracked_snapshot.get().is_none() {
-            self.tracked_snapshot.set(Some(Self::track_seq(&self.db)?));
+    fn matching_subscriptions(&self, p: &str, id: &str) -> Result<Map<(String, String), bool>> {
+        if self.subscription_snapshot.get().is_none() {
+            self.subscription_snapshot
+                .set(Some(Self::subscription_seq(&self.db)?));
         }
         let mut current = Map::new();
         let mut q = self.db.prepare_cached(
-            "SELECT actor,target FROM trackers WHERE glob=0 AND target IN (?1,?2)
-             UNION ALL SELECT actor,target FROM trackers WHERE glob=1 AND nuum_match(target,?2)",
+            "SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=0 AND target IN (?1,?2)
+             UNION ALL SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=1 AND nuum_match(target,?2)",
         )?;
         let mut rows = q.query(params![id, p])?;
         while let Some(r) = rows.next()? {
@@ -92,9 +93,10 @@ impl Tree {
             }
         }
         for effect in &self.actions {
-            let Effect::Track(key, on) = effect else {
+            let Effect::Subscription(sub, on) = effect else {
                 continue;
             };
+            let key = &sub.target;
             let matches = if key.contains(META) {
                 pattern(key)?.is_match(p)
             } else {
@@ -106,9 +108,9 @@ impl Tree {
         }
         Ok(current)
     }
-    fn trackers(&self, p: &str, n: &Node) -> Result<Set<String>> {
+    fn subscribers(&self, p: &str, n: &Node) -> Result<Set<String>> {
         let mut actors = Set::new();
-        for ((a, _), on) in self.tracking(p, &n.id)? {
+        for ((a, _), on) in self.matching_subscriptions(p, &n.id)? {
             if on && self.visible(&a) {
                 actors.insert(a);
             }
@@ -124,7 +126,7 @@ impl Tree {
                 v[field] = Value::Null;
             }
         }
-        v["trackers"] = json!(self.trackers(p, n)?);
+        v["subscribers"] = json!(self.subscribers(p, n)?);
         v["id"] = json!(n.id);
         v["path"] = json!(p);
         v["reference"] = json!(format!("{}:{p}", self.space));
@@ -207,7 +209,6 @@ impl Tree {
         if let Action::Search(q) = op {
             return self.search(*q, &key);
         }
-        let on = matches!(op, Action::Track { .. });
         match op {
             Action::History { target, revision } => {
                 return self.history(&target, revision, false, None);
@@ -217,36 +218,6 @@ impl Tree {
                 revision,
                 dest,
             } => return self.history(&target, Some(revision), true, dest),
-            Action::Track { .. } | Action::Untrack { .. } => {
-                if self.readonly || !self.subscribe {
-                    return self
-                        .fail("Tracking requires subscription management and writable execution");
-                }
-                let local = self.local(&key)?;
-                let target = if local.starts_with('/') {
-                    // A location can be watched before it exists, or untracked
-                    // after a move. Do not resolve it to today's occupant.
-                    let path = clean(local)?;
-                    if virtual_path(&path) {
-                        return Err(invalid("Not a persistent resource"));
-                    }
-                    if path.contains(META) {
-                        pattern(&path)?;
-                    }
-                    path
-                } else {
-                    if !valid(local, "res-", 8) {
-                        return Err(invalid("Expected resource ID or absolute path"));
-                    }
-                    if on {
-                        let path = self.resolve(local)?;
-                        self.node(&path)?;
-                    }
-                    local.to_owned()
-                };
-                self.actions.push(Effect::Track(target.clone(), on));
-                return Ok(json!({"target":target,"tracking":on}));
-            }
             _ => {}
         }
         let p = self.resolve(&key)?;
@@ -416,11 +387,11 @@ impl Tree {
                 }
             }
             if !allowed
-                || (!q.tracked_by.is_empty()
+                || (!q.subscribed_by.is_empty()
                     && !self
-                        .trackers(&p, &n)?
+                        .subscribers(&p, &n)?
                         .iter()
-                        .any(|a| matches(&q.tracked_by, Some(a), &self.actor)))
+                        .any(|a| matches(&q.subscribed_by, Some(a), &self.actor)))
             {
                 continue;
             }

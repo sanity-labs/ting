@@ -17,12 +17,12 @@ for live connectors or `--all` for the full participation history.
 
 ```sh
 nuum exec 'echo "Release checks" > /checks'
-nuum track /checks
+nuum feed subscribe /checks
 nuum meta /checks
-nuum untrack /checks
+nuum feed unsubscribe sub-abc123456789
 nuum leave uu12345
 ```
 
-`leave` pauses space delivery and keeps tracks. `untrack` stops future
+`leave` pauses space delivery and keeps subscriptions. `feed unsubscribe` stops future
 matches. `archive uu12345` closes the space for everyone. Delivered copies
-remain readable. See `nuum skill resources` for tracking patterns.
+remain readable. See `nuum skill resources` for subscription patterns.

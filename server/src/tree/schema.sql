@@ -27,11 +27,14 @@ CREATE TABLE IF NOT EXISTS event_targets(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS by_path ON event_targets(path,seq);
 CREATE INDEX IF NOT EXISTS by_resource ON event_targets(resource,seq);
-CREATE INDEX IF NOT EXISTS tracking ON events(actor_id,resource_id,seq) WHERE type IN ('resource.track','resource.untrack');
-
-CREATE INDEX IF NOT EXISTS track_sequence ON events(seq) WHERE type IN ('resource.track','resource.untrack');
-CREATE TABLE IF NOT EXISTS trackers(
- actor TEXT NOT NULL, target TEXT NOT NULL, glob INTEGER NOT NULL, PRIMARY KEY(actor,target)
+CREATE INDEX IF NOT EXISTS subscription_sequence ON events(seq)
+ WHERE type IN ('subscription.started','subscription.ended');
+CREATE TABLE IF NOT EXISTS subscriptions(
+ id TEXT PRIMARY KEY, actor TEXT NOT NULL, target TEXT NOT NULL, glob INTEGER NOT NULL,
+ because TEXT, start_seq INTEGER NOT NULL REFERENCES events(seq), end_seq INTEGER REFERENCES events(seq),
+ CHECK(end_seq IS NULL OR end_seq > start_seq)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS by_target ON trackers(glob,target,actor);
+CREATE UNIQUE INDEX IF NOT EXISTS active_subscription ON subscriptions(actor,target) WHERE end_seq IS NULL;
+CREATE INDEX IF NOT EXISTS by_target ON subscriptions(glob,target,actor) WHERE end_seq IS NULL;
+CREATE INDEX IF NOT EXISTS by_actor ON subscriptions(actor,end_seq,start_seq);
 CREATE UNIQUE INDEX IF NOT EXISTS current_version ON versions(id) WHERE expires IS NULL;

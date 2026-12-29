@@ -1,13 +1,15 @@
 //! One short-lived snapshot and a sparse, private write set per request.
 use super::*;
 use api::Call;
-use nuum_skills::resources::{Action, Search, qualifier};
+use nuum_skills::resources::{Action, Search, Subscription, qualifier};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 
 mod commit;
 mod ops;
 mod shell;
+mod subscriptions;
+pub use subscriptions::{explanation, list};
 mod transfer;
 mod vfs;
 
@@ -117,7 +119,7 @@ struct Tree {
     paths: Set<String>,
     observed: Map<String, Option<i64>>,
     addressed: Set<String>,
-    tracked_snapshot: std::cell::Cell<Option<i64>>,
+    subscription_snapshot: std::cell::Cell<Option<i64>>,
     dirs: Set<String>,
     scopes: Set<String>,
     staged: Map<String, Option<Node>>,
@@ -157,7 +159,7 @@ impl Tree {
             paths: Set::new(),
             observed: Map::new(),
             addressed: Set::new(),
-            tracked_snapshot: Default::default(),
+            subscription_snapshot: Default::default(),
             dirs: Set::new(),
             scopes: Set::new(),
             staged: Map::new(),
@@ -491,6 +493,9 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
     let v = match kind {
         "exec" => return shell::run(tree, req),
         "copy" => tree.transfer(&req.body)?,
+        "subscriptions" => tree.change(
+            serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
+        )?,
         "resources" => tree.action(
             serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
         )?,

@@ -321,7 +321,7 @@ nuum search draft '/docs/**' --json | jq -r '.items[].path'
         rid = original["id"]
         run("meta", rid, "--set", "title=Runbook")
         run("assign", rid, "me")
-        run("track", rid)
+        run("feed", "subscribe", rid)
         edited = run("exec", """set -e
 sed -i 's/draft/final/' /docs/a.md
 nuum search final /docs/a.md
@@ -339,7 +339,7 @@ echo after >>/docs/a.md
         meta = run("meta", self.uu + ":" + rid)
         self.assertEqual(meta["reference"], self.uu + ":/design/a.md")
         self.assertEqual(meta["assignee"], original["owner"])
-        self.assertEqual(meta["trackers"], [original["owner"]])
+        self.assertEqual(meta["subscribers"], [original["owner"]])
         self.assertEqual(meta["fields"]["title"], "Runbook")
         hits = run("search", "runbook", "--assigned-to", "me", "/design/**")
         self.assertEqual(hits["items"][0]["id"], rid)
@@ -399,12 +399,96 @@ echo after >>/docs/a.md
         run("cp", "-r", other + ":/copy", other + ":/copy/x", error="itself")
         run("exec", "--space", other, "nuum meta " + a["reference"], error="")
 
+    def test_feed_subscription_attribution(self):
+        u = self.uu
+        v = self.call("create", "space", "--title", "Other")["id"]
+        self.call("join", u, actor="a")
+        b = self.call("join", u, actor="b")["actor_id"]
+        self.call("exec", "mkdir /docs && echo hello >/docs/a", actor="a")
+        rid = self.call("meta", "/docs/a", actor="a")["id"]
+
+        def feed(*args, **kwargs):
+            return self.call("feed", *args, actor="b", **kwargs)
+
+        glob = feed("subscribe", "/docs/**", "--because", "private reason")
+        stable = feed("subscribe", rid)
+        location = feed("subscribe", "/docs/a")
+        again = feed("subscribe", u + ":/docs/**", "--because", "other")
+        self.assertEqual(again["id"], glob["id"])
+        self.assertEqual(again["because"], "private reason")
+        self.call("feed", "unsubscribe", stable["reference"], actor="a", error="404")
+        feed("unsubscribe", "/docs/**", error="subscription ID")
+        meta = self.call("meta", "/docs/a", actor="a")
+        self.assertEqual(meta["subscribers"], [b])
+        self.assertNotIn("private reason", str(meta))
+        self.assertEqual(self.call("feed", "subscriptions", actor="a")["items"], [])
+        self.call("join", v, actor="b")
+        other = feed("subscribe", v + ":/docs/a")
+        page = feed("subscriptions", "--limit", "2")
+        rest = feed("subscriptions", "--cursor", page["next"])
+        self.assertCountEqual([s["id"] for s in page["items"] + rest["items"]],
+                              [s["id"] for s in (glob, stable, location, other)])
+        self.assertEqual(len(feed("subscriptions", "--matching", rid)["items"]), 3)
+        self.assertEqual(feed("subscriptions", "--space", v)["items"][0]["id"], other["id"])
+        feed("subscriptions", "--space", v, "--matching", u + ":/docs/a", error="422")
+
+        self.call("send", "--to", b, "--to", "/docs/a", "--tldr", "one",
+                  "--body", "body text", actor="a")
+        self.call("exec", "mv /docs/a /moved", actor="a")
+        matches = feed("subscriptions", "--matching", u + ":/moved")["items"]
+        self.assertEqual([(r["id"], r["path"]) for r in matches], [(stable["id"], "/moved")])
+        feed("unsubscribe", glob["reference"])
+        fresh = feed("subscribe", u + ":/docs/**")
+        self.assertNotEqual(fresh["id"], glob["id"])
+        self.assertEqual(feed()["items"], [])
+        batch = feed("poll")
+        self.assertNotIn("private reason", str(batch))
+        self.assertEqual([e["type"] for e in batch["events"]], ["message", "resource.moved"])
+        self.assertEqual(batch, feed("poll", "--space", u))
+        self.assertNotIn("subscriptions", feed()["items"][0])
+        self.call("leave", u, actor="b")
+        self.assertIsNone(feed("poll"))
+        detail = feed("show", "1")
+        self.assertEqual(detail["body"], "body text")
+        self.assertTrue(detail["direct"])
+        self.assertEqual([x["id"] for x in detail["subscriptions"]],
+                         [glob["id"], stable["id"], location["id"]])
+        self.assertEqual(detail["subscriptions"][0]["because"], "private reason")
+        why = feed("show", "2", "--subscriptions")
+        self.assertEqual(why, {"direct": False, "subscriptions": detail["subscriptions"]})
+        self.assertEqual(len(feed("--unread")["items"]), 2)
+        for _ in range(2):
+            feed("ack", batch["batch_id"])
+        self.assertEqual(feed("--unread")["items"], [])
+
+    def test_feed_poll_across_spaces_and_atomic_subscription(self):
+        v = self.call("create", "space", "--title", "Another")["id"]
+        for space in [self.uu, v]:
+            self.call("join", space, actor="a")
+            b = self.call("join", space, actor="b")["actor_id"]
+            self.call("send", space, "--to", "/", "--tldr", "ready", actor="b")
+            self.call("send", space, "--to", b, "--tldr", space, actor="a")
+        first = self.call("feed", "poll", "--space", v, actor="b")
+        self.assertEqual(first, self.call("feed", "poll", actor="b"))
+        self.assertEqual(self.call("feed", "show", "1", "--subscriptions", actor="b"),
+                         {"direct": True, "subscriptions": []})
+        self.call("feed", "ack", first["batch_id"], actor="b")
+        self.assertEqual(self.call("feed", "poll", actor="b")["space"], self.uu)
+        script = "nuum feed subscribe /docs --because maintain"
+        self.call("exec", "--space", v, script + "; exit 1", actor="b", error="")
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        out = self.call("exec", "--space", v, script, actor="b")
+        sub = json.loads(out["stdout"])
+        self.assertEqual(sub["because"], "maintain")
+        self.call("exec", "--space", v, "nuum feed unsubscribe " + sub["id"], actor="b")
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+
     def test_resource_delivery(self):
         self.call("join", self.uu, actor="a")
         b = self.call("join", self.uu, actor="b")["actor_id"]
         self.call("exec", "mkdir /d; echo test >/d/a; echo test >/d/b", actor="a")
-        self.call("track", "/d/**", actor="b")
-        self.call("track", "/d/a", actor="b")
+        glob = self.call("feed", "subscribe", "/d/**", actor="b")["reference"]
+        self.call("feed", "subscribe", "/d/a", actor="b")
         script = "echo hello | nuum send --to /d/a --to /d/b --to " + b + " --tldr hi"
         first = self.call("exec", script, "--request-id", "ok", actor="a")
         self.assertEqual(first, self.call("exec", script, "--request-id", "ok", actor="a"))
@@ -412,14 +496,14 @@ echo after >>/docs/a.md
         self.call("exec", "printf 'x' >/d/b; " + script, "--request-id", "ok", actor="a", error="409")
         post = self.call("send", "--to", "/d/a", "--to", "/d/b", "--tldr", "second", actor="a")
         self.call("exec", "mv /d/a /moved; echo fresh >/d/a", actor="a")
-        self.call("untrack", "/d/**", actor="b")
+        self.call("feed", "unsubscribe", glob, actor="b")
         self.call("send", "--to", "/d/b", "--tldr", "late", actor="a")
         self.call("assign", "/d/b", b, actor="a")
         self.connect("b", self.uu)
-        items = self.call("inbox", actor="b")["items"]
+        items = self.call("feed", actor="b")["items"]
         messages = [e for e in items if e["type"] == "message"]
         self.assertEqual([e["tldr"] for e in messages], ["second", "hi"])
-        self.assertEqual(self.call("read", str(messages[1]["ordinal"]), actor="b")["body"], "hello\n")
+        self.assertEqual(self.call("feed", "show", str(messages[1]["ordinal"]), actor="b")["body"], "hello\n")
         self.assertIn("resource.assigned", [e["type"] for e in items])
         reply = self.call("send", "--reply", post["reference"], "--tldr", "ok", actor="b")
         self.assertEqual(reply["thread_id"], post["id"])
@@ -430,7 +514,7 @@ echo after >>/docs/a.md
     def test_live_resource_changes(self):
         self.call("join", self.uu, actor="a")
         self.call("join", self.uu, actor="b")
-        self.call("track", "/docs/**", actor="b")
+        self.call("feed", "subscribe", "/docs/**", actor="b")
         listener, _ = self.connect("b", self.uu)
         time.sleep(0.15)
         self.call("exec", "mkdir /docs; echo received >/docs/info", actor="a")
@@ -450,7 +534,7 @@ echo after >>/docs/a.md
         self.assertEqual(run("echo ok >/tmp/x && cat /tmp/x", read_only=True)["stdout"], "ok\n")
         self.assertNotEqual(run("cat /tmp/x")["exit_code"], 0)
         for cmd in ["echo changed >/f", "rm /f", "mv /f /new", "nuum meta /f --set title=a",
-                    "nuum send --to /f --tldr no", "nuum track /f", "cat /etc/passwd",
+                    "nuum send --to /f --tldr no", "nuum feed subscribe /f", "cat /etc/passwd",
                     "git status", "x=curl; $x --version", "command python3", "eval 'git status'"]:
             self.assertNotEqual(run(cmd)["exit_code"], 0, cmd)
         self.assertEqual(run("cat /f")["stdout"], "old\n")
@@ -481,7 +565,7 @@ echo after >>/docs/a.md
         self.assertEqual(self.http("GET", "spaces", token=empty)["items"], [])
         self.assertEqual(self.http("GET", "actors", token=empty)["items"], [])
         self.http("POST", "connect", {"instance": "test"}, token=empty, code=403)
-        self.http("GET", "inbox", token=empty, code=403)
+        self.http("GET", "feed", token=empty, code=403)
         self.http("POST", "spaces", {"title": "no"}, token=empty, code=403)
         self.http("POST", "tokens/restrict", {}, token=empty, code=403)
         self.http(
@@ -594,7 +678,7 @@ echo after >>/docs/a.md
         self.send("/notes", env=env, error="403")
         reader = self.restrict(**role, actions=["message.send", "resource.read"])
         self.send("/notes", env={"NUUM_TOKEN": reader})
-        self.call("track", "/notes", env={"NUUM_TOKEN": reader}, error="422")
+        self.call("feed", "subscribe", "/notes", env={"NUUM_TOKEN": reader}, error="422")
         self.call("leave", u, actor="a")
         self.assertEqual(self.call("list", "spaces", env=env)["items"], [])
         self.send(b, env=env, error="403")
@@ -611,7 +695,9 @@ echo after >>/docs/a.md
         for space, resource in [(u, visible), (other, hidden)]:
             b = self.call("join", space, actor="b")["actor_id"]
             self.call("exec", "echo text >" + resource.split(":")[1], "--space", space, actor="a")
-            self.call("track", resource, actor="b")
+            sub = self.call("feed", "subscribe", resource, actor="b")
+            if resource == visible:
+                visible_sub = sub["reference"]
         token = self.restrict(
             identity="codex:b",
             spaces=[u],
@@ -622,6 +708,9 @@ echo after >>/docs/a.md
         env = {"NUUM_TOKEN": token}
         self.assertEqual(len(self.call("list", "spaces", env=env)["items"]), 1)
         self.assertEqual(len(self.call("status", env=env)["joined"]), 1)
+        listed = self.call("feed", "subscriptions", env=env)["items"]
+        self.assertEqual([s["reference"] for s in listed], [visible_sub])
+        self.call("feed", "poll", "--space", other, env=env, error="403")
         self.call("meta", hidden, env=env, error="403")
         self.call("list", "actors", "--space", other, env=env, error="403")
 
@@ -667,19 +756,22 @@ echo after >>/docs/a.md
         self.assertEqual(
             [x["id"] for x in self.call("list", "actors", env=no_users)["items"]], [b]
         )
-        self.call("untrack", visible, actor="b")
+        self.call("feed", "unsubscribe", visible_sub, actor="b")
 
         narrow = {"NUUM_TOKEN": self.restrict(identity="codex:b")}
-        for key in ["1", ref]:
-            copy = self.call("read", key, env=narrow)
+        self.call("feed", "subscriptions", env=narrow, error="403")
+        why = self.call("feed", "show", "1", "--subscriptions", env=narrow)
+        self.assertEqual(why["subscriptions"][0]["reference"], visible_sub)
+        for copy in [self.call("feed", "show", "1", env=narrow),
+                     self.call("read", ref, env=narrow)]:
             self.assertEqual(
                 (copy["sender_name"], copy["body"]), ("Original", "Body " + visible)
             )
             self.assertNotIn("body_id", copy)
-        self.call("mark", "read", "--through", "1", env=narrow)
+        self.call("feed", "mark", "read", "--through", "1", env=narrow)
         self.http("DELETE", "connection", token=token, **{"X-Nuum-Lease": lease})
         self.http("POST", "connect", {"instance": "full"}, identity="codex:b")
-        items = self.call("inbox", "--unread", actor="b")["items"]
+        items = self.call("feed", "--unread", actor="b")["items"]
         self.assertEqual([row["reference"] for row in items], [skipped])
         self.http(
             "POST",
@@ -690,7 +782,7 @@ echo after >>/docs/a.md
         )
         with sqlite3.connect(Path(self.tmp) / "actors" / (b + ".sqlite")) as db:
             body_id = db.execute(
-                "SELECT body_id FROM inbox WHERE ordinal=1"
+                "SELECT body_id FROM feed WHERE ordinal=1"
             ).fetchone()[0]
             self.assertEqual(len(body_id), 64)
         with sqlite3.connect(Path(self.tmp) / "nuums" / (u + ".sqlite")) as db:
@@ -874,15 +966,15 @@ sys.exit(17)"""
         )
         next_evt = json.loads(line(listener.stdout))
         for _ in range(2):
-            self.call("events", "ack", u, next_evt["batch_id"], actor="b")
-        self.call("events", "ack", u, evt["batch_id"], actor="c", error="404")
+            self.call("feed", "ack", next_evt["batch_id"], actor="b")
+        self.call("feed", "ack", evt["batch_id"], actor="c", error="404")
         self.assertEqual(
-            [r["id"] for r in self.call("inbox", "--unread", actor="b")["items"]],
+            [r["id"] for r in self.call("feed", "--unread", actor="b")["items"]],
             [root["id"]],
         )
-        self.assertEqual(self.call("inbox", u, actor="c")["items"], [])
+        self.assertEqual(self.call("feed", "--space", u, actor="c")["items"], [])
         self.connect("c")
-        self.assertEqual(len(self.call("inbox", u, actor="c")["items"]), 3)
+        self.assertEqual(len(self.call("feed", "--space", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
         self.send(b, "away")
         self.call("join", u, actor="b")
@@ -905,15 +997,15 @@ sys.exit(17)"""
         rows = [json.loads(line(p.stdout)) for _ in range(3)]
         stop(p)
         self.assertEqual(len({row["batch_id"] for row in rows}), 1)
-        self.call("mark", "read", "2", actor="b")
-        self.call("mark", "unread", "2", actor="b")
+        self.call("feed", "mark", "read", "2", actor="b")
+        self.call("feed", "mark", "unread", "2", actor="b")
         p, _ = self.connect("b")
         self.assertCountEqual(
             [json.loads(line(p.stdout))["ordinal"] for _ in rows], [1, 2, 3]
         )
-        self.call("events", "ack", self.uu, rows[0]["batch_id"], actor="b")
+        self.call("feed", "ack", rows[0]["batch_id"], actor="b")
         self.assertEqual(
-            [m["ordinal"] for m in self.call("inbox", "--unread", actor="b")["items"]],
+            [m["ordinal"] for m in self.call("feed", "--unread", actor="b")["items"]],
             [2],
         )
 
@@ -952,7 +1044,7 @@ sys.exit(17)"""
         ]
         self.call(*args, env=env, error="403")
         self.call("join", self.uu, env=env)
-        self.call("track", path, actor="b")
+        self.call("feed", "subscribe", path, actor="b")
         first = self.call(*args, env=env)
         roster = self.call("list", "actors", "--space", self.uu)["items"]
         self.assertEqual(len(roster), 1)
@@ -971,7 +1063,7 @@ sys.exit(17)"""
         self.call(
             "send", "--reply", str(msg["ordinal"]), "--tldr", "Received", actor="b"
         )
-        self.assertEqual(self.call("inbox", env=env)["items"], [])
+        self.assertEqual(self.call("feed", env=env)["items"], [])
         self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
         with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
             self.assertEqual(
@@ -981,7 +1073,7 @@ sys.exit(17)"""
         self.assertEqual(restored, actor)
         self.assertEqual(json.loads(line(proc.stdout))["tldr"], "Received")
 
-    def test_tracking_history_and_inbox(self):
+    def test_subscription_history_and_feed(self):
         self.call("join", self.uu, actor="a")
         path = "/log"
         self.call("exec", "echo log >/log", actor="a")
@@ -1000,14 +1092,14 @@ sys.exit(17)"""
 
         publish("before")
         b = self.call("join", self.uu, actor="b")["actor_id"]
-        self.call("track", path, actor="b")
+        sid = self.call("feed", "subscribe", path, actor="b")["id"]
         self.call("join", self.uu, actor="c")
-        self.call("track", path, actor="c")
+        self.call("feed", "subscribe", path, actor="c")
         publish("expired")
         direct = publish("Direct & old", "--to", b)
-        self.call("untrack", path, actor="b")
+        self.call("feed", "unsubscribe", sid, actor="b")
         publish("gap")
-        self.call("track", path, actor="b")
+        self.call("feed", "subscribe", path, actor="b")
         fresh = publish("Fresh")
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
@@ -1021,21 +1113,21 @@ sys.exit(17)"""
             ["Direct & old", "Fresh"],
         )
         self.connect("c")
-        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 2)
+        self.assertEqual(len(self.call("feed", actor="c")["items"]), 2)
 
-        def inbox(*args):
-            return self.call("inbox", *args, actor="b")["items"]
+        def feed(*args):
+            return self.call("feed", *args, actor="b")["items"]
 
-        self.assertEqual([m["ordinal"] for m in inbox()], [2, 1])
+        self.assertEqual([m["ordinal"] for m in feed()], [2, 1])
         self.assertEqual(
-            inbox("--space", self.uu, "--since", "1h", "--after", "1")[
+            feed("--space", self.uu, "--since", "1h", "--after", "1")[
                 0
             ]["id"],
             fresh["id"],
         )
         sender = self.call("iam", actor="a")["actor_id"]
         self.assertEqual(
-            inbox(
+            feed(
                 "--from",
                 sender,
                 "--before",
@@ -1047,19 +1139,19 @@ sys.exit(17)"""
             )[0]["ordinal"],
             1,
         )
-        self.assertEqual(inbox("--search", "body only"), [])
-        self.assertEqual(self.call("read", "1", actor="b")["body"], "body only")
-        self.call("mark", "read", "1", "99", actor="b", error="404")
-        self.assertEqual(len(inbox("--unread")), 2)
-        self.call("mark", "read", "--through", "2", actor="b")
-        self.assertEqual(inbox("--unread"), [])
-        self.call("mark", "unread", "1", actor="b")
-        self.assertEqual([m["ordinal"] for m in inbox("--unread")], [1])
-        self.call("mark", "read", "1", actor="b")
+        self.assertEqual(feed("--search", "body only"), [])
+        self.assertEqual(self.call("feed", "show", "1", actor="b")["body"], "body only")
+        self.call("feed", "mark", "read", "1", "99", actor="b", error="404")
+        self.assertEqual(len(feed("--unread")), 2)
+        self.call("feed", "mark", "read", "--through", "2", actor="b")
+        self.assertEqual(feed("--unread"), [])
+        self.call("feed", "mark", "unread", "1", actor="b")
+        self.assertEqual([m["ordinal"] for m in feed("--unread")], [1])
+        self.call("feed", "mark", "read", "1", actor="b")
         self.call("leave", self.uu, actor="b")
-        self.assertEqual(len(inbox()), 2)
+        self.assertEqual(len(feed()), 2)
         self.call("join", self.uu, actor="b")
-        self.assertEqual([m["ordinal"] for m in inbox()], [2, 1])
+        self.assertEqual([m["ordinal"] for m in feed()], [2, 1])
 
     def test_identity_and_subscriptions(self):
         u = self.uu
@@ -1217,7 +1309,7 @@ else:
         listener, b = self.connect("b", self.uu)
         self.send(b)
         event = json.loads(line(listener.stdout))
-        self.call("events", "ack", self.uu, event["batch_id"], actor="b")
+        self.call("feed", "ack", event["batch_id"], actor="b")
         # The WAL sidecar disappears on close. Both agents stay online.
         wal = Path(self.tmp) / "nuums" / (self.uu + ".sqlite-wal")
         time.sleep(2.5)
@@ -1246,27 +1338,27 @@ else:
         with ThreadPoolExecutor(6) as pool:
             results = list(pool.map(send, range(12)))
         self.assertEqual(len({r["id"] for r in results}), 1)
-        self.assertEqual(len(self.call("inbox", actor="b")["items"]), 1)
+        self.assertEqual(len(self.call("feed", actor="b")["items"]), 1)
 
-    def test_inbox_cursor_across_spaces(self):
+    def test_feed_cursor_across_spaces(self):
         v = self.call("create", "space", "--title", "Second")["id"]
         self.connect("a", self.uu, v)
         _, b = self.connect("b", self.uu, v)
         for number, uu in enumerate([self.uu, v, v, self.uu]):
             self.call("send", uu, "--to", b, "--tldr", str(number), actor="a")
-        first = self.call("inbox", "--limit", "2", actor="b")
+        first = self.call("feed", "--limit", "2", actor="b")
         self.send(b, "latest")
-        rest = self.call("inbox", "--cursor", first["next"], actor="b")
+        rest = self.call("feed", "--cursor", first["next"], actor="b")
         rows = first["items"] + rest["items"]
         self.assertEqual([r["ordinal"] for r in rows], [4, 3, 2, 1])
         self.assertCountEqual([r["tldr"] for r in rows], ["3", "2", "1", "0"])
         self.assertIsNone(rest["next"])
         self.call(
-            "inbox", "--unread", "--cursor", first["next"], actor="b", error="422"
+            "feed", "--unread", "--cursor", first["next"], actor="b", error="422"
         )
         self.call("leave", v, actor="b")
-        self.assertEqual(self.call("inbox", "--cursor", first["next"], actor="b"), rest)
-        self.assertEqual(len(self.call("inbox", v, actor="b")["items"]), 2)
+        self.assertEqual(self.call("feed", "--cursor", first["next"], actor="b"), rest)
+        self.assertEqual(len(self.call("feed", "--space", v, actor="b")["items"]), 2)
 
     def test_manual_shell_and_heredoc(self):
         first = self.call("join", self.uu, "--name", "Luca")
@@ -1331,7 +1423,7 @@ BODY
         self.call("exec", "echo text >/notes.ch; mv /notes.ch /notes", actor="a")
         self.assertEqual(self.call("exec", "cat /notes", actor="a")["stdout"], "text\n")
 
-    def test_resource_tracking_depth_and_moves(self):
+    def test_resource_subscription_depth_and_moves(self):
         self.call("join", self.uu, actor="a")
         self.call("exec", "mkdir -p /docs/sub; echo t >/docs/x; echo t >/docs/sub/y", actor="a")
         rid = self.call("meta", "/docs", actor="a")["id"]
@@ -1341,31 +1433,31 @@ BODY
             ("children", "/docs/*"), ("tree", "/docs/**"),
         ]:
             actors[actor] = self.call("join", self.uu, actor=actor)["actor_id"]
-            self.assertEqual(self.call("track", path, actor=actor)["target"], path)
+            self.assertEqual(self.call("feed", "subscribe", path, actor=actor)["target"], path)
         self.send("/docs", "folder")
         self.send("/docs/x", "child")
         self.send("/docs/sub/y", "deep")
         self.call("exec", "mv /docs /moved; mkdir /docs; echo fresh >/docs/z", actor="a")
-        self.assertEqual(self.call("meta", "/moved", actor="a")["trackers"], [actors["stable"]])
-        self.assertEqual(self.call("meta", "/docs", actor="a")["trackers"], [actors["folder"]])
+        self.assertEqual(self.call("meta", "/moved", actor="a")["subscribers"], [actors["stable"]])
+        self.assertEqual(self.call("meta", "/docs", actor="a")["subscribers"], [actors["folder"]])
         self.send("/docs", "new folder")
         self.send("/moved", "same folder")
         self.send("/moved/sub/y", "outside")
         self.send("/docs/z", "replacement")
         def messages(actor):
             self.connect(actor)
-            events = self.call("inbox", actor=actor)["items"]
+            events = self.call("feed", actor=actor)["items"]
             return [r["summary"] for r in reversed(events) if r["type"] == "message"]
         self.assertEqual(messages("folder"), ["folder", "new folder"])
         self.assertEqual(messages("stable"), ["folder", "same folder"])
         self.assertEqual(messages("children"), ["child", "replacement"])
         self.assertEqual(messages("tree"), ["child", "deep", "replacement"])
 
-    def test_glob_tracking_and_search(self):
+    def test_glob_subscription_and_search(self):
         self.call("join", self.uu, actor="a")
         b = self.call("join", self.uu, actor="b")["actor_id"]
-        self.call("track", "/future", actor="b")
-        self.call("untrack", "/future", actor="b")
+        sid = self.call("feed", "subscribe", "/future", actor="b")["id"]
+        self.call("feed", "unsubscribe", sid, actor="b")
         self.call("exec", """mkdir -p /docs/sub /src
 echo text >/docs/a1.md
 echo text >/docs/a2.txt
@@ -1382,16 +1474,18 @@ echo text >'/docs/[draft].md'
         for pattern, expected in patterns.items():
             hits = self.call("search", pattern, actor="a")["items"]
             self.assertEqual(sorted(item["path"] for item in hits), expected)
-            self.call("track", pattern, actor="b")
-        self.call("track", "/docs/[", actor="b", error="422")
+            sub = self.call("feed", "subscribe", pattern, actor="b")
+            if pattern == "/{src,docs}/a?.md":
+                sid = sub["id"]
+        self.call("feed", "subscribe", "/docs/[", actor="b", error="422")
         paths = sorted(set().union(*patterns.values()))
         for path in paths:
-            self.assertEqual(self.call("meta", path, actor="a")["trackers"], [b])
+            self.assertEqual(self.call("meta", path, actor="a")["subscribers"], [b])
             self.send(path, path)
-        self.call("untrack", "/{src,docs}/a?.md", actor="b")
+        self.call("feed", "unsubscribe", sid, actor="b")
         self.send("/src/a3.md", "outside")
         listener, _ = self.connect("b")
-        items = self.call("inbox", actor="b")["items"]
+        items = self.call("feed", actor="b")["items"]
         self.assertEqual([e["tldr"] for e in reversed(items)], paths)
         self.send("/docs/a2.txt", "live")
         for _ in range(len(items)):
@@ -1403,12 +1497,12 @@ echo text >'/docs/[draft].md'
         self.connect("a", u)
         path = "/rotation.ch"
         self.call("exec", "echo Rotate >/rotation.ch", actor="a")
-        self.call("track", path, actor="a")
+        self.call("feed", "subscribe", path, actor="a")
         listener, b = self.connect("b", u)
         self.call("join", u, actor="c")
-        self.call("track", path, actor="b")
-        self.call("track", path, actor="b")
-        self.call("track", path, actor="c")
+        self.call("feed", "subscribe", path, actor="b")
+        self.call("feed", "subscribe", path, actor="b")
+        sid = self.call("feed", "subscribe", path, actor="c")["id"]
         direct, d = self.connect("d", u)
         self.call("join", u, actor="e")
         args = [
@@ -1438,34 +1532,34 @@ echo text >'/docs/[draft].md'
             self.assertEqual(set(event["to"]), {d, b})
             self.assertNotIn("body", event)
 
-        def inbox(actor):
-            return self.call("inbox", u, actor=actor)["items"]
+        def feed(actor):
+            return self.call("feed", "--space", u, actor=actor)["items"]
 
-        self.assertEqual(inbox("c"), [])
+        self.assertEqual(feed("c"), [])
         self.connect("c")
         self.connect("e")
-        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [0, 1, 1, 1, 0])
+        self.assertEqual([len(feed(actor)) for actor in "abcde"], [0, 1, 1, 1, 0])
         self.assertEqual(
             self.call("read", root["reference"], actor="c")["body"], "details"
         )
-        self.call("untrack", path, actor="c")
-        self.call("track", path, actor="e")
+        self.call("feed", "unsubscribe", sid, actor="c")
+        self.call("feed", "subscribe", path, actor="e")
         self.call("read", root["reference"], actor="e", error="404")
         self.assertEqual(root, self.call(*args, data="details", actor="a"))
-        self.assertEqual(inbox("e"), [])
+        self.assertEqual(feed("e"), [])
         reply = self.call(
             "send", "--reply", root["reference"], "--tldr", "Done", actor="d"
         )
         self.assertEqual(reply["resources"], [rid])
         self.assertEqual(reply["thread_id"], root["id"])
-        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 2, 1, 1, 1])
+        self.assertEqual([len(feed(actor)) for actor in "abcde"], [1, 2, 1, 1, 1])
         self.assertEqual(
             self.call("read", reply["reference"], actor="e")["reply_to"],
             root["reference"],
         )
         self.call("read", reply["reference"], actor="c", error="404")
         self.call("send", "--to", path, "--tldr", "Public", actor="a")
-        self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 3, 1, 1, 2])
+        self.assertEqual([len(feed(actor)) for actor in "abcde"], [1, 3, 1, 1, 2])
         self.call("archive", path, actor="a")
         self.call(
             "send",
@@ -1487,7 +1581,7 @@ echo text >'/docs/[draft].md'
             actor="b",
             error="409",
         )
-        self.assertEqual(len(inbox("d")), 1)
+        self.assertEqual(len(feed("d")), 1)
         self.assertEqual(
             self.call("read", root["reference"], actor="b")["body"], "details"
         )
@@ -1503,7 +1597,7 @@ echo text >'/docs/[draft].md'
             "send", "--to", target, "--to", b, "--tldr", "Root", actor="a"
         )
         # A subscriber joining after the root can reply to a delivered child.
-        self.call("track", target, actor="c")
+        self.call("feed", "subscribe", target, actor="c")
         self.call("read", root["reference"], actor="c", error="404")
         parent = root
         for actor in ("b", "c", "a", "b"):
@@ -1521,7 +1615,7 @@ echo text >'/docs/[draft].md'
             viewed = self.call("read", message["reference"], actor=actor)
             self.assertEqual([r["id"] for r in viewed["resources"]], root["resources"])
             parent = message
-        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 3)
+        self.assertEqual(len(self.call("feed", actor="c")["items"]), 3)
         self.call(
             "send",
             "--reply",
@@ -1551,7 +1645,7 @@ echo text >'/docs/[draft].md'
         path = u + ":/testing"
         self.call("exec", "echo test >/testing", "--space", u, actor="a")
         self.call("join", u, actor="b")
-        self.call("track", path, actor="b")
+        self.call("feed", "subscribe", path, actor="b")
         self.call(
             "send", v, "--to", path, "--tldr", "cross-space", actor="a", error="422"
         )
@@ -1566,7 +1660,7 @@ echo text >'/docs/[draft].md'
             actor="a",
             error="422",
         )
-        self.assertEqual(self.call("inbox", actor="b")["items"], [])
+        self.assertEqual(self.call("feed", actor="b")["items"], [])
         self.call("send", u, "--to", path, "--tldr", "saved", actor="a")
         stop(sender)
         stop(self.server)
@@ -1575,8 +1669,8 @@ echo text >'/docs/[draft].md'
         row = json.loads(line(listener.stdout))
         self.assertEqual(row["resources"][0]["reference"], path)
         self.assertEqual(row["summary"], "saved")
-        self.call("events", "ack", u, row["batch_id"], actor="b")
-        self.assertEqual(self.call("inbox", "--unread", actor="b")["items"], [])
+        self.call("feed", "ack", row["batch_id"], actor="b")
+        self.assertEqual(self.call("feed", "--unread", actor="b")["items"], [])
         self.call("send", "--to", path, "--tldr", "again", actor="a")
         self.assertEqual(json.loads(line(listener.stdout))["summary"], "again")
 
@@ -1602,7 +1696,7 @@ echo text >'/docs/[draft].md'
         self.call(
             "send", u, "--to", b, "--to", a, "--tldr", "self", actor="a", error="422"
         )
-        self.assertEqual(self.call("inbox", actor="b")["items"], [])
+        self.assertEqual(self.call("feed", actor="b")["items"], [])
         self.send(b, "é" * 1024)
         event = json.loads(line(listener.stdout))
         addr = self.env["NUUM_URL"].split("//")[1]
@@ -1612,8 +1706,8 @@ echo text >'/docs/[draft].md'
             json.loads(line(listener.stdout))["batch_id"], event["batch_id"]
         )
         self.assertEqual(self.call("status", actor="a")["actor_id"], a)
-        self.call("events", "ack", u, event["batch_id"], actor="b")
-        self.assertIsNone(self.call("events", u, actor="b"))
+        self.call("feed", "ack", event["batch_id"], actor="b")
+        self.assertIsNone(self.call("feed", "poll", "--space", u, actor="b"))
         stop(listener)
         for i in range(10):
             self.send(b, str(i))
@@ -1635,7 +1729,7 @@ echo text >'/docs/[draft].md'
             b,
         )
         self.send(b, error="422")
-        self.assertEqual(len(self.call("inbox", u, "--unread", actor="b")["items"]), 10)
+        self.assertEqual(len(self.call("feed", "--space", u, "--unread", actor="b")["items"]), 10)
 
 
 if __name__ == "__main__":

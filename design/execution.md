@@ -67,7 +67,7 @@ nuum exec 'nuum search "rotation" /projects > /reports/rotation.txt'
 
 Within a script, `/tmp` is private, writable scratch space even in read-only mode. Discard it on exit without revisions or events. Redirecting to an ordinary space path requires write access and stages an edit. Defer server-managed `/.tmp` results until clients need reuse across requests.
 
-Keep pipelines and redirected output free of display cutoffs and preview banners. If a hard limit interrupts a result, report incomplete output on stderr and return a nonzero status. The [inbox](routing.md#one-ledger-across-spaces) keeps its own paging contract.
+Keep pipelines and redirected output free of display cutoffs and preview banners. If a hard limit interrupts a result, report incomplete output on stderr and return a nonzero status. The [feed](routing.md#one-ledger-across-spaces) keeps its own paging contract.
 
 ### Allow only commands needed for space work
 
@@ -119,7 +119,7 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Rewrite one document twenty times | One new revision if the final content changed |
 | Copy with `cp` to a new path | A fresh resource with its own ID and metadata |
 | Copy with `cp` over an existing file | Update destination content while preserving its ID and metadata |
-| Rename a resource with `mv` | A move preserving its ID, metadata, history and direct trackers |
+| Rename a resource with `mv` | A move preserving its ID, metadata, history and direct subscribers |
 | Assign a file or directory with `nuum assign` | An [out-of-band metadata](resources.md#content-metadata-and-events) update and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |
 
@@ -149,7 +149,7 @@ Use a monotonically increasing resource-tree revision per space as a fast check.
 | Listing, glob, `find`, `rg` or ranked search | Relevant membership, content, ordering and counts, including newly matching resources |
 | Domain operation | Relevant state, destination IDs and eligibility under current grants |
 
-Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of tracking metadata also validate the space subscription sequence.
+Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of subscription metadata also validate the space subscription sequence.
 
 Report all detected conflicts the caller may still inspect, in one response. Include the path, kind of change, expected and actual revisions, and actor and time when visible. Return machine-readable details alongside a compact diagnostic. Never disclose newly inaccessible resources.
 
@@ -164,7 +164,7 @@ Discarded 1 edit and 1 message.
 
 The [writer pool](../server/src/workers.rs) serializes commits per space. Executions open independent read-only connections within the server's dispatch limit. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
 
-The atomic boundary is one space database. The same SQLite transaction publishes file content, revisions, metadata, index entries and events. The shared registry, actor inboxes and remote servers are outside that transaction.
+The atomic boundary is one space database. The same SQLite transaction publishes file content, revisions, metadata, index entries and events. The shared registry, actor feeds and remote servers are outside that transaction.
 
 Initially expose only mutations that can commit in this boundary. Registry-backed operations such as today's subscription changes require a durable coordination design before they can join a script. Do not call a separately committing HTTP endpoint from a builtin. Coordinate live authorization checks with revocation through the commit boundary.
 

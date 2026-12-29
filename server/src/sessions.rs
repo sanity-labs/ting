@@ -161,6 +161,27 @@ pub fn joined(db: &Connection, a: &str) -> Result<Vec<String>> {
         [a],
     )
 }
+pub fn feed_spaces(
+    app: &App,
+    req: &Call,
+    actor: &str,
+    qualified: Option<&str>,
+) -> Result<Vec<String>> {
+    let reg = app.db()?;
+    let policy = req.access(&reg, Some(actor))?;
+    let mut spaces = joined(&reg, actor)?;
+    if let Some(space) = req.param("space").or(qualified) {
+        if qualified.is_some_and(|s| s != space) {
+            return Err(invalid("Conflicting space selectors"));
+        }
+        policy.space(space)?;
+        target(&reg, space, true)?;
+        policy::require(spaces.iter().any(|s| s == space))?;
+        return Ok(vec![space.to_owned()]);
+    }
+    spaces.retain(|s| policy.spaces.allows(s));
+    Ok(spaces)
+}
 pub fn active(db: &Connection, uu: &str, a: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM participation
                WHERE nuum_id=? AND agent_id=? AND last_activity_ms>?)";

@@ -28,7 +28,7 @@ nuum feed subscribe res-7h2k9abc
 nuum feed subscriptions
 nuum feed subscriptions --space uu12345
 nuum feed subscriptions --matching uu12345:/docs/guide.md
-nuum feed unsubscribe uu12345.sub-abc12
+nuum feed unsubscribe uu12345.sub-abc123456789
 ```
 
 A subscription belongs to one actor in one space. It has an immutable ID, selector, optional private reason and a start and end position in the space event stream. Paths follow locations, IDs follow objects and globs match historical paths. Repeating a subscription returns the existing ID and original annotation. Cancelling and subscribing again creates a new ID. Unsubscribe by qualified ID or use a short ID in the default space. Never expand a pattern to cancel subscriptions.

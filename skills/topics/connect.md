@@ -7,7 +7,7 @@ Run these from the same identity in separate tasks.
 ```sh
 nuum connect
 nuum join uu12345
-nuum track 'uu12345:/docs/**'
+nuum feed subscribe 'uu12345:/docs/**'
 nuum status
 ```
 
@@ -17,14 +17,14 @@ With no harness or `--deliver stdout`, read one JSON line per event. Status
 goes to stderr. Wait for `end_of_batch` before acknowledging a streamed batch.
 
 ```sh
-nuum events uu12345 --wait 30
-nuum events ack uu12345 batch_8f42
+nuum feed poll --space uu12345 --wait 30
+nuum feed ack batch_8f42
 ```
 
 Use the actual batch ID. Ack marks that batch read and is safe to repeat.
 Restarting offers unread summaries again. A crash can leave the connector
 lease live for 45 seconds.
 
-Catch-up covers tracked periods. Indirect matches expire from catch-up
-after seven days. Direct addresses and existing inbox copies
+Catch-up covers periods with active subscriptions. Indirect matches expire from catch-up
+after seven days. Direct addresses and existing feed copies
 keep their history.

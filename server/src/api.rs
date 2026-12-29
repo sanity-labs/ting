@@ -104,6 +104,7 @@ impl Call {
         let limit = self.limit()?;
         let mut filters = self.query.clone();
         filters.remove("cursor");
+        filters.remove("limit");
         let signature =
             |n: usize| hex(&hash(&json!([scope, self.path, filters, n]).to_string())[..12]);
         let start = if let Some(c) = self.param("cursor") {
@@ -222,15 +223,16 @@ pub async fn handle(
         body,
         query,
     });
-    let wait = if req.method == "GET" && req.path.ends_with("/events") {
-        req.param("wait")
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|_| invalid("Invalid wait"))?
-            .min(30)
-    } else {
-        0
-    };
+    let wait =
+        if req.method == "GET" && matches!(req.path.as_str(), "connection/events" | "feed/poll") {
+            req.param("wait")
+                .unwrap_or("0")
+                .parse::<u64>()
+                .map_err(|_| invalid("Invalid wait"))?
+                .min(30)
+        } else {
+            0
+        };
     let mut until = Instant::now() + Duration::from_secs(wait);
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
@@ -325,19 +327,19 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
             [
                 "spaces",
                 uu,
-                kind @ ("resources" | "exec" | "copy" | "messages"),
+                kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages"),
             ],
         ) => tree::request(app, req, uu, &a, kind),
         ("GET", ["spaces", uu, "messages" | "events", mid]) => {
             messages::read(app, req, uu, &a, mid)
         }
-        ("GET", ["spaces", uu, "inbox"]) => router::inbox(app, req, &a, Some(uu)),
-        ("POST", ["inbox", "mark"]) => router::mark(app, req, &a),
-        ("GET", ["inbox", ordinal]) => router::lookup(app, req, &a, ordinal),
-        ("GET", ["inbox"]) => router::inbox(app, req, &a, None),
-        ("GET", ["spaces", uu, "events"]) => router::pull(app, req, &a, uu),
+        ("GET", ["feed"]) => router::feed(app, req, &a),
+        ("GET", ["feed", "subscriptions"]) => tree::list(app, req, &a),
+        ("GET", ["feed", "poll"]) => router::manual_poll(app, req, &a),
+        ("GET", ["feed", ordinal]) => router::show(app, req, &a, ordinal),
+        ("POST", ["feed", "mark"]) => router::mark(app, req, &a),
+        ("POST", ["feed", "ack", batch]) => router::ack(app, req, &a, batch),
         ("GET", ["connection", "events"]) => router::poll(app, req, &a),
-        ("POST", ["spaces", uu, "events", batch, "ack"]) => router::ack(app, req, &a, uu, batch),
         _ => Err(missing()),
     }
 }

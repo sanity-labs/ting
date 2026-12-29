@@ -41,12 +41,9 @@ fn participant(db: &Connection, mid: &str, actor: &str) -> Result<(String, Strin
     let sql = "SELECT m.actor_id,m.thread_id FROM events m
         WHERE m.id=?1 AND m.type='message' AND (m.actor_id=?2 OR EXISTS(
             SELECT 1 FROM event_recipients WHERE event_seq=m.seq AND actor_id=?2)
-            OR EXISTS(SELECT 1 FROM event_targets t JOIN events s ON s.actor_id=?2
-              AND s.type IN ('resource.track','resource.untrack') AND s.seq<m.seq
-              WHERE t.seq=m.seq AND s.type='resource.track'
-              AND (s.resource_id=t.resource OR (substr(s.resource_id,1,1)='/' AND nuum_match(s.resource_id,t.path)))
-              AND NOT EXISTS(SELECT 1 FROM events x WHERE x.actor_id=?2 AND x.resource_id=s.resource_id
-                  AND x.type='resource.untrack' AND x.seq>s.seq AND x.seq<m.seq)))";
+            OR EXISTS(SELECT 1 FROM event_targets t JOIN subscriptions s ON s.actor=?2
+              AND s.start_seq<m.seq AND (s.end_seq IS NULL OR s.end_seq>m.seq)
+              WHERE t.seq=m.seq AND (s.target=t.resource OR nuum_match(s.target,t.path))))";
     Ok(db.query_row(sql, params![mid, actor], |row| {
         Ok((row.get(0)?, row.get(1)?))
     })?)
@@ -143,7 +140,7 @@ fn source(reg: &Connection, req: &Call, a: &str, uu: &str, v: &Value) -> Result<
 pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
     sessions::target(&*app.db()?, uu, false)?;
     let copy = router::copy(app, a, uu, mid)?;
-    let from_inbox = copy.is_some();
+    let from_feed = copy.is_some();
     let mut msg = app.workers.run(uu, |db| {
         let mut event = match copy {
             Some(copy) => copy,
@@ -161,22 +158,26 @@ pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
                 event
             }
         };
-        event.value["body"] = match event.body_id {
-            Some(id) => json!(
-                db.prepare_cached("SELECT body FROM event_bodies WHERE body_id=?")?
-                    .query_row([id], |r| r.get::<_, String>(0))?
-            ),
-            None => Value::Null,
-        };
+        event.value["body"] = body(db, event.body_id)?;
         Ok(event.value)
     })?;
     {
         let reg = app.db()?;
         auth::user(&reg, req)?;
-        if !from_inbox {
+        if !from_feed {
             source(&reg, req, a, uu, &msg)?
         }
     }
     recipients(req, a, std::slice::from_mut(&mut msg));
     Ok(msg)
+}
+
+pub fn body(db: &Connection, id: Option<String>) -> Result {
+    Ok(match id {
+        Some(id) => json!(
+            db.prepare_cached("SELECT body FROM event_bodies WHERE body_id=?")?
+                .query_row([id], |r| r.get::<_, String>(0))?
+        ),
+        None => Value::Null,
+    })
 }

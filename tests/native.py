@@ -56,7 +56,7 @@ with open("trace","w") as trace:
         else:
             raise RuntimeError("Connector failed")
         if cfg["resource"]:
-            subprocess.run(["./nuum","track",cfg["resource"]], check=True, capture_output=True, timeout=5)
+            subprocess.run(["./nuum","feed","subscribe",cfg["resource"]], check=True, capture_output=True, timeout=5)
         Path("verified").touch()
         wait("ready")
         send("ready")
