@@ -8,7 +8,7 @@
 
 **Push the summary. Fetch the body on demand.** Every event type supports an [optional body](routing.md#event-bodies). For messages, the summary is the TLDR. Each actor has one feed shared by all subsystems. The connector advances one [delivery cursor](feed.md#one-delivery-cursor) automatically. The feed records what happened. [Workflows](workflows.md) track work that needs action.
 
-See the [connection brief proposal](connection-brief.md) for the planned welcome, assignment summary and bounded catch-up on reconnect. The behavior below describes the current connector.
+See the [connection brief proposal](connection-brief.md) for the planned welcome, assignment summary and bounded catch-up on reconnect. The recipient workflow below describes the current connector. See also the [live batching proposal](#live-batching-proposal).
 
 ## Recipient workflow
 
@@ -138,6 +138,95 @@ Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has 
 3. **Offer.** Read a page after the cursor. The current lease records the highest ordinal offered. Fetching the same page again is safe.
 4. **Hand off.** The adapter writes to the messaging socket, submits the queue request or flushes stdout. The daemon cannot tell whether the model has acted on a notice.
 5. **Advance.** Post `{"through":421}` to `/connection/events` on the next poll, or `/connection/delivered` on exit. Under the actor lock, validate the lease generation and offered ordinal. Update only when moving forward. Repeated confirmations preserve the latest position. No per-event acknowledgement state is stored.
+
+## Live batching proposal
+
+**For review.** A burst should cost roughly the same attention whether
+it arrives during a disconnect or while the agent is working.
+
+### What happens today
+
+1. A [space commit](../server/src/tree/commit.rs) wakes matching actor
+   waits. Multiple signals can share one pending wake. The [HTTP long
+   poll](../server/src/api.rs) returns as soon as a page is ready. The
+   connector's `wait=1` is an idle timeout.
+2. The [router](../server/src/router.rs) ingests eligible events and offers
+   the oldest four outstanding rows across all spaces. It can have much
+   more than four rows stored by the time it answers.
+3. The [connector](../client/src/delivery.rs) formats each event using the
+   same message template, separates them with blank lines and makes one
+   native handoff per page. File and workflow events get the same
+   `Message` and `TLDR` labels as correspondence.
+4. On success it confirms the range on the next poll and immediately asks
+   for more. A failed adapter retries the same page with backoff. There is
+   no pacing after success. A hundred rows waiting together produce 25
+   native handoffs. Individually timed arrivals could produce 100.
+   Harnesses control when those handoffs turn into model calls.
+
+### One renderer, two occasions
+
+Use the [same packing rules](connection-brief.md#packing-a-feed-window) for
+every native offer. Connection adds the welcome and current tasks. Ongoing
+delivery shows only activity in the new window, including affected task
+rows. Skip empty headings. Keep each message actionable with its feed
+ordinal, sender, destination, full TLDR and a body hint when applicable.
+Preserve visible co-recipients and reply context. Never fetch bodies to
+build a notice.
+
+A single direct question can stand alone.
+
+```text
+Nuum · uu12345 · #421 · Mira (iam-7h2k9) → DM
+"Can you confirm the rollback steps before I publish?"
+Body available · nuum feed show 421
+```
+
+A burst can include a direct question and many edits to the same two files.
+
+```text
+Nuum · uu12345 · 421 → 522 · 101 events
+Addressed to you
+  #511  Jo (iam-abc12) → /release.md
+        "Is staging ready?"
+Subscriptions
+  sub-abc123456789  /build/** · 2 files changed
+    /build/status.json
+    /build/index.html
+All events   nuum feed --after 421 --before 523
+```
+
+### Proposed pacing for persistent native connectors
+
+Try a **five-second minimum interval** between ongoing notices for one
+actor across all spaces. Let the first event after idle through immediately.
+No periodic messages. No separate per-space timers. An empty welcome does
+not count as a feed handoff.
+
+- On successful handoff, confirm the frozen upper ordinal promptly with
+  `/connection/delivered`. Start the interval from handoff. Wait outside
+  database workers, keeping the lease alive. Never delay confirmation just
+  to collect more events.
+- At the deadline, request one packed offer covering everything pending
+  through the new tail. If empty, long-poll as usual. New arrivals never
+  postpone the deadline. Reuse durable storage for the backlog. No second
+  client queue or additional cursor is needed.
+- Failed handoffs keep the same frozen range and transport retry behavior.
+  A later direct address can take priority inside the next offer without
+  overtaking an unconfirmed range. It can wait up to the remaining interval
+  plus routing and adapter time when the connector is healthy.
+- Pace only native agent notices. Keep stdout event streams, manual polls
+  and application WebSockets independent. Private OpenCode returns one
+  notice and exits, so a process-local timer cannot pace its next invocation.
+
+A single commit with 100 eligible edits can fit one notice. A burst spanning
+the first handoff and ending inside the interval takes two. Continuous
+traffic can still produce about 12 notices a minute. Evaluate that rate and
+the delay for a question arriving behind edits before settling on defaults.
+
+Measure first-event latency after idle, notifications per burst, direct
+message delay during sustained edits, and handoff count during retries.
+The [load test](../tests/load.mjs) measures receipt of raw HTTP pages. Add
+a recording native adapter to measure the agent-facing behavior separately.
 
 ## Evidence and implementation checks
 
