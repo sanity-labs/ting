@@ -34,7 +34,7 @@ impl Pool {
     pub fn exists(&self, id: &str) -> Result<bool> {
         self.path(id)?.try_exists().map_err(|_| unavailable())
     }
-    fn path(&self, uu: &str) -> Result<PathBuf> {
+    pub(crate) fn path(&self, uu: &str) -> Result<PathBuf> {
         if !valid(uu, if self.actors { "iam-" } else { "uu" }, 5) {
             return Err(missing());
         }
@@ -133,6 +133,7 @@ fn verify(db: &Connection, uu: &str) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS by_recipient ON event_recipients(actor_id,event_seq);
         CREATE INDEX IF NOT EXISTS channel_posts ON events(channel_id,seq) WHERE type='message';",
     )?;
+    db.execute_batch(include_str!("tree/schema.sql"))?;
     Ok(())
 }
 fn open(path: &PathBuf, uu: &str) -> Result<Connection> {

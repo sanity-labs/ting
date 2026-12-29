@@ -1,6 +1,7 @@
 mod cli;
 mod delivery;
 mod http;
+mod resources;
 mod restricted;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -287,6 +288,23 @@ fn main() -> Result<()> {
     };
     let identity = matches!(cli.cmd, Cmd::Iam(_));
     let mut out = match cli.cmd {
+        Cmd::Exec {
+            space,
+            script,
+            read_only,
+            message,
+            request_id,
+        } => {
+            return resources::exec(
+                &client, space, script, read_only, message, request_id, cli.json,
+            );
+        }
+        Cmd::Cp {
+            source,
+            dest,
+            recursive,
+        } => resources::copy(&client, &source, &dest, recursive),
+        Cmd::Resource(action) => return resources::action(&client, action, cli.json),
         Cmd::Skill { .. } | Cmd::Mcp => unreachable!(),
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {
@@ -381,6 +399,7 @@ fn main() -> Result<()> {
                 b["reply_to"] = json!(r);
                 space_path(uu)?
             } else {
+                let named = to.iter().find_map(|s| nuum_skills::resources::qualifier(s));
                 if !to.is_empty() {
                     b["to"] = json!(to)
                 }
@@ -390,7 +409,8 @@ fn main() -> Result<()> {
                 }
                 match n {
                     Some(uu) => space_path(&uu)?,
-                    None => resource(channel.as_deref().context("Expected space or channel")?)?,
+                    None if channel.is_some() => resource(channel.as_deref().unwrap())?,
+                    None => space_path(&resources::space(&client, named)?)?,
                 }
             };
             if let Some(body) = body_input(body)? {

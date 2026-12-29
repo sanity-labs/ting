@@ -1,0 +1,499 @@
+//! One short-lived snapshot and a sparse, private write set per request.
+use super::*;
+use api::Call;
+use nuum_skills::resources::{Action, Search, qualifier};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::path::Path;
+
+mod commit;
+mod ops;
+mod shell;
+mod transfer;
+mod vfs;
+
+const FILE: usize = 65536;
+const BUDGET: usize = 8 * 1024 * 1024;
+const ITEMS: usize = 8192;
+fn text<'a>(path: &str, data: &'a [u8]) -> Result<&'a str> {
+    if data.len() > FILE {
+        return Err(invalid(format!("{path}: exceeds 65536 bytes")));
+    }
+    std::str::from_utf8(data)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+        .ok_or_else(|| invalid(format!("{path}: expected UTF-8 text without NUL bytes")))
+}
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+        .unwrap_or("/")
+}
+fn name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+fn child(dir: &str, n: &str) -> String {
+    format!("{}/{n}", dir.trim_end_matches('/'))
+}
+fn below(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir.trim_end_matches('/'))
+            .is_some_and(|r| r.starts_with('/'))
+}
+fn virtual_path(p: &str) -> bool {
+    below(p, "/tmp") || below(p, "/.actors")
+}
+fn clean(path: &str) -> Result<String> {
+    if !path.starts_with('/') || path.len() > 2048 || path.chars().any(char::is_control) {
+        return Err(invalid("Expected absolute space path up to 2048 bytes"));
+    }
+    let mut parts = vec![];
+    for s in path.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(invalid("Path escapes space"));
+                }
+            }
+            _ => {
+                if s.len() > 255 || parts.len() >= 96 {
+                    return Err(invalid("Path too deep or name too long"));
+                }
+                parts.push(s)
+            }
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+#[derive(Clone, PartialEq)]
+struct Node {
+    id: String,
+    rev: i64,
+    updated: i64,
+    meta: Value,
+    size: Option<usize>,     // None for directories
+    data: Option<Arc<[u8]>>, // None until the first write
+}
+impl Node {
+    fn new(actor: &str, dir: bool) -> Self {
+        Self {
+            id: id("res-", 8),
+            rev: 0,
+            updated: now(),
+            meta: json!({"owner":actor,"creator":actor,"fields":{}}),
+            size: (!dir).then_some(0),
+            data: (!dir).then(|| Arc::from([])),
+        }
+    }
+    fn dir(&self) -> bool {
+        self.size.is_none()
+    }
+    fn row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            rev: r.get(1)?,
+            updated: r.get(2)?,
+            meta: serde_json::from_str(&r.get::<_, String>(3)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            size: r.get(4)?,
+            data: None,
+        })
+    }
+}
+struct Tree {
+    db: Connection,
+    space: String,
+    actor: String,
+    at: i64,
+    base: i64,
+    readonly: bool,
+    write: bool,
+    send: bool,
+    subscribe: bool,
+    app: App,
+    policy: policy::Policy,
+    paths: Set<String>,
+    dirs: Set<String>,
+    scopes: Set<String>,
+    staged: Map<String, Option<Node>>,
+    actions: Vec<commit::Effect>,
+    bytes: usize,
+    reads: usize,
+    failed: Option<String>,
+}
+fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::Policy> {
+    auth::user(reg, req)?;
+    let p = req.access(reg, Some(a))?;
+    p.space(space)?;
+    policy::require(p.actions.allows("resource.read"))?;
+    sessions::target(reg, space, true)?;
+    policy::require(sessions::joined(reg, a)?.iter().any(|s| s == space))?;
+    Ok(p.into_owned())
+}
+impl Tree {
+    fn open(app: &App, req: &Call, space: &str, a: &str, readonly: bool) -> Result<Self> {
+        let policy = access(&*app.db()?, req, space, a)?;
+        app.workers.run(space, |db| {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resources WHERE path='/')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )? {
+                let root = Node::new(a, true);
+                db.execute(
+                    "INSERT INTO resources VALUES(?, '/', '',1,?,?,?,NULL)",
+                    params![root.id, now(), a, root.meta.to_string()],
+                )?;
+            }
+            Ok(())
+        })?;
+        let db = Connection::open_with_flags(
+            app.workers.path(space)?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.execute_batch("PRAGMA temp_store=MEMORY; BEGIN")?;
+        let base = db.query_row("SELECT coalesce(max(seq),0) FROM commits", [], |r| r.get(0))?;
+        Ok(Self {
+            db,
+            actor: a.into(),
+            space: space.into(),
+            at: now(),
+            base,
+            readonly,
+            write: policy.actions.allows("resource.write"),
+            send: policy.actions.allows("message.send"),
+            subscribe: policy.manage.subscriptions,
+            policy,
+            app: app.clone(),
+            paths: Set::new(),
+            dirs: Set::new(),
+            scopes: Set::new(),
+            staged: Map::new(),
+            actions: vec![],
+            bytes: 0,
+            reads: 0,
+            failed: None,
+        })
+    }
+    fn local<'a>(&self, s: &'a str) -> Result<&'a str> {
+        if let Some(space) = qualifier(s) {
+            if space != self.space {
+                return Err(invalid("Reference belongs to another space"));
+            }
+            return Ok(&s[space.len() + 1..]);
+        }
+        Ok(s.strip_prefix(':').unwrap_or(s))
+    }
+    fn resolve(&mut self, s: &str) -> Result<String> {
+        let s = self.local(s)?;
+        if s.starts_with('/') {
+            return clean(s);
+        }
+        if !valid(s, "res-", 8) {
+            return Err(invalid(format!(
+                "Expected resource ID or absolute path (try /{s})"
+            )));
+        }
+        if let Some((p, _)) = self
+            .staged
+            .iter()
+            .find(|(_, v)| v.as_ref().is_some_and(|n| n.id == s))
+        {
+            return Ok(p.clone());
+        }
+        let p: String = self
+            .db
+            .query_row("SELECT path FROM resources WHERE id=?", [s], |r| r.get(0))?;
+        if self.staged.contains_key(&p) {
+            return Err(missing());
+        }
+        Ok(p)
+    }
+    fn visible(&self, actor: &str) -> Result<bool> {
+        Ok(actor == self.actor
+            || self
+                .policy
+                .user(&*self.app.db()?, Some(&self.space), actor)?)
+    }
+    fn profile(&self, p: &str) -> Result<Option<Node>> {
+        let mut n = Node::new(&self.actor, true);
+        n.id = p.into();
+        n.updated = self.at;
+        if let Some(a) = p.strip_prefix("/.actors/") {
+            if !valid(a, "iam-", 5) || !self.visible(a)? {
+                return Ok(None);
+            }
+            let Some(profile)=self.app.db()?.query_row("SELECT display_name,description,kind FROM agents WHERE agent_id=?",[a],|r|Ok(json!({"id":a,"name":r.get::<_,String>(0)?,"description":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}))).optional()? else{return Ok(None)};
+            let bytes = format!("{profile}\n");
+            n.size = Some(bytes.len());
+            n.data = Some(Arc::from(bytes.as_bytes()));
+        }
+        Ok(Some(n))
+    }
+    fn original(&self, p: &str) -> Result<Option<Node>> {
+        Ok(self.db.prepare_cached("SELECT id,revision,updated,meta,length(CAST(content AS BLOB)) FROM resources WHERE path=?")?.query_row([p],Node::row).optional()?)
+    }
+    fn get(&mut self, p: &str) -> Result<Option<Node>> {
+        if self.paths.len() > ITEMS * 4 {
+            return Err(invalid("Too many paths"));
+        }
+        self.paths.insert(p.into());
+        if let Some(v) = self.staged.get(p) {
+            return Ok(v.clone());
+        }
+        if virtual_path(p) {
+            return if p == "/tmp" || below(p, "/.actors") {
+                self.profile(p)
+            } else {
+                Ok(None)
+            };
+        }
+        self.original(p)
+    }
+    fn node(&mut self, p: &str) -> Result<Node> {
+        self.get(p)?.ok_or_else(missing)
+    }
+    fn content(&mut self, n: &Node) -> Result<Vec<u8>> {
+        let size = n.size.ok_or_else(|| invalid("Is a directory"))?;
+        self.reads += size;
+        if self.reads > BUDGET * 4 {
+            return self.fail("Execution read limit exceeded");
+        }
+        if let Some(data) = &n.data {
+            return Ok(data.to_vec());
+        }
+        Ok(self
+            .db
+            .prepare_cached("SELECT CAST(content AS BLOB) FROM resources WHERE id=?")?
+            .query_row([&n.id], |r| r.get(0))?)
+    }
+    fn fail<T>(&mut self, msg: &str) -> Result<T> {
+        self.failed = Some(msg.into());
+        Err(invalid(msg))
+    }
+    fn children(&mut self, p: &str) -> Result<Vec<String>> {
+        if !self.node(p)?.dir() {
+            return Err(invalid("Not a directory"));
+        }
+        self.dirs.insert(p.into());
+        let mut paths = Set::new();
+        if p == "/.actors" {
+            let ids = strings(
+                &*self.app.db()?,
+                "SELECT agent_id FROM agents LIMIT 8193",
+                [],
+            )?;
+            for a in ids {
+                if self.visible(&a)? {
+                    paths.insert(child(p, &a));
+                }
+            }
+        } else {
+            paths.extend(strings(
+                &self.db,
+                "SELECT path FROM resources WHERE parent=? LIMIT 8193",
+                [p],
+            )?);
+            if p == "/" {
+                paths.extend(["/tmp".into(), "/.actors".into()]);
+            }
+        }
+        for (path, n) in &self.staged {
+            if parent(path) == p && path != p {
+                if n.is_some() {
+                    paths.insert(path.clone());
+                } else {
+                    paths.remove(path);
+                }
+            }
+        }
+        if paths.len() > ITEMS {
+            return self.fail("Directory exceeds execution limit");
+        }
+        Ok(paths.into_iter().collect())
+    }
+    fn writable(&mut self, p: &str) -> Result<()> {
+        if p == "/tmp" || below(p, "/.actors") {
+            return self.fail("Reserved virtual path");
+        }
+        if !below(p, "/tmp") && (self.readonly || !self.write) {
+            return self.fail("Read-only execution or missing resource.write");
+        }
+        Ok(())
+    }
+    fn stage(&mut self, p: &str, n: Option<Node>) -> Result<()> {
+        self.writable(p)?;
+        if self.staged.len() >= ITEMS {
+            return self.fail("Too many changes");
+        }
+        self.paths.insert(p.into());
+        self.staged.insert(p.into(), n);
+        Ok(())
+    }
+    fn create(&mut self, p: &str, dir: bool) -> Result<Node> {
+        self.writable(p)?;
+        if !self.node(parent(p))?.dir() {
+            return Err(invalid("Parent is not a directory"));
+        }
+        Ok(Node::new(&self.actor, dir))
+    }
+    fn put(&mut self, p: &str, data: &[u8]) -> Result<()> {
+        self.writable(p)?;
+        self.bytes += data.len();
+        if self.bytes > BUDGET {
+            return self.fail("Staged data exceeds 8 MiB");
+        }
+        let mut n = match self.get(p)? {
+            Some(n) if n.dir() => return Err(invalid("Is a directory")),
+            Some(n) => n,
+            None => self.create(p, false)?,
+        };
+        n.size = Some(data.len());
+        n.data = Some(Arc::from(data));
+        self.stage(p, Some(n))
+    }
+    fn mkdir(&mut self, p: &str, recursive: bool) -> Result<()> {
+        if let Some(n) = self.get(p)? {
+            return if n.dir() && recursive {
+                Ok(())
+            } else {
+                Err(invalid("Already exists"))
+            };
+        }
+        if recursive {
+            self.mkdir(parent(p), true)?
+        }
+        let n = self.create(p, true)?;
+        self.stage(p, Some(n))
+    }
+    fn walk(&mut self, p: &str, out: &mut Vec<(String, Node)>) -> Result<()> {
+        if out.len() >= ITEMS {
+            return Err(invalid("Tree too large"));
+        }
+        let n = self.node(p)?;
+        let dir = n.dir();
+        out.push((p.into(), n));
+        if dir {
+            for path in self.children(p)? {
+                if !virtual_path(&path) || virtual_path(p) {
+                    self.walk(&path, out)?
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Tree {
+    fn post(
+        &mut self,
+        to: Vec<String>,
+        tldr: String,
+        body: Option<String>,
+        reply: Option<String>,
+    ) -> Result {
+        if !self.send || self.readonly {
+            return self.fail("Sending requires message.send and writable execution");
+        }
+        check_text(&tldr, 1024, "TLDR")?;
+        let mid = id("msg-", 12);
+        let mut direct = Set::new();
+        let mut resources = Set::new();
+        let mut thread = mid.clone();
+        let mut parent = None;
+        if let Some(reference) = reply {
+            if !to.is_empty() {
+                return Err(invalid("Cannot combine to and reply"));
+            }
+            let p = messages::parent(&self.space, &reference)?;
+            let addr = messages::reply_address(&self.db, &p, &self.actor)?;
+            if addr.channel.is_some() {
+                return Err(invalid("Use the host CLI for channel replies"));
+            }
+            direct = addr.direct;
+            thread = addr.thread;
+            for rid in strings(
+                &self.db,
+                "SELECT DISTINCT resource FROM event_targets JOIN events USING(seq) WHERE events.id=?",
+                [&thread],
+            )? {
+                let path = self.resolve(&rid)?;
+                resources.insert(self.node(&path)?.id);
+            }
+            parent = Some(p);
+        } else {
+            for dest in to {
+                let s = self.local(&dest)?;
+                if valid(s, "iam-", 5) {
+                    if s == self.actor {
+                        return Err(invalid("Cannot send to yourself"));
+                    }
+                    direct.insert(s.to_owned());
+                } else {
+                    let path = self.resolve(&dest)?;
+                    if virtual_path(&path) {
+                        return Err(invalid("Use an IAM address for actors"));
+                    }
+                    resources.insert(self.node(&path)?.id);
+                }
+            }
+        }
+        if resources.is_empty() && direct.is_empty() {
+            return Err(invalid("Missing recipients"));
+        }
+        for a in &direct {
+            self.actor_ref(a)?;
+        }
+        self.bytes += body.as_ref().map_or(0, String::len) + tldr.len();
+        if self.bytes > BUDGET {
+            return self.fail("Staged data exceeds 8 MiB");
+        }
+        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.space),"thread_id":thread,"resources":resources});
+        self.actions.push(commit::Effect::Send {
+            mid,
+            direct,
+            resources,
+            tldr,
+            body,
+            thread,
+            reply: parent,
+        });
+        Ok(result)
+    }
+}
+
+pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Result {
+    let read_only = match req.body.get("read_only") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => return Err(invalid("Expected read_only boolean")),
+    };
+    let mut tree = Tree::open(app, req, space, a, read_only)?;
+    if !req.key.is_empty() {
+        check_text(&req.key, 160, "Idempotency-Key")?;
+        if let Some(v) = tree.receipt(&tree.db, req)? {
+            return Ok(v);
+        }
+    }
+    let v = match kind {
+        "exec" => return shell::run(tree, req),
+        "copy" => tree.transfer(&req.body)?,
+        "resources" => tree.action(
+            serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
+        )?,
+        "messages" => {
+            let msg: messages::SendInput =
+                serde_json::from_value(req.body.clone()).map_err(|_| invalid("Invalid message"))?;
+            if msg.channel.is_some() {
+                return Err(invalid(
+                    "Use resource and actor recipients without --channel",
+                ));
+            }
+            tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?
+        }
+        _ => return Err(missing()),
+    };
+    tree.finish(req, v)
+}

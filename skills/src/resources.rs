@@ -1,0 +1,154 @@
+//! The host and the space builtin share the same domain grammar.
+use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Args, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Search {
+    /// Words or a quoted phrase, optionally followed by a scope
+    #[arg(num_args=0..=2, value_name="TEXT_OR_SCOPE")]
+    pub terms: Vec<String>,
+    /// Force text interpretation of an ID or path
+    #[arg(long)]
+    pub text: Option<String>,
+    /// File, folder, ID or quoted path pattern (* and **)
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// Filename extension
+    #[arg(long)]
+    pub ext: Vec<String>,
+    /// File or folder
+    #[arg(long,value_parser=["file","folder"])]
+    pub kind: Vec<String>,
+    /// Owner IAM or me
+    #[arg(long)]
+    pub owner: Vec<String>,
+    /// Assignee IAM or me
+    #[arg(long)]
+    pub assigned_to: Vec<String>,
+    /// Tracker IAM or me
+    #[arg(long)]
+    pub tracked_by: Vec<String>,
+    /// Work state, e.g. open or complete
+    #[arg(long)]
+    pub state: Vec<String>,
+    /// Maximum age, e.g. 7d
+    #[arg(long)]
+    pub updated_since: Option<String>,
+    /// Include hidden entries
+    #[arg(short = 'a', long)]
+    pub all: bool,
+}
+#[derive(Subcommand, Serialize, Deserialize, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    /// Inspect resource metadata or update custom fields
+    Meta {
+        /// Absolute path or resource ID, optionally qualified by space:
+        target: String,
+        /// Set a custom text field, e.g. title=Guide. Repeat for more
+        #[arg(long, value_name = "KEY=VALUE")]
+        #[serde(default)]
+        set: Vec<String>,
+        /// Transfer responsibility to an actor
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Find text and metadata with ranked excerpts
+    Search(Box<Search>),
+    /// Assign work to an actor, me or - to clear
+    Assign {
+        /// File or folder
+        target: String,
+        /// Actor ID, me or -
+        actor: String,
+    },
+    /// Mark work complete
+    Complete {
+        /// File or folder
+        target: String,
+    },
+    /// Follow an object or a quoted path pattern
+    Track {
+        /// Path, ID or pattern such as '/docs/**'
+        target: String,
+    },
+    /// Stop following an object or pattern
+    Untrack {
+        /// Same target or pattern supplied to track
+        target: String,
+    },
+    /// List text versions or print one retained revision
+    History {
+        /// File path or stable ID
+        target: String,
+        /// Return the exact text at this revision
+        #[arg(long)]
+        revision: Option<i64>,
+    },
+    /// Recover retained text as a new revision
+    Restore {
+        /// File path or stable ID, including a deleted ID
+        target: String,
+        /// Text revision to restore
+        #[arg(long)]
+        revision: i64,
+        /// Free path when recovering a deleted resource
+        #[arg(long)]
+        dest: Option<String>,
+    },
+}
+impl Action {
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Search(q) => q.scope.as_deref().or_else(|| {
+                q.terms
+                    .iter()
+                    .find(|s| {
+                        s.starts_with('/')
+                            || s.starts_with(":/")
+                            || s.starts_with("res-")
+                            || qualifier(s).is_some()
+                    })
+                    .map(String::as_str)
+            }),
+            Self::Meta { target, .. }
+            | Self::Assign { target, .. }
+            | Self::Complete { target }
+            | Self::History { target, .. }
+            | Self::Restore { target, .. }
+            | Self::Track { target }
+            | Self::Untrack { target } => Some(target),
+        }
+    }
+}
+
+pub fn qualifier(s: &str) -> Option<&str> {
+    let (space, _) = s.split_once(':')?;
+    (space.starts_with("uu")
+        && space.len() == 7
+        && space
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    .then_some(space)
+}
+
+pub fn render(v: &Value) -> String {
+    if let Some(text) = v["content"].as_str() {
+        return text.into();
+    }
+    if let Some(items) = v["items"].as_array() {
+        return items
+            .iter()
+            .map(|r| {
+                if let Some(path) = r["reference"].as_str() {
+                    format!("{}  {}\n", path, r["excerpt"].as_str().unwrap_or_default())
+                } else {
+                    format!("{r}\n")
+                }
+            })
+            .collect();
+    }
+    format!("{v}\n")
+}

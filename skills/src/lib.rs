@@ -139,3 +139,5 @@ impl Topic {
         doc
     }
 }
+
+pub mod resources;

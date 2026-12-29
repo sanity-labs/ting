@@ -29,6 +29,7 @@ impl Waits {
             AND s.agent_id=j.agent_id WHERE j.agent_id=?",
             [a],
         )?;
+        topics.extend(sessions::joined(db, a)?);
         topics.push(a.into());
         let signal = Arc::new(Notify::new());
         let mut map = self.0.lock().map_err(|_| unavailable())?;
@@ -332,6 +333,9 @@ fn dispatch(app: &App, req: &Call, wait: bool, listener: &mut Option<Wait>) -> R
         }
     };
     match op {
+        ("POST", ["spaces", uu, kind @ ("resources" | "exec" | "copy")]) => {
+            tree::request(app, req, uu, &a, kind)
+        }
         ("POST", ["spaces", uu, "messages"]) => messages::send(app, req, uu, &a, None),
         ("POST", ["channels", ch, "messages"]) => {
             let space = catalog::owner(&*app.db()?, ch, false)?;

@@ -6,6 +6,7 @@ mod policy;
 mod restricted;
 mod router;
 mod sessions;
+mod tree;
 mod workers;
 
 use axum::{
@@ -43,6 +44,9 @@ struct Cli {
     /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
+    /// Days to retain superseded text revisions
+    #[arg(long, default_value_t = 30)]
+    retention_days: u32,
     /// Close idle database connections after this many seconds
     #[arg(long, default_value_t = 60)]
     idle_seconds: u64,
@@ -74,6 +78,7 @@ enum Local {
 
 #[derive(Clone)]
 struct App {
+    retention: i64,
     registry: Arc<Mutex<Connection>>,
     workers: workers::Pool,
     routers: workers::Pool,
@@ -120,6 +125,17 @@ impl From<rusqlite::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if self.1 == "edit_conflict" {
+            let changes = serde_json::from_str::<Value>(&self.2).unwrap_or_default();
+            let names = changes
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["path"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return (StatusCode::CONFLICT,Json(json!({"error":self.1,"message":format!("Conflict. No changes committed. Changed paths: {names}"),"conflicts":changes}))).into_response();
+        }
         (
             StatusCode::from_u16(self.0).unwrap(),
             Json(json!({"error":self.1,"message":self.2})),
@@ -240,6 +256,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         db.execute("UPDATE nuums SET state='live' WHERE id=?", [uu])?;
     }
     let app = App {
+        retention: i64::from(args.retention_days) * 86400000,
         registry: Arc::new(Mutex::new(db)),
         workers: pool,
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),

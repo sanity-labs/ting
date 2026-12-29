@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SendInput {
-    to: Option<Vec<String>>,
-    channel: Option<String>,
-    reply_to: Option<String>,
-    tldr: String,
-    body: Option<String>,
+pub(crate) struct SendInput {
+    pub(crate) to: Option<Vec<String>>,
+    pub(crate) channel: Option<String>,
+    pub(crate) reply_to: Option<String>,
+    pub(crate) tldr: String,
+    pub(crate) body: Option<String>,
 }
 
 fn digest(input: &SendInput) -> [u8; 32] {
@@ -60,7 +60,7 @@ fn direct_targets(db: &Connection, mid: &str) -> Result<Vec<String>> {
 fn reference(uu: &str, mid: &str) -> String {
     format!("{uu}.{mid}")
 }
-fn parent(uu: &str, s: &str) -> Result<String> {
+pub(crate) fn parent(uu: &str, s: &str) -> Result<String> {
     let (nuum, msg) = s
         .split_once('.')
         .ok_or_else(|| invalid("Expected a qualified reference"))?;
@@ -69,10 +69,10 @@ fn parent(uu: &str, s: &str) -> Result<String> {
     }
     Ok(msg.into())
 }
-struct Address {
-    thread: String,
-    channel: Option<String>,
-    direct: BTreeSet<String>,
+pub(crate) struct Address {
+    pub(crate) thread: String,
+    pub(crate) channel: Option<String>,
+    pub(crate) direct: BTreeSet<String>,
 }
 
 // Only original participants may read or reply. A new channel join never
@@ -95,7 +95,7 @@ fn participant(
     })?)
 }
 
-fn reply_address(db: &Connection, mid: &str, actor: &str) -> Result<Address> {
+pub(crate) fn reply_address(db: &Connection, mid: &str, actor: &str) -> Result<Address> {
     let (sender, thread, channel) = participant(db, mid, actor)?;
     let mut direct: BTreeSet<_> = direct_targets(db, mid)?.into_iter().collect();
     direct.insert(sender);
@@ -137,7 +137,7 @@ fn validate(reg: &Connection, space: &str, sender: &str, address: &Address) -> R
 
 // A retry after a crash between the space and registry commits can repair
 // the roster. Always use the original event time, never the retry time.
-fn published(state: &App, space: &str, sender: &str, ts: i64) -> Result<()> {
+pub(crate) fn published(state: &App, space: &str, sender: &str, ts: i64) -> Result<()> {
     let db = state.db()?;
     db.execute(
         "INSERT INTO participation(nuum_id,agent_id,last_activity_ms) VALUES(?,?,?)
@@ -168,6 +168,15 @@ pub fn send(app: &App, req: &Call, uu: &str, a: &str, channel: Option<&str>) -> 
     policy::require(req.auth.policy.actions.allows("message.send"))?;
     let mut input: SendInput = serde_json::from_value(req.body.clone())
         .map_err(|_| invalid("Expected to, channel or reply_to, a TLDR and optional body"))?;
+    if channel.is_none()
+        && input
+            .to
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|v| !v.starts_with("iam-")))
+    {
+        check_text(&req.key, 160, "Idempotency-Key")?;
+        return tree::request(app, req, uu, a, "messages");
+    }
     if let Some(ch) = channel {
         if input.channel.as_deref().is_some_and(|c| c != ch) {
             return Err(invalid("Channel does not match route"));

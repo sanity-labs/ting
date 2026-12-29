@@ -1,0 +1,175 @@
+use super::*;
+use bashkit::{Bash, Builtin, BuiltinContext, ExecResult, ExecutionLimits, ShellFeatures};
+use nuum_skills::resources::render;
+use vfs::Fs;
+
+#[derive(Parser)]
+#[command(name = "nuum", about = "Work with resources in this space")]
+struct Inside {
+    /// Emit JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    #[command(flatten)]
+    Resource(Action),
+    /// Post to actors and resources in this transaction
+    Send {
+        /// Path, resource ID or IAM. Repeat for multiple recipients
+        #[arg(long, required_unless_present = "reply", conflicts_with = "reply")]
+        to: Vec<String>,
+        /// Qualified reference of a message in this space
+        #[arg(long)]
+        reply: Option<String>,
+        /// Short summary
+        #[arg(long)]
+        tldr: String,
+        /// Optional body, defaults to pipeline input
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// Read a built-in guide
+    Skill {
+        #[command(subcommand)]
+        topic: Option<nuum_skills::Topic>,
+    },
+}
+#[async_trait::async_trait]
+impl Builtin for Fs {
+    async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
+        let args = match Inside::try_parse_from(
+            std::iter::once("nuum").chain(ctx.args.iter().map(String::as_str)),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(if e.use_stderr() {
+                    ExecResult::err(e.to_string(), 2)
+                } else {
+                    ExecResult::ok(e.to_string())
+                });
+            }
+        };
+        let mut t = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("Execution aborted"))?;
+        let result = match args.command {
+            Command::Skill { topic } => {
+                if !args.json
+                    && let Some(topic) = topic
+                {
+                    return Ok(ExecResult::ok(topic.markdown()));
+                }
+                Ok(topic.map_or_else(nuum_skills::index, nuum_skills::Topic::document))
+            }
+            Command::Resource(op) => t.action(op),
+            Command::Send {
+                to,
+                reply,
+                tldr,
+                body,
+            } => {
+                let body =
+                    body.or_else(|| ctx.stdin.map(|s| s.to_string()).filter(|s| !s.is_empty()));
+                t.post(to, tldr, body, reply)
+            }
+        };
+        Ok(match result {
+            Ok(v) if args.json => ExecResult::ok(format!("{v}\n")),
+            Ok(v) => ExecResult::ok(render(&v)),
+            Err(e) => ExecResult::err(format!("nuum: {}\n", e.2), 1),
+        })
+    }
+}
+fn allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "ls" | "tree"
+            | "find"
+            | "stat"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "rg"
+            | "grep"
+            | "sed"
+            | "jq"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "printf"
+            | "echo"
+            | "read"
+            | "test"
+            | "["
+            | "true"
+            | "false"
+            | ":"
+            | "cd"
+            | "pwd"
+            | "mkdir"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "rmdir"
+            | "touch"
+            | "basename"
+            | "dirname"
+            | "tr"
+            | "diff"
+            | "tee"
+            | "set"
+            | "exit"
+            | "export"
+            | "unset"
+            | "shift"
+            | "break"
+            | "continue"
+            | "return"
+            | "local"
+            | "type"
+            | "help"
+            | "command"
+            | "nuum"
+    )
+}
+pub(super) fn run(tree: Tree, req: &Call) -> Result {
+    let script = req.body["script"]
+        .as_str()
+        .ok_or_else(|| invalid("Expected script"))?;
+    check_text(script, 128 * 1024, "Script")?;
+    let fs = Fs(Arc::new(Mutex::new(tree)));
+    let limits = ExecutionLimits::new()
+        .timeout(Duration::from_secs(5))
+        .max_commands(2000)
+        .max_total_loop_iterations(10000)
+        .max_aggregate_input_bytes(32 * 1024 * 1024)
+        .max_live_intermediate_bytes(32 * 1024 * 1024)
+        .max_stdout_bytes(1024 * 1024)
+        .max_stderr_bytes(128 * 1024);
+    let mut bash = Bash::builder()
+        .fs(Arc::new(fs.clone()))
+        .cwd("/")
+        .rootfs(false)
+        .follow_symlinks(false)
+        .limits(limits)
+        .shell_features(ShellFeatures::none().file_redirects(true))
+        .builtin_filter(allowed)
+        .builtin("nuum", Box::new(fs.clone()))
+        .build();
+    let r = tokio::runtime::Handle::current()
+        .block_on(bash.exec(script))
+        .map_err(|e| invalid(e.to_string()))?;
+    if r.stdout_truncated || r.stderr_truncated {
+        return Err(invalid("Output limit exceeded. No changes committed."));
+    }
+    let out = json!({"stdout":r.stdout.to_string(),"stderr":r.stderr.to_string(),"exit_code":r.exit_code});
+    if r.exit_code != 0 {
+        return Ok(out);
+    }
+    fs.0.lock().map_err(|_| unavailable())?.finish(req, out)
+}

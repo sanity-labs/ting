@@ -33,7 +33,10 @@ impl Selector {
             Self::Channel => field == "users",
             Self::Ids(ids) => ids.iter().all(|id| {
                 if field == "actions" {
-                    id == "message.send"
+                    matches!(
+                        id.as_str(),
+                        "message.send" | "resource.read" | "resource.write"
+                    )
                 } else {
                     valid(id, prefix, 5)
                 }

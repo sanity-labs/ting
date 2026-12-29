@@ -206,6 +206,39 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Execute a virtual shell script atomically in a space
+    #[command(
+        after_help = "Use a quoted heredoc or nuum exec 'ls -la /'. See nuum skill resources."
+    )]
+    Exec {
+        /// Script text. Omit to read stdin
+        script: Option<String>,
+        /// Override NUUM_SPACE or the sole joined space
+        #[arg(long)]
+        space: Option<String>,
+        /// Forbid persistent writes and sends
+        #[arg(long)]
+        read_only: bool,
+        /// Describe the commit
+        #[arg(long)]
+        message: Option<String>,
+        /// Retry the same committed script safely
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Copy between local paths, :/paths and uu12345:/paths
+    Cp {
+        /// Copy directories recursively
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Source path
+        source: String,
+        /// Destination path
+        dest: String,
+    },
+    #[command(flatten)]
+    Resource(nuum_skills::resources::Action),
+
     /// List or read built-in guides offline
     #[command(
         mut_subcommands = |cmd| nuum_skills::Audience::Client.help(cmd),
@@ -291,14 +324,14 @@ pub enum Cmd {
         after_help = "nuum send uu12345 --to iam-7h2k9 --tldr 'Ready?'\nnuum send --channel ch-12345 --tldr 'Results' < report.md\nnuum send --reply 42 --tldr 'Done'\nSee nuum skill send for routing and retries."
     )]
     Send {
-        /// Required for DMs, inferred from channel or reply otherwise
-        #[arg(required_unless_present_any = ["reply","channel"], conflicts_with = "reply")]
+        /// Space ID. Defaults to target space, NUUM_SPACE or sole join
+        #[arg(conflicts_with = "reply")]
         space: Option<String>,
         /// Also deliver to current channel subscribers
         #[arg(long)]
         channel: Option<String>,
-        /// Direct recipient. Repeat to address more actors
-        #[arg(long, value_name = "IAM", required_unless_present_any = ["reply","channel"])]
+        /// Actor, file, folder or stable resource ID. Repeat for multiple targets
+        #[arg(long, value_name = "TARGET", required_unless_present_any = ["reply","channel"])]
         to: Vec<String>,
         /// Inbox ordinal or qualified message. Keeps the channel and thread
         #[arg(long, conflicts_with_all = ["channel","to"], value_name = "REFERENCE")]
@@ -392,6 +425,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn implicit_space_for_sends() {
+        for target in ["iam-12345", "/docs", "uu12345:/readme"] {
+            assert!(
+                Cli::try_parse_from(["nuum", "send", "--to", target, "--tldr", "Ready"]).is_ok()
+            );
+        }
+    }
+    #[test]
     fn reject_invalid_combinations_before_connecting() {
         for args in [
             "events ack",
@@ -403,7 +444,6 @@ mod tests {
             "mark read 0",
             "mark unread",
             "send --reply 1 --to iam-12345 --tldr bad",
-            "send --to iam-12345 --tldr bad",
             "send uu12345 --tldr bad",
             "update uu12345",
             "inbox --limit 501",

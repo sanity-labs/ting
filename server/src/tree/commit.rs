@@ -1,0 +1,371 @@
+use super::*;
+
+pub(super) enum Effect {
+    Track(String, bool),
+    Send {
+        mid: String,
+        direct: Set<String>,
+        resources: Set<String>,
+        tldr: String,
+        body: Option<String>,
+        thread: String,
+        reply: Option<String>,
+    },
+    Restore(String),
+}
+
+fn target(tx: &Connection, seq: i64, n: &Node, p: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO event_targets VALUES(?,?,?)",
+        params![seq, n.id, p],
+    )?;
+    Ok(())
+}
+fn change(
+    tx: &Connection,
+    a: &str,
+    at: i64,
+    n: &Node,
+    p: &str,
+    kind: &str,
+    old: Option<&str>,
+) -> Result<()> {
+    let summary = match old {
+        Some(from) => format!("{kind} {from} → {p}"),
+        None => format!("{kind} {p}"),
+    };
+    tx.execute(
+        "INSERT INTO events(id,type,actor_id,created_ms,resource_id,tldr) VALUES(?,?,?,?,?,?)",
+        params![id("evt-", 12), kind, a, at, n.id, summary],
+    )?;
+    let seq = tx.last_insert_rowid();
+    target(tx, seq, n, p)?;
+    if let Some(from) = old {
+        target(tx, seq, n, from)?
+    }
+    if kind == "resource.assigned"
+        && let Some(to) = n.meta["assignee"].as_str().filter(|v| *v != a)
+    {
+        tx.execute(
+            "INSERT INTO event_recipients VALUES(?,?,1)",
+            params![seq, to],
+        )?;
+    }
+    Ok(())
+}
+fn index(tx: &Connection, n: &Node, p: &str, data: Option<&str>) -> Result<()> {
+    let fields = &n.meta["fields"];
+    tx.execute(
+        "INSERT INTO documents(rowid,name,title,description,content)
+        SELECT rowid,?,?,?,? FROM resources WHERE id=?",
+        params![
+            name(p),
+            fields["title"].as_str(),
+            fields["description"].as_str(),
+            data,
+            n.id
+        ],
+    )?;
+    Ok(())
+}
+fn expire(tx: &Connection, id: &str, at: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE versions SET expires=? WHERE id=? AND expires IS NULL",
+        params![at, id],
+    )?;
+    Ok(())
+}
+
+impl Tree {
+    // Only the net change matters. Recovering old content explicitly always
+    // creates a version, even if its bytes already match the current file.
+    fn reduce(&mut self) -> Result<()> {
+        for (p, new) in std::mem::take(&mut self.staged) {
+            if virtual_path(&p) {
+                continue;
+            }
+            let old = self.original(&p)?;
+            if let Some(n) = &new
+                && let Some(data) = &n.data
+            {
+                text(&p, data)?;
+            }
+            if old == new {
+                continue;
+            }
+            if let (Some(o), Some(n)) = (&old, &new)
+                && o.id == n.id
+                && o.meta == n.meta
+                && o.size == n.size
+                && !self
+                    .actions
+                    .iter()
+                    .any(|e| matches!(e,Effect::Restore(i) if *i==n.id))
+                && (n.dir() || self.content(o)? == self.content(n)?)
+            {
+                continue;
+            }
+            self.staged.insert(p, new);
+        }
+        Ok(())
+    }
+    fn validate(&self, tx: &Connection) -> Result<()> {
+        let mut q=tx.prepare("SELECT path,resource,revision,actor,created FROM changes JOIN commits ON seq=commit_seq WHERE commit_seq>? ORDER BY seq DESC LIMIT 32769")?;
+        let mut rows = q.query([self.base])?;
+        let mut conflicts = Map::new();
+        let mut count = 0;
+        while let Some(r) = rows.next()? {
+            count += 1;
+            if count > 32768 {
+                return Err(conflict(
+                    "Too many changes to validate. Retry the operation.",
+                ));
+            }
+            let p: String = r.get(0)?;
+            if self.paths.contains(&p)
+                || self.dirs.contains(parent(&p))
+                || self.scopes.iter().any(|scope| below(&p, scope))
+            {
+                let rev: Option<i64> = r.get(2)?;
+                let actor: String = r.get(3)?;
+                let details = json!({"path":p,"resource":r.get::<_,String>(1)?,"revision":rev,"time":r.get::<_,i64>(4)?,
+                    "actor":(self.policy.users.allows(&actor)||actor==self.actor).then_some(actor)});
+                conflicts.entry(p).or_insert(details);
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(Error(
+                409,
+                "edit_conflict",
+                json!(conflicts.into_values().collect::<Vec<_>>()).to_string(),
+            ));
+        }
+        Ok(())
+    }
+    fn publish(&self, tx: &Connection, at: i64, seq: i64) -> Result<()> {
+        let expiry = at + self.app.retention;
+        let a = &self.actor;
+        let mut old = Map::new();
+        let kept: Set<_> = self.staged.values().flatten().map(|n| &n.id).collect();
+        // Remove old bindings first so swaps and directory moves are atomic.
+        for (p, new) in &self.staged {
+            if let Some(n) = self.original(p)? {
+                let data = if n.dir() {
+                    None
+                } else {
+                    Some(self.db.query_row(
+                        "SELECT content FROM resources WHERE id=?",
+                        [&n.id],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                };
+                tx.execute(
+                    "DELETE FROM documents WHERE rowid=(SELECT rowid FROM resources WHERE id=?)",
+                    [&n.id],
+                )?;
+                tx.execute("DELETE FROM resources WHERE id=?", [&n.id])?;
+                if !kept.contains(&n.id) {
+                    tx.execute(
+                        "INSERT INTO deleted VALUES(?,?,?,?,?)",
+                        params![n.id, n.rev + 1, at, p, n.meta.to_string()],
+                    )?;
+                    expire(tx, &n.id, expiry)?;
+                    change(tx, a, at, &n, p, "resource.deleted", None)?;
+                }
+                if new.is_none() {
+                    tx.execute(
+                        "INSERT INTO changes VALUES(?,?,?,NULL)",
+                        params![seq, p, n.id],
+                    )?;
+                }
+                old.insert(n.id.clone(), (p.as_str(), n, data));
+            }
+        }
+        for (p, new) in &self.staged {
+            let Some(n) = new else { continue };
+            let before = old.get(&n.id);
+            let old_text = before.and_then(|b| b.2.as_deref());
+            let data = match &n.data {
+                Some(d) => Some(text(p, d)?),
+                None => old_text,
+            };
+            let rev = n.rev + 1;
+            let restored = self
+                .actions
+                .iter()
+                .any(|e| matches!(e,Effect::Restore(i) if *i==n.id));
+            if restored {
+                tx.execute("DELETE FROM deleted WHERE id=?", [&n.id])?;
+            }
+            tx.execute(
+                "INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)",
+                params![
+                    n.id,
+                    p,
+                    if p == "/" { "" } else { parent(p) },
+                    rev,
+                    at,
+                    a,
+                    n.meta.to_string(),
+                    data
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO changes VALUES(?,?,?,?)",
+                params![seq, p, n.id, rev],
+            )?;
+            index(tx, n, p, data)?;
+            if let Some(content) = data
+                && (Some(content) != old_text || restored)
+            {
+                expire(tx, &n.id, expiry)?;
+                tx.execute(
+                    "INSERT INTO versions VALUES(?,?,?,?,?,NULL)",
+                    params![n.id, rev, a, at, content],
+                )?;
+            }
+            let moved = before.map(|b| b.0).filter(|old| *old != p);
+            let assigned = before
+                .map(|b| &b.1.meta["assignee"])
+                .is_none_or(|prev| prev != &n.meta["assignee"])
+                && n.meta["assignee"].is_string();
+            let kind = if assigned {
+                "resource.assigned"
+            } else if restored {
+                "resource.restored"
+            } else if before.is_none() {
+                "resource.created"
+            } else if moved.is_some() {
+                "resource.moved"
+            } else {
+                "resource.updated"
+            };
+            change(tx, a, at, n, p, kind, moved)?;
+        }
+        tx.execute("UPDATE versions SET content=NULL WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND content IS NOT NULL LIMIT 256)",[at])?;
+        Ok(())
+    }
+    fn effects(&self, tx: &Connection, reg: &Connection, at: i64) -> Result<()> {
+        for op in &self.actions {
+            match op {
+                Effect::Restore(_) => {}
+                Effect::Track(key, on) => {
+                    if !key.starts_with('/') {
+                        Self::live(tx, key)?;
+                    }
+                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
+                        params![id("evt-",12),if *on{"resource.track"}else{"resource.untrack"},self.actor,at,key])?;
+                }
+                Effect::Send {
+                    mid,
+                    direct,
+                    resources,
+                    tldr,
+                    body,
+                    thread,
+                    reply,
+                } => {
+                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr) VALUES(?,'message',?,?,?,?,?)",params![mid,self.actor,at,thread,reply,tldr])?;
+                    let seq = tx.last_insert_rowid();
+                    for actor in direct {
+                        self.check_actor(reg, actor)?;
+                        tx.execute(
+                            "INSERT INTO event_recipients VALUES(?,?,1)",
+                            params![seq, actor],
+                        )?;
+                    }
+                    for rid in resources {
+                        let p = Self::live(tx, rid)?;
+                        tx.execute(
+                            "INSERT INTO event_targets VALUES(?,?,?)",
+                            params![seq, rid, p],
+                        )?;
+                    }
+                    if let Some(body) = body {
+                        tx.execute(
+                            "INSERT INTO event_bodies(event_seq,body) VALUES(?,?)",
+                            params![seq, body],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn live(tx: &Connection, rid: &str) -> Result<String> {
+        tx.query_row("SELECT path FROM resources WHERE id=?", [rid], |r| r.get(0))
+            .map_err(|_| conflict("A staged target disappeared"))
+    }
+
+    pub(super) fn receipt(&self, db: &Connection, req: &Call) -> Result<Option<Value>> {
+        if req.key.is_empty() {
+            return Ok(None);
+        }
+        let found = db
+            .query_row(
+                "SELECT digest,receipt FROM commits WHERE actor=? AND request=?",
+                params![self.actor, req.key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((digest, result)) = found {
+            if digest != self.digest(req) {
+                return Err(conflict(
+                    "Request key reused with different content or credentials",
+                ));
+            }
+            return Ok(Some(
+                serde_json::from_str(&result).map_err(|_| unavailable())?,
+            ));
+        }
+        Ok(None)
+    }
+    fn digest(&self, req: &Call) -> String {
+        hex(&hash(
+            &json!([req.path, req.body, hex(&hash(&req.token))]).to_string(),
+        ))
+    }
+    pub(super) fn finish(&mut self, req: &Call, mut out: Value) -> Result {
+        if let Some(err) = &self.failed {
+            return Err(invalid(err));
+        }
+        self.reduce()?;
+        if self.actions.is_empty() && self.staged.is_empty() {
+            access(&*self.app.db()?, req, &self.space, &self.actor)?;
+            return Ok(out);
+        }
+        if self.readonly {
+            return Err(invalid("Read-only execution"));
+        }
+        let at = now();
+        let key = (!req.key.is_empty()).then_some(&req.key);
+        let is_send = self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Effect::Send { .. }));
+        let result=self.app.workers.run(&self.space,|db|{
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let reg=self.app.db()?;
+            access(&reg,req,&self.space,&self.actor)?;
+            if let Some(saved)=self.receipt(&tx,req)?{return Ok(saved)}
+            self.validate(&tx)?;
+            let cid=id("cmt-",12);
+            out["commit"]=json!(cid);
+            let message=req.body["message"].as_str();
+            if let Some(m)=message{check_text(m,1024,"Commit message")?;}
+            tx.execute("INSERT INTO commits(id,actor,created,message,request,digest,receipt) VALUES(?,?,?,?,?,?,?)",
+                params![cid,self.actor,at,message,key,key.map(|_|self.digest(req)),key.map(|_|out.to_string())])?;
+            let seq=tx.last_insert_rowid();
+            self.publish(&tx,at,seq)?;
+            self.effects(&tx,&reg,at)?;
+            auth::user(&reg,req)?;
+            tx.commit()?;
+            Ok(out)
+        })?;
+        if is_send {
+            messages::published(&self.app, &self.space, &self.actor, at)?
+        }
+        self.app.waits.wake(&self.space);
+        Ok(result)
+    }
+}
