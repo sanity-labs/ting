@@ -40,6 +40,7 @@ topics! {
     Start => "start",
     Resources => "resources",
     History => "history",
+    Workflow => "workflow",
     Send => "send",
     Feed => "feed",
     Connect => "connect",
@@ -68,7 +69,8 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, History, Send, Feed, Connect, Spaces, Identity, Restricted,
+                Start, Resources, Workflow, History, Send, Feed, Connect, Spaces, Identity,
+                Restricted,
             ],
             Self::Server => &[Admin, Api, Restricted],
         }
@@ -145,3 +147,4 @@ impl Topic {
 }
 
 pub mod resources;
+pub mod workflow;

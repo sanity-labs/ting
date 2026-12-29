@@ -170,6 +170,8 @@ fn display(v: &Value) {
         if !events.is_empty() {
             println!("{}", delivery::render(v))
         }
+    } else if v["id"] == "system" && v["workflows"].is_array() {
+        println!("system  {}", safe(&v["because"]));
     } else if v["target"].is_string() && v["id"].as_str().is_some_and(|id| id.starts_with("sub-")) {
         let mut line = format!("{}  {}", safe(&v["reference"]), safe(&v["target"]));
         if v["path"].is_string() {

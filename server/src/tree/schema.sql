@@ -42,3 +42,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_subscription ON subscriptions(actor,tar
 CREATE INDEX IF NOT EXISTS by_target ON subscriptions(glob,target,actor) WHERE end_seq IS NULL;
 CREATE INDEX IF NOT EXISTS by_actor ON subscriptions(actor,end_seq,start_seq);
 CREATE UNIQUE INDEX IF NOT EXISTS current_version ON versions(id) WHERE expires IS NULL;
+
+-- One row per workflow event. The open row holds the current state.
+-- Each assigned row also describes an inclusive range of routing eligibility.
+CREATE TABLE workflow_versions(
+ seq INTEGER PRIMARY KEY REFERENCES events(seq),
+ next_seq INTEGER REFERENCES events(seq),
+ id TEXT NOT NULL, resource TEXT NOT NULL, creator TEXT NOT NULL,
+ created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','in-progress','completed','cancelled')),
+ assignee TEXT, description TEXT,
+ terminal INTEGER GENERATED ALWAYS AS (state IN ('completed','cancelled')) STORED,
+ CHECK(state!='in-progress' OR assignee IS NOT NULL),
+ CHECK(next_seq IS NULL OR (next_seq>seq AND NOT terminal))
+) STRICT;
+CREATE UNIQUE INDEX current_workflow ON workflow_versions(id) WHERE next_seq IS NULL;
+CREATE UNIQUE INDEX active_workflow ON workflow_versions(resource) WHERE next_seq IS NULL AND NOT terminal;
+CREATE INDEX assigned_work ON workflow_versions(assignee,seq) WHERE assignee IS NOT NULL;
+CREATE INDEX work_by_resource ON workflow_versions(resource,seq) WHERE assignee IS NOT NULL;
+CREATE VIEW responsibilities AS
+ SELECT resource,assignee AS actor,id AS workflow,seq AS first_seq,
+        CASE WHEN terminal THEN seq ELSE coalesce(next_seq,9223372036854775807) END AS last_seq
+ FROM workflow_versions WHERE assignee IS NOT NULL;

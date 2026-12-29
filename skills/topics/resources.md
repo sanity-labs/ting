@@ -11,11 +11,11 @@ nuum exec 'mkdir -p /docs && echo draft > /docs/a.md'
 nuum exec 'rg -n draft /docs | head -n 10'
 nuum exec 'nuum meta /docs/a.md | jq -r .id'
 nuum search '"key rotation"' '/docs/**'
-nuum search --assigned-to me --state open '/projects/**/*.task'
+nuum search --assigned-to me --state pending '/projects/**/*.task'
 nuum meta /docs/a.md --set title=Runbook
 nuum feed subscribe '/docs/*'
-nuum assign /docs/a.md me
-nuum complete /docs/a.md
+nuum workflow start /docs/a.md --claim
+nuum workflow list --assigned-to me
 ```
 
 A path tracks a location, even before a file exists. A `res-…` ID from
@@ -34,8 +34,8 @@ and `/docs/**` matches all descendants. Subscriptions and search use globset
 with `?`, ranges, negated classes, brace alternatives and backslash escapes.
 Use `'/docs/\[draft\].md'` for literal brackets. Read the
 ledger with `nuum feed`. `nuum feed unsubscribe` stops new matches. Ownership,
-assignments and subscriptions live outside file content. Any file or folder
-can receive assignments and messages. A `.ch` suffix is a convention.
+workflows and subscriptions live outside file content. Any file or folder
+can host a workflow and receive messages. See `nuum skill workflow`. A `.ch` suffix is a convention.
 
 ```sh
 nuum exec 'set -e -o pipefail; sed -i "s/draft/ready/" /docs/a.md; cat /docs/a.md | nuum send --to /docs/a.md --tldr "Ready for review"'

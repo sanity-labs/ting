@@ -117,15 +117,16 @@ impl Tree {
         }
         Ok(actors)
     }
-    fn metadata(&self, p: &str, n: &Node) -> Result {
+    fn metadata(&mut self, p: &str, n: &Node) -> Result {
         let mut v = n.meta.clone();
-        for field in ["owner", "creator", "assignee"] {
+        for field in ["owner", "creator"] {
             if let Some(a) = v[field].as_str()
                 && !self.visible(a)
             {
                 v[field] = Value::Null;
             }
         }
+        v["workflow"] = json!(self.active_work(&n.id)?.map(|r| r.value(self, p)));
         v["subscribers"] = json!(self.subscribers(p, n)?);
         v["id"] = json!(n.id);
         v["path"] = json!(p);
@@ -227,6 +228,7 @@ impl Tree {
             return self.search(*q, &key);
         }
         match op {
+            Action::Workflow { query } => return self.workflow(query),
             Action::History {
                 query,
                 target,
@@ -267,21 +269,12 @@ impl Tree {
                     return Err(invalid("Metadata exceeds 8 KiB"));
                 }
             }
-            Action::Assign { actor, .. } => {
-                n.meta["assignee"] = if actor == "-" {
-                    Value::Null
-                } else {
-                    json!(self.actor_ref(&actor)?)
-                };
-                n.meta["state"] = json!("open")
-            }
             Action::Archive { .. } => {
                 if p == "/" {
                     return Err(invalid("Archive a space by its space ID"));
                 }
                 n.meta["archived"] = json!(true);
             }
-            Action::Complete { .. } => n.meta["state"] = json!("complete"),
             _ => unreachable!(),
         }
         if n.meta != prev {
@@ -399,17 +392,22 @@ impl Tree {
                     Path::new(&p).extension().and_then(|s| s.to_str()),
                     "",
                 )
-                || !matches(&q.state, n.meta["state"].as_str(), "")
             {
                 continue;
             }
-            let mut allowed = true;
-            for (choices, field) in [(&q.owner, "owner"), (&q.assigned_to, "assignee")] {
-                if !choices.is_empty() {
-                    let value = n.meta[field].as_str();
-                    allowed &= matches(choices, value, &self.actor)
-                        && self.visible(value.unwrap_or_default());
-                }
+            let mut allowed = q.owner.is_empty()
+                || n.meta["owner"]
+                    .as_str()
+                    .is_some_and(|a| self.visible(a) && matches(&q.owner, Some(a), &self.actor));
+            if !q.state.is_empty() || !q.assigned_to.is_empty() {
+                let Some(work) = self.active_work(&n.id)? else {
+                    continue;
+                };
+                allowed &= matches(&q.state, Some(&work.state), "")
+                    && (q.assigned_to.is_empty()
+                        || work.assignee.as_deref().is_some_and(|a| {
+                            self.visible(a) && matches(&q.assigned_to, Some(a), &self.actor)
+                        }));
             }
             if !allowed
                 || (!q.subscribed_by.is_empty()

@@ -30,7 +30,7 @@ pub struct Search {
     /// Subscriber IAM or me
     #[arg(long)]
     pub subscribed_by: Vec<String>,
-    /// Work state, e.g. open or complete
+    /// Active workflow state, pending or in-progress
     #[arg(long)]
     pub state: Vec<String>,
     /// Maximum age, e.g. 7d
@@ -93,21 +93,14 @@ pub enum Action {
     },
     /// Find text and metadata with ranked excerpts
     Search(Box<Search>),
-    /// Assign work to an actor, me or - to clear
-    Assign {
-        /// File or folder
-        target: String,
-        /// Actor ID, me or -
-        actor: String,
+    /// Coordinate work on files and folders. See nuum skill workflow
+    Workflow {
+        #[command(subcommand)]
+        query: crate::workflow::Workflow,
     },
     /// Freeze a file or folder, or archive a space on the host
     Archive {
         /// Resource path, resource ID or catalog ID
-        target: String,
-    },
-    /// Mark work complete
-    Complete {
-        /// File or folder
         target: String,
     },
     /// Review space changes or list a file's text versions
@@ -156,11 +149,10 @@ impl Action {
                     })
                     .map(String::as_str)
             }),
-            Self::Meta { target, .. }
-            | Self::Assign { target, .. }
-            | Self::Archive { target }
-            | Self::Complete { target }
-            | Self::Restore { target, .. } => Some(target),
+            Self::Workflow { query } => query.target(),
+            Self::Meta { target, .. } | Self::Archive { target } | Self::Restore { target, .. } => {
+                Some(target)
+            }
         }
     }
 }
@@ -193,7 +185,25 @@ pub fn qualifier(s: &str) -> Option<&str> {
     .then_some(space)
 }
 
+fn workflow_line(r: &Value) -> String {
+    let value = |k: &str| r[k].as_str().unwrap_or("-");
+    let detail = r["description"]
+        .as_str()
+        .map(|s| format!("  {}", s.escape_debug()))
+        .unwrap_or_default();
+    format!(
+        "{}  {}  {}  {}{detail}\n",
+        value("reference"),
+        value("state"),
+        value("assignee"),
+        value("path")
+    )
+}
+
 pub fn render(v: &Value) -> String {
+    if v["type"] == "task" {
+        return workflow_line(v);
+    }
     if let Some(version) = v["current"].as_i64() {
         return format!("{version}\n");
     }
@@ -207,7 +217,9 @@ pub fn render(v: &Value) -> String {
         return items
             .iter()
             .map(|r| {
-                if let Some(change) = r["change"].as_str() {
+                if r["type"] == "task" {
+                    workflow_line(r)
+                } else if let Some(change) = r["change"].as_str() {
                     let path = r["path"].as_str().unwrap_or_default();
                     let from = r["from"]
                         .as_str()

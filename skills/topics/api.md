@@ -26,9 +26,15 @@ For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
 `Idempotency-Key` on mutations and inspect `commit` on success.
 
 - `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
-  `stdout` and `stderr`. A conflict returns HTTP 409 and `conflicts`.
+  `stdout` and `stderr`. A tree edit conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or
   `{"op":"search","text":"rotation","scope":"/docs/**"}`.
+- For work, POST `{"op":"workflow","query":{"kind":"create","target":"/task.md","content":"Review docs"}}`
+  to `resources`. Substitute `{"kind":"start","target":"/doc","assign":"me"}`,
+  `{"kind":"list","glob":"/tasks/**","unassigned":true}`,
+  `{"kind":"claim","id":"wf-abc123xy"}`, `{"kind":"show","id":"wf-abc123xy"}` or
+  `{"kind":"update","id":"wf-abc123xy","assign":"me:me","state":"in-progress:completed"}`
+  for `query`. Guards fail together with HTTP 409. See `nuum skill workflow`.
 - For history, POST `{"op":"history","query":{"kind":"current"}}` to `resources`.
   Use `{"kind":"changed","glob":"/docs/**","since":12,"until":42}` or `"diff"`
   in `query` for a range. Use `{"kind":"show","target":"/docs/a.md","at":42}`

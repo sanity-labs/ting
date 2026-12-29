@@ -12,6 +12,7 @@ pub(super) enum Effect {
         reply: Option<String>,
     },
     Restore(String),
+    Workflow(Box<workflow::Record>),
 }
 
 fn target(tx: &Connection, seq: i64, n: &Node, p: &str) -> Result<()> {
@@ -42,11 +43,6 @@ fn change(
     target(tx, seq, n, p)?;
     if let Some(from) = old {
         target(tx, seq, n, from)?
-    }
-    if kind == "resource.assigned"
-        && let Some(to) = n.meta["assignee"].as_str().filter(|v| *v != a)
-    {
-        tx.execute("INSERT INTO event_recipients VALUES(?,?)", params![seq, to])?;
     }
     Ok(())
 }
@@ -107,6 +103,7 @@ impl Tree {
         Ok(())
     }
     fn validate(&self, tx: &Connection) -> Result<()> {
+        self.workflow_reads.validate(self, tx)?;
         if let Some(base) = self.subscription_snapshot.get()
             && base != Self::subscription_seq(tx)?
         {
@@ -168,6 +165,16 @@ impl Tree {
                 )?;
                 tx.execute("DELETE FROM resources WHERE id=?", [&n.id])?;
                 if !kept.contains(&n.id) {
+                    let active = tx
+                        .prepare_cached(
+                            "SELECT id FROM workflow_versions
+                         WHERE resource=? AND next_seq IS NULL AND NOT terminal",
+                        )?
+                        .query_row([&n.id], |r| r.get::<_, String>(0))
+                        .optional()?;
+                    if let Some(wf) = active {
+                        return Err(conflict(&format!("Finish {wf} before removing {p}")));
+                    }
                     tx.execute(
                         "INSERT INTO deleted VALUES(?,?,?,?,?)",
                         params![n.id, seq, at, p, n.meta.to_string()],
@@ -243,14 +250,8 @@ impl Tree {
                 )?;
             }
             let moved = before.map(|b| b.0).filter(|old| *old != p);
-            let assigned = before
-                .map(|b| &b.1.meta["assignee"])
-                .is_none_or(|prev| prev != &n.meta["assignee"])
-                && n.meta["assignee"].is_string();
             let kind = if n.meta["archived"] == true {
                 "resource.archived"
-            } else if assigned {
-                "resource.assigned"
             } else if restored {
                 "resource.restored"
             } else if before.is_none() {
@@ -262,6 +263,23 @@ impl Tree {
             };
             change(tx, a, at, n, p, kind, moved)?;
         }
+        for (p, n) in &self.staged {
+            if !n.as_ref().is_some_and(|v| v.meta["archived"] == true) {
+                continue;
+            }
+            let active = tx
+                .query_row(
+                    "SELECT w.id FROM workflow_versions w JOIN resources r ON r.id=w.resource
+                 WHERE w.next_seq IS NULL AND NOT w.terminal
+                 AND (r.path=?1 OR substr(r.path,1,length(?2))=?2) LIMIT 1",
+                    params![p, child(p, "")],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(wf) = active {
+                return Err(conflict(&format!("Finish {wf} before archiving {p}")));
+            }
+        }
         tx.execute("UPDATE versions SET content=NULL WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND content IS NOT NULL LIMIT 256)",[at])?;
         Ok(())
     }
@@ -269,6 +287,7 @@ impl Tree {
         for op in &self.actions {
             match op {
                 Effect::Restore(_) => {}
+                Effect::Workflow(record) => record.apply(tx, &self.actor, at)?,
                 Effect::Subscription(record, on) => {
                     if *on && !record.target.starts_with('/') {
                         Self::live(tx, &record.target)?;
@@ -319,7 +338,7 @@ impl Tree {
         }
         Ok(())
     }
-    fn live(tx: &Connection, rid: &str) -> Result<String> {
+    pub(super) fn live(tx: &Connection, rid: &str) -> Result<String> {
         let p: String = tx
             .query_row("SELECT path FROM resources WHERE id=?", [rid], |r| r.get(0))
             .map_err(|_| conflict("A staged target disappeared"))?;
@@ -387,7 +406,12 @@ impl Tree {
             .actions
             .iter()
             .any(|a| matches!(a, Effect::Send { .. }));
-        let notify = is_send || !self.staged.is_empty();
+        let notify = is_send
+            || !self.staged.is_empty()
+            || self
+                .actions
+                .iter()
+                .any(|e| matches!(e, Effect::Workflow(_)));
         self.app.workers.run(&self.space, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(saved) = self.receipt(&tx, req)? {
@@ -473,6 +497,8 @@ fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
         db,
         "SELECT DISTINCT actor_id FROM (
          SELECT actor_id FROM event_recipients WHERE event_seq>?1
+         UNION ALL SELECT actor FROM event_targets t JOIN responsibilities w
+            ON t.resource=w.resource AND t.seq BETWEEN w.first_seq AND w.last_seq WHERE t.seq>?1
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
             WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=0 AND s.target IN (t.resource,t.path)
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s

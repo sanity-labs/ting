@@ -39,6 +39,10 @@ WITH interests AS (
     SELECT event_seq,NULL FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
+    SELECT t.seq,w.workflow FROM responsibilities w CROSS JOIN event_targets t
+    WHERE ?5 AND w.actor=?1 AND w.first_seq<=?3 AND w.last_seq>?2 AND t.resource=w.resource
+      AND t.seq BETWEEN max(?2+1,w.first_seq) AND min(?3,w.last_seq)
+    UNION
     SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
     WHERE t.resource=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
@@ -52,7 +56,7 @@ WITH interests AS (
 SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
 FROM eligible CROSS JOIN events USING(seq)
 WHERE (?5 OR resource_id IS NULL)
-    AND (subscription IS NULL OR (actor_id!=?1 AND created_ms>=?4))
+    AND (subscription IS NULL OR subscription GLOB 'wf-*' OR (actor_id!=?1 AND created_ms>=?4))
 GROUP BY seq ORDER BY seq LIMIT 128";
 
 #[derive(Clone, Copy)]

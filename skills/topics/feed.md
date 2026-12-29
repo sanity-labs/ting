@@ -32,7 +32,9 @@ subscription ID to cancel. Repeating a selector keeps its ID and private
 reason. Subscriptions cover future events. Leaving pauses ingestion and
 keeps subscriptions. `--matching` checks current coverage. `show 42
 --subscriptions` explains the original delivery, even after cancellation.
-Direct addresses and all matching subscriptions produce one copy.
+Direct addresses and all matching subscriptions produce one copy. The
+`system` reason lists workflows that assigned you responsibility at the time.
+Both assignees see a handoff. This reason needs no subscription to manage.
 
 ```sh
 nuum --json feed poll --after 42 --wait 30

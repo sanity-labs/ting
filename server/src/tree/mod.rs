@@ -13,6 +13,7 @@ mod subscriptions;
 pub use subscriptions::{explanation, list};
 mod transfer;
 mod vfs;
+mod workflow;
 
 const FILE: usize = 65536;
 const BUDGET: usize = 8 * 1024 * 1024;
@@ -125,6 +126,7 @@ struct Tree {
     scopes: Set<String>,
     staged: Map<String, Option<Node>>,
     actions: Vec<commit::Effect>,
+    workflow_reads: workflow::Reads,
     bytes: usize,
     reads: usize,
     failed: Option<String>,
@@ -165,6 +167,7 @@ impl Tree {
             scopes: Set::new(),
             staged: Map::new(),
             actions: vec![],
+            workflow_reads: Default::default(),
             bytes: 0,
             reads: 0,
             failed: None,

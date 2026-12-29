@@ -69,7 +69,15 @@ impl Builtin for Fs {
                 Ok(topic.map_or_else(nuum_skills::index, nuum_skills::Topic::document))
             }
             Command::Feed(op) => t.change(op),
-            Command::Resource(op) => t.action(op),
+            Command::Resource(mut op) => {
+                if let Action::Workflow {
+                    query: nuum_skills::workflow::Workflow::Create { content, .. },
+                } = &mut op
+                {
+                    *content = ctx.stdin.map(|s| s.to_string()).unwrap_or_default();
+                }
+                t.action(op)
+            }
             Command::Send {
                 to,
                 reply,

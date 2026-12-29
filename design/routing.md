@@ -29,24 +29,25 @@ The publisher can post to an existing resource without subscribing to it. The fi
 1. Resolve the sender and all addresses in one joined space. Each reply inherits its root resource IDs and addresses the parent sender and explicit recipients, excluding the replier.
 2. In the [space database](../server/src/nuum.sql), commit the message, explicit actor addresses, body, [resource targets](../server/src/tree/schema.sql) and retry receipt together. DMs have no resource targets. Every target records its ID and path at publication. A move event records the old and new paths.
 3. Store each subscription in `subscriptions` with an immutable ID, selector and private reason. Append `subscription.started` and use its sequence as the lower bound. Cancellation adds `subscription.ended` and closes the interval. Repeating an active selector preserves the ID and reason. Space joins leave this history intact.
-4. For newly published events, look up direct addresses and exact subscribers by index and test current path patterns with `nuum_match`. Signal matching actor waits after commit. This step does no feed writes. Offline actors pay no replay cost until they connect.
+4. For newly published events, look up direct addresses, workflow assignees and exact subscribers by index and test current path patterns with `nuum_match`. Signal matching actor waits after commit. This step does no feed writes. Offline actors pay no replay cost until they connect.
 
 ## Routing and recovery
 
 The connector polls under its lease. Listing the [feed](feed.md) can also refresh a live connection. Offline lists show saved copies. An explicit `feed poll` can route visible joined spaces without a lease. No background work runs for dormant actors.
 
-The actor database serializes writes. Each pass fixes a high water mark and starts after that actor's checkpoint. The [routing query](../server/src/router/spool.rs) uses two paths into the same log.
+The actor database serializes writes. Each pass fixes a high water mark and starts after that actor's checkpoint. The [routing query](../server/src/router/spool.rs) uses three paths into the same log.
 
 - An index on `event_recipients(actor_id, event_seq)` finds direct deliveries by actor and sequence. Explicit targets bypass the age limit.
+- [Workflow](workflows.md) versions record assignment intervals. Both boundary sequences are inclusive. Terminal rows cover only their own event. Match each interval against the stable resource ID. These deliveries include the actor's own actions and bypass the age limit.
 - The actor’s subscription rows define intervals per selector. An ID follows the object through moves using `event_targets(resource,seq)`. A literal path like `/docs` matches that location using `event_targets(path,seq)`, including any replacement. For globs, match against paths recorded during the interval using the same globset rules as search.
 
-Use `UNION` on pairs of event sequence and matching subscription ID, with a null ID for direct addresses. Exclude the sender from indirect delivery. Group by sequence to deliver one copy. Store the full list of matching IDs alongside the envelope. Only `feed show` looks up historical reasons and only for the recipient.
+Use `UNION` on pairs of event sequence and matching subscription or workflow ID, with a null ID for direct addresses. Group workflow matches under `system` when explaining them. Exclude the sender from ordinary subscription matches. Group by sequence to deliver one copy. Store the full list of matching IDs alongside the envelope. Only `feed show` looks up historical reasons and only for the recipient.
 
 Each page spans at most 4,096 source positions and returns up to 128 envelopes. If the result fills a page, advance only through the final returned message. Otherwise advance through the scanned range including any skipped events. Release the space lock before writing the actor database. Commit accepted envelopes and the checkpoint together. A failure before commit leaves the page available to replay. The unique pair of space and source sequence prevents duplicate deliveries.
 
 Notifications carry no message data. Registration precedes the durable check and coalesces bursts. The same indexed query handles live work and recovery after a missed signal or restart. A future interest model can filter indirect matches before committing a page.
 
-Only previously unrouted indirect events age out after seven days. Retain subscription intervals, even when older than the window. Qualified reads check participation at send time independently of routing.
+Only previously unrouted explicit subscription matches age out after seven days. Retain subscription intervals, even when older than the window. Qualified reads check participation at send time independently of routing.
 
 ## Event bodies
 

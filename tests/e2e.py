@@ -300,9 +300,9 @@ class Nuum(unittest.TestCase):
             )
             response = conn.getresponse()
             value = json.load(response)
-            self.assertEqual(
+            self.assertIn(
                 response.status,
-                code,
+                code if isinstance(code, tuple) else (code,),
                 (path, value.get("message") if isinstance(value, dict) else value),
             )
             return value
@@ -311,6 +311,178 @@ class Nuum(unittest.TestCase):
 
     def restrict(self, **manifest):
         return self.http("POST", "tokens/restrict", manifest)["token"]
+
+    def test_workflow_board(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+        a = run("join", self.uu)["actor_id"]
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        result = run("exec", """set -e
+mkdir /tasks
+echo first | nuum workflow create /tasks/a.md
+nuum workflow create /tasks/b.md <<'TASK'
+second
+TASK
+nuum --json workflow list '/tasks/**' --unassigned | jq '.items | length'
+""")
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertEqual(result["stdout"].splitlines()[-1], "2")
+        self.assertEqual(run("exec", "cat /tasks/*.md")["stdout"], "first\nsecond\n")
+        board = run("workflow", "list", self.uu + ":/tasks/**", "--unassigned")["items"]
+        self.assertEqual([w["state"] for w in board], ["pending", "pending"])
+        task = board[0]["id"]
+        run("workflow", "create", board[0]["path"], data="replace", error="409")
+        run("workflow", "start", board[0]["resource"], "--state", "completed", error=task)
+        run("workflow", "update", task, "--state", "in-progress", error="assignee")
+        run("workflow", "update", task, "--assign", "none:me", "--state", "pending:in_progress",
+            "--description", "Review")
+        run("workflow", "update", task, "--assign", "me:" + b, "--state", "pending:completed",
+            "--description", "Oops", error="state=in-progress")
+        run("workflow", "update", task, "--assign", "none:me", "--state", "completed", error=a)
+        actual = run("workflow", "show", board[0]["reference"])
+        self.assertEqual((actual["assignee"], actual["description"]), (a, "Review"))
+        run("workflow", "update", task, "--assign", "me:none", "--state", "pending", "--description", "")
+        self.assertIsNone(run("workflow", "show", task)["description"])
+        run("workflow", "claim", task)
+        run("workflow", "claim", task, error="409")
+        run("exec", "rm /tasks/a.md", error=task)
+        run("archive", "/tasks", error="409")
+        run("exec", "mv /tasks/a.md /file")
+        self.assertEqual(run("workflow", "show", task)["path"], "/file")
+        self.assertEqual(run("workflow", "list", "--assigned-to", "me")["items"][0]["id"], task)
+        run("workflow", "update", task, "--assign", "me:me", "--state", "in-progress:completed")
+        self.assertIsNone(run("meta", "/file")["workflow"])
+        run("workflow", "start", "/file", "--state", "cancelled")
+        run("workflow", "update", task, "--state", "pending", error="409")
+        self.assertEqual(len(run("workflow", "list", "/file", "--all")["items"]), 2)
+        self.assertEqual(len(run("workflow", "list", "--state", "completed")["items"]), 1)
+        run("exec", "rm /file")
+        self.assertEqual(run("workflow", "show", task)["resource"], board[0]["resource"])
+        self.assertEqual(run("workflow", "start", "/tasks", "--claim")["state"], "in-progress")
+        run("workflow", "start", "/missing", error="404")
+        run("workflow", "create", "/bad", "--state", "in-progress", error="assignee")
+        run("meta", "/bad", error="404")
+        run("workflow", "create", "/tmp/bad", error="stored resource")
+        run("workflow", "create", "/big", data="x" * 65537, error="65536")
+        run("workflow", "create", "/bin", data="\0", error="NUL")
+        run("exec", "nuum workflow create /rollback; exit 1", error="")
+        run("meta", "/rollback", error="404")
+        created = run("workflow", "create", "/fresh", "--assign", "me", data="from host\n")
+        self.assertEqual((created["state"], created["assignee"]), ("pending", a))
+        self.assertEqual(run("exec", "cat /fresh")["stdout"], "from host\n")
+        self.call("workflow", "claim", created["id"], actor="b", error="409")
+        run("workflow", "claim", created["id"])
+
+    def test_workflow_permissions_and_transactions(self):
+        self.call("join", self.uu, actor="a")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        path = f"spaces/{self.uu}/resources"
+        role = {"identity":"codex:a", "spaces":[self.uu]}
+        reader = self.restrict(**role, actions=["resource.read"])
+        writer = self.restrict(**role, actions=["resource.read","resource.write"])
+        sender = self.restrict(**role, actions=["message.send"])
+        command = {"op":"workflow", "query":{"kind":"create", "target":"/doc", "assign":b}}
+        self.http("POST", path, command, token=sender, code=403)
+        self.http("POST", path, command, token=reader, code=422)
+        self.http("POST", path, command, token=writer, code=403)
+        self.call("meta","/doc",actor="a", error="404")
+        def create():
+            return self.http("POST", path, command, identity="codex:a",
+                             **{"Idempotency-Key":"workflow-create"})
+        task = create()
+        self.assertEqual(create(), task)
+        w = task["id"]
+        show = {"op":"workflow","query":{"kind":"show","id":w}}
+        self.assertIsNone(self.http("POST",path,show,token=reader)["assignee"])
+        for script, read_only, error in [
+            (f"nuum workflow update {w} --state cancelled", True, "Read-only"),
+            (f"set -e; echo oops >/doc; nuum workflow update {w} --assign me:me --state completed",
+             False, "guard failed"),
+        ]:
+            result = self.http("POST", f"spaces/{self.uu}/exec",
+                               {"script": script, "read_only": read_only}, identity="codex:a")
+            self.assertNotEqual(result["exit_code"], 0)
+            self.assertIn(error, result["stderr"])
+        self.assertEqual(self.call("exec","cat /doc",actor="a")["stdout"], "")
+        script = f"""set -e
+nuum workflow update {w} --assign none
+nuum send --to /doc --tldr gap
+nuum workflow update {w} --assign none:{b}
+nuum send --to /doc --tldr during
+nuum workflow update {w} --state cancelled
+nuum workflow start /doc --claim
+nuum --json workflow list --assigned-to me | jq -r '.items[].state'
+"""
+        result = self.call("exec",script,actor="a")
+        self.assertEqual(result["stdout"].splitlines()[-1], "in-progress")
+        self.assertEqual(self.call("history","current",actor="a")["current"], task["version"])
+        with sqlite3.connect(Path(self.tmp) / "nuums" / (self.uu + ".sqlite")) as db:
+            db.execute("UPDATE events SET created_ms=0")
+        restricted = self.restrict(identity="codex:b",spaces=[self.uu],actions=["message.send"])
+        self.assertIsNone(self.http("GET","feed/poll?after=0&wait=0",token=restricted))
+        rows = self.call("feed","poll","--wait","0",actor="b")["events"]
+        self.assertEqual([e["type"] for e in rows], ["workflow.started","workflow.updated",
+            "workflow.updated","message","workflow.cancelled"])
+        self.assertEqual(rows[3]["tldr"], "during")
+
+    def test_workflow_races(self):
+        self.call("join", self.uu, actor="a")
+        self.call("exec", "echo review >/doc", actor="a")
+        path = f"spaces/{self.uu}/resources"
+        def race(query):
+            def attempt(i):
+                result = self.http("POST", path, {"op":"workflow","query":query},
+                                   identity="codex:a", code=(200, 409))
+                return result
+            with ThreadPoolExecutor(8) as pool:
+                responses = list(pool.map(attempt, range(16)))
+            winners = [r for r in responses if "id" in r]
+            self.assertEqual(len(winners), 1)
+            for r in responses:
+                if "error" in r:
+                    self.assertIn(winners[0]["id"], r["message"])
+            return winners[0]
+        w = race({"kind":"start","target":"/doc"})
+        self.assertEqual(race({"kind":"claim","id":w["id"]})["state"], "in-progress")
+
+    def test_workflow_system_delivery(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+        run("join", self.uu)
+        b, c = [self.call("join", self.uu, actor=i)["actor_id"] for i in ("b","c")]
+        w = run("workflow", "create", "/doc", "--assign", b)
+        task = w["id"]
+        sub = self.call("feed", "subscribe", "/doc", actor="b")
+        self.send("/doc", "before", data="body")
+        self.call("feed", "unsubscribe", sub["id"], actor="b")
+        run("exec", "mv /doc /new")
+        run("workflow", "update", task, "--assign", c)
+        self.send("/new", "after")
+        run("workflow", "update", task, "--state", "completed")
+        self.send("/new", "unrelated")
+        # Both actors have been offline for the entire lifecycle.
+        left, right = [self.call("feed", "poll", "--wait", "0", actor=i)["events"] for i in ("b","c")]
+        self.assertEqual([e["type"] for e in left],
+                         ["workflow.started","message","resource.moved","workflow.updated"])
+        self.assertEqual([e["type"] for e in right],
+                         ["workflow.updated","message","workflow.completed"])
+        self.assertEqual(left[-1]["id"], right[0]["id"])
+        self.assertEqual(right[-1]["workflow"], {"id":task,"state":"completed"})
+        for actor, events in [("b",left),("c",right)]:
+            self.assertEqual(self.call("feed","subscriptions",actor=actor)["items"], [])
+            for event in events:
+                info = self.call("feed","show",str(event["ordinal"]),"--subscriptions",actor=actor)
+                self.assertFalse(info["direct"])
+                system = info["subscriptions"][-1]
+                self.assertEqual((system["id"],system["workflows"]), ("system",[task]))
+                if event["tldr"]=="before":
+                    self.assertEqual(info["subscriptions"][0]["id"], sub["id"])
+        self.call("send", "--reply", left[1]["reference"], "--tldr", "reply", actor="b")
+        self.call("send", "--reply", right[1]["reference"], "--tldr", "late", actor="b",error="404")
+        run("workflow", "start", "/new", "--assign", b, "--state", "completed")
+        self.send("/new", "outside")
+        tail = self.call("feed","poll","--after",str(left[-1]["ordinal"]),"--wait","0",actor="b")
+        self.assertEqual([e["type"] for e in tail["events"]],["workflow.completed"])
 
     def test_space_shell(self):
         def run(*args, **kw):
@@ -328,7 +500,7 @@ nuum search draft '/docs/**' --json | jq -r '.items[].path'
         original = run("meta", "/docs/a.md")
         rid = original["id"]
         run("meta", rid, "--set", "title=Runbook")
-        run("assign", rid, "me")
+        work = run("workflow", "start", rid, "--assign", "me")
         run("feed", "subscribe", rid)
         edited = run("exec", """set -e
 sed -i 's/draft/final/' /docs/a.md
@@ -346,13 +518,14 @@ echo after >>/docs/a.md
         self.assertEqual(run("exec", "rg -n after /design/a.md")["stdout"], "2:after\n")
         meta = run("meta", self.uu + ":" + rid)
         self.assertEqual(meta["reference"], self.uu + ":/design/a.md")
-        self.assertEqual(meta["assignee"], original["owner"])
+        self.assertEqual(meta["workflow"]["assignee"], original["owner"])
         self.assertEqual(meta["subscribers"], [original["owner"]])
         self.assertEqual(meta["fields"]["title"], "Runbook")
         hits = run("search", "runbook", "--assigned-to", "me", "/design/**")
         self.assertEqual(hits["items"][0]["id"], rid)
         self.assertEqual(len(run("search", "/design/*", "--ext", "md")["items"]), 1)
         self.assertEqual(len(run("search", "/design/**/*.md")["items"]), 2)
+        run("workflow", "update", work["id"], "--state", "completed")
         run("exec", "cp /design/a.md /copy; rm /design/a.md")
         self.assertNotEqual(run("meta", "/copy")["id"], rid)
         run("exec", "echo other >/design/a.md")
@@ -597,13 +770,13 @@ echo after >>/docs/a.md
         self.call("exec", "mv /d/a /moved; echo fresh >/d/a", actor="a")
         self.call("feed", "unsubscribe", glob, actor="b")
         self.call("send", "--to", "/d/b", "--tldr", "late", actor="a")
-        self.call("assign", "/d/b", b, actor="a")
+        self.call("workflow", "start", "/d/b", "--assign", b, actor="a")
         self.connect("b", self.uu)
         items = self.call("feed", actor="b")["items"]
         messages = [e for e in items if e["type"] == "message"]
         self.assertEqual([e["tldr"] for e in messages], ["second", "hi"])
         self.assertEqual(self.call("feed", "show", str(messages[1]["ordinal"]), actor="b")["body"], "hello\n")
-        self.assertIn("resource.assigned", [e["type"] for e in items])
+        self.assertIn("workflow.started", [e["type"] for e in items])
         reply = self.call("send", "--reply", post["reference"], "--tldr", "ok", actor="b")
         self.assertEqual(reply["thread_id"], post["id"])
         viewed = self.call("read", reply["reference"], actor="a")

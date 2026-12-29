@@ -164,6 +164,14 @@ pub fn explanation(db: &Connection, actor: &str, space: &str, ids: &str) -> Resu
     for row in rows {
         result.push(row?.value(space));
     }
+    let workflows = strings(
+        db,
+        "SELECT DISTINCT value FROM json_each(?) WHERE value GLOB 'wf-*' ORDER BY value",
+        [ids],
+    )?;
+    if !workflows.is_empty() {
+        result.push(json!({"id":"system","workflows":workflows,"because":format!("Assigned to {}",workflows.join(", "))}));
+    }
     Ok(Value::Array(result))
 }
 

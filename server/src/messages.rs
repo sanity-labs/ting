@@ -41,6 +41,8 @@ fn participant(db: &Connection, mid: &str, actor: &str) -> Result<(String, Strin
     let sql = "SELECT m.actor_id,m.thread_id FROM events m
         WHERE m.id=?1 AND m.type='message' AND (m.actor_id=?2 OR EXISTS(
             SELECT 1 FROM event_recipients WHERE event_seq=m.seq AND actor_id=?2)
+            OR EXISTS(SELECT 1 FROM event_targets t JOIN responsibilities w ON w.resource=t.resource
+              WHERE t.seq=m.seq AND w.actor=?2 AND m.seq BETWEEN w.first_seq AND w.last_seq)
             OR EXISTS(SELECT 1 FROM event_targets t JOIN subscriptions s ON s.actor=?2
               AND s.start_seq<m.seq AND (s.end_seq IS NULL OR s.end_seq>m.seq)
               WHERE t.seq=m.seq AND (s.target=t.resource OR nuum_match(s.target,t.path))))";
@@ -101,6 +103,9 @@ pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
             .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{uu}:{}",t.get::<_,String>(1)?)})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
+            if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
+                value["workflow"]=db.prepare_cached("SELECT id,state FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?})))?;
+            }
         }
         Ok(Event { value, body_id })
     })?)

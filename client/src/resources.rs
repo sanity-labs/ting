@@ -25,7 +25,18 @@ pub fn subscribe(c: &Client, op: Subscription) -> Result<Value> {
     let uu = space(c, explicit)?;
     c.send(&format!("spaces/{uu}/subscriptions"), json!(op), &key())
 }
-pub fn action(c: &Client, op: Action, json: bool) -> Result<()> {
+pub fn action(c: &Client, mut op: Action, json: bool) -> Result<()> {
+    if let Action::Workflow {
+        query: nuum_skills::workflow::Workflow::Create { content, .. },
+    } = &mut op
+        && !io::stdin().is_terminal()
+    {
+        io::stdin()
+            .take(65537)
+            .read_to_string(content)
+            .context("Expected UTF-8 workflow file")?;
+        ensure!(content.len() <= 65536, "Workflow file exceeds 65536 bytes");
+    }
     let explicit = match &op {
         Action::History {
             query: Some(History::Current { space }),

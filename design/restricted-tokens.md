@@ -45,7 +45,7 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `actions` | Action names or `"*"` | No actions |
 | `expires` | Absolute UTC deadline | Inherit the parent's deadline |
 
-The resource tree requires a joined identity with space visibility and `resource.read`. File and metadata edits also require `resource.write`. Posting requires `message.send` and changing subscriptions requires `manage.subscriptions`. These permissions cover the space tree. Resource ownership and assignment record responsibility without granting access.
+The resource tree requires a joined identity with space visibility and `resource.read`. File, metadata and workflow edits also require `resource.write`. Posting requires `message.send` and changing subscriptions requires `manage.subscriptions`. These permissions cover the space tree. Resource ownership and workflow assignment record responsibility without granting access.
 
 The CLI flags `--manage-spaces` and `--manage-subscriptions` enable the corresponding permissions. Expiry only shortens the validity of existing grants. An omitted expiry adds no authority. The CLI can translate a relative duration such as `24h` into a deadline at issuance.
 
