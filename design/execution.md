@@ -47,7 +47,7 @@ BASH
 - Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
 - Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum assign`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
 - Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
-- Keep connector control, local transfers, token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
+- Keep connector control, [host transfers with `nuum cp`](resources.md#copying-between-host-and-space), token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
 
 ### Output and redirection
 
@@ -117,6 +117,8 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Rewrite a file, then restore the original bytes with no other actions | None |
 | Create and remove a temporary file or directory | None |
 | Rewrite one document twenty times | One new revision if the final content changed |
+| Copy with `cp` to a new path | A fresh resource with its own ID and metadata |
+| Copy with `cp` over an existing file | Update destination content while preserving its ID and metadata |
 | Rename a resource with `mv` | A move preserving its ID, metadata, history and direct trackers |
 | Assign a file or directory with `nuum assign` | An [out-of-band metadata](resources.md#content-metadata-and-events) update and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |

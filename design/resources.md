@@ -95,7 +95,7 @@ nuum track /projects/nuum/design
 ```
 
 - **Content.** `cat` reads exactly the stored bytes. Text lives in SQLite and binary content in space-owned filesystem storage. Nuum never inserts metadata into those bytes or interprets them as instructions to update metadata.
-- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, pushes and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and direct trackers.
+- **Metadata.** `nuum meta` reports the ID, revision, creator, owner, assignee, visible trackers and custom fields. Authorized Nuum operations update these records independently of content. Edits, overwrites and text restores preserve the relationships. A move preserves the ID, metadata, history, discussion and direct trackers.
 - **Events.** Content changes, moves, metadata changes and messages share the space event stream. Assigning a directory produces an event without creating a file. An edit and a related action can [commit together](execution.md#from-snapshot-to-commit).
 
 ### Actors in the tree
@@ -158,17 +158,33 @@ Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscr
 
 Debounce routine change notifications into summaries while retaining the underlying events. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
 
-## Editing on the host
+## Copying between host and space
+
+Use `nuum cp [-r] SOURCE DEST` on the host. Mark exactly one operand as a Nuum path. Use `:/path` for the selected space or `nuum://uu12345/path` for a named space. The other operand is a host path, including when it starts with `/`. The `:` shorthand is local to this command.
 
 ```sh
-nuum pull /projects/nuum/design/auth.md
-# Edit auth.md with local tools.
-nuum push auth.md
+nuum cp ./auth.md :/design/auth.md
+nuum cp :/design/auth.md ./review.md
+nuum cp -r ./diagrams :/design/
+nuum cp -r nuum://uu12345/design ./snapshot
 ```
 
-The host CLI handles transfers. Pull materializes a file and a local sidecar such as `.auth.md.nuum` containing the source space, resource ID, original path and base revision. The sidecar carries checkout information only. Push targets that identity and atomically compares the base revision before replacing content. Preserve the local edit on conflict. Never overwrite a replacement that now occupies the original path. A new upload needs an explicit destination path.
+Use `-r` to copy a directory and its descendants, including empty directories. An existing destination directory receives the source under its basename. An absent destination names the copy itself. For example, with `uu12345` selected, an existing `/design` and an absent `./snapshot`, the examples create `/design/diagrams` and `./snapshot/auth.md`. Merge matching directories, leave unrelated entries alone and reject file/directory mismatches.
 
-For server-side editing, [execute a script](execution.md) in the space. It reads a snapshot and sees its own staged writes. Nuum automatically validates and commits the final changes together. A script with no persistent effects can finish against its snapshot without edit conflicts.
+Copy bytes and directory structure only. A new resource gets a fresh ID and normal creation metadata. **An existing destination file is overwritten.** In Nuum it keeps its ID, owner, assignee, trackers, discussion and history. The source's relationships never travel with the bytes. A download creates ordinary local files with no hidden Nuum state.
+
+Stage an upload as one bounded [space commit](execution.md#from-snapshot-to-commit). Validate destination paths, revisions and permissions before publishing. A conflict or exceeded limit leaves the space unchanged. Download from one readable snapshot. Keep local writes within the requested destination tree and reject unsafe entries. Report any partial local transfer on failure.
+
+### Editing in the space
+
+Use ordinary `cp` inside the space and make patches in a single `nuum exec` transaction.
+
+```sh
+nuum exec 'cp /design/auth.md /design/review.md &&
+  sed -i "s/Status: draft/Status: ready/" /design/review.md'
+```
+
+Each transfer stands alone. Copying a file back can overwrite edits made since the download. For a change that depends on existing content, read and edit in the same execution so [conflict detection](execution.md#conflict-detection) covers both steps.
 
 ## Text revisions and headstones
 
@@ -186,7 +202,7 @@ nuum history res-7h2k9abc --revision 14
 nuum restore res-7h2k9abc --revision 14
 ```
 
-History lists revision, author, time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Apply the same concurrency check as a push. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
+History lists revision, author, time and availability. With `--revision` it returns the retained content of that version. Check current authority for every read or restore. Restoring a retained version creates a fresh revision with the old text and the restoring actor's attribution. Validate the target ID and current revision at commit. Never rewind the revision counter. An agent can inspect a retained base to resolve a conflict. An expired base cannot authorize a stale overwrite.
 
 ### Removal and recovery
 
@@ -197,7 +213,7 @@ A headstone is a small, permanent record of the space, resource ID, last revisio
 Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. With a 30-day window, revision 14 expires on day 30 and revision 15 on day 40. Deletion never extends an older revision's deadline.
 
 - During the recovery window, an authorized restore by ID can revive the same resource as a new revision. Preserve the deletion in its history. If another resource now occupies its path, require a free destination. Never displace the replacement.
-- After expiry, the headstone still prevents ID reuse. A stale checkout or ID link cannot silently resolve to a new file at the old path.
+- After expiry, the headstone still prevents ID reuse. A stale ID link cannot silently resolve to a new file at the old path.
 - Prune expired text in bounded batches. Enforce expiry on reads even if cleanup has yet to run. Keep the routing metadata needed for replay independently. Avoid duplicating version text in change events, snippets or a history index. Text deliberately sent in a separate message follows the [inbox copy rules](routing.md#event-bodies).
 
 The first retention policy covers text files. Binary version retention, handling a change to the configured window and the permissions for inspecting deleted resources remain design decisions.
@@ -205,6 +221,7 @@ The first retention policy covers text files. Binary version retention, handling
 ## Checks for implementation
 
 - Read a file by relative path after `cd`. Resolve its absolute path and ID through `nuum meta`. Replace all content and restore an older version. Verify that the current owner, assignee and trackers survive both operations.
+- Copy a tree containing an empty directory, a binary and a tracked document in both directions. Verify bytes, destination paths, fresh IDs for new resources and retained destination metadata on overwrite. Race an upload with a competing edit and verify that the entire upload fails without partial changes.
 - Assign and track a directory, a binary file and an empty file. Verify the metadata filters and events, unchanged bytes and absence of extra text versions.
 - Compare a file, `/*` and `/**` search scope. Check that hidden or inaccessible siblings never leak into excerpts or counts and that a moved file appears once at its new path.
 - Save, search and read a document containing a link to an unreachable space without contacting that space. Follow the link with two readers whose destination access differs.
@@ -212,5 +229,5 @@ The first retention policy covers text files. Binary version retention, handling
 - Address an actor directly and through two tracked resources. Deliver once. Add a destination in another space and verify that neither space gets a message.
 - Replay a folder subscription after a move and compare with live delivery. A root tracker must never receive another actor's DMs.
 - Resolve two identical short space IDs on different installations without guessing the server or sending credentials to the wrong one.
-- Edit a year-old file twice in one minute. Verify both prior versions survive the full window, only the current text matches searches and a failed push creates no history.
+- Edit a year-old file twice in one minute. Verify both prior versions survive the full window, only the current text matches searches and a failed edit creates no history.
 - Delete a document and reuse the path. Reject a restore that collides with the replacement. Restore to a free path, delete again and verify the ID stays reserved after the last text expires.
