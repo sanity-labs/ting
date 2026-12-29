@@ -50,7 +50,7 @@ impl Tree {
         if a == self.actor {
             return Ok(());
         }
-        policy::require(self.policy.user(reg, Some(&self.space), a)?)?;
+        policy::require(self.policy.users.allows(a))?;
         if !reg.query_row(
             "SELECT EXISTS(SELECT 1 FROM joined_nuums WHERE nuum_id=? AND agent_id=?)",
             params![self.space, a],
@@ -70,21 +70,26 @@ impl Tree {
     pub(super) fn track_seq(db: &Connection) -> Result<i64> {
         Ok(db.query_row("SELECT coalesce(max(seq),0) FROM events WHERE type IN ('resource.track','resource.untrack')",[],|r|r.get(0))?)
     }
-    fn tracking(&self) -> Result<Map<(String, String), bool>> {
+    fn tracking(&self, p: &str, id: &str) -> Result<Map<(String, String), bool>> {
         if self.tracked_snapshot.get().is_none() {
             self.tracked_snapshot.set(Some(Self::track_seq(&self.db)?));
         }
         let mut current = Map::new();
-        let mut q = self.db.prepare("SELECT actor,target,1 FROM trackers")?;
-        let mut rows = q.query([])?;
+        let mut q = self.db.prepare_cached(
+            "SELECT actor,target FROM trackers WHERE target=?1
+             UNION ALL SELECT actor,target FROM trackers WHERE target GLOB '/*' AND nuum_match(target,?2)"
+        )?;
+        let mut rows = q.query(params![id, p])?;
         while let Some(r) = rows.next()? {
-            current.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+            current.insert((r.get(0)?, r.get(1)?), true);
             if current.len() > ITEMS {
                 return Err(invalid("Too many subscriptions"));
             }
         }
         for effect in &self.actions {
-            if let Effect::Track(key, on) = effect {
+            if let Effect::Track(key, on) = effect
+                && (key == id || (key.starts_with('/') && pattern(key)?.is_match(p)))
+            {
                 current.insert((self.actor.clone(), key.clone()), *on);
             }
         }
@@ -92,11 +97,8 @@ impl Tree {
     }
     fn trackers(&self, p: &str, n: &Node) -> Result<Set<String>> {
         let mut actors = Set::new();
-        for ((a, k), on) in self.tracking()? {
-            if on
-                && (k == n.id || (k.starts_with('/') && pattern(&k)?.is_match(p)))
-                && self.visible(&a)?
-            {
+        for ((a, _), on) in self.tracking(p, &n.id)? {
+            if on && self.visible(&a) {
                 actors.insert(a);
             }
         }
@@ -106,7 +108,7 @@ impl Tree {
         let mut v = n.meta.clone();
         for field in ["owner", "creator", "assignee"] {
             if let Some(a) = v[field].as_str()
-                && !self.visible(a)?
+                && !self.visible(a)
             {
                 v[field] = Value::Null;
             }
@@ -182,7 +184,7 @@ impl Tree {
         let mut rows = q.query(params![self.at, n.id])?;
         while let Some(r) = rows.next()? {
             let a: String = r.get(1)?;
-            list.push(json!({"revision":r.get::<_,i64>(0)?,"author":self.visible(&a)?.then_some(a),"created_ms":r.get::<_,i64>(2)?,"available":r.get::<_,bool>(3)?}));
+            list.push(json!({"revision":r.get::<_,i64>(0)?,"author":self.visible(&a).then_some(a),"created_ms":r.get::<_,i64>(2)?,"available":r.get::<_,bool>(3)?}));
         }
         if list.len() > ITEMS {
             return Err(invalid("History exceeds result limit"));
@@ -222,15 +224,7 @@ impl Tree {
                     }
                     self.node(&p)?.id
                 };
-                if self
-                    .tracking()?
-                    .get(&(self.actor.clone(), target.clone()))
-                    .copied()
-                    .unwrap_or(false)
-                    != on
-                {
-                    self.actions.push(Effect::Track(target.clone(), on));
-                }
+                self.actions.push(Effect::Track(target.clone(), on));
                 return Ok(json!({"target":target,"tracking":on}));
             }
             _ => {}
@@ -398,7 +392,7 @@ impl Tree {
                 if !choices.is_empty() {
                     let value = n.meta[field].as_str();
                     allowed &= matches(choices, value, &self.actor)
-                        && self.visible(value.unwrap_or_default())?;
+                        && self.visible(value.unwrap_or_default());
                 }
             }
             if !allowed

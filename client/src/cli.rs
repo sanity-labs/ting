@@ -92,14 +92,6 @@ pub struct Details {
 pub enum Create {
     /// Create a project space and return its ID
     Space(Details),
-    /// Create a channel in a space
-    Channel {
-        /// Parent space ID, defaults to your only joined space
-        #[arg(long)]
-        space: Option<String>,
-        #[command(flatten)]
-        details: Details,
-    },
 }
 
 #[derive(Args, Default)]
@@ -116,22 +108,11 @@ pub struct Visibility {
 pub enum List {
     /// Find spaces, live by default
     Spaces(Visibility),
-    /// Find channels, live by default
-    Channels {
-        /// Restrict to this parent space
-        #[arg(long)]
-        space: Option<String>,
-        #[command(flatten)]
-        visibility: Visibility,
-    },
     /// Find actor IDs for direct messages
     Actors {
         /// Space roster, active in the last seven days by default
-        #[arg(long, conflicts_with = "channel")]
-        space: Option<String>,
-        /// Channel subscribers, including offline actors
         #[arg(long)]
-        channel: Option<String>,
+        space: Option<String>,
         /// Only actors with a live connector
         #[arg(long, conflicts_with_all = ["inactive", "all"])]
         connected: bool,
@@ -270,28 +251,19 @@ pub enum Cmd {
         #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode"])]
         deliver: String,
     },
-    /// Add a space or channel to saved joins without restarting
+    /// Add a space to saved joins without restarting
     Join {
-        /// Space (uu12345) or channel (ch-12345). Channels include their space
+        /// Space ID (uu12345). Use nuum track for files and folders
         id: String,
-        /// Channel backlog window for indirect posts (e.g. 2h, 7d or all)
-        #[arg(long)]
-        catch_up: Option<String>,
-        /// Attach text to a channel subscription change
-        #[arg(long)]
-        body: Option<String>,
         #[command(flatten)]
         profile: Profile,
     },
-    /// Stop pushes from a space or unsubscribe from a channel
+    /// Stop pushes from a space
     Leave {
-        /// Space (uu12345) or channel (ch-12345). Delivered copies survive
+        /// Space (uu12345). Delivered copies survive
         id: String,
-        /// Attach text to a channel subscription change
-        #[arg(long)]
-        body: Option<String>,
     },
-    /// List spaces (default), channels or actors
+    /// List spaces (default) or actors
     #[command(after_help = "See nuum skill spaces for membership and visibility.")]
     List {
         #[command(flatten)]
@@ -299,13 +271,13 @@ pub enum Cmd {
         #[command(subcommand)]
         kind: Option<List>,
     },
-    /// Create a space or channel
+    /// Create a space
     #[command(subcommand)]
     Create(Create),
-    /// Change a space or channel title or description
+    /// Change a space title or description
     #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["title","description"]))]
     Update {
-        /// Space (uu12345) or channel (ch-12345)
+        /// Space (uu12345)
         id: String,
         /// New display title
         #[arg(long)]
@@ -314,22 +286,19 @@ pub enum Cmd {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Send a DM, post to a channel or reply in a thread
+    /// Send a DM, post to a resource or reply in a thread
     #[command(
-        after_help = "nuum send uu12345 --to iam-7h2k9 --tldr 'Ready?'\nnuum send --channel ch-12345 --tldr 'Results' < report.md\nnuum send --reply 42 --tldr 'Done'\nSee nuum skill send for routing and retries."
+        after_help = "nuum send uu12345 --to iam-7h2k9 --tldr 'Ready?'\nnuum send --to /reports --tldr 'Results' < report.md\nnuum send --reply 42 --tldr 'Done'\nSee nuum skill send for routing and retries."
     )]
     Send {
         /// Space ID. Defaults to target space, NUUM_SPACE or sole join
         #[arg(conflicts_with = "reply")]
         space: Option<String>,
-        /// Also deliver to current channel subscribers
-        #[arg(long)]
-        channel: Option<String>,
         /// Actor, file, folder or stable resource ID. Repeat for multiple targets
-        #[arg(long, value_name = "TARGET", required_unless_present_any = ["reply","channel"])]
+        #[arg(long, value_name = "TARGET", required_unless_present = "reply")]
         to: Vec<String>,
-        /// Inbox ordinal or qualified message. Keeps the channel and thread
-        #[arg(long, conflicts_with_all = ["channel","to"], value_name = "REFERENCE")]
+        /// Inbox ordinal or qualified message. Keeps the thread and its resources
+        #[arg(long, conflicts_with = "to", value_name = "REFERENCE")]
         reply: Option<String>,
         /// Pushed summary. Aim for 512 characters, maximum 1024
         #[arg(long, value_name = "TEXT")]
@@ -348,14 +317,11 @@ pub enum Cmd {
     Inbox {
         #[command(flatten)]
         page: Page,
-        #[arg(hide = true, conflicts_with_all = ["space","channel"])]
+        #[arg(hide = true, conflicts_with = "space")]
         id: Option<String>,
         /// Only this space
         #[arg(long)]
         space: Option<String>,
-        /// Only this channel
-        #[arg(long)]
-        channel: Option<String>,
         /// Filter by sender
         #[arg(long, value_name = "IAM")]
         from: Option<String>,
@@ -378,9 +344,9 @@ pub enum Cmd {
         #[arg(long)]
         unread: bool,
     },
-    /// Fetch an event with its body or inspect a space or channel
+    /// Fetch an event with its body or inspect a space
     Read {
-        /// Ordinal, uu12345.msg-123456789abc, space or channel ID
+        /// Ordinal, uu12345.msg-123456789abc, space ID
         reference: String,
     },
     /// Change inbox read marks explicitly
@@ -440,6 +406,11 @@ mod tests {
             "mark unread",
             "send --reply 1 --to iam-12345 --tldr bad",
             "send uu12345 --tldr bad",
+            "send --channel ch-12345 --tldr old",
+            "list channels",
+            "create channel --title old",
+            "restricted --manage-channels",
+            "inbox --channel ch-12345",
             "update uu12345",
             "inbox --limit 501",
             "list actors --limit 0",

@@ -26,10 +26,11 @@ CREATE TABLE IF NOT EXISTS event_targets(
  seq INTEGER NOT NULL, resource TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(seq,resource,path)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS by_resource ON event_targets(resource,seq);
-CREATE INDEX IF NOT EXISTS tracking ON events(actor_id,seq) WHERE type IN ('resource.track','resource.untrack');
+CREATE INDEX IF NOT EXISTS tracking ON events(actor_id,resource_id,seq) WHERE type IN ('resource.track','resource.untrack');
 
 CREATE INDEX IF NOT EXISTS track_sequence ON events(seq) WHERE type IN ('resource.track','resource.untrack');
 CREATE TABLE IF NOT EXISTS trackers(
  actor TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(actor,target)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS by_target ON trackers(target,actor);
 CREATE UNIQUE INDEX IF NOT EXISTS current_version ON versions(id) WHERE expires IS NULL;

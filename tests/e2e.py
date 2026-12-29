@@ -490,9 +490,10 @@ echo after >>/docs/a.md
         for bad in [
             {"iam": "*"},
             {"actions": ["unsupported"]},
-            {"channels": ["bad"]},
+            {"channels": "*"},
+            {"users": "channel"},
+            {"manage": {"channels": True}},
             {"users": "subscribed"},
-            {"spaces": "channel"},
             {"identity": None},
             {"manage": {"everything": True}},
             {"manage": [True]},
@@ -503,35 +504,20 @@ echo after >>/docs/a.md
         space = self.http("POST", "spaces", {"title": "Managed"}, token=manager)["id"]
         self.assertEqual(len(self.http("GET", "spaces", token=manager)["items"]), 2)
         self.http("GET", f"spaces/{space}/actors", token=manager, code=403)
-        self.http(
-            "POST", "channels", {"title": "No", "space": space}, token=manager, code=403
-        )
         self.http("PUT", f"spaces/{space}/join", {}, token=manager, code=403)
         self.http(
             "GET", f"spaces/{space}/messages/msg-123456789012", token=manager, code=403
         )
-        cm = self.restrict(manage={"channels": True}, spaces=[space])
-        self.http(
-            "POST", "channels", {"space": self.uu, "title": "No"}, token=cm, code=403
-        )
-        ch = self.http(
-            "POST", "channels", {"space": space, "title": "Managed"}, token=cm
-        )["id"]
-        self.http("POST", f"channels/{ch}/archive", {}, token=cm)
         self.http("POST", f"spaces/{space}/archive", {}, token=manager)
         self.assertEqual(self.call("list", "actors")["items"], [])
         auto = self.restrict(
             identity="app:new",
             spaces="subscribed",
-            channels="subscribed",
-            manage={"spaces": True, "channels": True, "subscriptions": True},
+            manage={"spaces": True, "subscriptions": True},
         )
         space = self.http("POST", "spaces", {"title": "Auto"}, token=auto)["id"]
-        ch = self.http(
-            "POST", "channels", {"space": space, "title": "Auto"}, token=auto
-        )["id"]
         joined = self.http("GET", "status", token=auto)["joined"]
-        self.assertEqual(joined[0]["channels"][0]["id"], ch)
+        self.assertEqual([s["id"] for s in joined], [space])
         self.http("PUT", f"spaces/{self.uu}/join", {}, token=auto, code=403)
 
     def test_identity_grants(self):
@@ -586,8 +572,8 @@ echo after >>/docs/a.md
 
     def test_managed_subscriptions_and_direct_grants(self):
         u = self.uu
-        ch = self.call("create", "channel", "--title", "Managed", "--space", u)["id"]
-        self.call("join", ch, actor="a")
+        self.call("join", u, actor="a")
+        self.call("exec", "echo text >/notes", actor="a")
         b = self.http(
             "POST", "connect", {"instance": "b", "spaces": [u]}, identity="app:b"
         )["actor_id"]
@@ -597,7 +583,6 @@ echo after >>/docs/a.md
         role = {
             "identity": "codex:a",
             "spaces": "subscribed",
-            "channels": "subscribed",
             "users": [b],
         }
         limited = self.restrict(**role)
@@ -606,46 +591,43 @@ echo after >>/docs/a.md
         env = {"NUUM_TOKEN": granted}
         self.send(b, env=env)
         self.send(c, env=env, error="403")
-        self.call("send", "--channel", ch, "--tldr", "yes", env=env)
-        self.call("leave", ch, actor="a")
-        self.call("send", "--channel", ch, "--tldr", "no", env=env, error="403")
-        self.assertEqual(self.call("list", "channels", env=env)["items"], [])
+        self.send("/notes", env=env, error="403")
+        reader = self.restrict(**role, actions=["message.send", "resource.read"])
+        self.send("/notes", env={"NUUM_TOKEN": reader})
+        self.call("track", "/notes", env={"NUUM_TOKEN": reader}, error="422")
         self.call("leave", u, actor="a")
         self.assertEqual(self.call("list", "spaces", env=env)["items"], [])
         self.send(b, env=env, error="403")
-        self.call("join", ch, actor="a")
-        self.assertEqual(self.call("list", "channels", env=env)["items"][0]["id"], ch)
+        self.call("join", u, actor="a")
+        self.assertEqual(self.call("list", "spaces", env=env)["items"][0]["id"], u)
 
     def test_restricted_routing_and_copies(self):
         u = self.uu
         other = self.call("create", "space", "--title", "Hidden")["id"]
 
-        def channel(title):
-            return self.call("create", "channel", "--space", u, "--title", title)["id"]
-
-        visible, hidden = channel("Visible"), channel("Hidden")
-        self.call("join", visible, "--name", "Original", actor="a")
-        self.call("join", hidden, actor="a")
-        for resource in [visible, hidden, other]:
-            b = self.call("join", resource, actor="b")["actor_id"]
-        a = self.call("iam", actor="a")["actor_id"]
+        visible, hidden = u + ":/public", other + ":/private"
+        a = self.call("join", u, "--name", "Original", actor="a")["actor_id"]
+        self.call("join", other, actor="a")
+        for space, resource in [(u, visible), (other, hidden)]:
+            b = self.call("join", space, actor="b")["actor_id"]
+            self.call("exec", "echo text >" + resource.split(":")[1], "--space", space, actor="a")
+            self.call("track", resource, actor="b")
         token = self.restrict(
             identity="codex:b",
             spaces=[u],
-            channels=[visible],
-            users="channel",
-            actions=["message.send"],
+            users=[a],
+            actions=["message.send", "resource.read"],
             manage={"subscriptions": True},
         )
         env = {"NUUM_TOKEN": token}
-        self.assertEqual(len(self.call("list", "channels", env=env)["items"]), 1)
+        self.assertEqual(len(self.call("list", "spaces", env=env)["items"]), 1)
         self.assertEqual(len(self.call("status", env=env)["joined"]), 1)
-        self.call("read", hidden, env=env, error="403")
-        self.call("list", "actors", "--channel", hidden, env=env, error="403")
+        self.call("meta", hidden, env=env, error="403")
+        self.call("list", "actors", "--space", other, env=env, error="403")
 
-        def publish(ch):
+        def publish(path):
             return self.call(
-                "send", "--channel", ch, "--tldr", ch, actor="a", data="Body " + ch
+                "send", "--to", path, "--tldr", path, actor="a", data="Body " + path
             )["reference"]
 
         skipped = publish(hidden)
@@ -664,13 +646,13 @@ echo after >>/docs/a.md
         self.call("send", "--reply", "1", "--tldr", "allowed", env=env)
         no_users = {
             "NUUM_TOKEN": self.restrict(
-                identity="codex:b", spaces="*", channels="*", actions="*"
+                identity="codex:b", spaces="*", actions="*"
             )
         }
         self.call("send", "--reply", "1", "--tldr", "denied", env=no_users, error="403")
         self.call(
             "send",
-            "--channel",
+            "--to",
             visible,
             "--to",
             a,
@@ -679,15 +661,14 @@ echo after >>/docs/a.md
             env=no_users,
             error="403",
         )
-        self.call("send", "--channel", visible, "--tldr", "allowed", env=no_users)
+        self.call("send", "--to", visible, "--tldr", "allowed", env=no_users)
         self.call("send", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
-        self.call("leave", visible, actor="a")
         self.call("iam", "--name", "Renamed", actor="a")
-        self.call("send", "--reply", "1", "--tldr", "denied", env=env, error="403")
         self.assertEqual(
-            [x["id"] for x in self.call("list", "actors", env=env)["items"]], [b]
+            [x["id"] for x in self.call("list", "actors", env=no_users)["items"]], [b]
         )
-        self.call("leave", visible, actor="b")
+        self.call("untrack", visible, actor="b")
+
         narrow = {"NUUM_TOKEN": self.restrict(identity="codex:b")}
         for key in ["1", ref]:
             copy = self.call("read", key, env=narrow)
@@ -719,70 +700,6 @@ echo after >>/docs/a.md
                 ).fetchone()[0],
                 "Body " + visible,
             )
-        for action in ["join", "leave"]:
-            event = self.call(action, visible, "--body", "control body", actor="b")[
-                "event"
-            ]
-            self.assertEqual(
-                self.call("read", event, actor="b")["body"], "control body"
-            )
-            self.call("read", event, actor="a", error="404")
-
-    def test_upgrade_identity_and_copies(self):
-        u = self.uu
-        sender = self.call("join", u, "--name", "Old name", actor="a")["actor_id"]
-        manual = self.call("join", u)
-        self.assertEqual(manual["identity"], manual["session"])
-        recipient = manual["actor_id"]
-        identity = manual["identity"]
-        self.http("POST", "connect", {"instance": "fixture"}, identity=identity)
-        self.send(recipient, data="original body")
-        self.http("GET", "inbox", identity=identity)
-        self.http("POST", "inbox/mark", {"read": True, "through": 1}, identity=identity)
-        token = self.restrict(identity=identity)
-        stop(self.server)
-        # Restore the on-disk shapes and binding fields used by v3.
-        root = Path(self.tmp)
-        with sqlite3.connect(root / "registry.sqlite") as db:
-            db.executescript("""
-                DROP INDEX by_identity;
-                ALTER TABLE agents DROP COLUMN identity;
-                UPDATE agents SET harness='codex',external_id='a' WHERE external_id='codex:a';
-                ALTER TABLE pending_subscriptions DROP COLUMN body;
-                DROP TABLE legacy_actors;
-                PRAGMA user_version=3;
-            """)
-        with sqlite3.connect(root / "nuums" / (u + ".sqlite")) as db:
-            db.executescript("""
-                ALTER TABLE event_bodies RENAME TO tmp_bodies;
-                CREATE TABLE event_bodies(event_seq INTEGER PRIMARY KEY REFERENCES events(seq),body TEXT NOT NULL) STRICT;
-                INSERT INTO event_bodies SELECT event_seq,body FROM tmp_bodies;
-                DROP TABLE tmp_bodies;
-                PRAGMA user_version=3;
-            """)
-        with sqlite3.connect(root / "actors" / (recipient + ".sqlite")) as db:
-            db.executescript("""
-                DROP INDEX inbox_reference;
-                ALTER TABLE inbox DROP COLUMN body_id;
-                UPDATE inbox SET envelope=json_remove(envelope,'$.sender_name');
-                PRAGMA user_version=1;
-            """)
-        self.start_server()
-        self.assertEqual(self.call("iam", "--identity", "codex:a")["actor_id"], sender)
-        self.assertEqual(self.call("iam", "--session", identity)["actor_id"], recipient)
-        self.call("iam", "--name", "New name", actor="a")
-        env = {"NUUM_TOKEN": token}
-        item = self.call("inbox", env=env)["items"][0]
-        self.assertEqual((item["ordinal"], item["sender_name"]), (1, "Old name"))
-        self.assertIsNotNone(item["read_at_ms"])
-        self.assertEqual(self.call("read", "1", env=env)["body"], "original body")
-        stop(self.server)
-        self.env["NUUM_ADMIN_TOKEN"] = secrets.token_hex(32)
-        self.start_server()
-        self.http("GET", "status", token=token, code=401)
-        self.assertEqual(
-            self.call("read", "1", "--identity", identity)["sender_name"], "Old name"
-        )
 
     def test_expiry_during_wait(self):
         result = subprocess.run(
@@ -840,8 +757,6 @@ sys.exit(17)"""
             self.uu,
             "--users",
             "*",
-            "--channel",
-            "subscribed",
             "--action",
             "message.send",
             "--expires",
@@ -1023,21 +938,21 @@ sys.exit(17)"""
         self.assertEqual(
             self.call("iam", "--description", "Updated", env=env)["name"], "Error Flynn"
         )
-        ch = self.call("create", "channel", "--space", self.uu, "--title", "Alerts")[
-            "id"
-        ]
+        path = self.uu + ":/alerts"
+        self.call("join", self.uu, actor="b")
+        self.call("exec", "echo alerts >/alerts", actor="b")
         args = [
             "send",
-            "--channel",
-            ch,
+            "--to",
+            path,
             "--tldr",
             "Payment errors",
             "--request-id",
             "alert",
         ]
-        self.call(*args, env=env, error="422")
+        self.call(*args, env=env, error="403")
         self.call("join", self.uu, env=env)
-        self.call("join", ch, actor="b")
+        self.call("track", path, actor="b")
         first = self.call(*args, env=env)
         roster = self.call("list", "actors", "--space", self.uu)["items"]
         self.assertEqual(len(roster), 1)
@@ -1066,15 +981,16 @@ sys.exit(17)"""
         self.assertEqual(restored, actor)
         self.assertEqual(json.loads(line(proc.stdout))["tldr"], "Received")
 
-    def test_subscription_history_and_inbox(self):
+    def test_tracking_history_and_inbox(self):
         self.call("join", self.uu, actor="a")
-        ch = self.call("create", "channel", "--title", "Log", actor="a")["id"]
+        path = "/log"
+        self.call("exec", "echo log >/log", actor="a")
 
         def publish(summary, *args):
             return self.call(
                 "send",
-                "--channel",
-                ch,
+                "--to",
+                path,
                 "--tldr",
                 summary,
                 *args,
@@ -1083,13 +999,15 @@ sys.exit(17)"""
             )
 
         publish("before")
-        b = self.call("join", ch, actor="b")["actor_id"]
-        self.call("join", ch, "--catch-up", "all", actor="c")
+        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("track", path, actor="b")
+        self.call("join", self.uu, actor="c")
+        self.call("track", path, actor="c")
         publish("expired")
         direct = publish("Direct & old", "--to", b)
-        self.call("leave", ch, actor="b")
+        self.call("untrack", path, actor="b")
         publish("gap")
-        self.call("join", ch, actor="b")
+        self.call("track", path, actor="b")
         fresh = publish("Fresh")
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
@@ -1103,14 +1021,14 @@ sys.exit(17)"""
             ["Direct & old", "Fresh"],
         )
         self.connect("c")
-        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 4)
+        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 2)
 
         def inbox(*args):
             return self.call("inbox", *args, actor="b")["items"]
 
         self.assertEqual([m["ordinal"] for m in inbox()], [2, 1])
         self.assertEqual(
-            inbox("--space", self.uu, "--channel", ch, "--since", "1h", "--after", "1")[
+            inbox("--space", self.uu, "--since", "1h", "--after", "1")[
                 0
             ]["id"],
             fresh["id"],
@@ -1379,72 +1297,78 @@ BODY
     def test_catalog_and_actor_kinds(self):
         space = self.uu
         other = self.call("create", "space", "--title", "Other")["id"]
-        create = [
-            "create",
-            "channel",
-            "--title",
-            "coordination of leaked token invalidation",
-            "--description",
-            "jjj",
-        ]
-        self.call(*create, error="--space")
         a = self.call("join", space, "--kind", "human", "--name", "Luca", actor="a")
-        channel = self.call(*create, actor="a")
-        ch = channel["id"]
-        self.assertRegex(ch, r"^ch-[a-z0-9]{5}$")
-        self.assertEqual(channel["space"], space)
-        self.assertEqual(self.call("read", ch), channel)
-        self.assertEqual(
-            self.call("update", ch, "--title", "New")["description"], "jjj"
-        )
-        self.assertEqual(self.call("read", ch)["title"], "New")
         self.assertEqual(
             self.call("update", space, "--title", "Renamed"), self.call("read", space)
         )
         self.call("join", other, actor="a")
-        self.call(*create, actor="a", error="--space")
-        second = self.call(*create, "--space", other)["id"]
-        self.assertEqual(
-            [x["id"] for x in self.call("list", "channels", "--space", other)["items"]],
-            [second],
-        )
-        self.call("join", ch, actor="a")
-        b = self.call("join", ch, actor="b")
+        b = self.call("join", space, actor="b")
         self.assertEqual(b["joined"][0]["id"], space)
-        self.assertEqual(b["joined"][0]["channels"][0]["id"], ch)
+        self.assertNotIn("channels", b["joined"][0])
         actors = self.call("list", "actors")["items"]
         self.assertEqual(
             {x["id"]: x["kind"] for x in actors},
             {a["actor_id"]: "human", b["actor_id"]: "agent"},
         )
-        self.assertEqual(len(self.call("list", "actors", "--channel", ch)["items"]), 2)
-        self.call("leave", ch, actor="a")
-        self.assertEqual(len(self.call("list", "actors", "--channel", ch)["items"]), 1)
         self.call("archive", space)
-        self.assertEqual(self.call("read", ch)["state"], "archived")
-        self.assertEqual(self.call("list", "channels")["items"][0]["id"], second)
+        self.assertEqual(self.call("list", "spaces")["items"][0]["id"], other)
         self.assertEqual(
             self.call("list", "spaces", "--archived")["items"][0]["id"], space
         )
         self.assertEqual(self.call("status", actor="b")["joined"], [])
-        self.call("join", ch, actor="b", error="409")
-        self.call("update", ch, "--title", "oops", error="409")
+        self.call("join", space, actor="b", error="409")
+        self.call("update", space, "--title", "oops", error="409")
 
-    def test_channel_distribution_and_replies(self):
+    def test_space_has_only_resource_destinations(self):
+        self.call("join", self.uu, actor="a")
+        self.http("GET", "channels", identity="codex:a", code=404)
+        self.http("POST", "channels", {"title": "old"}, identity="codex:a", code=404)
+        self.http(
+            "POST", f"spaces/{self.uu}/messages",
+            {"channel": "ch-12345", "tldr": "old"},
+            identity="codex:a", code=422, **{"Idempotency-Key": "old"},
+        )
+        self.call("exec", "echo text >/notes.ch; mv /notes.ch /notes", actor="a")
+        self.assertEqual(self.call("exec", "cat /notes", actor="a")["stdout"], "text\n")
+
+    def test_resource_tracking_depth_and_moves(self):
+        self.call("join", self.uu, actor="a")
+        self.call("exec", "mkdir -p /docs/sub; echo t >/docs/x; echo t >/docs/sub/y", actor="a")
+        for actor, path in [("folder", "/docs"), ("children", "/docs/*"), ("tree", "/docs/**")]:
+            self.call("join", self.uu, actor=actor)
+            self.call("track", path, actor=actor)
+        self.send("/docs", "folder")
+        self.send("/docs/x", "child")
+        self.send("/docs/sub/y", "deep")
+        self.call("exec", "mv /docs /moved; mkdir /docs; echo fresh >/docs/z", actor="a")
+        self.send("/moved", "same folder")
+        self.send("/moved/sub/y", "outside")
+        self.send("/docs/z", "replacement")
+        def messages(actor):
+            self.connect(actor)
+            events = self.call("inbox", actor=actor)["items"]
+            return [r["summary"] for r in reversed(events) if r["type"] == "message"]
+        self.assertEqual(messages("folder"), ["folder", "same folder"])
+        self.assertEqual(messages("children"), ["child", "replacement"])
+        self.assertEqual(messages("tree"), ["child", "deep", "replacement"])
+
+    def test_resource_distribution_and_replies(self):
         u = self.uu
         self.connect("a", u)
-        ch = self.call("create", "channel", "--title", "Rotation", actor="a")["id"]
-        self.call("join", ch, actor="a")
-        listener, b = self.connect("b")
-        self.call("join", ch, actor="b")
-        self.call("join", ch, actor="b")
-        self.call("join", ch, actor="c")
+        path = "/rotation.ch"
+        self.call("exec", "echo Rotate >/rotation.ch", actor="a")
+        self.call("track", path, actor="a")
+        listener, b = self.connect("b", u)
+        self.call("join", u, actor="c")
+        self.call("track", path, actor="b")
+        self.call("track", path, actor="b")
+        self.call("track", path, actor="c")
         direct, d = self.connect("d", u)
         self.call("join", u, actor="e")
         args = [
             "send",
-            "--channel",
-            ch,
+            "--to",
+            path,
             "--to",
             d,
             "--to",
@@ -1457,12 +1381,14 @@ BODY
             "rotate",
         ]
         root = self.call(*args, data="details", actor="a")
-        self.assertEqual(root["channel"], ch)
+        rid = self.call("meta", path, actor="a")["id"]
+        self.assertEqual(root["resources"], [rid])
+        self.assertNotIn("channel", root)
         for proc in [listener, direct]:
             event = json.loads(line(proc.stdout))
-            self.assertEqual(event["kind"], "channel")
+            self.assertEqual(event["kind"], "resource")
             self.assertEqual(event["space"], u)
-            self.assertEqual(event["channel"], ch)
+            self.assertEqual(event["resources"], [{"id": rid, "reference": u + ":" + path}])
             self.assertEqual(set(event["to"]), {d, b})
             self.assertNotIn("body", event)
 
@@ -1476,15 +1402,15 @@ BODY
         self.assertEqual(
             self.call("read", root["reference"], actor="c")["body"], "details"
         )
-        self.call("leave", ch, actor="c")
-        self.call("join", ch, actor="e")
+        self.call("untrack", path, actor="c")
+        self.call("track", path, actor="e")
         self.call("read", root["reference"], actor="e", error="404")
         self.assertEqual(root, self.call(*args, data="details", actor="a"))
         self.assertEqual(inbox("e"), [])
         reply = self.call(
             "send", "--reply", root["reference"], "--tldr", "Done", actor="d"
         )
-        self.assertEqual(reply["channel"], ch)
+        self.assertEqual(reply["resources"], [rid])
         self.assertEqual(reply["thread_id"], root["id"])
         self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 2, 1, 1, 1])
         self.assertEqual(
@@ -1492,15 +1418,13 @@ BODY
             root["reference"],
         )
         self.call("read", reply["reference"], actor="c", error="404")
-        self.call("send", "--channel", ch, "--tldr", "Public", actor="a")
+        self.call("send", "--to", path, "--tldr", "Public", actor="a")
         self.assertEqual([len(inbox(actor)) for actor in "abcde"], [1, 3, 1, 1, 2])
-        self.call("archive", ch)
-        self.call("archive", ch)
-        self.assertEqual(self.call("status", actor="b")["joined"][0]["channels"], [])
+        self.call("archive", path, actor="a")
         self.call(
             "send",
-            "--channel",
-            ch,
+            "--to",
+            path,
             "--to",
             d,
             "--tldr",
@@ -1521,27 +1445,19 @@ BODY
         self.assertEqual(
             self.call("read", root["reference"], actor="b")["body"], "details"
         )
-        self.assertIsNone(self.send(d)["channel"])
-        self.assertEqual(len(self.call("inbox", ch, actor="d")["items"]), 1)
-        self.assertEqual(len(self.call("inbox", ch, actor="e")["items"]), 2)
-        page = self.call("inbox", ch, "--limit", "1", actor="b")
-        self.assertEqual(page["items"][0]["tldr"], "Public")
-        rest = self.call("inbox", ch, "--cursor", page["next"], actor="b")
-        self.assertEqual([r["tldr"] for r in rest["items"]], ["Done", "Rotate"])
-        self.call("inbox", u, "--cursor", page["next"], actor="b", error="422")
+        self.assertEqual(self.send(d)["resources"], [])
 
-    def test_thread_always_stays_in_root_channel(self):
+    def test_thread_keeps_root_resources(self):
         self.connect("a", self.uu)
         _, b = self.connect("b", self.uu)
         self.connect("c", self.uu)
-        channel = self.call("create", "channel", "--title", "Coordination", actor="a")[
-            "id"
-        ]
+        target = "/coordination"
+        self.call("exec", "echo text >/coordination", actor="a")
         root = self.call(
-            "send", "--channel", channel, "--to", b, "--tldr", "Root", actor="a"
+            "send", "--to", target, "--to", b, "--tldr", "Root", actor="a"
         )
         # A subscriber joining after the root can reply to a delivered child.
-        self.call("join", channel, actor="c")
+        self.call("track", target, actor="c")
         self.call("read", root["reference"], actor="c", error="404")
         parent = root
         for actor in ("b", "c", "a", "b"):
@@ -1554,25 +1470,24 @@ BODY
                 actor=actor,
             )
             self.assertEqual(message["thread_id"], root["id"])
-            self.assertEqual(message["channel"], channel)
+            self.assertEqual(message["resources"], root["resources"])
             self.assertEqual(message["reply_to"], parent["reference"])
-            self.assertEqual(
-                self.call("read", message["reference"], actor=actor)["channel"], channel
-            )
+            viewed = self.call("read", message["reference"], actor=actor)
+            self.assertEqual([r["id"] for r in viewed["resources"]], root["resources"])
             parent = message
-        self.assertEqual(len(self.call("inbox", channel, actor="c")["items"]), 3)
+        self.assertEqual(len(self.call("inbox", actor="c")["items"]), 3)
         self.call(
             "send",
             "--reply",
             parent["reference"],
-            "--channel",
-            channel,
+            "--to",
+            target,
             "--tldr",
             "override",
             actor="a",
             error="cannot be used",
         )
-        self.call("archive", channel)
+        self.call("archive", target, actor="a")
         self.call(
             "send",
             "--reply",
@@ -1583,19 +1498,21 @@ BODY
             error="409",
         )
 
-    def test_channel_boundaries_and_restart(self):
+    def test_resource_boundaries_and_restart(self):
         u = self.uu
         v = self.call("create", "space", "--title", "Another")["id"]
         sender, _ = self.connect("a", u, v)
-        ch = self.call("create", "channel", "--title", "Testing", "--space", u)["id"]
-        self.call("join", ch, actor="b")
+        path = u + ":/testing"
+        self.call("exec", "echo test >/testing", "--space", u, actor="a")
+        self.call("join", u, actor="b")
+        self.call("track", path, actor="b")
         self.call(
-            "send", v, "--channel", ch, "--tldr", "cross-space", actor="a", error="422"
+            "send", v, "--to", path, "--tldr", "cross-space", actor="a", error="422"
         )
         self.call(
             "send",
-            "--channel",
-            ch,
+            "--to",
+            path,
             "--to",
             "iam-xxxxx",
             "--tldr",
@@ -1604,19 +1521,18 @@ BODY
             error="422",
         )
         self.assertEqual(self.call("inbox", actor="b")["items"], [])
-        self.call("send", u, "--channel", ch, "--tldr", "saved", actor="a")
+        self.call("send", u, "--to", path, "--tldr", "saved", actor="a")
         stop(sender)
         stop(self.server)
         self.start_server()
         listener, _ = self.connect("b")
         row = json.loads(line(listener.stdout))
-        self.assertEqual(row["channel"], ch)
+        self.assertEqual(row["resources"][0]["reference"], path)
         self.assertEqual(row["summary"], "saved")
         self.call("events", "ack", u, row["batch_id"], actor="b")
         self.assertEqual(self.call("inbox", "--unread", actor="b")["items"], [])
-        self.assertEqual(
-            self.call("status", actor="b")["joined"][0]["channels"][0]["id"], ch
-        )
+        self.call("send", "--to", path, "--tldr", "again", actor="a")
+        self.assertEqual(json.loads(line(listener.stdout))["summary"], "again")
 
     def test_revocation(self):
         override = {"NUUM_ADMIN_TOKEN": self.token["token"]}

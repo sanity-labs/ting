@@ -41,13 +41,13 @@ function measure() {
   assert.equal(maxPolls, 1000);
   const expected = {
     dm: 10000,
-    channel: 1000,
+    post: 1000,
     delivery: 14500,
     inbox: 5000,
     read: 5000,
     mark: 5000,
-    "join-channel": 5000,
-    "leave-channel": 5000,
+    track: 5000,
+    untrack: 5000,
     "leave-space": 5000,
     "join-space": 5000,
   };
@@ -101,7 +101,7 @@ const host = {
   cpu: cpus()[0].model,
   node: process.version,
 };
-console.log(revision, host.cpu, "vs Apple M4 reference (65d9506)");
+console.log("Tracked files, single-space push", revision, host.cpu, "vs Apple M4 reference (65d9506)");
 const runs = [];
 for (let i = 1; i <= 3; i++) {
   const run = measure();
@@ -116,7 +116,7 @@ const entry = {
   date: new Date().toISOString(),
   revision,
   host,
-  scenario: "push-1-v1",
+  scenario: "push-1-tracked-files",
   runs,
   reference,
   limits,

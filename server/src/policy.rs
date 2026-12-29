@@ -9,7 +9,6 @@ pub enum Selector {
     #[serde(rename = "*")]
     All,
     Subscribed,
-    Channel,
     #[serde(untagged)]
     Ids(BTreeSet<String>),
 }
@@ -29,8 +28,7 @@ impl Selector {
     fn validate(&self, field: &str, prefix: &str) -> Result<()> {
         let ok = match self {
             Self::All => true,
-            Self::Subscribed => matches!(field, "spaces" | "channels"),
-            Self::Channel => field == "users",
+            Self::Subscribed => field == "spaces",
             Self::Ids(ids) => ids.iter().all(|id| {
                 if field == "actions" {
                     matches!(
@@ -52,7 +50,6 @@ impl Selector {
 #[serde(default, deny_unknown_fields)]
 pub struct Manage {
     pub spaces: bool,
-    pub channels: bool,
     pub subscriptions: bool,
 }
 
@@ -63,7 +60,6 @@ pub struct Policy {
     pub name: Option<String>,
     pub description: Option<String>,
     pub spaces: Selector,
-    pub channels: Selector,
     pub users: Selector,
     pub actions: Selector,
     pub manage: Manage,
@@ -97,12 +93,10 @@ impl Policy {
             name: Some("*".into()),
             description: Some("*".into()),
             spaces: Selector::All,
-            channels: Selector::All,
             users: Selector::All,
             actions: Selector::All,
             manage: Manage {
                 spaces: true,
-                channels: true,
                 subscriptions: true,
             },
             expires: None,
@@ -119,7 +113,6 @@ impl Policy {
             return Err(invalid("Description exceeds 4096 bytes"));
         }
         self.spaces.validate("spaces", "uu")?;
-        self.channels.validate("channels", "ch-")?;
         self.users.validate("users", "iam-")?;
         self.actions.validate("actions", "")?;
         self.expires
@@ -133,46 +126,11 @@ impl Policy {
             })
             .transpose()
     }
-    pub fn management(&self, kind: &str) -> Result<()> {
-        require(if kind == "spaces" {
-            self.manage.spaces
-        } else {
-            self.manage.channels
-        })
-    }
     pub fn space(&self, space: &str) -> Result<()> {
         require(self.spaces.allows(space))
     }
-    pub fn resource(&self, space: &str, ch: Option<&str>) -> Result<()> {
-        self.space(space)?;
-        require(ch.is_none_or(|id| self.channels.allows(id)))
-    }
-    pub fn catalog(&self, space: &str, ch: Option<&str>) -> bool {
-        match ch {
-            None => self.manage.spaces || self.spaces.allows(space),
-            Some(ch) => {
-                self.spaces.allows(space) && (self.manage.channels || self.channels.allows(ch))
-            }
-        }
-    }
-    pub fn user(&self, db: &Connection, space: Option<&str>, id: &str) -> Result<bool> {
-        if self.users != Selector::Channel {
-            return Ok(self.users.allows(id));
-        }
-        let mut q = db.prepare_cached(
-            "SELECT c.space_id,c.id FROM channel_joins j JOIN channels c ON c.id=j.channel_id
-          WHERE j.agent_id=? AND c.state='live' AND (?2 IS NULL OR c.space_id=?2)",
-        )?;
-        let mut rows = q.query(params![id, space])?;
-        while let Some(row) = rows.next()? {
-            if self
-                .resource(&row.get::<_, String>(0)?, Some(&row.get::<_, String>(1)?))
-                .is_ok()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub fn catalog(&self, space: &str) -> bool {
+        self.manage.spaces || self.spaces.allows(space)
     }
 }
 
@@ -185,7 +143,7 @@ impl api::Call {
     ) -> Result<std::borrow::Cow<'a, Policy>> {
         use std::borrow::Cow;
         let policy = &self.auth.policy;
-        if policy.spaces != Selector::Subscribed && policy.channels != Selector::Subscribed {
+        if policy.spaces != Selector::Subscribed {
             return Ok(Cow::Borrowed(policy));
         }
         let resolved;
@@ -196,20 +154,7 @@ impl api::Call {
             &resolved
         };
         let mut p = policy.clone();
-        if p.spaces == Selector::Subscribed {
-            p.spaces = Selector::Ids(sessions::joined(db, a)?.into_iter().collect());
-        }
-        if p.channels == Selector::Subscribed {
-            p.channels = Selector::Ids(
-                strings(
-                    db,
-                    "SELECT channel_id FROM channel_joins WHERE agent_id=?",
-                    [a],
-                )?
-                .into_iter()
-                .collect(),
-            );
-        }
+        p.spaces = Selector::Ids(sessions::joined(db, a)?.into_iter().collect());
         Ok(Cow::Owned(p))
     }
 }

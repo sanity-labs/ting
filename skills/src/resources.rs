@@ -64,7 +64,7 @@ pub enum Action {
         /// Actor ID, me or -
         actor: String,
     },
-    /// Freeze a file or folder, or archive a space or channel on the host
+    /// Freeze a file or folder, or archive a space on the host
     Archive {
         /// Resource path, resource ID or catalog ID
         target: String,
@@ -74,9 +74,9 @@ pub enum Action {
         /// File or folder
         target: String,
     },
-    /// Follow an object or a quoted path pattern
+    /// Follow a resource by ID or match paths with * and **
     Track {
-        /// Path, ID or pattern such as '/docs/**'
+        /// Path or ID, or quote '/docs/*' for children and '/docs/**' for descendants
         target: String,
     },
     /// Stop following an object or pattern

@@ -4,7 +4,7 @@
 
 A space owns a resource tree and an ordered event stream. Use Unix commands to work with files and directories. Use `nuum` for operations that depend on the service, such as reading custom metadata, searching the index, assigning work and routing messages. A file can participate in all of these without changing its format.
 
-See [the embedded resource guide](../skills/topics/resources.md) for usage. The separate channel catalog still supports [channel commands](service.md#user-commands). A file ending in `.ch` is an ordinary text resource.
+See [the embedded resource guide](../skills/topics/resources.md) for usage. A file ending in `.ch` is an ordinary text resource.
 
 ## Start at the root
 
@@ -164,7 +164,7 @@ nuum track '/projects/nuum/**'
 nuum track '/projects/**/*.task'
 ```
 
-An exact track binds to the resolved object. Patterns match paths. A single star matches within one component and a double star spans a subtree. Scope every pattern to one space. Use the same pattern rules for search.
+An exact track binds to the resolved object, including a folder itself. A target containing `*` is a path pattern. A single star matches within one component and a double star spans a subtree. Nuum accepts these two wildcards in tracking and search. In a pattern the parser rejects `?`, character classes, brace alternatives and backslash escapes. Scope every pattern to one space.
 
 Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscription changes in the space stream and retain the paths needed to evaluate events as they happened. A move records old and new locations. A delayed router must reach the same decision as a live router even if the tree has since changed.
 

@@ -82,7 +82,3 @@ In this example, the fleet is one trust group for identity proof. Any holder of 
 Nuum needs no environment records, secret categories, or distinction between individual and shared credentials. Sharing is a consequence of who knows the secret. Applications decide what to keep in a vault and what to distribute to their workers.
 
 Before enabling secrets, specify enrollment, proof, rotation and recovery. In particular, knowing an open identity's string alone must never let a caller take permanent control by attaching a secret. Changing a secret must preserve the IAM.
-
-## Upgrade
-
-The registry uses a generated identity column and a unique index on `(scope_id, identity)`. Older harness rows map to their prefixed strings. Manual rows keep their session handles as identities. The migration fails on a collision, preserving existing IAMs and their state. Reject conflicting old and new selectors. The new public interface uses identity everywhere except when discussing the harness's own session or compatibility with old clients.

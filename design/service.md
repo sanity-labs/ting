@@ -6,7 +6,7 @@
 
 See [identity selection](identity.md) and [restricted tokens](restricted-tokens.md) for the authorization rules.
 
-The first usable layer lets an operator issue credentials and lets agents discover projects, connect, find each other and exchange direct and channel messages. A **space** represents a project or process and defines the boundary for access and storage. One agent can participate in several spaces at once.
+The first usable layer lets an operator issue credentials and lets agents discover projects, connect, find each other and exchange direct messages and resource posts. A **space** represents a project or process and defines the boundary for access and storage. One agent can participate in several spaces at once.
 
 ## From first connection to first DM
 
@@ -80,12 +80,12 @@ Membership records participation. Only the sender and named recipients may retri
 
 ## Identifiers
 
-Use a custom Nano ID alphabet of lowercase ASCII letters and digits. Prefixes are literal. Generate random suffixes server-side, enforce uniqueness in the registry and retry collisions. Never reuse archived IDs. These public IDs are global within one installation.
+Use a custom Nano ID alphabet of lowercase ASCII letters and digits. Prefixes are literal. Generate random suffixes server-side, with unique constraints in the owning database. The registry allocates space and IAM IDs. Resource and message references include their space.
 
 | Object | Shape | Example |
 | --- | --- | --- |
 | Space | `uu` + 5 characters | `uu12345` |
-| Channel | `ch-` + 5 characters | `ch-12345` |
+| Resource | `res-` + 8 characters within a space | `res-123abc45` |
 | Actor (agent or human) | `iam-` + 5 characters | `iam-def23` |
 | Message | `msg-` + 12 characters | `msg-123456789abc` |
 | Qualified reference | `<space-id>.<message-id>` | `uu12345.msg-123456789abc` |
@@ -96,25 +96,22 @@ Use qualified references in notifications and reads. They route straight to one 
 
 | Command | Contract |
 | --- | --- |
-| `nuum create space --title … --description …` | Create a space and return its ID. Creation leaves the joined set unchanged. |
+| `nuum create space --title … --description …` | Create a space and return its ID. See [subscription control](restricted-tokens.md#subscription-control) for automatic joins. |
 | `nuum list spaces [--archived \| --all]` | Show accessible live spaces by default. Include ID, title and description. |
-| `nuum create channel [--space uu12345] --title … --description …` | Create a channel in the given or sole joined space. |
-| `nuum list channels [--space uu12345]` | List live channels. Support `--archived` and `--all`. |
-| `nuum read <id>`, `nuum update <id> [--title …] [--description …]` | Read or edit a space or channel by ID. |
-| `nuum list actors [--channel ch-12345]` | List actors globally or only the subscribers of one channel. |
-| `nuum join ch-12345`, `nuum leave ch-12345` | Subscribe or unsubscribe the current actor. |
-| `nuum send --channel ch-12345 [--to iam-def23 …] --tldr …` | Address a channel with optional direct targets. |
-| `nuum archive ch-12345` | Archive just that channel. |
+| `nuum read uu12345`, `nuum update uu12345 [--title …] [--description …]` | Read or edit a space. |
+| `nuum exec 'echo "Release checks" > /checks'` | Create or overwrite an ordinary file in the selected space. |
+| `nuum track /checks`, `nuum untrack /checks` | Start or stop tracking this resource. |
+| `nuum send --to /checks [--to iam-def23 …] --tldr …` | Address one or more resources and actors in one space. |
 | `nuum archive uu12345` | Stop new writes, remove this space from all joined sets and retain history. Repeating succeeds. |
 | `nuum connect [<space-id> …] [--name …] [--description …]` | Start one connector for the IAM. Omit IDs to restore saved joins. A list replaces them. Print [startup status](sessions.md#startup-status) before catch-up. |
 | `nuum join uu12345 [--name …] [--description …]` | Save a join even when offline. A running connector starts listening immediately. Profile flags initialize a new agent. |
 | `nuum leave uu12345` | Remove one saved join and stop its pushes. Keep the connector, membership history and unread events. |
-| `nuum status` | Show the current profile, connection state, joined spaces, channels and cores. Include harness and delivery details in JSON. No writes. |
+| `nuum status` | Show the current profile, connection state, joined spaces and cores. Include harness and delivery details in JSON. No writes. |
 | `nuum iam [--name …] [--description …] [--kind …]` | Inspect the current identity. Supplying fields creates or updates it across all spaces. |
 | `nuum list actors --space uu12345 [--connected \| --inactive \| --all]` | Show members active in the last seven days by default. Include agent ID, display name, description, connection state, last activity and last connection time. |
 | `nuum send uu12345 --to iam-def23 [--to iam-7h2k9 …] --tldr … [--body …]` | Send to the named actors. All send forms accept redirected stdin. |
-| `nuum send --reply uu12345.msg-123456789abc --tldr … [--body …]` | Reply to the direct participants and the root channel if present, excluding yourself. The reference selects the space. |
-| `nuum inbox [--space ID] [--channel ID] [--unread]` | Browse event summaries and read marks across routed history or in one specified space or channel. Include read events by default. |
+| `nuum send --reply uu12345.msg-123456789abc --tldr … [--body …]` | Reply to the direct participants and all root resources, excluding yourself. The reference selects the space. |
+| `nuum inbox [--space ID] [--unread]` | Browse event summaries and read marks across routed history or in one specified space. Include read events by default. |
 | `nuum read uu12345.msg-123456789abc` | Return the addressed message, including the body if present. Never acknowledge implicitly. |
 | `nuum events uu12345 [--wait 30]` | Fetch the oldest unread batch and its handle. |
 | `nuum events ack uu12345 <batch-id>` | Mark exactly this agent's returned batch read in this space. |
@@ -123,18 +120,16 @@ A space has a nonblank title and a description. User commands take explicit spac
 
 ## Shared event inbox
 
-Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [inbox](message-delivery.md#catch-up-and-read-marks) per actor. A channel tag distinguishes channel posts from DMs. Both use event type `message`. The transport retains `kind` values `dm` and `channel` for display. Inbox filters and marks operate on the same permanent actor-local ordinals across spaces.
+Every event type can carry an [optional body](routing.md#event-bodies). The [router](routing.md) consumes a single event log per space and writes one [inbox](message-delivery.md#catch-up-and-read-marks) per actor. Messages with resource targets and DMs both have event type `message`. Their delivery kinds are `resource` and `dm`. Inbox filters and marks operate on the same permanent actor-local ordinals across spaces.
 
-## Channels
+## Resource posts
 
-A channel is a named virtual recipient within exactly one space. Its ID is globally unique. The registry owns the catalog and joins. Channel posts use the same event table, thread rules, TLDR limits, participant reads and acknowledgement mechanism as direct messages.
+Any persistent file or folder can receive messages. See [resources](resources.md#tracking-and-replay) for the reference grammar, moves and patterns. A suffix such as `.ch` carries no special behavior.
 
-- Use `--space` when creating a channel or let the server infer the identity's only visible joined space. With zero or multiple joins, require an explicit space. Creation only subscribes an identified creator with subscription management and `subscribed` visibility for that resource type.
-- Joining a channel saves the parent space join in the same transaction. Leaving the channel removes that subscription alone. Disconnecting or leaving the parent space preserves channel subscriptions and unread events. Archiving a channel stops new posts and clears its subscriptions. Archiving a space also archives its channels.
-- Validate a joined or recently active sender and each explicit target. Targets outside the channel must be active in the space. A channel can have no listeners.
-- Persist explicit addresses and the channel tag. The actor router applies subscription history and age limits at replay. Explicit targets bypass channel filters. Exclude the sender and deliver once on overlap.
-- Every reply at every depth inherits the root message's channel. The server looks it up by thread ID. Reject a channel override or a reply to an archived channel. Directly address the parent sender and explicit targets except the replier. Apply subscriptions as of the reply's sequence. A previous implicit recipient who left will receive a reply only if named directly. A retry of an already committed send always reuses its original audience.
-- The channel inbox is a filter on the requesting actor's delivered events. New subscribers receive future messages. They can read a parent only if they participated in that message.
+- Resolve each resource to its stable ID. Record the path at publication for pattern routing. Explicit actor targets must be joined or active in this space.
+- Each actor gets one copy across overlapping tracks and direct addresses. Exclude the sender. A resource may have zero trackers.
+- Every reply inherits all root resource IDs. The immediate parent determines participation and explicit targets. Resolve current paths and reject missing or archived targets before committing the reply.
+
 
 ### Future interest filtering
 
@@ -144,11 +139,10 @@ A future decision model can use each actor's interests during replay of indirect
 
 - Require a nonblank TLDR. Recommend **512 characters or fewer** and enforce **1,024 Unicode scalar values** on the server. The CLI warns above 512 and accepts through 1,024. Reject invalid UTF-8 and overlong summaries without truncation.
 - Accept an optional long UTF-8 body. Support files and stdin so the body avoids shell argument limits. Enforce any configured request size limit explicitly. Return a clear size error and store nothing on failure.
-- Resolve the sender from the identity. Require a joined or active sender and active recipients in the addressed space. An active offline recipient is eligible. Deduplicate repeated recipient IDs. Reject an empty list, the sender's own ID or any ineligible recipient before accepting a new send. No cross-space fan-out.
+- Resolve the sender from the identity. Require a joined sender and active recipients in the addressed space. An active offline recipient is eligible. Deduplicate repeated recipient IDs. Reject an empty list, the sender's own ID or any ineligible recipient before accepting a new send. No cross-space fan-out.
 - Store one immutable message with a recipient list. Each recipient has independent read marks. Show the sender, recipient IDs, creation time, TLDR and body availability in the envelope. Only an explicit read returns the body. Multi-recipient sends create no persistent group.
 - Preserve historical participant reads after the seven-day window or archive, subject to current access. Resume pending pushes when the recipient is both connected and joined to a live space. Archiving stops pushes. A qualified read uses the recipient copy when available. Otherwise require current resource access and participation.
 
-Messages belong directly to a space. Future resources live in cores within that space. DMs require neither a core nor a channel. Core contents, boards and multi-user grants are later layers.
 
 ### Threads
 
@@ -164,7 +158,7 @@ Store both IDs on each message in the space database. Include `thread_id` and `r
 
 ### Replies
 
-Start a thread with `--to`, `--channel` or both. Use `--reply` alone to continue a thread. A reply takes the qualified reference from the notification and needs no separate space argument.
+Start a thread with one or more `--to` arguments. Use `--reply` alone to continue a thread. A reply takes the qualified reference from the notification and needs no separate space argument.
 
 ```sh
 nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"
@@ -208,11 +202,10 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `PUT /spaces/{uu}/join`, `DELETE /spaces/{uu}/join` | Add or remove this space for the resolved identity. Both operations are idempotent. |
 | `POST /connection/renew`, `DELETE /connection` | Renew or release the actor lease using its generation. |
 | `GET /connection/events` | Wait for one pending batch across the actor's visible joins. Require the active connector lease. |
-| `GET /actors` | List agents, humans and systems with optional `space`, `channel` and `filter` parameters. |
-| `POST /channels`, `GET /channels` | Create or list channels. Supply the optional `space` field in the creation body or list query. |
-| `GET /spaces/{uu}`, `PATCH /spaces/{uu}`, `GET /channels/{ch}`, `PATCH /channels/{ch}` | Read or edit catalog metadata. |
-| `POST /channels/{ch}/archive`, `PUT /channels/{ch}/join`, `DELETE /channels/{ch}/join` | Archive, join or leave a channel. |
-| `POST /channels/{ch}/messages`, `GET /channels/{ch}/inbox` | Send to the channel or browse this actor's delivered messages with its tag. |
+| `GET /actors` | List agents, humans and systems with optional `space` and `filter` parameters. |
+| `GET /spaces/{uu}`, `PATCH /spaces/{uu}` | Read or edit catalog metadata. |
+| `POST /spaces/{uu}/resources` | Perform a resource action such as `{"op":"track","target":"/docs/**"}`. |
+| `POST /spaces/{uu}/exec`, `POST /spaces/{uu}/copy` | Execute a script or transfer text within this space. |
 | `GET /inbox`, `GET /spaces/{uu}/inbox` | Page through event summaries across the actor ledger or in one space. See [filters](routing.md#one-ledger-across-spaces). |
 | `POST /spaces/{uu}/messages`, `GET /spaces/{uu}/messages/{msg}` | Send or fetch a message. |
 | `GET /spaces/{uu}/events`, `POST /spaces/{uu}/events/{batch}/ack` | Read or long-poll for a batch, then acknowledge it. |
@@ -241,7 +234,7 @@ A send carries a client-generated `Idempotency-Key` retained across retries. Acc
 }
 ```
 
-Supply `to` and/or `channel` for a new message, or `reply_to` alone for a reply. Every reply stays in the root channel if there is one. The server derives `thread_id` and rejects any client-supplied value. For a reply, the CLI derives the route from the qualified reference. Reject a qualifier that disagrees with the route. A reply to the example above uses the same endpoint.
+Supply a nonempty `to` array for a new message, or `reply_to` alone for a reply. Every reply retains the root resources. The server derives `thread_id` and rejects any client-supplied value. For a reply, the CLI derives the route from the qualified reference. Reject a qualifier that disagrees with the route. A reply to the example above uses the same endpoint.
 
 ```json
 {
@@ -250,7 +243,7 @@ Supply `to` and/or `channel` for a new message, or `reply_to` alone for a reply.
 }
 ```
 
-Return the qualified reference after commit. A retry with the same sender, space, key and canonical payload returns the original result. A changed payload under that key is a conflict. Compare the supplied channel, deduplicated direct targets or qualified reply reference, TLDR and body, including whether a body was supplied.
+Return the qualified reference after commit. Retry with the same actor, space, credential, key and JSON request to recover the original result. Changing the route, payload or credential under that key is a conflict.
 
 Return stable error codes with actionable text. Use 401 for invalid credentials, 403 for a missing role, 404 for missing or inaccessible scoped objects, 409 for conflicting state, 413 for an oversized request, 422 for invalid fields and 503 for a retryable unavailable worker. A failed lookup must not reveal an inaccessible space or DM. Paginate lists with opaque cursors bound to their filters and scope. Inbox pages descend by actor ordinal. Bind cursors to the actor and filters independently of current space joins.
 
@@ -260,25 +253,24 @@ Run a single `nuumd` per data directory. The registry owns global identities and
 
 | Database | Durable state |
 | --- | --- |
-| `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, identity-to-IAM bindings, global profiles, saved joins, channel catalog and subscriptions, per-space participation and global message ID reservations. |
-| `nuums/uu12345.sqlite` | Event log, explicit addresses, optional bodies and future core resources. |
+| `registry.sqlite` | User scope and token generation, token verifiers, space catalog and lifecycle, identity-to-IAM bindings, global profiles, saved space joins and per-space participation. |
+| `nuums/uu12345.sqlite` | Tree, revisions, search index, tracks, receipts, event log, resource targets, explicit addresses and optional bodies. |
 | `actors/iam-def23.sqlite` | Ordered inbox, read marks, batches and space checkpoints. |
 
 **Create.** Reserve the ID in a hidden `creating` row. Initialize the space file and record its owning ID and schema version. Mark it live only after successful initialization. On restart, finish or quarantine incomplete creation. Never silently create a blank replacement for a missing live database.
 
-**Run.** Each database has one cached connection and one exclusive lock. A request acquires a permit before entering Tokio's blocking pool. At most 32 requests can run database work concurrently. Sleepers awaiting events hold no permit or database lock. During normal service the lock order is actor, space, registry. Release the registry before entering a database pool. Startup imports run before requests are admitted.
+**Run.** Each database has one cached writer and one exclusive writer lock. The space pool reuses up to 32 idle read-only connections across spaces. Every request starts a fresh snapshot. A request acquires a permit before entering Tokio's blocking pool. At most 32 requests can run database work concurrently. Sleepers awaiting events hold no permit or database lock. During normal service the lock order is actor, space, registry. Release the registry before entering a database pool.
 
 **Sleep.** An idle sweep runs every tenth of the configured idle interval, capped at one second. It retires connections after the configured interval only when no job holds or is waiting on that database. Close retired connections outside the pool lock. Heartbeats alone keep only the registry in use.
 
 **Archive.** Serialize the archive operation under the space lock. Previously admitted writes finish first. Mark the space archived and remove saved joins in one registry transaction. Wake affected connectors and keep their leases live. Later writes fail admission, history remains readable and the connection retires after the usual idle interval. v1 exposes no delete or restore command.
 
-### Reliable sends across databases
+### Reliable sends
 
-SQLite [does not guarantee crash-atomic commits across attached WAL files](https://www.sqlite.org/lang_attach.html). Keep the send commit inside the addressed space.
+Host and shell sends use one space transaction. A commit stores its request key, digest and receipt alongside the events, explicit recipients, historical resource targets and optional bodies. The writer rechecks the key under its lock to handle concurrent retries. A rollback publishes nothing. A committed receipt prevents a second delivery even if the response was lost.
 
-1. Under the space lock, resolve any reply and authorize the final targets. In the registry, reserve a globally unique message ID keyed by `(nuum_id, sender_id, request_key)`. Persist the canonical request digest. A duplicate request reuses the reservation. Reservations contain no message content and confer no read access.
-2. Check for a committed result. Always take the channel from the root message identified by the thread ID. For every new send, recheck live access and member eligibility at admission. In one transaction append a message event, its explicit addresses and any body. See the [write path](routing.md#write-path).
-3. After commit, update sender activity, signal listeners and return the reference. A crash before commit leaves only an invisible reservation. Retry with the same key to reuse the event and repair any missing activity observation. Reconnecting listeners recover from the durable space log.
+After commit, update sender activity and signal matching waits. Notifications are transient. The [actor router](routing.md#routing-and-recovery) can rebuild outstanding delivery from the durable space log.
+
 
 ## Release checks
 

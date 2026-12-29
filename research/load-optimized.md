@@ -2,6 +2,17 @@
 
 The same single-space push workload went from 19.23 seconds to 8.52 seconds. The server returned zero HTTP 503s in all five final runs. Each run checked the exact expected recipients, message bodies, read marks and subscription gaps.
 
+## Tracked files, single-space push
+
+The current benchmark scenario is `push-1-tracked-files`. It preserves the original scale and thresholds. Each group of ten tracks an ordinary file. Each round covers 1,000 tracks, 2,000 DMs, 100 mixed posts, 1,000 untracks, 100 posts in the gap and 1,000 space leaves and rejoins. Every mixed post explicitly targets one tracker to verify deduplication. A separate subtree workload uses the same counts with `/group-N/**` tracking `/group-N/notes`.
+
+```sh
+node tests/benchmark.mjs
+node tests/load.mjs --spaces 1 --push --subtrees
+```
+
+The numbers below describe the original implementation and remain a historical comparison. See [routing](../design/routing.md) for the current storage and notification paths.
+
 ## What changed
 
 - Long polls register by actor and subscribed channel before checking the inbox. A committed message signals matching waits. A burst can share a wake-up. The signal only tells the recipient to check for work.

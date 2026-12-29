@@ -221,30 +221,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(version <= 4, "This server cannot open a newer registry");
-    if version == 1 {
-        db.execute_batch(
-            "BEGIN;
-            ALTER TABLE agents ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'
-                CHECK(kind IN ('agent','human'));
-            PRAGMA user_version=2;
-            COMMIT;",
-        )?;
-    }
-    if matches!(version, 1 | 2) {
-        db.execute_batch(include_str!("upgrade_registry.sql"))?;
-    }
-    if version != 0 && version < 4 {
-        db.execute_batch("BEGIN;
-          ALTER TABLE agents ADD COLUMN identity TEXT GENERATED ALWAYS AS
-            (CASE harness WHEN 'manual' THEN session_id WHEN 'identity' THEN external_id ELSE harness||':'||external_id END) VIRTUAL;
-          CREATE UNIQUE INDEX by_identity ON agents(scope_id,identity);
-          ALTER TABLE pending_subscriptions ADD COLUMN body TEXT;
-          CREATE TABLE legacy_actors(actor TEXT PRIMARY KEY) STRICT;
-          INSERT INTO legacy_actors SELECT agent_id FROM agents;
-          PRAGMA user_version=4;
-          COMMIT;")?;
-    }
+    anyhow::ensure!(
+        matches!(version, 0 | 5),
+        "Incompatible registry schema. Start nuumd with a fresh data directory."
+    );
     db.execute_batch(include_str!("registry.sql"))?;
     let idle = Duration::from_secs(args.idle_seconds.max(1));
     let pool = workers::Pool::new(args.data_dir.join("nuums"), idle);
@@ -264,7 +244,6 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         waits: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
     };
-    router::upgrade(&app).map_err(|e| anyhow::anyhow!("Cannot upgrade inboxes: {e:?}"))?;
     let pools = [app.workers.clone(), app.routers.clone()];
     // Keep the sweep delay small relative to short idle intervals.
     let sweep = (idle / 10).min(Duration::from_secs(1));

@@ -1,7 +1,6 @@
 pub(crate) mod spool;
 use super::*;
 use api::Call;
-pub use spool::{flush, upgrade};
 
 pub fn duration(input: &str) -> Result<i64> {
     let err = || invalid("Expected a positive duration such as 30m, 2h or 7d");
@@ -88,21 +87,13 @@ pub fn lookup(app: &App, req: &Call, a: &str, key: &str) -> Result {
         let mut q = db.prepare(&format!("SELECT {COLS} FROM inbox WHERE ordinal=?"))?;
         events(q.query([ord])?)?.pop().ok_or_else(missing)
     })?;
-    messages::recipients(app, req, a, std::slice::from_mut(&mut row))?;
+    messages::recipients(req, a, std::slice::from_mut(&mut row));
     Ok(row)
 }
-pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<&str>) -> Result {
-    let channel = channel.or(req.param("channel"));
-    let mut space = one.or(req.param("space")).map(str::to_owned);
+pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>) -> Result {
+    let space = one.or(req.param("space")).map(str::to_owned);
     let live = {
         let db = app.db()?;
-        if let Some(ch) = channel {
-            let owner = catalog::owner(&db, ch, false)?;
-            if space.as_ref().is_some_and(|n| n != &owner) {
-                return Err(invalid("Channel belongs to another space"));
-            }
-            space = Some(owner);
-        }
         if let Some(n) = &space {
             sessions::target(&db, n, false)?
         }
@@ -124,9 +115,7 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
         .map(ordinal)
         .transpose()?
         .unwrap_or(i64::MAX);
-    let filters = json!([
-        a, space, channel, from, thread, search, since, unread, after, before
-    ]);
+    let filters = json!([a, space, from, thread, search, since, unread, after, before]);
     let tag = |n: i64| hex(&hash(&json!([filters, n]).to_string())[..12]);
     if let Some(cursor) = req.param("cursor") {
         let (n, sig) = cursor
@@ -149,12 +138,11 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
         let sql = format!(
             "SELECT {COLS} FROM inbox WHERE ordinal>?1 AND ordinal<?2
             AND (?3 IS NULL OR space=?3) AND (NOT ?4 OR read_at_ms IS NULL)
-            AND (?5 IS NULL OR envelope->>'channel'=?5)
-            AND (?6 IS NULL OR envelope->>'sender'=?6)
-            AND (?7 IS NULL OR envelope->>'thread_id'=?7)
-            AND (?8 IS NULL OR instr(lower(envelope->>'summary'),lower(?8))>0)
-            AND (?9 IS NULL OR envelope->>'created_ms'>=?9)
-            ORDER BY ordinal DESC LIMIT ?10"
+            AND (?5 IS NULL OR envelope->>'sender'=?5)
+            AND (?6 IS NULL OR envelope->>'thread_id'=?6)
+            AND (?7 IS NULL OR instr(lower(envelope->>'summary'),lower(?7))>0)
+            AND (?8 IS NULL OR envelope->>'created_ms'>=?8)
+            ORDER BY ordinal DESC LIMIT ?9"
         );
         let mut q = db.prepare_cached(&sql)?;
         events(q.query(params![
@@ -162,7 +150,6 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
             before,
             space,
             unread,
-            channel,
             from,
             thread,
             search,
@@ -179,7 +166,7 @@ pub fn inbox(app: &App, req: &Call, a: &str, one: Option<&str>, channel: Option<
     } else {
         None
     };
-    messages::recipients(app, req, a, &mut rows)?;
+    messages::recipients(req, a, &mut rows);
     Ok(json!({"items":rows,"next":next}))
 }
 
@@ -306,7 +293,7 @@ fn batch(
         Ok(out)
     })?;
     sessions::target(&*app.db()?, uu, true)?;
-    messages::recipients(app, req, a, &mut rows)?;
+    messages::recipients(req, a, &mut rows);
     Ok(rows)
 }
 fn package(rows: Vec<Value>) -> Value {

@@ -7,7 +7,7 @@ Run these from the same identity in separate tasks.
 ```sh
 nuum connect
 nuum join uu12345
-nuum join ch-12345 --catch-up all
+nuum track 'uu12345:/docs/**'
 nuum status
 ```
 
@@ -25,6 +25,6 @@ Use the actual batch ID. Ack marks that batch read and is safe to repeat.
 Restarting offers unread summaries again. A crash can leave the connector
 lease live for 45 seconds.
 
-Catch-up covers subscribed periods only. Indirect channel posts expire from
-catch-up after seven days by default. Direct messages and delivered copies
+Catch-up covers tracked periods. Indirect matches expire from catch-up
+after seven days. Direct addresses and existing inbox copies
 keep their history.

@@ -102,7 +102,7 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
             "No identity. Run nuum iam --name NAME, nuum join or nuum connect first.".into(),
         ));
     }
-    let (name, desc) = if matches!(req.path.as_str(), "spaces" | "nuums" | "channels") {
+    let (name, desc) = if matches!(req.path.as_str(), "spaces" | "nuums") {
         (None, None)
     } else {
         profile(req)?
@@ -247,47 +247,9 @@ fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut q = db.prepare(
-        "SELECT c.id,c.title,j.catch_up_ms FROM channels c JOIN channel_joins j ON j.channel_id=c.id
-        WHERE c.space_id=? AND j.agent_id=? AND c.state='live' ORDER BY c.id",
-    )?;
     joined.retain(|v| policy.spaces.allows(v["id"].as_str().unwrap_or_default()));
-    for space in &mut joined {
-        let mut channels:Vec<Value> = q
-            .query_map(params![space["id"].as_str(), a], |r| {
-                Ok(json!({
-                    "id":r.get::<_,String>(0)?, "title":r.get::<_,String>(1)?,"catch_up_ms":r.get::<_,Option<i64>>(2)?
-                }))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        channels.retain(|v| policy.channels.allows(v["id"].as_str().unwrap_or_default()));
-        space["channels"] = Value::Array(channels);
-    }
     result["joined"] = Value::Array(joined);
     Ok(result)
-}
-
-pub fn subscription(
-    db: &Connection,
-    space: &str,
-    actor: &str,
-    ch: &str,
-    joined: bool,
-    horizon: Option<i64>,
-    body: Option<&str>,
-) -> Result<String> {
-    let event = id("evt-", 16);
-    db.execute(
-        "INSERT INTO pending_subscriptions(id,space,actor,channel,joined,catch_up_ms,created_ms,body)
-        VALUES(?,?,?,?,?,?,?,?)",
-        params![event, space, actor, ch, joined, horizon, now(),body],
-    )?;
-    // Recheck any backlog newly visible through subscribed selectors.
-    db.execute(
-        "UPDATE offered SET checked=NULL WHERE agent_id=? AND nuum_id=? AND checked IS NOT NULL",
-        params![actor, space],
-    )?;
-    Ok(format!("{space}.{event}"))
 }
 
 pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
@@ -295,10 +257,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let db = guard.transaction()?;
     let tid = auth::user(&db, req)?;
     let op = (req.method.as_str(), path);
-    let create = matches!(
-        op,
-        ("POST", ["connect"]) | ("PUT", ["spaces" | "channels", _, "join"])
-    );
+    let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["spaces", _, "join"]));
     let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let (name, desc) = profile(req)?;
     let grant = &req.auth.policy;
@@ -312,10 +271,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             require(grant.manage.subscriptions)?;
             policy.space(s)?;
         }
-        (_, ["channels", ch, "join"]) => {
-            require(grant.manage.subscriptions && policy.channels.allows(ch))?;
-            policy.space(&catalog::owner(&db, ch, false)?)?;
-        }
         ("POST", ["connect"]) if replacement.is_some() => require(grant.manage.subscriptions)?,
         _ => {}
     }
@@ -328,18 +283,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             return Err(conflict("Profile already set. Use nuum iam."));
         }
     }
-    let body = req
-        .body
-        .get("body")
-        .map(|v| v.as_str().ok_or_else(|| invalid("Expected a text body")))
-        .transpose()?;
-    if body.is_some() && !matches!(op, ("PUT" | "DELETE", ["channels", _, "join"])) {
-        return Err(invalid(
-            "A subscription body requires a channel join or leave",
-        ));
-    }
-    let mut event = None;
-    let mut flush = None;
     let mut generation = None;
     let mut notify = true;
     match op {
@@ -351,47 +294,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             let sql = "UPDATE agents SET display_name=coalesce(?,display_name),
                        description=coalesce(?,description),kind=coalesce(?,kind) WHERE agent_id=?";
             db.execute(sql, params![name, desc, kind, a])?;
-        }
-        ("PUT", ["channels", ch, "join"]) => {
-            let space = catalog::owner(&db, ch, true)?;
-            add(&db, &a, &space)?;
-            let catch_up = req
-                .body
-                .get("catch_up")
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| invalid("Expected catch_up duration"))
-                })
-                .transpose()?;
-            let horizon = match catch_up {
-                Some("all") => None,
-                Some(d) => Some(router::duration(d)?),
-                None => Some(WEEK),
-            };
-            db.execute(
-                "INSERT INTO channel_joins VALUES(?1,?2,?3)
-                ON CONFLICT(channel_id,agent_id) DO UPDATE SET catch_up_ms=?3
-                WHERE ?4 AND catch_up_ms IS NOT ?3",
-                params![ch, a, horizon, catch_up.is_some()],
-            )?;
-            if db.changes() != 0 {
-                event = Some(subscription(&db, &space, &a, ch, true, horizon, body)?);
-            }
-            if connected(&db, &a)? {
-                touch(&db, &a, Some(&space), &policy)?
-            }
-            flush = Some(space);
-        }
-        ("DELETE", ["channels", ch, "join"]) => {
-            let space = catalog::owner(&db, ch, false)?;
-            if db.execute(
-                "DELETE FROM channel_joins WHERE channel_id=? AND agent_id=?",
-                params![ch, a],
-            )? != 0
-            {
-                event = Some(subscription(&db, &space, &a, ch, false, None, body)?);
-            }
-            flush = Some(space);
         }
         ("PUT", ["spaces", uu, "join"]) => {
             add(&db, &a, uu)?;
@@ -469,10 +371,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         _ => return Err(missing()),
     }
     let mut out = snapshot(&db, &a, req.access(&db, Some(&a))?.as_ref())?;
-    if body.is_some() {
-        out["event"] =
-            json!(event.ok_or_else(|| conflict("No subscription change to attach a body to"))?);
-    }
     if let Some(handle) = handle {
         out["identity"] = json!(handle);
         out["session"] = json!(handle)
@@ -482,10 +380,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     db.commit()?;
     drop(guard);
-    if let Some(space) = flush {
-        app.workers
-            .run(&space, |db| router::flush(app, db, &space))?;
-    }
     if notify {
         app.waits.wake(&a)
     }
@@ -495,28 +389,14 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
 pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
     let me = optional(db, req)?;
     let policy = req.access(db, me.as_deref())?;
-    let channel = req.param("channel");
-    let parent = channel
-        .map(|ch| catalog::owner(db, ch, false))
-        .transpose()?;
     if let Some(uu) = space {
         target(db, uu, false)?;
-        if parent.as_deref().is_some_and(|owner| owner != uu) {
-            return Err(invalid("Channel belongs to another space"));
-        }
-    }
-    let space = space.or(parent.as_deref());
-    if let Some(uu) = space {
-        policy.resource(uu, channel)?
+        policy.space(uu)?;
     }
     let t = now();
     let filter = req
         .param("filter")
-        .unwrap_or(if space.is_some() && channel.is_none() {
-            "active"
-        } else {
-            "all"
-        });
+        .unwrap_or(if space.is_some() { "active" } else { "all" });
     if !matches!(filter, "active" | "all" | "inactive" | "connected") {
         return Err(invalid("Invalid actor filter"));
     }
@@ -524,11 +404,10 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_nuums j WHERE j.agent_id=a.agent_id AND j.nuum_id=?2)))
         FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.nuum_id=?2)
-        WHERE (?2 IS NULL OR ?3 IS NOT NULL OR p.agent_id IS NOT NULL)
-          AND (?3 IS NULL OR EXISTS(SELECT 1 FROM channel_joins c WHERE c.channel_id=?3 AND c.agent_id=a.agent_id))
+        WHERE (?2 IS NULL OR p.agent_id IS NOT NULL)
         GROUP BY a.agent_id ORDER BY a.agent_id";
     let mut q = db.prepare(sql)?;
-    let mut r = q.query(params![t, space, channel])?;
+    let mut r = q.query(params![t, space])?;
     let mut rows = vec![];
     while let Some(row) = r.next()? {
         let last: Option<i64> = row.get(4)?;
@@ -542,7 +421,7 @@ pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
             _ => active,
         } {
             let id: String = row.get(0)?;
-            if me.as_deref() != Some(&id) && !policy.user(db, space, &id)? {
+            if me.as_deref() != Some(&id) && !policy.users.allows(&id) {
                 continue;
             }
             rows.push(json!({

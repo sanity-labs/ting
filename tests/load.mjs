@@ -21,6 +21,7 @@ const { values } = parseArgs({
     push: { type: "boolean", default: false },
     json: { type: "boolean", default: false },
     restricted: { type: "boolean", default: false },
+    subtrees: { type: "boolean", default: false },
   },
 });
 const log = values.json ? () => {} : console.log;
@@ -211,13 +212,13 @@ const all = (list, fn) => Promise.all(list.map((a) => bounded(() => fn(a))));
 const next = (a) => agents[a.group * groupSize + ((a.i + 1) % groupSize)];
 const prev = (a) =>
   agents[a.group * groupSize + ((a.i + groupSize - 1) % groupSize)];
-async function send(a, key, channel = false) {
+async function send(a, key, resource = false) {
   const body = { tldr: key, body: key + " " + "x".repeat(512) };
   // Also explicitly address a subscriber to test deduplication.
-  if (channel) body.channel = a.channel;
-  if (!key.startsWith("gap")) body.to = [next(a).id];
+  body.to = key.startsWith("gap") ? [] : [next(a).id];
+  if (resource) body.to.push(a.resource);
   return call(
-    channel ? "channel" : "dm",
+    resource ? "post" : "dm",
     a,
     "POST",
     "spaces/" + a.space + "/messages",
@@ -252,23 +253,21 @@ async function poll(a) {
     active--;
   }
 }
+async function track(a, on) {
+  const op = on ? "track" : "untrack";
+  const result = await call(op, a, "POST", "spaces/" + a.space + "/resources", {
+    op,
+    target: a.track,
+  });
+  assert.equal(result.tracking, on);
+}
 const sentAt = new Map();
 async function round(r) {
   const start = clock();
   sentAt.clear();
   await all(agents, async (a) => {
     a.seen = new Set();
-    assert(
-      (
-        await call(
-          "join-channel",
-          a,
-          "PUT",
-          "channels/" + a.channel + "/join",
-          {},
-        )
-      ).connected,
-    );
+    await track(a, true);
   });
   // Keep senders independent of the pool of long-polling connections.
   const listeners = push ? Promise.all(agents.map(poll)) : Promise.resolve();
@@ -279,9 +278,9 @@ async function round(r) {
     await sleep(200 + Math.floor((size - 1) / 50) * 10);
     assert.equal(active, size, "Failed to start all pollers");
   }
-  const pub = (a, key, ch) => {
+  const pub = (a, key, resource) => {
     sentAt.set(key, clock());
-    return send(a, key, ch);
+    return send(a, key, resource);
   };
   await all(agents, async (a) => {
     a.sent = [await pub(a, "one-" + r + "-" + a.i)];
@@ -314,7 +313,11 @@ async function round(r) {
     });
     assert.equal(mark.marked, expected.size);
     assert(inbox.items.every((e) => Number.isSafeInteger(e.ordinal)));
-    await call("leave-channel", a, "DELETE", "channels/" + a.channel + "/join");
+    await track(a, false);
+  });
+  // No tracker should see a post published in this interval.
+  await all(leaders, (a) => send(a, "gap-" + r + "-" + a.i, true));
+  await all(agents, async (a) => {
     const left = await call(
       "leave-space",
       a,
@@ -323,8 +326,6 @@ async function round(r) {
     );
     assert.deepEqual(left.joined, []);
   });
-  // No subscriber should see a post published in this interval.
-  await all(leaders, (a) => send(a, "gap-" + r + "-" + a.i, true));
   await all(agents, async (a) => {
     const status = await call(
       "join-space",
@@ -334,7 +335,6 @@ async function round(r) {
       {},
     );
     assert.equal(status.joined[0].id, a.space);
-    assert.deepEqual(status.joined[0].channels, []);
   });
   log("round", r + 1, ((clock() - start) / 1000).toFixed(2) + "s");
 }
@@ -358,6 +358,7 @@ async function run() {
     concurrency,
     push,
     dms,
+    subtrees: values.subtrees,
     restricted: values.restricted,
   });
   const init = clock();
@@ -368,24 +369,17 @@ async function run() {
     async (i) =>
       (await call("space", null, "POST", "spaces", { title: "Space " + i })).id,
   );
-  await all(leaders, async (a) => {
-    a.channel = (
-      await call("channel-init", null, "POST", "channels", {
-        title: "Group " + a.group,
-        space: ids[a.group % spaces],
-      })
-    ).id;
-  });
   await all(agents, async (a) => {
-    a.channel = leaders[a.group].channel;
+    const group = "/group-" + a.group;
+    a.track = values.subtrees ? group + "/**" : group;
+    a.resource = values.subtrees ? group + "/notes" : group;
     a.space = ids[a.group % spaces];
     if (values.restricted) {
       const role = await call("restrict", null, "POST", "tokens/restrict", {
         identity: "load:" + a.i,
         spaces: [a.space],
-        channels: [a.channel],
         users: "*",
-        actions: ["message.send"],
+        actions: ["message.send", "resource.read"],
         manage: { subscriptions: true },
       });
       assert(role.token.startsWith("nuum_"));
@@ -398,6 +392,20 @@ async function run() {
     a.id = info.actor_id;
     a.lease = info.lease;
     assert(info.connected);
+  });
+  // Seed ordinary text files with the unrestricted parent credential.
+  await all(ids, async (space, i) => {
+    const writer = { i: "setup-" + i };
+    await call("seed-join", writer, "PUT", "spaces/" + space + "/join", {});
+    const script = leaders
+      .filter((a) => a.space === space)
+      .map((a) => {
+        const mkdir = values.subtrees ? "mkdir /group-" + a.group + "; " : "";
+        return mkdir + "echo group >" + a.resource;
+      })
+      .join("; ");
+    const result = await call("seed", writer, "POST", "spaces/" + space + "/exec", { script });
+    assert.equal(result.exit_code, 0, result.stderr);
   });
   assert.equal(new Set(agents.map((a) => a.id)).size, size);
   await all(agents, (a) => call("warmup", a, "GET", "connection/events"));
@@ -451,6 +459,7 @@ async function run() {
     console.log(
       JSON.stringify({
         restricted: values.restricted,
+        subtrees: values.subtrees,
         setup,
         workload,
         teardown,

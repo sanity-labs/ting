@@ -48,16 +48,8 @@ impl List {
     fn path(self) -> Result<String> {
         Ok(match self {
             Self::Spaces(v) => format!("spaces?filter={}", v.filter()),
-            Self::Channels { space, visibility } => {
-                let mut path = format!("channels?filter={}", visibility.filter());
-                if let Some(id) = space {
-                    path += &format!("&space={}", part(&id)?)
-                }
-                path
-            }
             Self::Actors {
                 space,
-                channel,
                 connected,
                 inactive,
                 all,
@@ -74,9 +66,6 @@ impl List {
                 let mut path = format!("actors?filter={filter}");
                 if let Some(id) = space {
                     path += &format!("&space={}", part(&id)?)
-                }
-                if let Some(id) = channel {
-                    path += &format!("&channel={}", part(&id)?)
                 }
                 path
             }
@@ -103,16 +92,11 @@ fn qualified(s: &str) -> Result<(&str, &str)> {
     Ok((part(uu)?, part(msg)?))
 }
 fn space_path(s: &str) -> Result<String> {
+    ensure!(
+        s.starts_with("uu") && s.len() == 7,
+        "Expected a space ID (uu12345)"
+    );
     Ok(format!("spaces/{}", part(s)?))
-}
-fn resource(id: &str) -> Result<String> {
-    if id.starts_with("ch-") {
-        Ok(format!("channels/{}", part(id)?))
-    } else if id.starts_with("uu") {
-        space_path(id)
-    } else {
-        bail!("Expected a space ID (uu12345) or channel ID (ch-12345)")
-    }
 }
 fn body_input(body: Option<String>) -> Result<Option<String>> {
     if body.is_some() || io::stdin().is_terminal() {
@@ -158,11 +142,6 @@ fn status(v: &Value) -> String {
                 text(&item["id"]),
                 safe(&item["title"])
             );
-            if let Some(channels) = item["channels"].as_array() {
-                for ch in channels {
-                    s += &format!("\n  Channel    {}  {}", safe(&ch["id"]), safe(&ch["title"]))
-                }
-            }
         }
     } else {
         s += "\nJoined       (none)"
@@ -261,7 +240,6 @@ fn main() -> Result<()> {
     }
     let admin = matches!(cli.cmd, Cmd::Token(_));
     let needs_identity = match &cli.cmd {
-        Cmd::Create(Create::Channel { space, .. }) => space.is_none(),
         Cmd::Resource(Action::Archive { target }) => {
             target.contains(':') || target.starts_with('/') || target.starts_with("res-")
         }
@@ -307,7 +285,7 @@ fn main() -> Result<()> {
             recursive,
         } => resources::copy(&client, &source, &dest, recursive),
         Cmd::Resource(Action::Archive { target }) if !needs_identity => {
-            post(&format!("{}/archive", resource(&target)?), json!({}))
+            post(&format!("{}/archive", space_path(&target)?), json!({}))
         }
         Cmd::Resource(action) => return resources::action(&client, action, cli.json),
         Cmd::Skill { .. } | Cmd::Mcp => unreachable!(),
@@ -319,13 +297,6 @@ fn main() -> Result<()> {
             Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
         },
         Cmd::Create(Create::Space(details)) => post("spaces", details.body()),
-        Cmd::Create(Create::Channel { space, details }) => {
-            let mut body = details.body();
-            if let Some(id) = space {
-                body["space"] = json!(id)
-            }
-            post("channels", body)
-        }
         Cmd::List { kind, .. } => get(&kind
             .unwrap_or_else(|| List::Spaces(Visibility::default()))
             .path()?),
@@ -341,34 +312,17 @@ fn main() -> Result<()> {
             if let Some(d) = description {
                 body["description"] = json!(d)
             }
-            client.call("PATCH", &resource(&id)?, body)
+            client.call("PATCH", &space_path(&id)?, body)
         }
         Cmd::Connect {
             spaces,
             profile,
             deliver,
         } => return delivery::connect(client, spaces, profile.body(), deliver, cli.json),
-        Cmd::Join {
-            id: n,
-            profile,
-            catch_up,
-            body: note,
-        } => {
-            let mut body = profile.body();
-            if let Some(note) = note {
-                body["body"] = json!(note)
-            }
-            if let Some(age) = catch_up {
-                ensure!(n.starts_with("ch-"), "--catch-up requires a channel");
-                body["catch_up"] = json!(age);
-            }
-            client.call("PUT", &format!("{}/join", resource(&n)?), body)
+        Cmd::Join { id, profile } => {
+            client.call("PUT", &format!("{}/join", space_path(&id)?), profile.body())
         }
-        Cmd::Leave { id: n, body } => client.call(
-            "DELETE",
-            &format!("{}/join", resource(&n)?),
-            body.map_or(Value::Null, |v| json!({"body":v})),
-        ),
+        Cmd::Leave { id } => delete(&format!("{}/join", space_path(&id)?)),
         Cmd::Status => get("status"),
         Cmd::Iam(p) => {
             let body = p.body();
@@ -381,7 +335,6 @@ fn main() -> Result<()> {
         Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
         Cmd::Send {
             space: n,
-            channel,
             to,
             reply,
             tldr,
@@ -404,16 +357,9 @@ fn main() -> Result<()> {
                 space_path(uu)?
             } else {
                 let named = to.iter().find_map(|s| nuum_skills::resources::qualifier(s));
-                if !to.is_empty() {
-                    b["to"] = json!(to)
-                }
-                if let Some(ch) = &channel {
-                    ensure!(ch.starts_with("ch-"), "Expected channel ID ch-12345");
-                    b["channel"] = json!(ch)
-                }
+                b["to"] = json!(to);
                 match n {
                     Some(uu) => space_path(&uu)?,
-                    None if channel.is_some() => resource(channel.as_deref().unwrap())?,
                     None => space_path(&resources::space(&client, named)?)?,
                 }
             };
@@ -432,7 +378,6 @@ fn main() -> Result<()> {
             page: _,
             id,
             space,
-            channel,
             from,
             thread,
             search,
@@ -442,13 +387,12 @@ fn main() -> Result<()> {
             unread,
         } => {
             let prefix = id
-                .map(|s| resource(&s).map(|x| x + "/"))
+                .map(|s| space_path(&s).map(|x| x + "/"))
                 .transpose()?
                 .unwrap_or_default();
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
                 ("space", space),
-                ("channel", channel),
                 ("from", from),
                 ("thread", thread),
                 ("search", search),
@@ -466,7 +410,7 @@ fn main() -> Result<()> {
         Cmd::Read { reference } => {
             let reference = resolve(reference)?;
             if !reference.contains('.') {
-                get(&resource(&reference)?)
+                get(&space_path(&reference)?)
             } else {
                 let (uu, mid) = qualified(&reference)?;
                 get(&format!("{}/events/{mid}", space_path(uu)?))

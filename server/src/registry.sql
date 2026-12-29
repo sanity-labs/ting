@@ -29,34 +29,6 @@ CREATE TABLE IF NOT EXISTS participation(
  nuum_id TEXT REFERENCES nuums(id), agent_id TEXT REFERENCES agents(agent_id),
  last_connected_ms INTEGER, last_activity_ms INTEGER NOT NULL, PRIMARY KEY(nuum_id,agent_id)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS reservations(
- id TEXT PRIMARY KEY, nuum_id TEXT NOT NULL REFERENCES nuums(id),
- sender TEXT NOT NULL REFERENCES agents(agent_id), request_key TEXT NOT NULL,
- digest BLOB NOT NULL, UNIQUE(nuum_id,sender,request_key)
-) STRICT;
--- Keep the global channel directory and subscriptions with the space catalog.
--- Subscription changes are drained in order by the space writer.
-CREATE TABLE IF NOT EXISTS channels(
- id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES nuums(id),
- title TEXT NOT NULL, description TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('live','archived'))
-) STRICT;
-CREATE INDEX IF NOT EXISTS channels_by_space ON channels(space_id,state);
-CREATE TABLE IF NOT EXISTS channel_joins(
- channel_id TEXT NOT NULL REFERENCES channels(id),
- agent_id TEXT NOT NULL REFERENCES agents(agent_id),
- catch_up_ms INTEGER DEFAULT 604800000,
- PRIMARY KEY(channel_id,agent_id)
-) STRICT;
-CREATE INDEX IF NOT EXISTS channels_by_actor ON channel_joins(agent_id);
-CREATE TABLE IF NOT EXISTS pending_subscriptions(
- n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, space TEXT NOT NULL,
- actor TEXT NOT NULL, channel TEXT NOT NULL, joined INTEGER NOT NULL,
- catch_up_ms INTEGER, created_ms INTEGER NOT NULL, body TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS pending_space ON pending_subscriptions(space,n);
-CREATE TABLE IF NOT EXISTS legacy_actors(actor TEXT PRIMARY KEY) STRICT;
-CREATE TABLE IF NOT EXISTS legacy_spaces(space TEXT PRIMARY KEY) STRICT;
 -- A restart invalidates all leases and transient delivery positions.
 CREATE TEMP TABLE leases(
  agent_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, generation TEXT NOT NULL,
@@ -68,5 +40,5 @@ CREATE TEMP TABLE offered(
  agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, checked INTEGER,
  PRIMARY KEY(agent_id,nuum_id)
 ) STRICT;
-PRAGMA user_version=4;
+PRAGMA user_version=5;
 COMMIT;

@@ -130,7 +130,6 @@ fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::
     auth::user(reg, req)?;
     let p = req.access(reg, Some(a))?;
     p.space(space)?;
-    policy::require(p.actions.allows("resource.read"))?;
     sessions::target(reg, space, true)?;
     policy::require(sessions::joined(reg, a)?.iter().any(|s| s == space))?;
     Ok(p.into_owned())
@@ -138,16 +137,11 @@ fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::
 impl Tree {
     fn open(app: &App, req: &Call, space: &str, a: &str, readonly: bool) -> Result<Self> {
         let policy = access(&*app.db()?, req, space, a)?;
-        let db = Connection::open_with_flags(
-            app.workers.path(space)?,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        db.execute_batch("PRAGMA temp_store=MEMORY; BEGIN")?;
-        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != space {
-            return Err(unavailable());
-        }
-        register(&db)?;
-        let base = db.query_row("SELECT coalesce(max(seq),0) FROM commits", [], |r| r.get(0))?;
+        let db = app.workers.reader(space)?;
+        db.execute_batch("BEGIN")?;
+        let base = db
+            .prepare_cached("SELECT coalesce(max(seq),0) FROM commits")?
+            .query_row([], |r| r.get(0))?;
         Ok(Self {
             db,
             actor: a.into(),
@@ -207,18 +201,15 @@ impl Tree {
         }
         Ok(p)
     }
-    fn visible(&self, actor: &str) -> Result<bool> {
-        Ok(actor == self.actor
-            || self
-                .policy
-                .user(&*self.app.db()?, Some(&self.space), actor)?)
+    fn visible(&self, actor: &str) -> bool {
+        actor == self.actor || self.policy.users.allows(actor)
     }
     fn profile(&self, p: &str) -> Result<Option<Node>> {
         let mut n = Node::new(&self.actor, true);
         n.id = p.into();
         n.updated = self.at;
         if let Some(a) = p.strip_prefix("/.actors/") {
-            if !valid(a, "iam-", 5) || !self.visible(a)? {
+            if !valid(a, "iam-", 5) || !self.visible(a) {
                 return Ok(None);
             }
             let Some(profile)=self.app.db()?.query_row("SELECT display_name,description,kind FROM agents WHERE agent_id=?",[a],|r|Ok(json!({"id":a,"name":r.get::<_,String>(0)?,"description":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}))).optional()? else{return Ok(None)};
@@ -287,7 +278,7 @@ impl Tree {
                 [],
             )?;
             for a in ids {
-                if self.visible(&a)? {
+                if self.visible(&a) {
                     paths.insert(child(p, &a));
                 }
             }
@@ -419,15 +410,12 @@ impl Tree {
         let mut resources = Set::new();
         let mut thread = mid.clone();
         let mut parent = None;
-        if let Some(reference) = reply {
+        if let Some(reference) = &reply {
             if !to.is_empty() {
                 return Err(invalid("Cannot combine to and reply"));
             }
-            let p = messages::parent(&self.space, &reference)?;
+            let p = messages::parent(&self.space, reference)?;
             let addr = messages::reply_address(&self.db, &p, &self.actor)?;
-            if addr.channel.is_some() {
-                return Err(invalid("Use the host CLI for channel replies"));
-            }
             direct = addr.direct;
             thread = addr.thread;
             for rid in strings(
@@ -435,6 +423,7 @@ impl Tree {
                 "SELECT DISTINCT resource FROM event_targets JOIN events USING(seq) WHERE events.id=?",
                 [&thread],
             )? {
+                policy::require(self.policy.actions.allows("resource.read"))?;
                 let path = self.resolve(&rid)?;
                 resources.insert(self.node(&path)?.id);
             }
@@ -448,6 +437,7 @@ impl Tree {
                     }
                     direct.insert(s.to_owned());
                 } else {
+                    policy::require(self.policy.actions.allows("resource.read"))?;
                     let path = self.resolve(&dest)?;
                     if virtual_path(&path) {
                         return Err(invalid("Use an IAM address for actors"));
@@ -460,13 +450,13 @@ impl Tree {
             return Err(invalid("Missing recipients"));
         }
         for a in &direct {
-            self.actor_ref(a)?;
+            policy::require(self.policy.users.allows(a))?;
         }
         self.bytes += body.as_ref().map_or(0, String::len) + tldr.len();
         if self.bytes > BUDGET {
             return self.fail("Staged data exceeds 8 MiB");
         }
-        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.space),"thread_id":thread,"resources":resources});
+        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.space),"thread_id":thread,"reply_to":reply,"resources":resources});
         self.actions.push(commit::Effect::Send {
             mid,
             direct,
@@ -481,17 +471,22 @@ impl Tree {
 }
 
 pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Result {
+    if kind == "messages" {
+        policy::require(req.auth.policy.actions.allows("message.send"))?;
+    } else {
+        policy::require(req.auth.policy.actions.allows("resource.read"))?;
+    }
     let read_only = match req.body.get("read_only") {
         None => false,
         Some(Value::Bool(v)) => *v,
         _ => return Err(invalid("Expected read_only boolean")),
     };
-    let mut tree = Tree::open(app, req, space, a, read_only)?;
-    if !req.key.is_empty() {
+    if kind == "messages" || !req.key.is_empty() {
         check_text(&req.key, 160, "Idempotency-Key")?;
-        if let Some(v) = tree.receipt(&tree.db, req)? {
-            return Ok(v);
-        }
+    }
+    let mut tree = Tree::open(app, req, space, a, read_only)?;
+    if let Some(saved) = tree.receipt(&tree.db, req)? {
+        return Ok(saved);
     }
     let v = match kind {
         "exec" => return shell::run(tree, req),
@@ -502,10 +497,8 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
         "messages" => {
             let msg: messages::SendInput =
                 serde_json::from_value(req.body.clone()).map_err(|_| invalid("Invalid message"))?;
-            if msg.channel.is_some() {
-                return Err(invalid(
-                    "Use resource and actor recipients without --channel",
-                ));
+            if msg.to.is_some() == msg.reply_to.is_some() {
+                return Err(invalid("Supply either to or reply_to"));
             }
             tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?
         }
@@ -514,21 +507,35 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
     if v.to_string().len() > 32 * 1024 * 1024 {
         return Err(invalid("Result too large. Narrow the request"));
     }
-    tree.finish(req, v)
+    let result = tree.finish(req, v);
+    app.workers.recycle(tree.space, tree.db);
+    result
 }
 
 // Match historical subscription patterns against the path at publication.
 pub fn register(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    // SQLite auxiliary data is discarded when the pattern comes from a
+    // column. Reuse compiled globs across event rows on this connection.
+    let patterns = std::cell::RefCell::new(Map::<String, globset::GlobMatcher>::new());
     db.create_scalar_function(
         "nuum_match",
         2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let matcher = ctx.get_or_create_aux(0, |value| -> rusqlite::Result<_> {
-                ops::pattern(value.as_str()?).map_err(|_| rusqlite::Error::InvalidQuery)
-            })?;
-            Ok(matcher.is_match(ctx.get_raw(1).as_str()?))
+        move |ctx| {
+            let key = ctx.get_raw(0).as_str()?;
+            let path = ctx.get_raw(1).as_str()?;
+            let mut cache = patterns.borrow_mut();
+            if let Some(matcher) = cache.get(key) {
+                return Ok(matcher.is_match(path));
+            }
+            let matcher = ops::pattern(key).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let matched = matcher.is_match(path);
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key.to_owned(), matcher);
+            Ok(matched)
         },
     )?;
     Ok(())

@@ -1,12 +1,12 @@
 # Search deliveries, page by ordinal and mark read
 
 One inbox per actor spans all spaces. It holds routed copies, including after
-you leave. It excludes channel history from before you joined. Keep a connector
+you leave. Tracking starts with future events. Keep a connector
 running to route new messages.
 
 ```sh
 nuum --json inbox --unread --limit 10
-nuum inbox --channel ch-12345 --since 2h --search "release"
+nuum inbox --space uu12345 --since 2h --search "release"
 nuum inbox --from iam-7h2k9 --before 42
 nuum inbox --thread msg-123456789abc
 ```

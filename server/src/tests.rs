@@ -121,17 +121,15 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         .run(space, |log| {
             log.execute_batch(
                 "
-            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,catch_up_ms) VALUES
-                (1,'join','subscription.joined','iam-abcde','ch-abcde',0,NULL),
-                (135,'policy','subscription.joined','iam-abcde','ch-abcde',0,1),
-                (139,'leave','subscription.left','iam-abcde','ch-abcde',0,NULL),
-                (9000,'rejoin','subscription.joined','iam-abcde','ch-abcde',0,NULL);
+            INSERT INTO events(seq,id,type,actor_id,resource_id,created_ms) VALUES
+                (1,'start','resource.track','iam-abcde','res-abcdefgh',0),
+                (135,'stop','resource.untrack','iam-abcde','res-abcdefgh',0),
+                (9000,'again','resource.track','iam-abcde','/docs/**',0);
             WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<140)
-            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,tldr,thread_id)
-                SELECT i,'msg-'||i,'message','iam-other','ch-abcde',0,'post','msg-'||i
-                FROM n WHERE i NOT IN (135,139);
-            INSERT INTO events(seq,id,type,actor_id,channel_id,created_ms,tldr,thread_id)
-                VALUES(9001,'late','message','iam-other','ch-abcde',0,'late','late');
+            INSERT INTO events(seq,id,type,actor_id,resource_id,created_ms,tldr,thread_id)
+                SELECT i,'msg-'||i,'message','iam-other','res-abcdefgh',unixepoch()*1000,'post','msg-'||i
+                FROM (SELECT i FROM n WHERE i!=135 UNION ALL SELECT 9001);
+            INSERT INTO event_targets SELECT seq,resource_id,'/docs/a' FROM events WHERE type='message';
             INSERT INTO event_recipients(event_seq,actor_id)
                 VALUES (2,'iam-abcde'),(137,'iam-abcde'),(140,'iam-abcde');
         ",

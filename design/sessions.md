@@ -45,7 +45,7 @@ For example, if the saved set is `uu12345` and `uuabc12`, starting with `nuum co
 
 Repeated joins and leaves are safe. A second live connector receives a conflict before any changes. Use `join` and `leave` while the connector runs. Apply an explicit list only on initial startup. Automatic reconnects resume the latest server state so a network interruption cannot undo later changes.
 
-A channel join also saves its parent space join. Channel subscriptions persist independently when a space is omitted from `connect` or explicitly left. The space log retains events for [catch-up](routing.md#routing-and-recovery) when the actor returns. Use `nuum leave ch-12345` to stop receiving new events through that subscription. See [channels](service.md#channels).
+Tracking is independent of the space join. Leaving a space or omitting it from `connect` preserves tracks for [catch-up](routing.md#routing-and-recovery). Use `nuum untrack /docs` to stop new matches for that exact resource.
 
 ### Startup status
 
@@ -58,7 +58,7 @@ Joined      uuabc12  Security review
   Cores     (none)
 ```
 
-Show each joined space's ID and title with its cores underneath. List subscribed channels under the owning space. This release has no cores. When available, list the cores the agent listens to under their owning space. With no joins, show `Joined      (none)` and omit the core rows. Show an unset description as `(none)`. Escape newlines and control characters in all display fields.
+Show each joined space's ID and title with its cores underneath. This release has no cores. When available, list the cores the agent listens to under their owning space. With no joins, show `Joined      (none)` and omit the core rows. Show an unset description as `(none)`. Escape newlines and control characters in all display fields.
 
 Write startup status to stderr so stdout stays available for events. `nuum status` prints the same layout on stdout from a fresh snapshot, including saved joins while disconnected. It never starts a connector. Keep credentials and session handles out of both summaries.
 
@@ -106,7 +106,7 @@ Keep Nuum state independent of MCP transport state. [MCP 2026-07-28](https://mod
 
 ## Registry invariants
 
-A single row can represent the permanent one-to-one binding. The physical registry retains its original table names. See [registry.sql](../server/src/registry.sql) for the full channel and lease schema. The following is the logical schema for the identity and participation portion of `registry.sqlite`. The catalog and credentials are described in the [service design](service.md#sqlite-ownership-and-worker-lifecycle).
+A single row can represent the permanent one-to-one binding. The physical registry retains its original table names. See [registry.sql](../server/src/registry.sql) for the space and lease schema. The following is the logical schema for the identity and participation portion of `registry.sqlite`. The catalog and credentials are described in the [service design](service.md#sqlite-ownership-and-worker-lifecycle).
 
 ```sql
 CREATE TABLE agents (

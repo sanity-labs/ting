@@ -46,10 +46,7 @@ fn change(
     if kind == "resource.assigned"
         && let Some(to) = n.meta["assignee"].as_str().filter(|v| *v != a)
     {
-        tx.execute(
-            "INSERT INTO event_recipients VALUES(?,?,1)",
-            params![seq, to],
-        )?;
+        tx.execute("INSERT INTO event_recipients VALUES(?,?)", params![seq, to])?;
     }
     Ok(())
 }
@@ -115,7 +112,10 @@ impl Tree {
         {
             return Err(conflict("Subscriptions changed during execution"));
         }
-        let mut q=tx.prepare("SELECT path,resource,revision,actor,created FROM changes JOIN commits ON seq=commit_seq WHERE commit_seq>? ORDER BY seq DESC LIMIT 32769")?;
+        if self.paths.is_empty() && self.dirs.is_empty() && self.scopes.is_empty() {
+            return Ok(());
+        }
+        let mut q=tx.prepare_cached("SELECT path,resource,revision,actor,created FROM changes JOIN commits ON seq=commit_seq WHERE commit_seq>? ORDER BY seq DESC LIMIT 32769")?;
         let mut rows = q.query([self.base])?;
         let mut conflicts = Map::new();
         let mut count = 0;
@@ -269,16 +269,13 @@ impl Tree {
                     if *on && !key.starts_with('/') {
                         Self::live(tx, key)?;
                     }
-                    if *on {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO trackers VALUES(?,?)",
-                            params![self.actor, key],
-                        )?;
+                    let sql = if *on {
+                        "INSERT OR IGNORE INTO trackers VALUES(?,?)"
                     } else {
-                        tx.execute(
-                            "DELETE FROM trackers WHERE actor=? AND target=?",
-                            params![self.actor, key],
-                        )?;
+                        "DELETE FROM trackers WHERE actor=? AND target=?"
+                    };
+                    if tx.execute(sql, params![self.actor, key])? == 0 {
+                        continue;
                     }
                     tx.execute("INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
                         params![id("evt-",12),if *on{"resource.track"}else{"resource.untrack"},self.actor,at,key])?;
@@ -295,9 +292,17 @@ impl Tree {
                     tx.execute("INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id) VALUES(?,'message',?,?,?,?,?,?)",params![mid,self.actor,at,thread,reply,tldr,resources.first()])?;
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
-                        self.check_actor(reg, actor)?;
+                        if resources.is_empty() {
+                            if !sessions::active(reg, &self.space, actor)? {
+                                return Err(invalid(format!(
+                                    "{actor} is not an active space member"
+                                )));
+                            }
+                        } else {
+                            self.check_actor(reg, actor)?;
+                        }
                         tx.execute(
-                            "INSERT INTO event_recipients VALUES(?,?,1)",
+                            "INSERT INTO event_recipients VALUES(?,?)",
                             params![seq, actor],
                         )?;
                     }
@@ -341,11 +346,10 @@ impl Tree {
             return Ok(None);
         }
         let found = db
-            .query_row(
-                "SELECT digest,receipt FROM commits WHERE actor=? AND request=?",
-                params![self.actor, req.key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
+            .prepare_cached("SELECT digest,receipt FROM commits WHERE actor=? AND request=?")?
+            .query_row(params![self.actor, req.key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .optional()?;
         if let Some((digest, result)) = found {
             if digest != self.digest(req) {
@@ -369,6 +373,8 @@ impl Tree {
             return Err(invalid(err));
         }
         self.reduce()?;
+        // End the snapshot before taking the writer or reusing the reader.
+        self.db.execute_batch("ROLLBACK")?;
         if self.actions.is_empty() && self.staged.is_empty() {
             access(&*self.app.db()?, req, &self.space, &self.actor)?;
             return Ok(out);
@@ -376,9 +382,6 @@ impl Tree {
         if self.readonly {
             return Err(invalid("Read-only execution"));
         }
-        // A reader never upgrades to a writer. WAL permits unrelated
-        // commits between closing this snapshot and taking the writer.
-        self.db.execute_batch("ROLLBACK")?;
         let key = (!req.key.is_empty()).then_some(&req.key);
         let digest = key.map(|_| self.digest(req));
         let message = req.body["message"].as_str();
@@ -390,41 +393,82 @@ impl Tree {
             .iter()
             .any(|a| matches!(a, Effect::Send { .. }));
         let notify = is_send || !self.staged.is_empty();
-        let result=self.app.workers.run(&self.space,|db|{
-            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            access(&*self.app.db()?,req,&self.space,&self.actor)?;
-            if let Some(saved)=self.receipt(&tx,req)?{return Ok(saved)}
+        self.app.workers.run(&self.space, |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(saved) = self.receipt(&tx, req)? {
+                return Ok(saved);
+            }
             self.validate(&tx)?;
-            let at=now();
-            let cid=id("cmt-",12);
-            out["commit"]=json!(cid);
-            tx.execute(
+            let at = now();
+            let cid = id("cmt-", 12);
+            out["commit"] = json!(cid);
+            tx.prepare_cached(
                 "INSERT INTO commits(id,actor,created,message,request,digest,receipt)
                  VALUES(?,?,?,?,?,?,?)",
-                params![cid,self.actor,at,message,key,digest,key.map(|_|out.to_string())]
-            )?;
-            let seq=tx.last_insert_rowid();
-            self.publish(&tx,at,seq)?;
+            )?
+            .execute(params![
+                cid,
+                self.actor,
+                at,
+                message,
+                key,
+                digest,
+                key.map(|_| out.to_string())
+            ])?;
+            let seq = tx.last_insert_rowid();
+            let before = if notify {
+                Some(
+                    tx.prepare_cached("SELECT coalesce(max(seq),0) FROM events")?
+                        .query_row([], |r| r.get::<_, i64>(0))?,
+                )
+            } else {
+                None
+            };
+            if !self.staged.is_empty() {
+                self.publish(&tx, at, seq)?;
+            }
             // Keep the shared registry unlocked during tree and index work.
-            let reg=self.app.db()?;
-            access(&reg,req,&self.space,&self.actor)?;
-            for a in &self.addressed{self.check_actor(&reg,a)?;}
-            self.effects(&tx,&reg,at)?;
-            auth::user(&reg,req)?;
-            tx.commit()?;
+            let reg = self.app.db()?;
+            access(&reg, req, &self.space, &self.actor)?;
+            for actor in &self.addressed {
+                self.check_actor(&reg, actor)?;
+            }
+            self.effects(&tx, &reg, at)?;
             drop(reg);
-            if is_send{
-                messages::published(&self.app,&self.space,&self.actor,at)?
-            }else if notify{
-                self.app.db()?.execute(
-                   "INSERT INTO activity VALUES(?,1) ON CONFLICT(nuum_id) DO UPDATE SET revision=revision+1",
-                   [&self.space])?;
+            let wake = match before {
+                Some(seq) => listeners(&tx, seq)?,
+                None => vec![],
+            };
+            auth::user(&*self.app.db()?, req)?;
+            tx.commit()?;
+            if notify {
+                messages::published(
+                    &self.app,
+                    &self.space,
+                    is_send.then_some(self.actor.as_str()),
+                    at,
+                )?;
+                for actor in wake {
+                    self.app.waits.wake(&actor);
+                }
             }
             Ok(out)
-        })?;
-        if notify {
-            self.app.waits.wake(&self.space);
-        }
-        Ok(result)
+        })
     }
+}
+
+// Exact targets use the ID index. Only patterns need to match paths.
+// Deduplicate after the range scans to avoid a full scan in actor order.
+// Replay checks tracking at the event sequence.
+fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
+    strings(
+        db,
+        "SELECT DISTINCT actor_id FROM (
+         SELECT actor_id FROM event_recipients WHERE event_seq>?1
+         UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
+            WHERE t.seq>?1 AND s.target=t.resource
+         UNION ALL SELECT actor FROM event_targets t CROSS JOIN trackers s
+            WHERE t.seq>?1 AND s.target GLOB '/*' AND nuum_match(s.target,t.path))",
+        [after],
+    )
 }

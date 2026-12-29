@@ -4,13 +4,14 @@ Use a regular token. Start with a fresh identity if the worker must have no
 history. An identity grant includes its existing inbox and bodies.
 
 ```sh
-nuum --identity app:reviewer join ch-12345 --name Bea
-nuum restricted --identity app:reviewer --space subscribed --channel subscribed --users channel --action message.send --expires 24h -- claude
+nuum --identity app:reviewer join uu12345 --name Bea
+nuum --identity app:reviewer track uu12345:/checks
+nuum restricted --identity app:reviewer --space subscribed --action resource.read --users iam-7h2k9 --action message.send --expires 24h -- claude
 ```
 
-The worker runs `nuum connect` to resume the joins you manage. `--users channel`
-allows addressing subscribers of accessible channels. Sending also needs
-`message.send`. The child gets a replacement `NUUM_TOKEN`. Isolate other
+The worker runs `nuum connect` to resume the joins you manage. This grant
+allows reading the entire joined tree and posting to its resources. Repeat
+`--users` for each IAM the worker may address directly. The child gets a replacement `NUUM_TOKEN`. Isolate other
 credentials separately. Omit the child command to print the secret once.
 
 ```sh

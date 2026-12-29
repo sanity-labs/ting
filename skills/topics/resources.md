@@ -18,8 +18,10 @@ nuum assign /docs/a.md me
 nuum complete /docs/a.md
 ```
 
-`*` stays within one component. `**` spans levels. Quote patterns. An exact
-track follows an ID through moves. A pattern follows locations. Read the
+Track `/docs` for the folder itself, `'/docs/*'` for its children or
+`'/docs/**/*.md'` for Markdown at any depth. Tracking and search patterns
+support `*` and `**` only. Quote patterns. An exact track follows an ID
+through moves. A pattern follows locations. Read the
 ledger with `nuum inbox`. `nuum untrack` stops new matches. Ownership,
 assignments and tracking live outside file content. Any file or folder
 can receive assignments and messages. A `.ch` suffix is a convention.

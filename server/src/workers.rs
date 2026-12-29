@@ -9,11 +9,18 @@ struct Slot {
     db: Option<Connection>,
     last_use: Option<Instant>,
 }
+struct Reader {
+    space: String,
+    db: Connection,
+    last_use: Instant,
+}
+
 #[derive(Clone)]
 pub struct Pool {
     dir: PathBuf,
     idle: Duration,
     actors: bool,
+    readers: Arc<Mutex<Vec<Reader>>>,
     slots: Arc<Mutex<HashMap<String, Arc<Mutex<Slot>>>>>,
 }
 impl Pool {
@@ -22,6 +29,7 @@ impl Pool {
             dir,
             idle,
             actors: false,
+            readers: Default::default(),
             slots: Default::default(),
         }
     }
@@ -77,7 +85,37 @@ impl Pool {
         result
     }
 
+    // Cache handles, never snapshots. Readers need no writer lock.
+    pub fn reader(&self, space: &str) -> Result<Connection> {
+        {
+            let mut idle = self.readers.lock().map_err(|_| unavailable())?;
+            if let Some(i) = idle.iter().rposition(|r| r.space == space) {
+                return Ok(idle.swap_remove(i).db);
+            }
+        }
+        let db = Connection::open_with_flags(self.path(space)?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        verify(&db, space)?;
+        db.execute_batch("PRAGMA temp_store=MEMORY")?;
+        Ok(db)
+    }
+
+    pub fn recycle(&self, space: String, db: Connection) {
+        if db.is_autocommit()
+            && let Ok(mut idle) = self.readers.lock()
+            && idle.len() < 32
+        {
+            idle.push(Reader {
+                space,
+                db,
+                last_use: Instant::now(),
+            });
+        }
+    }
+
     pub fn retire(&self) {
+        if let Ok(mut idle) = self.readers.lock() {
+            idle.retain(|r| r.last_use.elapsed() < self.idle);
+        }
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
@@ -101,41 +139,10 @@ impl Pool {
 }
 fn verify(db: &Connection, uu: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !matches!(version, 1..=4)
-        || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+    if version != 5 || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
     {
         return Err(unavailable());
     }
-    if version == 1 {
-        // All deliveries before channels were explicitly addressed.
-        db.execute_batch("BEGIN;
-            ALTER TABLE messages ADD COLUMN channel_id TEXT;
-            ALTER TABLE recipients ADD COLUMN direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0,1));
-            PRAGMA user_version=2;
-            COMMIT;")?;
-    }
-    if version < 3 {
-        db.execute_batch(include_str!("nuum.sql"))?;
-        db.execute_batch(include_str!("upgrade_space.sql"))?;
-    } else if version == 3 {
-        db.execute_batch(
-            "BEGIN;
-            ALTER TABLE event_bodies RENAME TO old_bodies;
-            CREATE TABLE event_bodies(
-                event_seq INTEGER PRIMARY KEY REFERENCES events(seq), body TEXT NOT NULL,
-                body_id TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(32))))
-            ) STRICT;
-            INSERT INTO event_bodies(event_seq,body) SELECT event_seq,body FROM old_bodies;
-            DROP TABLE old_bodies;
-            PRAGMA user_version=4;
-            COMMIT;",
-        )?;
-    }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS by_recipient ON event_recipients(actor_id,event_seq);
-        CREATE INDEX IF NOT EXISTS channel_posts ON events(channel_id,seq) WHERE type='message';",
-    )?;
-    db.execute_batch(include_str!("tree/schema.sql"))?;
     tree::register(db)?;
     Ok(())
 }
@@ -147,19 +154,10 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
             db.execute_batch(include_str!("actor.sql"))?;
             db.execute("INSERT INTO identity VALUES(?)", [uu])?;
             db.execute_batch("COMMIT")?;
-        } else if !matches!(version, 1 | 2)
+        } else if version != 2
             || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
         {
             return Err(unavailable());
-        }
-        if version == 1 {
-            db.execute_batch(
-                "BEGIN;
-            ALTER TABLE inbox ADD COLUMN body_id TEXT;
-            CREATE INDEX inbox_reference ON inbox(space,envelope->>'id');
-            PRAGMA user_version=2;
-            COMMIT;",
-            )?;
         }
         return Ok(db);
     }

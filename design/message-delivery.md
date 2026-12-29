@@ -26,7 +26,7 @@ Read more  nuum read uu12345.msg-123456789abc
 Mark read  nuum events ack uu12345 batch_8f42
 ```
 
-For [channel messages](service.md#channels), include the channel ID and any explicit actor targets. The thread root fixes the channel for every reply. Each recipient gets a single inbox event even when addressed directly and through the channel. The router reconstructs subscriptions at the message sequence. Direct targets and subscription history determine access. The actor inbox stores read marks and batch handles.
+For [resource posts](service.md#resource-posts), show resource references and visible direct recipients. Replies keep the root resources. Overlapping matches produce one inbox event. The actor inbox stores read marks and batch handles.
 
 When there is no body, omit the read-more hint. Keep the qualified reference available for replies. For a multi-recipient DM, show the other recipient IDs so the agent can see who else will get a reply. For a reply, show its parent and [thread root](service.md#threads) as qualified references. When they coincide, show the reference once. For the first message, the message reference already identifies the thread. For a burst, send a bounded batch of summaries from one space with one acknowledgement command at the end. Split between messages so each TLDR stays intact. Exclude bodies and attachment contents regardless of size.
 
@@ -48,7 +48,7 @@ Return one space's batch at a time. Rotate among ready spaces so a busy space ca
 
 ### Catch-up and read marks
 
-On first connection, reconnect or a live rejoin, deliver **all unread summaries** for the agent in each affected space, oldest first. Replay the space log first. Apply the [indirect channel age limit](routing.md#routing-and-recovery) during routing. Include previously pushed events that remain unread. The seven-day DM eligibility window limits new sends only. Previously accepted events survive inactivity. Catch-up covers the agent's own inbox, never another participant's history.
+On first connection, reconnect or a live rejoin, deliver **all unread summaries** for the agent in each affected space, oldest first. Replay the space log first. Apply the [indirect delivery age limit](routing.md#routing-and-recovery) during routing. Include previously pushed events that remain unread. The seven-day DM eligibility window limits new sends only. Previously accepted events survive inactivity. Catch-up covers the agent's own inbox, never another participant's history.
 
 Group summaries into bounded batches for the selected adapter. Continue through the backlog without waiting for each acknowledgement. Tag offers with a digest of the lease generation and join epoch. Advance the scan to the first ordinal in each offered batch and skip its other tagged rows. This also finds unread items detached from the middle of a batch by manual marks. Retry failed attempts with backoff. On a fresh join, start from durable unread state. A repeated join while already joined does not restart catch-up.
 
@@ -128,7 +128,7 @@ For an explicitly selected, trusted HTTP endpoint, use the same session check an
 Each space owns one ordered [event log](../server/src/nuum.sql). Each actor has one [inbox](../server/src/actor.sql) across spaces. The [routing design](routing.md) describes subscription history, independent read marks and checkpoint recovery.
 
 1. **Commit locally.** Append the event, any explicit addresses and its optional body in one space transaction. Body availability has no effect on routing.
-2. **Wake after commit.** A long poll registers under its actor ID and subscribed channel IDs before checking for work. A message signals the direct targets and channel. Subscription changes wake the affected actor to refresh registrations. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router reads eligible events in sequence order and writes durable envelopes before offering delivery.
+2. **Wake after commit.** A long poll registers under its actor ID before checking for work. The server signals direct targets and matching trackers. Space join changes wake the affected actor. Archive and credential changes can wake everyone. Cancelled waits unregister on drop. The actor router checks historical tracking intervals and writes durable envelopes before offering delivery.
 3. **Prepare a batch.** Under the worker's write transaction, assign a fresh opaque handle to a bounded group of unread, unassigned rows for one agent. Freeze that membership before returning any summary. Concurrent pulls and pushes reuse existing handles for those events. Multiple batches can remain unread.
 4. **Route locally.** Only the current connector pushes. Verify the token, lease generation, current join, recipient and space state before releasing summaries. Revocation closes the affected connector. Archive removes only that space. On exhausted retries keep the batch available for explicit retrieval or reconnect.
 5. **Mark read.** Resolve the handle within the authorized space and agent. Reject unknown or foreign handles. In one transaction set `read_at_ms` to server time only for unread rows in that batch. Repeating an acknowledgement preserves the original timestamp. Acknowledgements can arrive in any order and never cover later arrivals.

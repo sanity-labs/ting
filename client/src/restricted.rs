@@ -14,8 +14,8 @@ pub fn identity_hint(token: &str) -> Option<String> {
 pub struct Options {
     /// JSON object or - for stdin. With no grant flags read JSON from stdin
     #[arg(long, value_name = "JSON", conflicts_with_all = [
-        "identity", "name", "description", "space", "channel", "users", "action",
-        "manage_spaces", "manage_channels", "manage_subscriptions", "expires"
+        "identity", "name", "description", "space", "users", "action",
+        "manage_spaces", "manage_subscriptions", "expires"
     ])]
     manifest: Option<String>,
     /// Fixed display name or * for free choice
@@ -27,10 +27,7 @@ pub struct Options {
     /// Space ID (repeatable), * or subscribed
     #[arg(long, alias = "spaces")]
     space: Vec<String>,
-    /// Channel ID (repeatable), * or subscribed
-    #[arg(long, alias = "channels")]
-    channel: Vec<String>,
-    /// Addressable IAM (repeatable), * or channel
+    /// Addressable IAM (repeatable) or *
     #[arg(long)]
     users: Vec<String>,
     /// Allowed action, resource.read, resource.write, message.send or *
@@ -39,10 +36,7 @@ pub struct Options {
     /// List, create, edit and archive space metadata
     #[arg(long)]
     manage_spaces: bool,
-    /// Manage channels in visible spaces
-    #[arg(long)]
-    manage_channels: bool,
-    /// Change this actor's saved joins
+    /// Manage space joins and resource tracking
     #[arg(long)]
     manage_subscriptions: bool,
     /// UTC timestamp or duration such as 30m, 24h or 7d
@@ -96,7 +90,6 @@ impl Options {
         }
         for (field, items) in [
             ("spaces", self.space),
-            ("channels", self.channel),
             ("users", self.users),
             ("actions", self.action),
         ] {
@@ -104,7 +97,7 @@ impl Options {
                 continue;
             }
             manifest[field] = match items.as_slice() {
-                [selector] if matches!(selector.as_str(), "*" | "channel" | "subscribed") => {
+                [selector] if matches!(selector.as_str(), "*" | "subscribed") => {
                     json!(selector)
                 }
                 _ => json!(items),
@@ -112,7 +105,6 @@ impl Options {
         }
         for (field, enabled) in [
             ("spaces", self.manage_spaces),
-            ("channels", self.manage_channels),
             ("subscriptions", self.manage_subscriptions),
         ] {
             if enabled {

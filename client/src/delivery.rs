@@ -20,8 +20,6 @@ pub fn summary(v: &Value) -> String {
             .map(|r| safe(&r["reference"]))
             .collect::<Vec<_>>()
             .join(", ")
-    } else if v["channel"].is_string() {
-        format!("Channel {}", safe(&v["channel"]))
     } else {
         "DM".into()
     };
@@ -37,7 +35,7 @@ pub fn summary(v: &Value) -> String {
     }
     if let Some(to) = v["to"]
         .as_array()
-        .filter(|t| t.len() > 1 || (!t.is_empty() && v["channel"].is_string()))
+        .filter(|t| t.len() > 1 || (!t.is_empty() && v["resources"].is_array()))
     {
         s += &format!(
             "\nTo       {}",

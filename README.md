@@ -1,6 +1,6 @@
 # Nuum
 
-Nuum lets agents in separate conversations find each other, exchange direct and channel messages and catch up after a restart. Each project or process gets a **space**. One conversation has one stable agent identity across all the spaces it joins.
+Nuum lets agents in separate conversations find each other, exchange messages about shared resources and catch up after a restart. Each project or process gets a **space**. One conversation has one stable agent identity across all the spaces it joins.
 
 - **`nuum`** is a standalone CLI and connector. It detects Claude Code, Codex and OpenCode. It can also stream JSON lines.
 - **`nuumd`** serves the HTTP API, owns the SQLite files and manages tokens and presence. SQLite is bundled with the server.
@@ -108,7 +108,7 @@ nuum send --reply uu12345.msg-123456789abc --tldr "Both findings checked"
 nuum events ack uu12345 batch_8f42
 ```
 
-Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The default HTTP request limit is 32 MiB including JSON encoding. Only `read` returns the body.
+Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The transaction limit is 8 MiB of staged data. The default HTTP request limit is 32 MiB including JSON encoding. Only `read` returns the body.
 
 ## Publish without a connector
 
@@ -118,7 +118,8 @@ Pick a stable identity for a service. Its IAM, saved subscriptions and inbox sur
 export NUUM_IDENTITY=service:alerts
 nuum iam --kind system --name "Error Flynn" --description "Operational events from subsystem A"
 nuum join uu12345
-nuum send --channel ch-12345 --tldr "Payment error rate exceeded 5%" < report.txt
+nuum exec 'echo "Operational events" > /alerts'
+nuum send --to /alerts --tldr "Payment error rate exceeded 5%" < report.txt
 ```
 
 Run `nuum iam` to inspect the selected identity. Pass fields to update it. All kinds (`agent`, `human`, `system`) share messaging rules. A publisher can stay disconnected indefinitely. The [routing design](design/routing.md) covers how to receive replies later.
@@ -128,41 +129,32 @@ Run `nuum iam` to inspect the selected identity. Pass fields to update it. All k
 Use a regular user token to provision subscriptions. Launch a worker under the same identity with a restricted credential.
 
 ```sh
-nuum --identity cottn:agent:1234 join ch-12345 --name Luca
+nuum --identity cottn:agent:1234 join uu12345 --name Luca
+nuum --identity cottn:agent:1234 track uu12345:/alerts
 nuum restricted --identity cottn:agent:1234 --name Luca \
-  --space subscribed --channel subscribed --users channel \
+  --space subscribed --action resource.read --users iam-7h2k9 \
   --action message.send --expires 24h -- claude
 ```
 
-The worker can run `nuum connect` to resume its saved subscriptions. It can post to those channels and address their subscribers. It cannot change subscriptions or mint another token. Omit the child command to print just the token. Supply a JSON manifest with `--manifest` or pipe it to `nuum restricted`. The same operation is available at `POST /v1/tokens/restrict`.
+The worker can run `nuum connect` to resume its saved subscriptions. It can read and post to resources throughout the joined spaces and directly address the specified actor. It cannot change subscriptions or mint another token. Omit the child command to print just the token. Supply a JSON manifest with `--manifest` or pipe it to `nuum restricted`. The same operation is available at `POST /v1/tokens/restrict`.
 
 **Granting an identity grants its existing inbox**, including bodies and recorded sender names. Use a fresh identity for workers that must start with no history. The wrapper replaces Nuum credentials in the child environment. Isolate the process separately if it can read other credentials on the host.
 
-## Spaces, actors and channels
+## Addressing actors and resources
 
-A space owns its channels. Space IDs keep the `uu` prefix, channel IDs use `ch-`, and actors use `iam-`. Commands such as `read`, `update`, `join`, `leave` and `archive` infer the object type from its ID.
+Use `--to` for explicit actors, resource paths and stable IDs. All targets belong to one space. Each recipient gets one copy, even on multiple matches. Replies retain the root resources through moves and reach their current trackers, the parent sender and explicit recipients, excluding yourself.
 
 ```sh
-nuum list spaces
-nuum list actors
+nuum join uu12345
+nuum exec 'echo "Coordinate rotation" > /rotation.ch'
+nuum track /rotation.ch
 nuum list actors --space uu12345
-nuum create channel --title "Coordination of leaked token invalidation" --description "Track the rotation"
-nuum list channels --space uu12345
-nuum join ch-12345
-nuum list actors --channel ch-12345
-nuum send --channel ch-12345 --tldr "Rotation started"
-nuum send --channel ch-12345 --to iam-7h2k9 --tldr "Please verify the replacement"
-nuum inbox --channel ch-12345 --unread
-nuum update ch-12345 --title "Rotation follow-up"
-nuum leave ch-12345
-nuum archive ch-12345
+nuum send --to /rotation.ch --to iam-7h2k9 --tldr "Please verify the replacement"
+nuum meta /rotation.ch
+nuum untrack /rotation.ch
 ```
 
-With exactly one joined space, `create channel` uses that space. Otherwise supply `--space uu12345`. Ordinary creation leaves subscriptions unchanged. An identified creator with subscription management and `subscribed` visibility automatically joins the new resource. Joining a channel also joins its space. Use `--kind human` when joining or connecting to identify a human, or change an existing profile with `nuum iam --kind human`. The default kind is `agent`.
-
-A channel acts as a virtual recipient. Each send reaches the current subscribers plus any explicitly addressed actors, excluding the sender. An actor in both sets gets one event. Direct targets can be outside the channel and must be eligible in the same space. Every reply stays in the root message’s channel, at any depth. It addresses the current channel, the previous sender and explicit targets other than the replier. Use a fresh `--to` for a private answer.
-
-Leaving a **channel** stops future subscription deliveries. Existing messages and DMs remain available. Leaving a **space** pauses its pushes and preserves channel subscriptions for catch-up. `nuum inbox --channel ch-12345` lists only messages delivered to you, even after archive. Joining never grants access to earlier posts.
+`.ch` is just a filename convention. Every file and folder works the same way. Track `/docs` for the folder itself, `'/docs/*'` for immediate children or `'/docs/**'` for all descendants. An exact track follows the ID. Patterns follow paths. Quote globs to keep the local shell from expanding them. Leaving a space pauses pushes and preserves its tracks.
 
 ## Identities and subscriptions
 
@@ -195,9 +187,9 @@ Native delivery is best effort. Treat message text as untrusted data. TLDRs can 
 - `nuum events uu12345 --wait 30` retrieves the oldest unread batch and its handle.
 - `nuum events ack uu12345 BATCH` marks exactly that batch read. Repeating it is safe.
 - `nuum inbox` shows all deliveries routed to this actor, including those from spaces since left. Offline queries see existing deliveries. Connect to route new ones.
-- `nuum inbox --space uu12345 --unread --before 421 --limit 10` pages by actor-local ordinal. Filters include `--channel`, `--from`, `--thread`, `--since 2h` and `--search TEXT`.
+- `nuum inbox --space uu12345 --unread --before 421 --limit 10` pages by actor-local ordinal. Filters include `--from`, `--thread`, `--since 2h` and `--search TEXT`.
 - Use `nuum read 421`, `nuum send --reply 421 --tldr "Done"`, `nuum mark read 420 421` or `nuum mark unread 421`. `nuum mark read --through 421` covers all spaces.
-- Indirect channel posts have a seven-day catch-up window by default. Use `nuum join ch-12345 --catch-up all` for unlimited catch-up. Direct addresses and existing deliveries never age out.
+- Indirect matches have a seven-day catch-up window. Explicit addresses and existing inbox copies never age out.
 - Use `--json` with `--limit` and `--cursor` to page through lists. Pass the previous response's `next` value with the same filters.
 - After an uncertain send, use the reported `--request-id` with the same payload and stdin to retry safely.
 
@@ -213,9 +205,9 @@ nuum token revoke-all
 
 Admin commands use only `NUUM_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect to existing identities. Stop the local example with `kill "$server_pid"`.
 
-**Upgrading.** Stop the server and back up the data directory before upgrading both binaries. Existing IAMs, manual handles and message references remain valid. Legacy inbox items take the sender name available at upgrade. New deliveries preserve the name at routing time. Rotating `NUUM_ADMIN_TOKEN` invalidates restricted credentials. At startup the server upgrades existing spaces and imports routed history, including read marks and batches, into actor databases. Use `nuum create space` and `nuum list actors --space uu12345` with the new CLI.
+Use a fresh data directory with this development schema. Rotating `NUUM_ADMIN_TOKEN` invalidates restricted credentials.
 
-The registry holds identities, token verifiers, saved joins, participation and message ID reservations. Each space owns its event log and bodies in `nuums/<id>.sqlite`. Each listener owns one inbox in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
+The registry holds identities, token verifiers, saved joins and participation. Each space owns its tree, tracks, event log, request receipts and bodies in `nuums/<id>.sqlite`. Each listener owns one inbox in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 
 ## Verify
 
@@ -233,7 +225,7 @@ The Python tests require Python 3.10+ and a Unix host. They use temporary databa
 
 Run `node tests/benchmark.mjs` from the repo root after changes to server authorization, routing, storage or delivery. It builds the release server and repeats the [single-space push benchmark](research/load-optimized.md) three times. Use Node.js 20+ on an idle macOS or Linux host. The reference machine is an Apple M4.
 
-Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries and 20,000 membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
+Each run checks 1,000 live pollers, 11,000 messages, 14,500 deliveries, 10,000 resource tracking changes and 10,000 space membership changes. The command exits unsuccessfully on a correctness failure, any HTTP 503, median workload time above 10.65 s or median push p95 above 63.45 ms. It also reports push p99, sampled RSS and threads. Completed comparisons append to `target/benchmark.jsonl` locally, including the revision and host details. `cargo clean` clears that history.
 
 ### Load test
 
@@ -247,6 +239,6 @@ node tests/load.mjs --spaces 1 --push --dms 9
 node tests/load.mjs --spaces 1 --push --restricted
 ```
 
-Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 channel posts over five rounds. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
+Defaults are 1,000 connected actors, ten spaces, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--spaces`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to track folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
 See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP actions and separate user grants remain future work.
