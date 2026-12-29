@@ -1,24 +1,26 @@
 # One feed per actor
 
-The feed is the actor’s permanent ledger of deliveries across spaces. A space owns the source events and subscriptions. An actor owns the copies, ordinals, batches and read marks. Leaving a space pauses delivery and preserves its subscriptions. Joining resumes catch-up. No subscription or reason crosses the space boundary when a message is sent.
+The feed is the actor’s permanent ledger of deliveries across spaces. A space owns the source events and subscriptions. An actor owns the copies, ordinals and one durable delivery cursor. Leaving a space pauses ingestion and preserves its subscriptions. Joining resumes catch-up. No subscription or reason crosses the space boundary when a message is sent.
 
 ## Consumption
 
 ```sh
-nuum feed --unread --since 2h --limit 20
+nuum feed --since 2h --limit 20
 nuum feed --space uu12345 --before 421
 nuum feed show 421
 nuum feed show 421 --subscriptions
-nuum feed mark read 421
-nuum feed mark unread 421
-nuum feed mark read --through 421
-nuum feed poll --wait 30
-nuum feed ack BATCH
+nuum feed poll --after 421 --wait 30
 ```
 
-Lists are newest first. Keep sender, thread, summary search, time, ordinal and cursor filters. A list shows saved deliveries and can refresh an active connection. A manual poll can route without a connector, returns the oldest unread batch across joined spaces and accepts an optional `--space`. Repeating it before acknowledgement can return the same batch. Batch IDs belong to one actor. Acknowledging a batch is idempotent. The connector uses its existing lease and offer positions.
+Lists are newest first. Keep sender, thread, summary search, time, ordinal and pagination filters. A list shows saved deliveries and can refresh an active connection. `feed show` includes the original envelope, body, routing time, direct delivery flag and every matching subscription with its private reason. `--subscriptions` selects only the delivery explanation. `nuum read uu12345.msg-123456789abc` reads a source event or authorized copy by reference. `nuum send --reply 421` resolves a feed ordinal.
 
-`feed show` includes the original envelope, body, routing time, read state, direct delivery flag and every matching subscription with its private reason. `--subscriptions` selects only the delivery explanation. Neither operation marks the item read. `nuum read uu12345.msg-123456789abc` reads a source event or authorized copy by reference. `nuum send --reply 421` still resolves a feed ordinal.
+## One delivery cursor
+
+`nuum connect` consumes the entire feed in increasing ordinal order, including copies from spaces since left or archived. The actor database stores the last successfully delivered ordinal, initially zero. Independent per-space source checkpoints govern ingestion. A later join can append older events at new ordinals. Gaps are valid.
+
+The active connector fetches up to four summaries from `GET /v1/connection/events`. Only after the adapter succeeds or stdout flushes does it report the last ordinal to `POST /v1/connection/delivered` as `{"through":421}`. The server checks the lease and the offered range before advancing. A failed handoff blocks later events. A crash between handoff and persistence can repeat summaries. The cursor records transport success. Tasks will represent work requiring action.
+
+Manual consumers use `GET /v1/feed/poll?after=421&wait=30`. This can ingest visible joined spaces without a connector. It reads saved copies in ascending order after the exclusive bound (default zero), optionally filtered by `--space`. Follow the returned `next` ordinal after processing, keeping a separate position per filter. A timeout returns null. Browsing and polling leave the connector cursor unchanged.
 
 ## Subscriptions
 
@@ -39,4 +41,4 @@ List active subscriptions in visible joined spaces, including unmatched globs an
 
 The space writer orders subscription changes with edits and posts. The router combines direct addresses with eligible matches at publication, deduplicates by event and records every contributing subscription ID. Keep details out of pushes. Resolve historical annotations on demand from retained space rows, including after cancellation, moves, or loss of source access. Never expose another actor’s annotations. Direct deliveries bypass the seven-day indirect catch-up limit.
 
-The HTTP surface uses `/v1/feed` for listing, inspecting, marking, polling, acknowledging and listing subscriptions. Space-scoped subscription mutations share the resource transaction API. See [routing](routing.md) for replay and [resources](resources.md) for selectors.
+The HTTP surface uses `/v1/feed` for browsing, inspection, polling and subscription discovery. Space-scoped subscription mutations share the resource transaction API. See [routing](routing.md) for replay and [resources](resources.md) for selectors.
