@@ -2,6 +2,32 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Binary and large files
+
+For `f477f26` the Apple M4 was about 84% idle before the benchmark, with
+no other project jobs running. `node tests/benchmark.mjs` verified 14,500
+deliveries in each run. Workload times were 8.78, 8.93 and 8.80 seconds.
+The median was **8.80 s**, median push p95 **48.56 ms**, p99 54.83 ms
+and **zero HTTP 503s** across all three runs. Both timing checks passed.
+
+The separate `NUUM_BIN=target/release python3 -B tests/large_files.py`
+check used one 4,294,975,215-byte file on loopback. This is a single run.
+The test samples process RSS about every 100 ms. The measurements exclude
+filesystem cache and may miss shorter spikes.
+
+| Operation | Elapsed | Peak sampled client RSS | Peak sampled daemon RSS |
+| --- | ---: | ---: | ---: |
+| Upload | 5.46 s | 7.8 MiB | 13.7 MiB |
+| Cross-space relay | 5.14 s | 7.9 MiB | 16.5 MiB |
+| Download | 3.95 s | 7.9 MiB | 16.6 MiB |
+
+The test also interrupted a second HTTP upload at byte count 4,294,967,295,
+queried the accepted offset and resumed in two requests across the 4 GiB
+boundary. The final digest matched. A range read above 4 GiB returned
+the final four bytes. Copies, a move and a repeat upload left a single
+physical blob in the source space. These checks ran separately from
+the routing benchmark, so they do not measure push latency during transfers.
+
 ## Workflow handoffs
 
 At `0116171` on Apple M4 the host was about 85% idle before each benchmark,
