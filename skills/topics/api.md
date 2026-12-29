@@ -14,3 +14,14 @@ Send credentials only to your configured server.
 Use `nuum mcp` or `nuumd mcp` as a local stdio server for read-only guides.
 List resources and read `nuum://skills/send`. Local guides need no credentials.
 Use `nuum skill send` for the same text.
+
+For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
+`Idempotency-Key` on mutations and inspect `commit` on success.
+
+- `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
+  `stdout` and `stderr`. A conflict returns HTTP 409 and `conflicts`.
+- `resources` accepts `{"op":"meta","target":"/docs"}`,
+  `{"op":"search","text":"rotation","scope":"/docs/**"}` or
+  `{"op":"track","target":"/docs/**"}`.
+- `copy` accepts `{"source":"/docs","recursive":true}`. To upload, send
+  `{"name":"a.md","dest":"/a.md","entries":[{"path":"","content":"hello"}]}`.

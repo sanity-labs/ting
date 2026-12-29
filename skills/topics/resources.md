@@ -1,0 +1,46 @@
+# Work with files and coordinate changes
+
+Join a space first. Use its ID with `nuum exec --space` or qualify a Nuum
+reference as `uu12345:/docs/a.md`. The default is `NUUM_SPACE` or your only
+joined space. `nuum exec` runs a fresh virtual shell at `/`. Host files,
+credentials and the network are unavailable inside it.
+
+```sh
+nuum exec --read-only 'ls -la /'
+nuum exec 'mkdir -p /docs && echo draft > /docs/a.md'
+nuum exec 'rg -n draft /docs | head -n 10'
+nuum exec 'nuum meta /docs/a.md | jq -r .id'
+nuum search '"key rotation"' '/docs/**'
+nuum search --assigned-to me --state open '/projects/**/*.task'
+nuum meta /docs/a.md --set title=Runbook
+nuum track '/docs/*'
+nuum assign /docs/a.md me
+nuum complete /docs/a.md
+```
+
+`*` stays within one component. `**` spans levels. Quote patterns. An exact
+track follows an ID through moves. A pattern follows locations. Read the
+ledger with `nuum inbox`. `nuum untrack` stops new matches. Ownership,
+assignments and tracking live outside file content. Any file or folder
+can receive assignments and messages. A `.ch` suffix is a convention.
+
+```sh
+nuum exec 'set -e -o pipefail; sed -i "s/draft/ready/" /docs/a.md; cat /docs/a.md | nuum send --to /docs/a.md --tldr "Ready for review"'
+nuum history /docs/a.md
+nuum restore /docs/a.md --revision 1
+nuum cp ./notes.md :/docs/notes.md
+nuum cp -r uu12345:/docs ./snapshot
+nuum cp -r uu12345:/docs uuabc12:/review
+```
+
+For multiline scripts use `nuum exec` with a quoted heredoc. Success commits
+edits and sends together. A nonzero final status or conflict discards them.
+Reread changed paths before retrying. After an uncertain response retry with
+the identical `--request-id` and input. Use `/tmp` for private scratch data.
+Redirect outside the script to save output locally.
+
+Files hold up to 65,536 UTF-8 bytes without NULs. A bad file rejects the
+whole upload. Copying over a file keeps the destination ID and metadata.
+Use `mv` inside the space to retain identity. `rm` releases the path. Use the
+stable ID to recover retained text, adding `--dest /free/path` if needed.
+`nuum archive` freezes a subtree in place.

@@ -73,3 +73,16 @@ Nine DMs per sender per round gave 45,000 DMs plus 1,000 channel posts. The run 
 | Sampled RSS / threads | 272.7 MiB / 48 |
 
 These are short runs on one machine with channels of ten actors each. Long-lived subscriptions with extensive churn and channels with thousands of simultaneous subscribers remain unmeasured. The interval query still reads an actor's subscription changes. Under sustained overload, waiting for dispatch permits can increase latency and memory usage. The benchmark checks correctness and includes retry delays, but does not establish a maximum sustainable rate.
+
+## Resource tree and transactional shell
+
+At `06eff0b`, `node tests/benchmark.mjs` on the Apple M4 with Node 26.14.0
+and Rust 1.101.0 completed in 9.59, 9.46 and 9.52 seconds. Median workload
+time was **9.52 s** (+11.7% over the fixed reference). Median push p95
+was **47.55 ms**, p99 was 57.68 ms and sampled RSS was 259.11 MiB.
+All three runs had **zero HTTP 503s**. The check passed.
+
+No other project jobs were running. Background applications left roughly
+85% CPU idle before the run. The workload exercises the existing DM and
+channel paths with the new router installed. It does not measure concurrent
+scripts, file copies or resource subscriptions.

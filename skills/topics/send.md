@@ -20,3 +20,8 @@ and explicit recipients except yourself. Start a new DM for a private answer.
 
 After an uncertain send, retry with the reported `--request-id`, identical
 arguments and identical input. Use a fresh ID for a different message.
+
+`--to` also accepts paths and stable resource IDs. Mix actors and resources
+in one space. Matching trackers and explicit actors receive one copy each.
+Replies retain all root resource IDs after moves. Use a separate message for
+a private aside. Run `nuum skill resources` for patterns and atomic sends.

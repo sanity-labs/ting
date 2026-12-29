@@ -49,6 +49,8 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `actions` | Action names or `"*"` | No actions |
 | `expires` | Absolute UTC deadline | Inherit the parent's deadline |
 
+The resource tree requires a joined identity with space visibility and `resource.read`. File and metadata edits also require `resource.write`. Posting requires `message.send` and tracking requires `manage.subscriptions`. These permissions cover the space tree. The channel selector governs the separate channel catalog. Resource ownership and assignment record responsibility without granting access.
+
 The CLI flags `--manage-spaces`, `--manage-channels` and `--manage-subscriptions` enable the corresponding permissions. Expiry only shortens the validity of existing grants. An omitted expiry adds no authority. The CLI can translate a relative duration such as `24h` into a deadline at issuance.
 
 A locked profile field supplies its value at creation. Reject conflicting values. If a stored profile conflicts with a lock, report a conflict and preserve the profile. Omitted fields preserve existing values. On creation they use the usual generated name and empty description. A restricted caller cannot bypass a lock through join, connect or profile editing.

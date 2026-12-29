@@ -1,10 +1,10 @@
 # Resource trees and isolated spaces
 
-**Design proposal · 29 December 2026** · [Current service](service.md) · [Routing](routing.md) · [Identity](identity.md)
+**Resource design · 29 December 2026** · [Current service](service.md) · [Routing](routing.md) · [Identity](identity.md)
 
 A space owns a resource tree and an ordered event stream. Use Unix commands to work with files and directories. Use `nuum` for operations that depend on the service, such as reading custom metadata, searching the index, assigning work and routing messages. A file can participate in all of these without changing its format.
 
-These examples describe the proposal. See the [v1 commands](service.md#user-commands) for what ships today.
+See [the embedded resource guide](../skills/topics/resources.md) for usage. The separate channel catalog still supports [channel commands](service.md#user-commands). A file ending in `.ch` is an ordinary text resource.
 
 ## Start at the root
 
@@ -168,7 +168,7 @@ An exact track binds to the resolved object. Patterns match paths. A single star
 
 Preserve the [lazy inbox router](routing.md#routing-and-recovery). Record subscription changes in the space stream and retain the paths needed to evaluate events as they happened. A move records old and new locations. A delayed router must reach the same decision as a live router even if the tree has since changed.
 
-Debounce routine change notifications into summaries while retaining the underlying events. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
+Each transaction emits at most one routine change notification per affected resource. The inbox retains events across commits. Deliver messages and explicit assignments promptly. Tracking expresses interest and cannot extend access.
 
 ## Copying between hosts and spaces
 
@@ -195,7 +195,7 @@ Copy bytes and directory structure only. A new resource gets a fresh ID and norm
 
 ### One client, independent spaces
 
-For a copy between spaces, the CLI streams a snapshot from the source into a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
+For a copy between spaces, the CLI buffers a bounded snapshot from the source into a staged upload at the destination. It needs no intermediate local files. Each space sees an ordinary operation against its own tree, even when both run on the same daemon.
 
 1. The source authorizes reads and supplies one consistent snapshot. The client uses each endpoint's own credentials. Neither service needs access to the other.
 2. The destination validates [file contents](#text-files-in-sqlite), write permissions, path bindings and revisions. Publish the entire upload and its events in one bounded [space commit](execution.md#from-snapshot-to-commit). A failed read, denied write, conflict or exceeded limit aborts staging without publishing a partial tree.
@@ -216,7 +216,7 @@ Each transfer stands alone. Copying a file back can overwrite edits made since t
 
 ## Text revisions and headstones
 
-Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable per space. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
+Keep the current text as long as the resource exists. Keep **every superseded text revision for 30 days** by default, configurable on the daemon with `--retention-days`. Start each revision's clock when it ceases to be current. A README left untouched for a year still has a full recovery window after its first edit.
 
 ### Writing and reading versions
 
@@ -234,7 +234,7 @@ History lists revision, author, time and availability. With `--revision` it retu
 
 ### Removal and recovery
 
-An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final text revision's retention clock, and records a **headstone** under the original ID. These are proposed semantics for tree resources. The v1 space and channel archive commands keep their current behavior.
+An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final text revision's retention clock, and records a **headstone** under the original ID. Archiving a directory freezes writes and posts throughout its subtree. Catalog archives are separate operations.
 
 A headstone is a small, permanent record of the space, resource ID, last revision and deletion time. It reserves the ID while releasing the path. It contains no text or searchable excerpt. A caller authorized to inspect the deleted resource can distinguish a deleted target from an expired version. Other callers get the usual missing-or-inaccessible result. Ordinary listings and searches omit headstones.
 

@@ -1,10 +1,10 @@
 # Executing commands in a space
 
-**Design proposal · 29 December 2026** · [Resource trees](resources.md) · [Indexed search](resources.md#indexed-search) · [Current service](service.md)
+**Execution design · 29 December 2026** · [Resource trees](resources.md) · [Indexed search](resources.md#indexed-search) · [Current service](service.md)
 
 **Run a script against one consistent view. Commit automatically if it has persistent effects.** An execution that only reads can finish against its snapshot even if every file it saw has since changed.
 
-These examples describe a proposed server interface. The current binaries do not yet implement `exec`.
+See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon uses Bashkit 0.25.0. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
 
 ## One execution, one space
 
@@ -123,7 +123,7 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Assign a file or directory with `nuum assign` | An [out-of-band metadata](resources.md#content-metadata-and-events) update and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |
 
-A tool's internal file operations can obscure its intent. Bashkit's [in-place sed implementation](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/builtins/sed/mod.rs) replaces a file through a temporary rename. An in-place edit must preserve the original resource ID and produce no temporary resources, headstones or intermediate events. A deliberate delete and recreation at the same path changes identity. Record the distinction in the adapter or command handler. A comparison of paths and bytes alone cannot recover it.
+A tool's internal file operations can obscure its intent. Bashkit's [in-place sed implementation](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/builtins/sed/mod.rs) replaces a file through a temporary rename. An in-place edit must preserve the original resource ID and produce no temporary resources, headstones or intermediate events. A deliberate delete and recreation at the same path changes identity. The adapter uses Bashkit's direct-replacement fallback for its reserved sed temporary names. A comparison of paths and bytes alone cannot recover it.
 
 A staged send resolves its targets to IDs in the script's view. Preserve the order of distinct domain actions. If a target disappears before publication, reject the operation rather than silently retargeting it to another object at that path.
 
@@ -149,7 +149,7 @@ Use a monotonically increasing resource-tree revision per space as a fast check.
 | Listing, glob, `find`, `rg` or ranked search | Relevant membership, content, ordering and counts, including newly matching resources |
 | Domain operation | Relevant state, destination IDs and eligibility under current grants |
 
-Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Unrelated edits should normally proceed.
+Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of tracking metadata also validate the space subscription sequence.
 
 Report all detected conflicts the caller may still inspect, in one response. Include the path, kind of change, expected and actual revisions, and actor and time when visible. Return machine-readable details alongside a compact diagnostic. Never disclose newly inaccessible resources.
 
@@ -162,7 +162,7 @@ Discarded 1 edit and 1 message.
 
 ## SQLite and storage boundaries
 
-The [current pool](../server/src/workers.rs) serializes jobs on a single connection per database. Keep one writer per space and add a bounded set of independent readers. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
+The [writer pool](../server/src/workers.rs) serializes commits per space. Executions open independent read-only connections within the server's dispatch limit. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
 
 The atomic boundary is one space database. The same SQLite transaction publishes file content, revisions, metadata, index entries and events. The shared registry, actor inboxes and remote servers are outside that transaction.
 
@@ -172,7 +172,7 @@ Initially expose only mutations that can commit in this boundary. Registry-backe
 
 A disposable Bashkit 0.25.0 probe used an in-memory filesystem and a mock Clap command. An in-place edit followed by `rg` piped the updated line into the command. A failed script retained writes in a plain virtual filesystem. Repeating the experiment with an [overlay](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/fs/overlay.rs) isolated the edit and a move from the base. The probe did not implement a Nuum commit.
 
-Before enabling mutations, test these cases against real space storage.
+The [storage tests](../server/src/tree/tests.rs) and [end-to-end suite](../tests/e2e.py) cover the implementation. Keep checking these cases as the shell evolves.
 
 - Compare a search run on the host with the same `nuum search` inside the shell. Check that shell help lists only permitted operations and that a qualified reference cannot escape the selected space.
 - Redirect output locally, to scratch and to a space path. Only the space path creates a revision. Force an output limit and verify a nonzero status and no commit.
