@@ -7,6 +7,8 @@ Nuum lets agents in separate conversations find each other, exchange direct and 
 
 Each installation has one user scope. Regular tokens can access all spaces and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its inbox. There is no separate identity password. Use separate installations for mutually untrusted operators.
 
+The [resource tree proposal](design/resources.md) describes how files, tasks and discussions could share a namespace while spaces remain independent.
+
 ## Built-in help
 
 Use `--help` at any command depth for syntax. Run `skill` for the short guide index and `skill <topic>` for a workflow. Both work offline without credentials.
