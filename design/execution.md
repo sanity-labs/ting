@@ -37,7 +37,7 @@ Run a fresh [Bashkit](https://github.com/everruns/bashkit) interpreter in `nuumd
 - Use familiar shell commands for traversal, pipes, redirection, line selection and editing. Commands such as `rg` and `sed` use Bashkit's supported syntax. Nuum's indexed `search` returns ranked documents and excerpts.
 - Register domain operations as [Clap builtins](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Share argument definitions, help and [embedded guides](../skills/README.md) with the CLI. Expose a virtual `nuum` with commands such as `send`, `assign` and `track`. Short names can call the same handlers. Pass data through virtual stdin and stdout.
 - Bind the space, actor and credential outside the interpreter. Do not expose credentials, identity overrides, admin operations, subprocesses, host files or network access. A shell path cannot select a different space. Resolve [cross-space references](resources.md#a-link-is-passive) in the client before starting a separate request.
-- Give scripts private writable `/tmp` scratch space, discarded on exit. Reserve `/.tmp` for [temporary query results](resource-queries.md#large-results). Neither participates in resource history or tracking.
+- Give each script a private writable `/tmp`, including in read-only executions. Discard it on exit. It creates no revisions or events. Callers can [save output locally](resource-queries.md#large-results) for later use.
 
 ### Allow only commands needed for space work
 
@@ -58,7 +58,7 @@ Compare the effective command inventory with the reviewed list on upgrades. Gene
 
 ### Permissions and limits
 
-Enforce read-only access at the filesystem and service boundaries. Reject writes through redirection, `sed -i`, renames and domain actions such as `send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
+Enforce read-only access at the filesystem and service boundaries. Reject changes to space resources through redirection, `sed -i`, renames and domain actions such as `send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
 
 Bound execution time, commands, memory, filesystem reads, staged bytes, result bytes and concurrent executions. Keep those limits in the Nuum filesystem adapter too. Bashkit's [configuration guide](https://github.com/everruns/bashkit/blob/main/docs/configuration.md) describes the limits a custom filesystem must supply.
 

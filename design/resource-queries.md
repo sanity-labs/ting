@@ -106,26 +106,23 @@ Shell pipelines also have `cat`, `head`, `tail`, `find`, `wc` and other virtual 
 
 ## Large results
 
-Keep the default response small. The proposed inline budget is 8 KiB. When the formatted result exceeds that budget, return a preview and make the complete output available as an immutable private file for 15 minutes. This replaces user-facing cursors for resource exploration. The [existing inbox](routing.md#one-ledger-across-spaces) keeps its current paging contract.
+Return the requested output on stdout and diagnostics on stderr. Let the caller decide what to keep. Nuum should work even if a harness truncates its display and saves nothing.
 
-```console
-$ nuum search 'rotation' '/projects/**'
-/projects/nuum/design/keys.md    …rotation requires a new key…
-/projects/horizon/runbook.md     …rotation during maintenance…
-…
-Showing 24 of 472 hits.
-Full output  /.tmp/search-7h2k9abc.txt
-Expires in 15 minutes.
+```sh
+# Save one query locally and inspect it across several turns.
+nuum search 'rotation' '/projects/**' > findings.txt
+rg -C 2 'horizon' findings.txt
+sed -n '80,120p' findings.txt
 
-$ nuum rg -C 2 'horizon' /.tmp/search-7h2k9abc.txt
-$ nuum sed -n '80,120p' /.tmp/search-7h2k9abc.txt
+# Run the pipeline in the space and return only the selected lines.
+nuum exec --read-only 'rg -n "rotation" /projects | head -20'
 ```
 
-- Bound the final response at the client-facing boundary. A pipeline inside a script consumes its full input within execution limits. Never inject a preview banner into piped data or redirected file content. A consumer reading the entire file can request `--full` for a stream. Keep diagnostics separate.
-- The complete output reflects one execution. It includes any intentional query limits or tree abbreviations. To see children omitted by `tree`, list their folder directly. A temporary result never holds a SQLite snapshot open after execution.
-- In JSON, return structured preview data, an explicit completion indicator and, when available, a result reference, format, size and absolute expiry. Bound materialization by time, bytes and quotas. If a hard bound prevents completion, report that fact and suggest a narrower scope. Never describe a partial file as complete.
-- Reserve `/.tmp` for server-generated results. Keep files private to the originating space, actor and credential. Recheck authority on reads and deny access if the underlying scope no longer permits the result. Expire on access even before physical cleanup. Exclude them from ordinary traversal, indexing, revisions, routing and trackers.
-- Creating a result file is a delivery detail outside durable space state. It never turns a read into a mutating execution. This differs from the script's writable `/tmp`, which exists only during one run.
+Redirection outside the quoted script writes to the client's filesystem. Inside the script, `/tmp` is private to that execution. A redirect to an ordinary space path is a [staged edit](execution.md#from-snapshot-to-commit) and requires write access.
+
+Preserve explicit query limits and the [tree preview](#a-quick-tree-preview). Apply no additional display cutoff to command output. Pipes and files receive the same data without a preview banner or a special flag. If a hard execution or output limit interrupts a result, return a nonzero status and report incomplete output on stderr. The [existing inbox](routing.md#one-ledger-across-spaces) keeps its paging contract.
+
+Defer server-managed `/.tmp` results. Revisit them if clients need to reuse large outputs across requests without local storage or repeated transfers.
 
 ## Ranked results and full-text indexing
 
@@ -142,5 +139,5 @@ Both JSON views carry stable ID, path, kind and revision for each result. Tree r
 - Compare the IDs from a complete filtered tree with the complete ranked result for the same scope, depth, filters and text. Exclude context rows and check for duplicates.
 - Put 567 visible children and two inaccessible children in one folder and two visible children in another. Verify `… +562 items` and both entries in the small folder.
 - Put six matching Markdown files in one folder. Show all six with `ls --depth 2 --ext md`. Put the highest-ranked match behind a branch omitted by the unfiltered preview. It must still lead the ranked results. Put the only match under the last alphabetic sibling and verify that it survives filtering.
-- Inspect a large result using line ranges. Change the source and verify the result stays stable. Verify isolation, revocation and expiry. Check that a large pipeline writes the full result without preview text.
+- Redirect a large search locally and compare it with the same query piped to a local consumer. Check that a server-side pipeline can narrow the result before transfer. Force a hard limit and verify the caller can detect incomplete output.
 - Update a text file and verify the previous wording disappears from both views immediately. Delete, restore and reuse a path without reviving stale matches.

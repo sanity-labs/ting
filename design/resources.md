@@ -29,7 +29,7 @@ $ nuum search "key rotation" '/projects/**'
 
 In a command, `/` means the root of the selected space. In a document or message, it means the root of the space where the content originated. An inbox reader can follow such a link even when another space is selected. The connector may listen to several spaces. Selecting one for a command leaves those subscriptions alone. If the current space is ambiguous, require an explicit destination. Nuum references have no working directory. Within a [single script](execution.md#shell-and-service-boundary), ordinary shell utilities can use a temporary working directory. It never persists across requests.
 
-[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to inspect its contents. Filtered trees and relevance-ranked searches skip the per-folder cap. [Large results](resource-queries.md#large-results) remain available as temporary files.
+[Listing and search](resource-queries.md) use the same scope, filters and full-text matching. Only an unfiltered `ls --depth N` with N greater than one previews five children per folder. A folder with 567 visible children shows five and `… +562 items`. List it directly to inspect its contents. Filtered trees and relevance-ranked searches skip the per-folder cap. Callers can pipe [large results](resource-queries.md#large-results) to local tools or save them locally.
 
 ## One reference grammar
 
