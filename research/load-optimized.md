@@ -2,6 +2,34 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Message ledger and live views
+
+On Apple M4 with no other project jobs running and 83–86% idle before the
+test, `node tests/benchmark.mjs` at `6969195` took 9.22, 9.17 and 9.39 s.
+The median workload was **9.22 s**, median push p95 **52.08 ms** and p99
+58.51 ms. The three runs had **zero HTTP 503s** and met both timing limits.
+Each verified 14,500 deliveries. The previous large-file baseline was
+8.80 s and 48.56 ms. These measurements include host variability.
+
+Two separate single runs added one application socket on loopback watching
+the tree with workflow metadata and message counts, the active board and all
+space messages with bodies. Both used 1,000 connected agents and five rounds.
+
+| `node tests/load.mjs --spaces 1 --live` | Workload | Agent deliveries | Push p95 | Socket messages | Socket p50 / p95 / p99 | HTTP 503 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--push` | 9.30 s | 14,500 | 51.9 ms | 11,000 | 17 / 31 / 34 ms | 0 |
+| `--workflows` | 14.78 s | 30,000 | 70.1 ms | 5,000 | 23 / 42 / 47 ms | 0 |
+
+Socket timing starts at the writer's event timestamp and ends after JSON
+parsing on the same host. It includes the transaction and batching. It excludes
+UI rendering. The test checks strict order, counts and message workload bodies.
+These timings measure message arrival with other active views. Board repaint
+latency and large numbers of simultaneous app sockets are unmeasured.
+
+At `0494aea` the equivalent single runs measured 86 ms and 48 ms socket p95.
+The newer implementation separates forward batching from the initial viewport
+and coalesces changes over 10 ms.
+
 ## Binary and large files
 
 For `f477f26` the Apple M4 was about 84% idle before the benchmark, with
