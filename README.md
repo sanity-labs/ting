@@ -355,14 +355,24 @@ See [service and HTTP contract](design/service.md), [sessions](design/sessions.m
 
 Merge changes through a pull request to `main`. CI runs the verification commands
 above and [cargo-dist](https://axodotdev.github.io/cargo-dist/book/) plans the release.
-To publish both binaries, change `workspace.package.version` in the root
-`Cargo.toml` to a new version, run `cargo check --workspace` and include the updated
-`Cargo.lock` in the PR.
 
-After CI passes on `main`, a version change tags the tested commit as `vX.Y.Z`
-and starts the Release workflow at that tag. Other merges publish nothing.
-Versions such as `0.2.0-rc.1` produce GitHub prereleases. If packaging fails,
-rerun the failed Release workflow for the same tag.
+Every merge to `main` ships a patch release. After Verify and Packages pass on the
+merged commit, the `release` job in [ci.yml](.github/workflows/ci.yml) runs
+[.github/scripts/release.sh](.github/scripts/release.sh). It takes the highest of
+`workspace.package.version` and the latest stable `vX.Y.Z` tag, adds one to the patch
+number, and builds a commit on top of the tested one with that version in `Cargo.toml`
+and `Cargo.lock`. It pushes only the tag `vX.Y.Z` on that commit, never `main`, and
+starts the Release workflow at the tag. So `Cargo.toml` on `main` is a floor, and the
+tag and the published binaries carry the release number. Runs are serialized, and
+only the newest commit on `main` releases, covering every commit before it.
+
+To release a new minor or major version, change `workspace.package.version` in the
+root `Cargo.toml` to a version above the latest tag, run `cargo check --workspace`
+and include the updated `Cargo.lock` in the PR. When that merge passes CI, the tested
+commit itself is tagged `vX.Y.Z`, and later merges continue from it with patch releases.
+Versions such as `0.2.0-rc.1` produce GitHub prereleases and pause automatic releases
+until the version is changed to a stable one. `packages/ting-core` is versioned
+separately. If packaging fails, rerun the failed Release workflow for the same tag.
 
 For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)
 and run `dist plan`. Run `dist generate` after changing release configuration
