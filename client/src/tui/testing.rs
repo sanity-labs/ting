@@ -947,3 +947,103 @@ fn literal_file_view_preserves_yaml_python_and_tab_indentation() {
         "tab after 'a' should align to 4-column stop (3 spaces):\n{py_text}"
     );
 }
+
+#[test]
+fn reset_snapshot_preserves_anchor_across_draws_until_older_pages_restore_it() {
+    let mut app = seeded_app(true);
+    let palette = Palette::dark();
+    let msg = |seq: i64| {
+        json!({
+            "id": format!("msg-{seq}"),
+            "reference": format!("t-61tyx.msg-{seq}"),
+            "seq": seq,
+            "sender": "iam-bea",
+            "sender_name": "Bea",
+            "created_ms": 1_798_600_000_000i64 + seq * 1_000,
+            "tldr": format!("Message {seq}"),
+            "body": null,
+            "resources": [],
+            "to": []
+        })
+    };
+
+    // Start with 101..=260 loaded and scrolled back to message 150.
+    let initial: Vec<_> = (101..=260).map(msg).collect();
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(2),
+        ting: Some("t-61tyx".into()),
+        changes: vec![json!({
+            "view": "chat:root:self",
+            "snapshot": initial,
+            "through": 260,
+            "more": true,
+            "membership_rev": 1
+        })],
+        warnings: vec![],
+    });
+    app.chat_scroll.follow_bottom = false;
+    app.chat_scroll.anchor = Some((150, 0));
+    let _ = render(&mut app, &palette, 120, 20);
+    assert_eq!(app.chat_scroll.anchor, Some((150, 0)));
+    app.drain_outbound();
+
+    // Server sends `reset: true` with only the newest page (211..=261).
+    let reset_rows: Vec<_> = (211..=261).map(msg).collect();
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(2),
+        ting: Some("t-61tyx".into()),
+        changes: vec![json!({
+            "view": "chat:root:self",
+            "snapshot": reset_rows,
+            "through": 261,
+            "more": true,
+            "reset": true,
+            "membership_rev": 2
+        })],
+        warnings: vec![],
+    });
+    assert!(app.drain_outbound().iter().any(|c| matches!(
+        c,
+        crate::tui::net::NetCommand::LoadOlderMessages { before: 211, .. }
+    )));
+
+    // Drawing before older pages arrive must NOT overwrite anchor (150, 0).
+    let _ = render(&mut app, &palette, 120, 20);
+    assert!(!app.chat_scroll.follow_bottom);
+    assert_eq!(app.chat_scroll.anchor, Some((150, 0)));
+
+    // First older page (161..=210) arrives: still above 150, so another page is requested
+    // and drawing still preserves anchor (150, 0).
+    let page1: Vec<_> = (161..=210).map(msg).collect();
+    app.apply_net_event(NetEvent::OlderMessages {
+        ting_id: "t-61tyx".into(),
+        view_id: "chat:root:self".into(),
+        before: 211,
+        result: Ok((page1, true)),
+    });
+    assert!(app.drain_outbound().iter().any(|c| matches!(
+        c,
+        crate::tui::net::NetCommand::LoadOlderMessages { before: 161, .. }
+    )));
+    let _ = render(&mut app, &palette, 120, 20);
+    assert!(!app.chat_scroll.follow_bottom);
+    assert_eq!(app.chat_scroll.anchor, Some((150, 0)));
+
+    // Second older page (111..=160) arrives: message 150 is back in the loaded window
+    // and renders at the top of the viewport.
+    let page2: Vec<_> = (111..=160).map(msg).collect();
+    app.apply_net_event(NetEvent::OlderMessages {
+        ting_id: "t-61tyx".into(),
+        view_id: "chat:root:self".into(),
+        before: 161,
+        result: Ok((page2, true)),
+    });
+    let buf = render(&mut app, &palette, 120, 20);
+    assert!(!app.chat_scroll.follow_bottom);
+    assert_eq!(app.chat_scroll.anchor, Some((150, 0)));
+    let rendered = lines_of(&buf).join("\n");
+    assert!(
+        rendered.contains("Message 150"),
+        "expected Message 150 at top after restore:\n{rendered}"
+    );
+}

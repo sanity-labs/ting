@@ -476,12 +476,26 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 
     // Resolve anchor-based scroll offset.
+    // While a reset snapshot is still paging older history back to a saved
+    // anchor above the oldest loaded message, do not overwrite or clear the
+    // anchor unless the user explicitly scrolls or jumps.
+    let awaiting_anchor = !app.chat_scroll.follow_bottom
+        && app.model.chat.more_older
+        && app
+            .chat_scroll
+            .anchor
+            .is_some_and(|(a_seq, _)| app.model.chat.oldest_seq().is_some_and(|old| a_seq < old));
+    let user_scrolled = app.chat_scroll.jump.is_some() || app.chat_scroll.pending_delta != 0;
+    let preserve_anchor = awaiting_anchor && !user_scrolled;
+
     let total = lines.len();
     let max_top = total.saturating_sub(viewport_h);
     let top = if total <= viewport_h {
-        app.chat_scroll.follow_bottom = true;
-        app.chat_scroll.has_new_below = false;
-        app.chat_scroll.anchor = None;
+        if !preserve_anchor {
+            app.chat_scroll.follow_bottom = true;
+            app.chat_scroll.has_new_below = false;
+            app.chat_scroll.anchor = None;
+        }
         app.chat_scroll.pending_delta = 0;
         app.chat_scroll.jump = None;
         app.chat_scroll.near_top = true;
@@ -511,13 +525,15 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
             base_top = base_top.saturating_add(delta as usize).min(max_top);
         }
 
-        if base_top >= max_top {
-            app.chat_scroll.follow_bottom = true;
-            app.chat_scroll.has_new_below = false;
-            app.chat_scroll.anchor = None;
-        } else {
-            app.chat_scroll.follow_bottom = false;
-            app.chat_scroll.anchor = anchor_at(&lines, base_top);
+        if !preserve_anchor {
+            if base_top >= max_top {
+                app.chat_scroll.follow_bottom = true;
+                app.chat_scroll.has_new_below = false;
+                app.chat_scroll.anchor = None;
+            } else {
+                app.chat_scroll.follow_bottom = false;
+                app.chat_scroll.anchor = anchor_at(&lines, base_top);
+            }
         }
         app.chat_scroll.near_top = base_top <= 3;
         base_top

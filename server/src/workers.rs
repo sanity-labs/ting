@@ -145,7 +145,11 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
         }
         db.execute_batch(include_str!("tree/automation/schema.sql"))?;
     }
-    verify(db, id)
+    verify(db, id)?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS old_path_history ON changes(old_path,commit_seq) WHERE old_path IS NOT NULL;",
+    )?;
+    Ok(())
 }
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -177,4 +181,33 @@ fn open(path: &PathBuf, id: &str) -> Result<Connection> {
     migrate(&db, id)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_adds_old_path_history_index_to_existing_ting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-test.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("ting.sql")).unwrap();
+        db.execute_batch(include_str!("tree/schema.sql")).unwrap();
+        db.execute("INSERT INTO identity(id) VALUES(?)", ["t-test"])
+            .unwrap();
+        db.execute_batch("COMMIT").unwrap();
+        db.execute("DROP INDEX old_path_history", []).unwrap();
+        drop(db);
+
+        let reopened = open(&path, "t-test").unwrap();
+        let exists: i64 = reopened
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='old_path_history'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
+    }
 }
