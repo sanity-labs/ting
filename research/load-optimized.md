@@ -2,6 +2,30 @@
 
 The [feed cursor](../design/feed.md) workload verified all 14,500 expected deliveries per run. On Apple M4 the median was 8.56 seconds, with 46.13 ms push p95 and zero HTTP 503s.
 
+## Segmented shell reads
+
+On the Apple M4, `node tests/benchmark.mjs` at `2dcd5ab` took 9.60,
+9.60 and 9.57 seconds. The only tracked change was this benchmark note.
+Median workload time was **9.60 s**, median push p95 **55.42 ms** and
+p99 61.13 ms. Each run verified 14,500 deliveries with **zero HTTP 503s**.
+Both timing checks passed. The host was 83–84% idle before the benchmark
+and no other project jobs were running.
+
+Separately, `nuum exec --read-only 'rg -n needle /log'` scanned stored
+text blobs of 1 MiB and 16 MiB. Median peak daemon RSS was **21.6 MiB**
+at both sizes. Each measurement used three fresh release
+daemon processes with the files already uploaded. The log repeated
+`123456789abcdef` followed by LF, with the first six bytes replaced by
+`needle`. The command returned only the first line and had to scan to EOF.
+Peak RSS came from macOS `wait4` on daemon shutdown. This measures a
+sparse result with short records. Large output and long lines can require
+more memory.
+
+The separate [large-file test](../tests/large_files.py) passed with a
+4,294,975,215-byte text file. It checked an early search, prefix and suffix
+reads, a redirected tail, replacement preserving the resource ID and
+access to the previous content through a copy.
+
 ## Connection briefs and live dispatch
 
 At `1e96b9b` the idle Apple M4 completed `node tests/benchmark.mjs` in
