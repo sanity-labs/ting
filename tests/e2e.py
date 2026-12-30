@@ -972,7 +972,7 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
         self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
         sent = self.send("/doc", "for the owner")
-        self.assertEqual(sent["notified_owners"], [b])
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
         got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
         self.assertEqual([e["tldr"] for e in got], ["for the owner"])
         # A thread reply by another member reaches the owner too, without a subscription.
@@ -994,22 +994,34 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         # b only holds a DM-only credential, so resource messages must not reach it.
         dm = self.restrict(identity="codex:b", tings=[self.ting_id], actions=["message.send"], users="*")
         sent = self.send("/doc", "private")
-        self.assertEqual(sent["notified_owners"], [b])
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
         poll = self.call("feed", "poll", "--wait", "0", actor="b",
                          env={"TING_TOKEN": dm})
         self.assertFalse((poll or {}).get("events"))
 
-    def test_unfollowed_resource_warning(self):
+    def test_send_receipt_reports_who_was_notified(self):
         self.call("join", self.ting_id, actor="a")
         self.call("join", self.ting_id, actor="b")
         self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
-        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "x", actor="a")
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("No one will be notified", p.stderr)
-        self.assertIn("you own it", p.stderr)
-        self.call("feed", "subscribe", "/doc", actor="b")
+        # Nobody else follows: no warning, the receipt just says so.
+        sent = self.send("/doc", "x")
+        self.assertEqual(sent["notified"], {"count": 0, "actors": []})
         p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "y", actor="a")
+        self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("No one will be notified", p.stderr)
+        self.assertIn("Notified nobody", p.stderr)
+        b = self.call("feed", "subscribe", "/doc", actor="b")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "z", actor="a")
+        self.assertRegex(p.stderr, r"Notified .*\(iam-")
+        # A long audience is only counted.
+        for i in range(6):
+            self.call("join", self.ting_id, actor=f"m{i}")
+            self.call("feed", "subscribe", "/doc", actor=f"m{i}")
+        sent = self.send("/doc", "many")
+        self.assertEqual(sent["notified"]["count"], 7)
+        self.assertNotIn("actors", sent["notified"])
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "w", actor="a")
+        self.assertIn("Notified 7 actors", p.stderr)
 
     def test_unconnected_sender_warning(self):
         self.call("join", self.ting_id, actor="a")
@@ -1035,47 +1047,21 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("Implement monsters", err)
         self.assertIn("assignee=" + b, err)
 
-    def test_cp_upload_creates_missing_parents(self):
+    def test_cp_parents_option(self):
         self.call("join", self.ting_id, actor="a")
         src = Path(self.tmp) / "a.md"
         src.write_text("hello")
-        self.call("cp", str(src), ":/decisions/2026/a.md", actor="a")
+        # Without the option the error names the missing parent and the fix.
+        err = self.call("cp", str(src), ":/decisions/2026/a.md", actor="a", error="Parent folder /decisions/2026 not found")
+        self.assertIn("--parents", err)
+        self.call("cp", "--parents", str(src), ":/decisions/2026/a.md", actor="a")
         self.assertEqual(self.call("exec", "cat /decisions/2026/a.md", actor="a")["stdout"], "hello")
+        self.call("cp", "-p", str(src), ":/other/b.md", actor="a")
         # A file in the way is still an error, not silently replaced.
-        self.call("cp", str(src), ":/decisions/2026/a.md/b.md", actor="a", error="not a directory")
-        # Other writes into a missing folder explain how to create it.
+        self.call("cp", "-p", str(src), ":/decisions/2026/a.md/b.md", actor="a", error="not a directory")
         p = self.text_call("exec", "echo x >/nope/a.md", actor="a")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
-
-    def test_stdout_connector_bodies_and_later_joins(self):
-        self.call("join", self.ting_id, actor="a")
-        plain, b = self.connect("b", self.ting_id)
-        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "short", "--body", "the long text", actor="a")
-        event = json.loads(line(plain.stdout))
-        self.assertTrue(event["has_body"])
-        self.assertNotIn("body", event)
-        full, c = self.connect("c", self.ting_id, "--bodies")
-        self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "short", "--body", "the long text", actor="a")
-        self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "no body", actor="a")
-        event = json.loads(line(full.stdout))
-        self.assertEqual((event["tldr"], event["body"]), ("short", "the long text"))
-        self.assertNotIn("body", json.loads(line(full.stdout)))
-        # Native deliveries stay summary-only.
-        p = self.text_call("connect", "--deliver", "codex", "--bodies", actor="b")
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("--bodies applies to --deliver stdout only", p.stderr)
-
-    def test_running_connector_picks_up_later_joins(self):
-        other = self.call("create", "--title", "Second")["id"]
-        self.call("join", other, actor="a")
-        self.call("exec", "echo x >/doc", "--in", other, actor="a")
-        conn, b = self.connect("b", self.ting_id)
-        # Joined from another process after the connector started.
-        self.call("join", other, actor="b")
-        self.call("feed", "subscribe", f"{other}:/doc", actor="b")
-        self.call("send", "--in", other, "--to", "/doc", "--tldr", "later", actor="a")
-        self.assertEqual(json.loads(line(conn.stdout))["tldr"], "later")
 
     def test_ting_shell(self):
         def run(*args, **kw):

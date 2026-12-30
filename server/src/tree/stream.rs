@@ -35,6 +35,7 @@ enum Data {
 }
 struct Upload {
     dest: String,
+    parents: bool,
     entries: Vec<Entry>,
     base: i64,
     observed: Map<String, Option<i64>>,
@@ -116,7 +117,7 @@ impl Upload {
         t.observed.clone_from(&self.observed);
         t.paths.extend(self.observed.keys().cloned());
         t.validate(&t.db)?;
-        t.upload(&self.dest, &self.entries, Some(&self.files))?;
+        t.upload(&self.dest, &self.entries, Some(&self.files), self.parents)?;
         t.finish(req, json!({"reference":format!("{}:{}",t.ting,self.dest)}))
     }
 }
@@ -270,13 +271,15 @@ pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &
                 }) {
                     return Err(invalid("Expected 64 hexadecimal digits per BLAKE3 digest"));
                 }
-                tree.upload(&dest, &entries, None)?;
+                let parents = v["parents"] == true;
+                tree.upload(&dest, &entries, None, parents)?;
                 let lengths: Vec<_> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
                 if lengths.iter().flatten().map(|n| *n as u128).sum::<u128>() > MAX_BYTES as u128 {
                     return Err(invalid("Upload exceeds 1 TiB. Split the transfer."));
                 }
                 Data::Receive(Box::new(Upload {
                     dest,
+                    parents,
                     entries,
                     base: tree.base,
                     observed: tree.observed,

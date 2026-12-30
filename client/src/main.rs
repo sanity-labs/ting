@@ -247,7 +247,22 @@ fn display(v: &Value) {
             println!("\n{body}")
         }
     } else if v["reference"].is_string() {
-        println!("{}", text(&v["reference"]))
+        println!("{}", text(&v["reference"]));
+        // A send receipt says who will be notified. stderr keeps stdout scriptable.
+        if let Some(n) = v["notified"]["count"].as_u64() {
+            match v["notified"]["actors"].as_array() {
+                Some(actors) if !actors.is_empty() => eprintln!(
+                    "Notified {}",
+                    actors
+                        .iter()
+                        .map(|a| ting_skills::actor(text(&a["id"]), a["name"].as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                _ if n == 0 => eprintln!("Notified nobody"),
+                _ => eprintln!("Notified {n} actors"),
+            }
+        }
     } else if v["title"].is_string() {
         println!(
             "{}{}  {}  {}  {}",
@@ -369,6 +384,7 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             source,
             dest,
             recursive,
+            parents,
             at,
         } => {
             let result = copy::run(
@@ -377,6 +393,7 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
                 &source,
                 &dest,
                 recursive,
+                parents,
                 at,
                 cli.json,
             )?;

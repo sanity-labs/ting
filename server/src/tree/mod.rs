@@ -460,7 +460,7 @@ impl Tree {
                 404,
                 "not_found",
                 format!(
-                    "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}') or copy a directory with -r."
+                    "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}'), or add --parents to ting cp."
                 ),
             ));
         };
@@ -540,39 +540,47 @@ impl Tree {
 }
 
 impl Tree {
-    // Warn when a message on resources will reach nobody but its sender.
-    fn lonely_warning(&mut self, resources: &Set<String>) -> Result<()> {
-        let mut quiet = Vec::new();
-        let mut own = true;
+    // Everyone besides the sender who will be sent this message: explicit
+    // addresses, owners, subscribers and assignees of the target resources.
+    fn audience(&mut self, resources: &Set<String>, mut who: Set<String>) -> Result<Value> {
         for rid in resources {
             let path = self.resolve(rid)?;
-            let followed: bool = self.db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM subscriptions s WHERE s.end_seq IS NULL AND s.actor!=?1
+            let found = strings(
+                &self.db,
+                "SELECT s.actor FROM subscriptions s WHERE s.end_seq IS NULL
                     AND ting_accepts(s.filters,'message')
-                    AND (s.target=?2 OR (s.glob=0 AND s.target=?3) OR (s.glob=1 AND ting_match(s.target,?3))))
-                 OR EXISTS(SELECT 1 FROM workflow_versions w WHERE w.resource=?2 AND w.next_seq IS NULL
-                    AND NOT w.terminal AND w.assignee IS NOT NULL AND w.assignee!=?1)",
-            )?.query_row(params![self.actor, rid, path], |r| r.get(0))?;
-            if followed {
-                return Ok(());
-            }
-            own &= self.node(&path)?.meta["owner"].as_str() == Some(self.actor.as_str());
-            quiet.push(path);
+                    AND (s.target=?1 OR (s.glob=0 AND s.target=?2) OR (s.glob=1 AND ting_match(s.target,?2)))
+                 UNION SELECT w.assignee FROM workflow_versions w WHERE w.resource=?1
+                    AND w.next_seq IS NULL AND NOT w.terminal AND w.assignee IS NOT NULL",
+                params![rid, path],
+            )?;
+            who.extend(found);
         }
-        let Some(first) = quiet.first() else {
-            return Ok(());
-        };
-        let more = if quiet.len() > 1 {
-            format!(" and {} more", quiet.len() - 1)
-        } else {
-            String::new()
-        };
-        let who = if own { " and you own it" } else { "" };
-        let text = format!(
-            "Nobody else follows {first}{more}{who}. No one will be notified. Add --to iam-ADDRESS to reach someone."
-        );
-        self.warnings.borrow_mut().insert(text);
-        Ok(())
+        who.remove(&self.actor);
+        let reg = self.app.db()?;
+        let mut members = Set::new();
+        for a in who {
+            let joined: bool = reg
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+                )?
+                .query_row(params![self.ting, a], |r| r.get(0))?;
+            if joined {
+                members.insert(a);
+            }
+        }
+        let mut out = json!({"count":members.len()});
+        // Name a handful of recipients. A long list is only a count.
+        if members.len() <= 5 && members.iter().all(|a| self.visible(a)) {
+            let names = messages::names(&reg, members.iter().map(String::as_str))?;
+            out["actors"] = json!(
+                members
+                    .iter()
+                    .map(|a| json!({"id":a,"name":names.get(a)}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(out)
     }
     fn post(
         &mut self,
@@ -665,13 +673,10 @@ impl Tree {
                         .is_ok_and(|reg| self.check_actor(&reg, o).is_ok())
             })
             .collect();
-        if direct.is_empty() && owners.is_empty() {
-            self.lonely_warning(&resources)?;
-        }
+        let who: Set<String> = direct.iter().chain(owners.iter()).cloned().collect();
+        let notified = self.audience(&resources, who)?;
         let mut result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
-        if !owners.is_empty() {
-            result["notified_owners"] = json!(owners);
-        }
+        result["notified"] = notified;
         self.actions.push(commit::Effect::Send {
             mid,
             direct,

@@ -588,16 +588,24 @@ impl Tree {
 // Deduplicate after the range scans to avoid a full scan in actor order.
 // Replay checks subscriptions at the event sequence.
 pub(super) fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
+    // An actor's own events are never pushed back, so they do not wake it.
+    // Other side effects (automations, workflows) are unaffected.
     strings(
         db,
         "SELECT DISTINCT actor_id FROM (
-         SELECT actor_id FROM event_recipients WHERE event_seq>?1
+         SELECT r.actor_id FROM event_recipients r JOIN events e ON e.seq=r.event_seq
+            WHERE r.event_seq>?1 AND e.actor_id!=r.actor_id
          UNION ALL SELECT actor FROM event_targets t JOIN responsibilities w
-            ON t.resource=w.resource AND t.seq BETWEEN w.first_seq AND w.last_seq WHERE t.seq>?1
+            ON t.resource=w.resource AND t.seq BETWEEN w.first_seq AND w.last_seq
+            JOIN events e ON e.seq=t.seq WHERE t.seq>?1 AND e.actor_id!=w.actor
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
+            JOIN events e ON e.seq=t.seq
             WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=0 AND s.target IN (t.resource,t.path)
+              AND e.actor_id!=s.actor
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
-            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND ting_match(s.target,t.path))",
+            JOIN events e ON e.seq=t.seq
+            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND ting_match(s.target,t.path)
+              AND e.actor_id!=s.actor)",
         [after],
     )
 }

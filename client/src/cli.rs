@@ -274,6 +274,9 @@ pub enum Cmd {
         /// Copy directories recursively
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Create missing parent folders of an uploaded destination, like mkdir -p
+        #[arg(short = 'p', long)]
+        parents: bool,
         /// Read the ting source at this historical version
         #[arg(long)]
         at: Option<i64>,

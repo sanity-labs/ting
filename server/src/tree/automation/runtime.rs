@@ -75,6 +75,16 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 }
             })
         }
+        "_ting_send" => {
+            let body = string(2)?;
+            let v = tree.post(
+                vec![string(0)?.into()],
+                string(1)?.into(),
+                (!body.is_empty()).then(|| body.into()),
+                None,
+            )?;
+            Ok(Obj::string(v["id"].as_str().unwrap()))
+        }
         "_ting_task" => {
             let project = string(0)?;
             let key = string(1)?;

@@ -345,6 +345,7 @@ pub fn run(
     source: &str,
     dest: &str,
     recursive: bool,
+    parents: bool,
     at: Option<i64>,
     json: bool,
 ) -> Result<Value> {
@@ -424,8 +425,11 @@ pub fn run(
         entries = list;
     }
     let (ting_id, p) = dst.context("Missing destination")?;
-    let (upload, _) =
-        Transfer::start(c, &ting_id, json!({"name":name,"dest":p,"entries":entries}))?;
+    let (upload, _) = Transfer::start(
+        c,
+        &ting_id,
+        json!({"name":name,"dest":p,"entries":entries,"parents":parents}),
+    )?;
     let mut offset = 0;
     let mut attempts = 0;
     loop {

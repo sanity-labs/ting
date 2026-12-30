@@ -361,6 +361,25 @@ def check(e):
         self.assertIn(f"/{b}/Write it//doc", out["stdout"])
         self.assertIn("missing=None", out["stdout"])
 
+    def test_automation_fires_on_own_event_but_feed_does_not_echo(self):
+        self.automation_setup()
+        self.shell("echo 0 >/trigger; echo 0 >/log")
+        self.call("feed", "subscribe", "/trigger", actor="a")
+        self.call("feed", "subscribe", "/log", actor="a")
+        self.install(
+            """@subscribe("/trigger", events="resource")
+def ping(e):
+    send("/log", "automation saw it")""",
+            allow=["message.send"],
+        )
+        self.shell("echo 1 >/trigger")  # a's own event
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", self.automation("show", name=row["id"]))
+        events = self.call("feed", "poll", "--wait", "0", actor="a")["events"]
+        # a never hears its own write, but hears the automation's message.
+        self.assertEqual([e["tldr"] for e in events], ["automation saw it"])
+        self.assertTrue(events[0]["sender"].startswith("automation-"))
+
     def test_automation_loop_stop_and_agent_alert(self):
         self.automation_setup()
         self.call("join", self.ting_id, actor="b")
