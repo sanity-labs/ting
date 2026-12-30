@@ -289,6 +289,7 @@ pub struct App {
     pub file_loading_since: Option<Instant>,
     pub chat_loading_shown: bool,
     pub file_loading_shown: bool,
+    chat_refresh_nonce: u64,
 
     pub composer: Composer,
     pub active_recipients: Vec<Recipient>,
@@ -363,6 +364,7 @@ impl App {
             file_loading_since: None,
             chat_loading_shown: false,
             file_loading_shown: false,
+            chat_refresh_nonce: 0,
             composer,
             active_recipients: Vec::new(),
             mention_picker: None,
@@ -784,7 +786,7 @@ impl App {
                         }
                     }
                 }
-                let active_chat_id = self.current_chat_view_id();
+                let active_chat_id = self.live_chat_view_id();
                 let effect = self.model.apply_changes(&filtered, &active_chat_id);
                 if self.model.chat.loaded {
                     self.chat_loading_since = None;
@@ -806,6 +808,7 @@ impl App {
                 }
                 if effect.tree_changed {
                     self.rebuild_tree_and_preserve_selection();
+                    self.reconcile_closed_folder_chats();
                     if let Some(folder_path) = self.pending_first_chat_in.clone()
                         && self.model.folders.contains_key(&folder_path)
                     {
@@ -2457,6 +2460,7 @@ impl App {
         // Restore cached chat (if fresh) or reset.
         let new_view_id = self.current_chat_view_id();
         if self.model.chat.view_id != new_view_id {
+            self.chat_refresh_nonce = 0;
             self.older_retry_at = None;
             let cached = ting_id
                 .as_ref()
@@ -2655,6 +2659,61 @@ impl App {
             .chat_view_id_for_scope(self.current_chat_include_below())
     }
 
+    pub fn live_chat_view_id(&self) -> String {
+        let base = self.current_chat_view_id();
+        if self.chat_refresh_nonce == 0 {
+            base
+        } else {
+            format!("{base}#{}", self.chat_refresh_nonce)
+        }
+    }
+
+    /// Reconcile cached and active closed-folder subtree chats against the
+    /// latest tree message rollups. Moves and deletes change a folder's
+    /// subtree without emitting a new message event, so we drop stale cache
+    /// entries and re-open the active closed-folder view to get a fresh
+    /// authoritative snapshot while preserving reading position.
+    fn reconcile_closed_folder_chats(&mut self) {
+        if let Some(tid) = self.active_ting.clone() {
+            let model = &self.model;
+            self.chat_cache.retain(|(t, view_id), cached| {
+                if t != &tid {
+                    return true;
+                }
+                let Some(path) = view_id
+                    .strip_prefix("chat:dir:")
+                    .and_then(|s| s.strip_suffix(":below"))
+                else {
+                    return true;
+                };
+                let Some(row) = model.find_resource_by_path(path) else {
+                    return false;
+                };
+                let total = row.messages.total.unwrap_or(row.messages.count).max(0) as usize;
+                let count_matches = cached.chat.more_older || cached.chat.messages.len() == total;
+                let latest_matches =
+                    cached.chat.messages.last().map(|m| m.created_ms) == row.messages.latest_ms;
+                count_matches && latest_matches
+            });
+        }
+        if self.canvas_target.kind == ResourceKind::Folder
+            && self.canvas_target.path != "/"
+            && self.current_chat_include_below()
+            && self.model.chat.loaded
+            && let Some(row) = self.model.find_resource_by_path(&self.canvas_target.path)
+        {
+            let total = row.messages.total.unwrap_or(row.messages.count).max(0) as usize;
+            let loaded_len = self.model.chat.messages.len();
+            let count_mismatch =
+                total < loaded_len || (!self.model.chat.more_older && total != loaded_len);
+            let latest_mismatch =
+                self.model.chat.messages.last().map(|m| m.created_ms) != row.messages.latest_ms;
+            if count_mismatch || latest_mismatch {
+                self.chat_refresh_nonce = self.chat_refresh_nonce.wrapping_add(1);
+            }
+        }
+    }
+
     /// When a folder is expanded or collapsed while it is the active canvas
     /// target, its chat view switches between `:self` (open) and `:below` (closed).
     fn refresh_folder_chat_scope(&mut self, folder_path: &str, now: Instant) {
@@ -2671,6 +2730,7 @@ impl App {
         }
         self.stash_current_views(now);
         self.prune_caches(now);
+        self.chat_refresh_nonce = 0;
         self.older_retry_at = None;
         if let Some(c) = self
             .chat_cache
@@ -3032,7 +3092,7 @@ impl App {
         }
 
         // Active Chat view.
-        let chat_id = self.current_chat_view_id();
+        let chat_id = self.live_chat_view_id();
         let to = chat_to_filter(
             &self.canvas_target.path,
             self.canvas_target.kind,
@@ -5036,5 +5096,181 @@ mod tests {
             })
             .expect("retry with new recipient");
         assert_ne!(key1, key3);
+    }
+
+    #[test]
+    fn closed_folder_chat_refreshes_on_move_in_move_out_and_delete_preserving_scroll() {
+        let batch = |generation: u64, changes: Vec<serde_json::Value>| NetEvent::LiveBatch {
+            generation: Some(generation),
+            ting: Some("t-1".into()),
+            changes,
+            warnings: Vec::new(),
+        };
+        let mut app = App::new(false, None);
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::LiveConnected);
+        let init_gen = app.views_generation;
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(init_gen),
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [{"id": "t-1", "name": "Demo", "role": "member", "state": "open"}]
+            })],
+            warnings: Vec::new(),
+        });
+        let gen0 = app.views_generation;
+        app.apply_net_event(batch(
+            gen0,
+            vec![
+                json!({
+                    "view": "root",
+                    "snapshot": [{"id": "res-root", "path": "/", "kind": "folder", "messages": {"count": 0, "total": 2}}]
+                }),
+                json!({
+                    "view": "folder:/",
+                    "snapshot": [
+                        {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "latest_ms": 20_000}},
+                        {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                    ]
+                }),
+            ],
+        ));
+        app.drain_outbound();
+
+        // Select closed /mv and open its subtree chat.
+        app.on_key(key(KeyCode::Down), now);
+        assert_eq!(app.selected_path, "/mv");
+        app.open_selected_in_canvas();
+        app.drain_outbound();
+
+        let msg = |seq: i64, tldr: &str, path: &str| {
+            json!({
+                "id": format!("m-{seq}"),
+                "reference": format!("t-1.m-{seq}"),
+                "seq": seq,
+                "sender": "iam-a",
+                "created_ms": seq * 1000,
+                "tldr": tldr,
+                "resources": [{"id": format!("res-{seq}"), "reference": format!("t-1:{path}")}]
+            })
+        };
+        let gen1 = app.views_generation;
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "snapshot": [msg(10, "m1", "/mv/x.md"), msg(20, "m2", "/mv/y.md")],
+                "more": false,
+                "through": 20
+            })],
+        ));
+        assert_eq!(app.model.chat.messages.len(), 2);
+
+        // Simulate a user scrolled up reading message 10.
+        app.chat_scroll.follow_bottom = false;
+        app.chat_scroll.anchor = Some((10, 2));
+
+        // 1. Move a file WITH a message (seq 15) INTO closed /mv: count 2 -> 3.
+        app.drain_outbound();
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 3, "latest_ms": 20_000}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0}}
+                ]
+            })],
+        ));
+        assert!(
+            app.drain_outbound()
+                .iter()
+                .any(|c| matches!(c, NetCommand::SetViews { .. }))
+        );
+        let gen2 = app.views_generation;
+        app.apply_net_event(batch(
+            gen2,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "snapshot": [msg(10, "m1", "/mv/x.md"), msg(15, "moved-in", "/mv/a.md"), msg(20, "m2", "/mv/y.md")],
+                "more": false,
+                "through": 20
+            })],
+        ));
+        assert_eq!(
+            app.model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![10, 15, 20]
+        );
+        assert!(!app.chat_scroll.follow_bottom);
+        assert_eq!(app.chat_scroll.anchor, Some((10, 2)));
+
+        // 2. Move that file BACK OUT while /mv chat is open: count 3 -> 2.
+        app.drain_outbound();
+        app.apply_net_event(batch(
+            gen2,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "latest_ms": 20_000}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                ]
+            })],
+        ));
+        assert!(
+            app.drain_outbound()
+                .iter()
+                .any(|c| matches!(c, NetCommand::SetViews { .. }))
+        );
+        let gen3 = app.views_generation;
+        app.apply_net_event(batch(
+            gen3,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "snapshot": [msg(10, "m1", "/mv/x.md"), msg(20, "m2", "/mv/y.md")],
+                "more": false,
+                "through": 20
+            })],
+        ));
+        assert_eq!(
+            app.model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert!(!app.chat_scroll.follow_bottom);
+        assert_eq!(app.chat_scroll.anchor, Some((10, 2)));
+
+        // 3. Navigate away (caching /mv's chat), then delete a file in /mv (count 2 -> 1),
+        //    then verify cached entry was invalidated.
+        app.on_key(key(KeyCode::Down), now);
+        app.open_selected_in_canvas();
+        assert!(
+            app.chat_cache
+                .contains_key(&("t-1".into(), "chat:dir:/mv:below".into()))
+        );
+        let gen4 = app.views_generation;
+        app.apply_net_event(batch(
+            gen4,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 10_000}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                ]
+            })],
+        ));
+        assert!(
+            !app.chat_cache
+                .contains_key(&("t-1".into(), "chat:dir:/mv:below".into()))
+        );
     }
 }

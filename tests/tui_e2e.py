@@ -604,6 +604,11 @@ class TuiE2E(unittest.TestCase):
             "subtree": True,
         })["items"]
         self.assertEqual(len(two_msgs), 4)
+        refs_by_tldr = {
+            m["tldr"]: [r["reference"] for r in m["resources"]] for m in two_msgs
+        }
+        self.assertEqual(refs_by_tldr["msg-a1"], [f"{self.ting_id}:/two/a.md"])
+        self.assertEqual(refs_by_tldr["msg-sub"], [f"{self.ting_id}:/two/sub"])
 
         sub_msgs = query({
             "type": "messages",

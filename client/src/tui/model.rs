@@ -730,25 +730,42 @@ impl Model {
             let mut rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
             rows.sort_by_key(|m| m.seq);
             let snapshot_more = change["more"].as_bool().unwrap_or(false);
-            let overlaps = self.chat.loaded
-                && !self.chat.messages.is_empty()
-                && rows
-                    .first()
-                    .zip(self.chat.messages.last())
-                    .is_some_and(|(min_new, max_old)| min_new.seq <= max_old.seq);
-            if overlaps {
-                let oldest_before = self.chat.oldest_seq();
-                let added = self.chat.merge_rows(rows);
-                if let (Some(old_min), Some(new_min)) = (oldest_before, self.chat.oldest_seq())
-                    && new_min < old_min
-                {
-                    self.chat.more_older = snapshot_more;
-                }
-                effect.chat_appended += added;
-            } else {
+            let prev_max_seq = self
+                .chat
+                .loaded
+                .then(|| self.chat.messages.last().map(|m| m.seq))
+                .flatten();
+            let newly_appended = prev_max_seq
+                .map(|max_old| rows.iter().filter(|m| m.seq > max_old).count())
+                .unwrap_or(0);
+            if rows.is_empty() || !snapshot_more {
+                // Snapshot covers the entire history of this view; replace authoritatively.
                 self.chat.messages.clear();
                 self.chat.merge_rows(rows);
-                self.chat.more_older = snapshot_more;
+                self.chat.more_older = false;
+                effect.chat_appended += newly_appended;
+            } else {
+                let min_new = rows[0].seq;
+                let overlaps = self.chat.loaded
+                    && self
+                        .chat
+                        .messages
+                        .last()
+                        .is_some_and(|max_old| min_new <= max_old.seq);
+                if overlaps {
+                    // Snapshot is authoritative for seq >= min_new; preserve older
+                    // history already loaded below min_new.
+                    self.chat.messages.retain(|m| m.seq < min_new);
+                    self.chat.merge_rows(rows);
+                    if self.chat.oldest_seq() == Some(min_new) {
+                        self.chat.more_older = snapshot_more;
+                    }
+                    effect.chat_appended += newly_appended;
+                } else {
+                    self.chat.messages.clear();
+                    self.chat.merge_rows(rows);
+                    self.chat.more_older = snapshot_more;
+                }
             }
             self.chat.through = change["through"].as_i64();
             self.chat.loading_older = false;
@@ -1360,5 +1377,94 @@ mod tests {
             .unwrap();
         assert!(md.is_markdown());
         assert!(!txt.is_markdown());
+    }
+
+    #[test]
+    fn chat_snapshot_removes_rows_absent_from_covered_range() {
+        let mut model = Model::default();
+        let msg = |seq: i64, tldr: &str, path: &str| {
+            json!({
+                "id": format!("m-{seq}"),
+                "reference": format!("t-1.m-{seq}"),
+                "seq": seq,
+                "sender": "iam-a",
+                "created_ms": seq * 1000,
+                "tldr": tldr,
+                "resources": [{"id": "res-1", "reference": format!("t-1:{path}")}]
+            })
+        };
+        // Initial snapshot with 3 messages (10, 20, 30), more = false.
+        model.apply_changes(
+            &[json!({
+                "view": "chat:dir:/mv:below",
+                "snapshot": [msg(10, "one", "/mv/a.md"), msg(20, "two", "/mv/b.md"), msg(30, "three", "/mv/c.md")],
+                "more": false,
+                "through": 30
+            })],
+            "chat:dir:/mv:below",
+        );
+        assert_eq!(
+            model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+
+        // Full snapshot (more = false) after seq 20 moved out: must remove seq 20.
+        model.apply_changes(
+            &[json!({
+                "view": "chat:dir:/mv:below",
+                "snapshot": [msg(10, "one", "/mv/a.md"), msg(30, "three", "/mv/c.md")],
+                "more": false,
+                "through": 30
+            })],
+            "chat:dir:/mv:below",
+        );
+        assert_eq!(
+            model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![10, 30]
+        );
+
+        // Partial snapshot (more = true) covering seq >= 20: preserves older seq 10
+        // below min_new while replacing seq >= 20 authoritatively.
+        model.apply_changes(
+            &[json!({
+                "view": "chat:dir:/mv:below",
+                "snapshot": [msg(25, "moved-in", "/mv/d.md"), msg(30, "three", "/mv/c.md")],
+                "more": true,
+                "through": 30
+            })],
+            "chat:dir:/mv:below",
+        );
+        assert_eq!(
+            model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![10, 25, 30]
+        );
+
+        // Empty snapshot clears all messages.
+        model.apply_changes(
+            &[json!({
+                "view": "chat:dir:/mv:below",
+                "snapshot": [],
+                "more": false,
+                "through": 30
+            })],
+            "chat:dir:/mv:below",
+        );
+        assert!(model.chat.messages.is_empty());
+        assert!(!model.chat.more_older);
     }
 }
