@@ -60,19 +60,38 @@ fn value(s: Option<String>) -> Value {
 pub(super) fn status(db: &Connection) -> Result {
     let mut v=db.query_row("SELECT seq,running,actor,at,reason,incident,(SELECT cursor FROM automation_progress),
         (SELECT count(*) FROM definitions WHERE end_seq IS NULL AND enabled),(SELECT count(*) FROM definitions WHERE end_seq IS NULL AND NOT enabled)
-        FROM engine ORDER BY seq DESC LIMIT 1",[],|r|Ok(json!({"state":if r.get::<_,bool>(1)?{"running"}else{"stopped"},
-        "seq":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(2)?,"at":r.get::<_,i64>(3)?,"reason":r.get::<_,String>(4)?,"incident":value(r.get(5)?),
-        "cursor":r.get::<_,i64>(6)?,"enabled":r.get::<_,i64>(7)?,"disabled":r.get::<_,i64>(8)?})))?;
+        FROM engine ORDER BY seq DESC LIMIT 1",[],|r|Ok(json!({
+            "state": if r.get::<_,bool>(1)?{"running"}else{"stopped"},
+            "seq": r.get::<_,i64>(0)?,
+            "actor": r.get::<_,String>(2)?,
+            "at": r.get::<_,i64>(3)?,
+            "reason": r.get::<_,String>(4)?,
+            "incident": value(r.get(5)?),
+            "cursor": r.get::<_,i64>(6)?,
+            "enabled": r.get::<_,i64>(7)?,
+            "disabled": r.get::<_,i64>(8)?
+        })))?;
     v["head"] = json!(head(db)?);
     v["invalid"] = json!(strings(
         db,
         "SELECT path||' '||reason FROM invalid_definitions ORDER BY path LIMIT 512",
         []
     )?);
-    v["pauses"]=json!(db.prepare("SELECT seq+1,coalesce((SELECT min(seq)-1 FROM engine e WHERE e.seq>s.seq),(SELECT max(seq) FROM events)),reason FROM engine s WHERE NOT running ORDER BY seq DESC LIMIT 20")?.query_map([],|r|Ok(json!({"from":r.get::<_,i64>(0)?,"to":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
-    if let Some(pauses) = v["pauses"].as_array_mut() {
-        pauses.retain(|p| p["from"].as_i64() <= p["to"].as_i64());
+    let mut query = db.prepare(
+        "SELECT seq+1,coalesce((SELECT min(seq)-1 FROM engine e WHERE e.seq>s.seq),
+            (SELECT max(seq) FROM events)),reason
+         FROM engine s WHERE NOT running ORDER BY seq DESC LIMIT 20",
+    )?;
+    let mut rows = query.query([])?;
+    let mut pauses = vec![];
+    while let Some(row) = rows.next()? {
+        let from: i64 = row.get(0)?;
+        let to: i64 = row.get(1)?;
+        if from <= to {
+            pauses.push(json!({"from":from,"to":to,"reason":row.get::<_,String>(2)?}));
+        }
     }
+    v["pauses"] = json!(pauses);
     Ok(v)
 }
 pub(in crate::tree) fn interests(db: &Connection, path: &str, id: &str) -> Result<Vec<String>> {
@@ -103,14 +122,34 @@ fn subscriptions(
     };
     Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision FROM definitions d JOIN hooks h ON d.seq=h.definition
         WHERE end_seq IS NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR ting_hook(h.target,coalesce(?3,''),?2)) ORDER BY d.name,h.rowid")?
-        .query_map(params![name,path,id],|r|Ok(json!({"name":r.get::<_,String>(0)?,"handler":r.get::<_,String>(1)?,"target":r.get::<_,String>(2)?,
-            "events":filters(r.get(3)?),"because":r.get::<_,String>(4)?,"description":r.get::<_,String>(5)?,"enabled":r.get::<_,bool>(6)?,"reason":r.get::<_,String>(7)?,"revision":r.get::<_,i64>(8)?})))?.collect::<rusqlite::Result<_>>()?)
+        .query_map(params![name,path,id],|r|Ok(json!({
+            "name": r.get::<_,String>(0)?,
+            "handler": r.get::<_,String>(1)?,
+            "target": r.get::<_,String>(2)?,
+            "events": filters(r.get(3)?),
+            "because": r.get::<_,String>(4)?,
+            "description": r.get::<_,String>(5)?,
+            "enabled": r.get::<_,bool>(6)?,
+            "reason": r.get::<_,String>(7)?,
+            "revision": r.get::<_,i64>(8)?
+        })))?.collect::<rusqlite::Result<_>>()?)
 }
 pub(super) fn definition(db: &Connection, name: &str) -> Result {
     let mut v=db.query_row("SELECT resource,revision,description,enabled,reason,actor,at,grants,failed FROM definitions WHERE name=? AND end_seq IS NULL",[name],|r|{
         let doc:String=r.get(2)?;
-        Ok(json!({"name":name,"resource":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,"description":doc,"summary":summary(&doc),
-            "enabled":r.get::<_,bool>(3)?,"reason":r.get::<_,String>(4)?,"actor":r.get::<_,String>(5)?,"at":r.get::<_,i64>(6)?,"actions":value(r.get(7)?)["actions"],"failed":r.get::<_,bool>(8)?}))
+        Ok(json!({
+            "name": name,
+            "resource": r.get::<_,String>(0)?,
+            "revision": r.get::<_,i64>(1)?,
+            "description": doc,
+            "summary": summary(&doc),
+            "enabled": r.get::<_,bool>(3)?,
+            "reason": r.get::<_,String>(4)?,
+            "actor": r.get::<_,String>(5)?,
+            "at": r.get::<_,i64>(6)?,
+            "actions": value(r.get(7)?)["actions"],
+            "failed": r.get::<_,bool>(8)?
+        }))
     })?;
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
@@ -140,10 +179,27 @@ fn runs(
             let start=r.get::<_,Option<i64>>(8)?;
             let end=r.get::<_,Option<i64>>(9)?;
             let resource:String=r.get(15)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"handler":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"seq":r.get::<_,i64>(4)?,
-                "event":r.get::<_,String>(5)?,"type":r.get::<_,String>(6)?,"attempt":r.get::<_,i64>(7)?,"started":start,"ended":end,"duration_ms":start.zip(end).map(|(a,b)|b-a),
-                "outcome":r.get::<_,Option<String>>(10)?,"revision":r.get::<_,i64>(11)?,"snapshot":r.get::<_,Option<i64>>(12)?,"root":r.get::<_,String>(13)?,"depth":r.get::<_,i64>(14)?,
-                "resource":resource,"identity":format!("automation-{resource}"),"actor":r.get::<_,String>(16)?}))
+            Ok(json!({
+            "id": r.get::<_,String>(0)?,
+            "name": r.get::<_,String>(1)?,
+            "handler": r.get::<_,String>(2)?,
+            "status": r.get::<_,String>(3)?,
+            "seq": r.get::<_,i64>(4)?,
+            "event": r.get::<_,String>(5)?,
+            "type": r.get::<_,String>(6)?,
+            "attempt": r.get::<_,i64>(7)?,
+            "started": start,
+            "ended": end,
+            "duration_ms": start.zip(end).map(|(a,b)|b-a),
+            "outcome": r.get::<_,Option<String>>(10)?,
+            "revision": r.get::<_,i64>(11)?,
+            "snapshot": r.get::<_,Option<i64>>(12)?,
+            "root": r.get::<_,String>(13)?,
+            "depth": r.get::<_,i64>(14)?,
+            "resource": resource,
+            "identity": format!("automation-{resource}"),
+            "actor": r.get::<_,String>(16)?
+        }))
         })?.collect::<rusqlite::Result<_>>()?)
 }
 fn detail(db: &Connection, id: &str) -> Result {
@@ -157,12 +213,27 @@ fn detail(db: &Connection, id: &str) -> Result {
     ))
 }
 fn trace(db: &Connection, id: &str) -> Result {
-    let root:i64=db.query_row("SELECT root FROM runs WHERE id=?1 UNION ALL SELECT coalesce(r.root,e.seq) FROM events e LEFT JOIN causes c ON e.seq=c.seq LEFT JOIN runs r ON r.id=c.run WHERE e.id=?1",[id],|r|r.get(0))?;
+    let root: i64 = db.query_row(
+        "SELECT root FROM runs WHERE id=?1
+            UNION ALL SELECT coalesce(r.root,e.seq) FROM events e
+            LEFT JOIN causes c ON e.seq=c.seq LEFT JOIN runs r ON r.id=c.run WHERE e.id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
     let event: String = db.query_row("SELECT id FROM events WHERE seq=?", [root], |r| r.get(0))?;
     let items=db.prepare("SELECT e.id,e.type,r.id,d.name,r.handler,r.depth,v.id,v.type,r.status FROM runs r JOIN definitions d ON d.seq=r.definition
         JOIN events e ON e.seq=r.source LEFT JOIN causes c ON c.run=r.id LEFT JOIN events v ON v.seq=c.seq WHERE r.root=? ORDER BY r.source,r.rowid,v.seq LIMIT 8192")?
-        .query_map([root],|r|Ok(json!({"cause":r.get::<_,String>(0)?,"type":r.get::<_,String>(1)?,"run":r.get::<_,String>(2)?,"name":r.get::<_,String>(3)?,"handler":r.get::<_,String>(4)?,
-            "depth":r.get::<_,i64>(5)?,"effect":r.get::<_,Option<String>>(6)?,"effect_type":r.get::<_,Option<String>>(7)?,"status":r.get::<_,String>(8)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        .query_map([root],|r|Ok(json!({
+            "cause": r.get::<_,String>(0)?,
+            "type": r.get::<_,String>(1)?,
+            "run": r.get::<_,String>(2)?,
+            "name": r.get::<_,String>(3)?,
+            "handler": r.get::<_,String>(4)?,
+            "depth": r.get::<_,i64>(5)?,
+            "effect": r.get::<_,Option<String>>(6)?,
+            "effect_type": r.get::<_,Option<String>>(7)?,
+            "status": r.get::<_,String>(8)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"root":event,"items":items}))
 }
 pub(super) fn read(db: &Connection, op: Automation) -> Result {
@@ -170,7 +241,14 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
         Status => status(db),
         List => {
             let items=db.prepare("SELECT name,description,enabled,revision,reason,failed FROM definitions WHERE end_seq IS NULL ORDER BY name")?
-            .query_map([],|r|Ok(json!({"name":r.get::<_,String>(0)?,"summary":summary(&r.get::<_,String>(1)?),"enabled":r.get::<_,bool>(2)?,"revision":r.get::<_,i64>(3)?,"reason":r.get::<_,String>(4)?,"failed":r.get::<_,bool>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map([],|r|Ok(json!({
+                "name": r.get::<_,String>(0)?,
+                "summary": summary(&r.get::<_,String>(1)?),
+                "enabled": r.get::<_,bool>(2)?,
+                "revision": r.get::<_,i64>(3)?,
+                "reason": r.get::<_,String>(4)?,
+                "failed": r.get::<_,bool>(5)?
+            })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"items":items}))
         }
         Show { name } if valid(&name, "run-", 16) => {
@@ -190,7 +268,20 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
         Explain { target } => {
             let mut subs = subscriptions(db, None, Some(&target))?;
             for s in &mut subs {
-                let id:Option<String>=db.query_row("SELECT r.id FROM runs r JOIN definitions d ON r.definition=d.seq WHERE d.name=? AND r.handler=? ORDER BY r.rowid DESC LIMIT 1",params![s["name"].as_str(),s["handler"].as_str()],|r|r.get(0)).optional()?;
+                let id: Option<String> = db
+                    .prepare_cached(
+                        "SELECT r.id FROM runs r JOIN definitions d ON r.definition=d.seq
+                     WHERE d.name=? AND d.revision=? AND r.handler=? ORDER BY r.rowid DESC LIMIT 1",
+                    )?
+                    .query_row(
+                        params![
+                            s["name"].as_str(),
+                            s["revision"].as_i64(),
+                            s["handler"].as_str()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 if let Some(id) = id {
                     s["last_run"] = json!(id);
                     s["last_output"] = detail(db, &id)?["stdout"].clone();
@@ -221,6 +312,9 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
                 params![high + 1, now() - DAY],
                 |r| r.get(0),
             )?;
+            if after.is_some_and(|a| a > high) {
+                return Err(invalid("Log position exceeds the current tail"));
+            }
             if after.is_some_and(|a| a < first - 1) {
                 return Err(invalid(format!(
                     "Log position expired. Resume with --after {}",
@@ -228,9 +322,18 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
                 )));
             }
             let order = if after.is_some() { "ASC" } else { "DESC" };
-            let mut items=db.prepare(&format!("SELECT l.position,l.at,l.run,d.name,r.handler,l.stream,l.text FROM automation_log l JOIN runs r ON r.id=l.run JOIN definitions d ON d.seq=r.definition
+            let mut items=db.prepare(&format!("SELECT l.position,l.at,l.run,d.name,r.handler,l.stream,l.text
+                FROM automation_log l JOIN runs r ON r.id=l.run JOIN definitions d ON d.seq=r.definition
                 WHERE position>? AND l.at>=? AND (?3 IS NULL OR d.name=?3) AND (?4 IS NULL OR r.handler=?4) AND (?5 IS NULL OR l.run=?5) ORDER BY position {order} LIMIT ?6"))?
-                .query_map(params![after.unwrap_or(0),since,name,handler,run,tail],|r|Ok(json!({"position":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"run":r.get::<_,String>(2)?,"name":r.get::<_,String>(3)?,"handler":r.get::<_,String>(4)?,"stream":r.get::<_,String>(5)?,"text":r.get::<_,String>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                .query_map(params![after.unwrap_or(0),since,name,handler,run,tail],|r|Ok(json!({
+                    "position": r.get::<_,i64>(0)?,
+                    "at": r.get::<_,i64>(1)?,
+                    "run": r.get::<_,String>(2)?,
+                    "name": r.get::<_,String>(3)?,
+                    "handler": r.get::<_,String>(4)?,
+                    "stream": r.get::<_,String>(5)?,
+                    "text": r.get::<_,String>(6)?
+                })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             if after.is_none() {
                 items.reverse()
             }

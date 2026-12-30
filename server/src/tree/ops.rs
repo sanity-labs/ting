@@ -139,7 +139,7 @@ impl Tree {
                 v[field] = Value::Null;
             }
         }
-        if let Some(flags) = v["flags"].as_object_mut() {
+        if let Some(flags) = v.get_mut("flags").and_then(Value::as_object_mut) {
             for flag in flags.values_mut() {
                 if flag["actor"].as_str().is_some_and(|id| !self.visible(id)) {
                     flag["actor"] = Value::Null;
@@ -347,7 +347,7 @@ impl Tree {
                     .content_rev
                     .ok_or_else(|| invalid("Flag a committed file revision"))?;
                 if clear {
-                    if let Some(flags) = n.meta["flags"].as_object_mut() {
+                    if let Some(flags) = n.meta.get_mut("flags").and_then(Value::as_object_mut) {
                         flags.remove(&name);
                     }
                 } else if n.meta["flags"][&name]["revision"] != rev {

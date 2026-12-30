@@ -1438,8 +1438,6 @@ mkdir /review
 cd /review
 cat > check.py <<'PY'
 from pathlib import Path
-
-from automations import AutomationTests
 missing = [p for p in ("design.md", "approval.md") if not Path(p).is_file()]
 if missing:
     print("waiting for", ", ".join(missing))
@@ -1470,8 +1468,6 @@ echo draft > design.md
         result = run("""monty <<'PY'
 import json, os
 from pathlib import Path
-
-from automations import AutomationTests
 print(json.dumps([os.getenv("TING_ADMIN_TOKEN"), Path("/etc/passwd").exists()]))
 PY""")
         self.assertEqual(json.loads(result["stdout"]), [None, False])
@@ -1485,9 +1481,7 @@ PY""")
             'echo "print(1)" > local.py; monty -c "import local"'
         )["stderr"])
         self.assertNotEqual(run('monty -c "import subprocess"')["exit_code"], 0)
-        write = """monty -c 'from pathlib import Path
-
-from automations import AutomationTests; Path("/out").write_text("ok")'"""
+        write = """monty -c 'from pathlib import Path; Path("/out").write_text("ok")'"""
         self.assertNotEqual(run(write, read_only=True)["exit_code"], 0)
         scratch = write.replace("/out", "/tmp/out")
         self.assertEqual(run(scratch + " && cat /tmp/out", read_only=True)["stdout"], "ok")
@@ -1508,9 +1502,7 @@ from automations import AutomationTests; Path("/out").write_text("ok")'"""
         self.assertEqual(run("echo ok >/tmp/x && cat /tmp/x", read_only=True)["stdout"], "ok\n")
         self.assertNotEqual(run("cat /tmp/x")["exit_code"], 0)
         self.assertEqual(run("""monty -c 'print(open("/f").read())'""")["stdout"], "old\n\n")
-        for cmd in ["""monty -c 'from pathlib import Path
-
-from automations import AutomationTests; Path("/f").write_text("changed")'""",
+        for cmd in ["""monty -c 'from pathlib import Path; Path("/f").write_text("changed")'""",
                     "echo changed >/f", "rm /f", "mv /f /new", "ting meta /f --set title=a",
                     "ting send --to /f --tldr no", "ting feed subscribe /f", "cat /etc/passwd",
                     "git status", "x=curl; $x --version", "command python3", "eval 'git status'"]:
@@ -2947,8 +2939,6 @@ echo "$@" >> "$DELIVERIES"
             path.write_text("""#!/usr/bin/env python3
 import sys, json, os
 from pathlib import Path
-
-from automations import AutomationTests
 assert "TING_TOKEN" not in os.environ and "TING_ADMIN_TOKEN" not in os.environ
 args = sys.argv[1:]
 record = Path(os.environ["RECORD"])

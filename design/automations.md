@@ -1,12 +1,22 @@
 # Scripts and automations in a ting
 
-**Design proposal · 30 December 2026** · [Execution](execution.md) · [Structure](structure.md) · [Subscriptions](feed.md#subscriptions) · [Routing](routing.md) · [Workflows](workflows.md)
+**Design · 30 December 2026** · [Execution](execution.md) · [Structure](structure.md) · [Subscriptions](feed.md#subscriptions) · [Routing](routing.md) · [Workflows](workflows.md)
 
 A project needs an approved design, UX, security review and tone of voice review before implementation can begin. When the last approval arrives, Ting should be able to tell the owner that the project is ready or start the task automatically. If nothing happens, an agent should be able to find the rule, see what triggered it and read which approval was missing.
 
 **Run a short script against current state whenever a relevant event arrives.** Keep the state of the work in the ting. Each invocation finishes. There is no suspended interpreter waiting for the next review.
 
-This branch supports manual `monty` execution in `ting exec`. Custom commands are experimental. The automation APIs, flags, subscription filters, command examples and operational defaults below are proposals.
+The first implementation includes manual Monty, commands, event filters, flags, signals, stage keys, execution and operator tools. See [the embedded guide](../skills/topics/automation.md) for installation. Examples below illustrate the intended presentation. The current CLI uses structured output for detailed inspection.
+
+### Implementation choices
+
+- Installation and edits leave a definition disabled. Review the file and use `ting automation enable review --revision 42 --allow resource.write,message.send` to pin the reviewed revision. Omit grants for read-only handlers. A regular token and current membership are required to authorize, control or recover work. Restricted writers can propose code. No task runs on installation.
+- Each automation acts as `automation-<resource ID>` within one ting. It can read resources, including configuration, and address active recipients under its grant. It cannot change configuration. The grant is bound to the authorizing token ID and membership interval. Recheck both before execution and commit. Leaving and rejoining requires a fresh enable. Permanent identity closure also disables those definitions.
+- Script files are direct children, limited to 64 KiB and 64 subscriptions each, with 512 subscriptions per ting. Discovery accepts imports, literal constants, a module docstring and plain functions. The host supplies the bindings for `from ting import ...`. The body runs under the normal five-second and 32 MiB ceilings. Input is limited to 128 KiB.
+- The worker materializes eligible jobs and advances its ledger cursor in the same SQLite transaction. The cursor means queued through this position. Unfinished jobs survive restart. Terminal receipts and effects commit atomically. Up to three attempts handle conflicts or interruptions. Stale work is skipped.
+- Use `ting automation replay --from 10 --to 20` to count skipped jobs still covered by the same authorization. Add `--apply` to submit. A reconciliation previews current resources matching enabled selectors. `ting automation reconcile review --apply` submits a synthetic `automation.reconcile` input per current resource and handler, independent of event filters. Each request allows up to 512 evaluations. Reconciliation does not synthesize deleted paths.
+- Logs use position-based HTTP pages. The CLI polls every 250 ms when idle and rechecks access for every page. Detailed diagnostics require resource reads and unrestricted actor visibility. Keep the newest 256 details and 4,096 log records per ting within 24 hours. Bound each output stream to 16 KiB and 128 lines in the tail. Expired detail and truncated output are marked. Summaries cover seven days. Causal links and deduplication receipts outlive diagnostics.
+
 
 ## Keep behavior with the project
 
@@ -55,11 +65,11 @@ ting exec --read-only 'cd /projects/acme && review-status'
 ting exec 'request-review /projects/acme/design.md'
 ```
 
-Use the first paragraph of a Monty module docstring or leading shell comment block for discovery. Show the full text for help. Extract it without running the command. Both languages share the caller's working directory, staged files, grants, limits and commit outcome. Keep host commands and files inaccessible. Shell scripts get positional arguments. The Monty argument interface still needs a decision because the embedded interpreter recreates `sys.argv` on import.
+Use the first paragraph of a Monty module docstring or leading shell comment block for discovery. Show the full text for help. Extract it without running the command. Both languages share the caller's working directory, staged files, grants, limits and commit outcome. Keep host commands and files inaccessible. Shell scripts get positional arguments. File execution supplies a global `argv` list beginning with the script path. Use `ting scripts` and `ting scripts review-status` for discovery and help.
 
 ## Declare subscriptions in code
 
-An automation is a Monty file in `/.config/scripts/automations/`. Its module docstring describes the automation. Each decorated top-level function is a handler. The following example uses proposed Ting bindings. `event.matches` contains the targets that matched this handler at publication, including both sides of a matching move.
+An automation is a Monty file in `/.config/scripts/automations/`. Its module docstring describes the automation. Each decorated top-level function is a handler. The following example uses the Ting bindings. `event.matches` contains the targets that matched this handler at publication, including both sides of a matching move.
 
 ```python
 """Coordinate implementation readiness.
@@ -142,10 +152,10 @@ Conceptually every event is tested against every declaration. Indexed matching i
 
 The trigger explains **when to look**. The current project state determines **what to do**. A delayed approval event must never start work based on an approval that has since been withdrawn.
 
-- A proposed resource flag records its name, who set it, when, and the content revision it covers. Approval applies to the reviewed content. An edit invalidates it. A move alone preserves it. Granting, withdrawing or invalidating a flag must produce a matching resource event. Decide who can grant each flag.
-- A gate can announce readiness to the owner and leave the dependent workflow for them to start, or start it automatically. Signal once on a false-to-true transition. Persist the transition with its effects, keyed by stable project ID and gate. Decide whether a later loss of readiness should rearm the signal or prompt a review of work already underway.
-- The example's proposed `ensure_task` records a durable key per project and stage. A later event cannot recreate a completed task. Existing one-active-workflow rules and `$workflows` restrictions still apply. Define explicit reset or cycle semantics for repeatable stages. If another task blocks advancement, subscribe to the event that can unblock it.
-- An asynchronous handler can coordinate advancement. A requirement that *every* caller must satisfy before advancing also needs enforcement in the workflow transaction. Decide which gates need that authority.
+- A resource flag records its name, who set it, when, and the content revision it covers. Approval applies to the reviewed content. An edit invalidates it. A move alone preserves it. Granting, withdrawing or invalidating a flag must produce a matching resource event. Any resource writer can set or withdraw a flag on committed content with `ting flag /design.md approved` and `--clear`. Flags are coordination signals. They do not enforce separation of duties.
+- A gate can announce readiness to the owner and leave the dependent workflow for them to start, or start it automatically. Signal once on a false-to-true transition. Persist the transition with its effects, keyed by stable project ID and gate. Call `signal(project, key, ready, tldr)` on both outcomes. Observing false rearms the signal for this automation, project and key. Existing work continues.
+- The example's `ensure_task` records a durable key per project and stage. A later event cannot recreate a completed task. Existing one-active-workflow rules and `$workflows` restrictions still apply. Use a distinct key for each deliberate cycle. If another task blocks advancement, subscribe to the event that can unblock it.
+- An asynchronous handler can coordinate advancement. A requirement that *every* caller must satisfy before advancing also needs enforcement in the workflow transaction. Approval gates currently coordinate automated advancement only.
 
 Start with explicit subscriptions. A future `@when` could track resources a predicate read, including missing files, and run on a transition. That raises separate questions about dynamic dependencies. Keep initial monitor discovery entirely predictable.
 
@@ -195,7 +205,7 @@ Offer explicit recovery for an authorized operator. Reconciliation evaluates gat
 4. Stage writes, sends, workflow actions and gate state together. Validate observations, including missing paths, before publishing. Errors, timeouts and conflicts discard the entire attempted change. Keep the ordinary shell and Monty budgets as ceilings.
 5. Deduplicate using the source event, automation resource, handler and eligible revision. Persist a completion receipt atomically with effects, including for successful runs with no effects. A crash after commit must permit recovery without another send. Track retries as attempts of the same invocation. Bound retries, expose conflicts and record a terminal outcome before advancing past failed work.
 
-The log provides durable inputs. Only short-lived invocation state lives in Monty. Open decisions include whether installation runs an initial evaluation of existing projects, how edits affect queued events, and which changes require renewed authorization.
+The log provides durable inputs. Only short-lived invocation state lives in Monty. Use reconciliation for an initial evaluation of existing projects.
 
 ## Observe and debug
 
@@ -292,7 +302,7 @@ Bound concurrency per automation and per ting to protect the shared worker pool.
 
 An authorized operator can inspect `status`, trace the chain, fix or disable the relevant automation and explicitly start the engine. The engine stays stopped until then. Prefer conditional writes, transition signals and idempotent stage keys so stable inputs settle without another event. Deduplicating one source event alone cannot stop a handler that keeps generating fresh events.
 
-Choose the numeric thresholds and rate window using realistic workloads. Test legitimate bursts, large project moves and multi-stage handoffs alongside runaway chains.
+Initial ceilings are 12 levels, 128 invocations per root and 600 attempts per rolling minute per ting. A large import can exceed the rate budget. Pause first and reconcile in batches. The scheduler admits one invocation per automation, two per ting and two to eight globally according to host parallelism. Manual executions have a separate eight-slot admission limit before HTTP dispatch. See the [parallelism benchmark](../tests/automation_benchmark.py).
 
 ## Acceptance scenarios
 

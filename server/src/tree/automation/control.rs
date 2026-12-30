@@ -37,6 +37,16 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         return Ok(v);
     }
     policy::require(req.auth.parent.is_none())?;
+    let plan = if let Reconcile { name, .. } = &op {
+        let db = app.workers.reader(ting)?;
+        db.execute_batch("BEGIN")?;
+        let plan = worker::plan(&db, name.as_deref())?;
+        db.execute_batch("ROLLBACK")?;
+        app.workers.recycle(ting.into(), db);
+        Some(plan)
+    } else {
+        None
+    };
     app.workers.run(ting, |db| {
         let tx = db.transaction()?;
         let before = head(&tx)?;
@@ -60,17 +70,25 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                 }
                 let mut actions = allow.into_iter().collect::<Set<_>>();
                 actions.insert("resource.read".into());
-                let grants = json!({"token":token,"actions":actions});
+                let membership: String = app.db()?.query_row(
+                    "SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?",
+                    params![actor, ting],
+                    |r| r.get(0),
+                )?;
+                let grants = json!({"token":token,"actions":actions,"membership":membership});
                 switch(&tx, actor, &name, Some(grants), because, revision)?
             }
             Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
             Replay { from, to, apply } => worker::replay(&tx, from, to, apply)?,
-            Reconcile { name, apply } => worker::reconcile(&tx, actor, name, apply)?,
+            Reconcile { apply, .. } => worker::reconcile(&tx, actor, plan.unwrap(), apply)?,
             _ => unreachable!(),
         };
         let listeners = index_events(&tx, before)?;
-        access(&*app.db()?, req, ting, actor)?;
+        let reg = app.db()?;
+        access(&reg, req, ting, actor)?;
+        identity::live(&reg, actor)?;
         tx.commit()?;
+        drop(reg);
         app.automations.arm(ting);
         publish(app, ting, listeners)?;
         Ok(result)

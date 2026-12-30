@@ -87,7 +87,7 @@ Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` 
 ting skill --json | jq -r '.items[].topic'
 ```
 
-Enable the pinned fork's experimental `python` feature and register its interpreter as [`monty`](../skills/topics/monty.md). The daemon opts into in-process execution when it builds the shell. Install Bashkit's metered allocator and set a 32 MiB budget per invocation within the shell deadline. Use the shell filesystem and exported shell variables. Leave filesystem module imports and host callbacks disabled. Both `python` and `python3` point to `monty` on stderr and exit 127 without running code.
+Enable the pinned fork's experimental `python` feature and register its interpreter as [`monty`](../skills/topics/monty.md). The daemon opts into in-process execution when it builds the shell. Install Bashkit's metered allocator and set a 32 MiB budget per invocation within the shell deadline. Use the shell filesystem and exported shell variables. Keep filesystem imports disabled. A typed callback supplies file arguments as `argv`. Only [automations](automations.md) expose the scoped event and action bindings. Both `python` and `python3` point to `monty` on stderr and exit 127 without running code.
 
 Exclude unrelated commands even when they have virtual implementations. This includes `curl`, `wget`, `git`, `ssh`, package managers, database consoles and extra language runtimes. Leave optional integrations disabled at build time. Never fall back to a host command or a general host callback.
 

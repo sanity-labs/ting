@@ -1,6 +1,7 @@
 """Automation scenarios for the disposable tingd fixture in e2e.py."""
 
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -412,6 +413,15 @@ def update(e):
         self.assertNotEqual(viewer.wait(timeout=4), 0)
         self.assertIn("401", viewer.stderr.read().decode())
 
+    def test_automation_identity_closure(self):
+        self.automation_setup()
+        self.install('@subscribe("/x")\ndef test(e): print("line")')
+        self.call("join", self.ting_id, actor="b")
+        self.call("iam", "close", actor="a")
+        state = self.call("automation", "show", "check", actor="b")
+        self.assertFalse(state["enabled"])
+        self.assertIn("closed", state["reason"])
+
     def test_automation_stop_during_execution(self):
         self.automation_setup()
         self.install(SLOW, allow=["resource.write"])
@@ -486,3 +496,6 @@ def slow(event):
     for i in range(2500000):
         total += i
     Path("/out").write_text("present" if present else "absent")"""
+
+if "release" in os.environ.get("TING_BIN", ""):
+    SLOW = SLOW.replace("2500000", "30000000")

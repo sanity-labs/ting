@@ -267,7 +267,15 @@ fn dispatch(db: &Connection) -> Result<Step> {
                 "SELECT DISTINCT e.id FROM attempts a JOIN runs r ON a.run=r.id JOIN events e ON e.seq=r.root LIMIT 5",
                 [],
             )?;
-            let incident = json!({"limit":limit,"observed":value,"maximum":max,"run":job.id,"root":root,"window_ms":WINDOW,"recent_roots":roots});
+            let incident = json!({
+                "limit": limit,
+                "observed": value,
+                "maximum": max,
+                "run": job.id,
+                "root": root,
+                "window_ms": WINDOW,
+                "recent_roots": roots
+            });
             control::transition(db, "system", false, Some(reason), Some(incident))?;
             return Ok(Step::Idle);
         }
@@ -311,7 +319,7 @@ impl Job {
     pub(in crate::tree) fn authorize(&self, reg: &Connection, ting: &str) -> Result<()> {
         sessions::target(reg, ting, true)?;
         policy::require(reg.query_row("SELECT EXISTS(SELECT 1 FROM tokens WHERE id=? AND revoked_ms IS NULL AND generation=(SELECT generation FROM scope))
-            AND EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",params![self.grants["token"].as_str(),ting,self.actor],|r|r.get(0))?)
+            AND EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=? AND epoch=?)",params![self.grants["token"].as_str(),ting,self.actor,self.grants["membership"].as_str()],|r|r.get(0))?)
     }
     fn health(&self, db: &Connection, failed: bool) -> Result<()> {
         if db.execute(
@@ -450,18 +458,50 @@ pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result
     Ok(json!({"from":from,"to":to,"eligible":count,"submitted":if apply{count}else{0}}))
 }
 
-pub(super) fn reconcile(db: &Connection, actor: &str, name: Option<String>, apply: bool) -> Result {
-    let (epoch, on) = engine(db)?;
-    if !on && apply {
-        return Err(conflict("Start the engine before reconciliation"));
-    }
-    let targets=db.prepare("SELECT r.path,r.id,d.seq,d.resource,d.revision,h.handler FROM definitions d JOIN hooks h ON d.seq=h.definition CROSS JOIN resources r
-        WHERE d.end_seq IS NULL AND enabled AND (?1 IS NULL OR d.name=?1) AND ting_hook(h.target,r.id,r.path)
-        GROUP BY d.seq,h.handler,r.path LIMIT 513")?.query_map([name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+pub(super) struct Plan {
+    head: i64,
+    targets: Vec<(String, String, i64, String, i64, String)>,
+}
+// Matching broad selectors may visit a large tree. Only publish the plan
+// under the writer if its snapshot is still current.
+pub(super) fn plan(db: &Connection, name: Option<&str>) -> Result<Plan> {
+    let targets = db
+        .prepare(
+            "SELECT DISTINCT r.path,r.id,d.seq,d.resource,d.revision,h.handler
+         FROM definitions d JOIN hooks h ON d.seq=h.definition CROSS JOIN resources r
+         WHERE d.end_seq IS NULL AND enabled AND (?1 IS NULL OR d.name=?1)
+            AND ting_hook(h.target,r.id,r.path) LIMIT 513",
+        )?
+        .query_map([name], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     if targets.len() > 512 {
         return Err(invalid(
             "Reconciliation exceeds 512 evaluations. Narrow the selection",
         ));
+    }
+    Ok(Plan {
+        head: head(db)?,
+        targets,
+    })
+}
+
+pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -> Result {
+    if head(db)? != plan.head {
+        return Err(conflict("Ting changed during reconciliation. Retry"));
+    }
+    let targets = plan.targets;
+    let (epoch, on) = engine(db)?;
+    if !on && apply {
+        return Err(conflict("Start the engine before reconciliation"));
     }
     let count = targets.len();
     let ranges = inspect::status(db)?["pauses"].clone();

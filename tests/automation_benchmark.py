@@ -7,14 +7,57 @@ handler inside the slow handler's execution interval, with no sleep builtin.
 
 import json
 import os
-import statistics
+import subprocess
 import time
 from pathlib import Path
 
 os.environ.setdefault(
     "TING_BIN", str(Path(__file__).resolve().parents[1] / "target/release")
 )
-from e2e import Ting
+from e2e import Ting, ROOT
+
+
+class SignedBench(Ting):
+    """Reuse the test signing client so each sample includes signing, not Node startup."""
+
+    def setUp(self):
+        super().setUp()
+        self.signer = subprocess.Popen(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+import {createInterface} from 'node:readline';
+import {proof} from './tests/proof.mjs';
+const base = process.env.TING_URL;
+for await (const line of createInterface({ input: process.stdin })) {
+    const [method, path, headers, body] = JSON.parse(line);
+    console.log(JSON.stringify(await proof(method, new URL(base).host, path, headers, body, base)));
+}
+""",
+                "benchmark",
+            ],
+            cwd=ROOT,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.close_signer)
+
+    def signed(self, method, path, headers, body=""):
+        print(
+            json.dumps([method, path, headers, body]),
+            file=self.signer.stdin,
+            flush=True,
+        )
+        return {**headers, **json.loads(self.signer.stdout.readline())}
+
+    def close_signer(self):
+        self.signer.stdin.close()
+        self.signer.wait(timeout=3)
+        self.signer.stdout.close()
 
 
 def p95(values):
@@ -137,7 +180,7 @@ END""")
 
 
 if __name__ == "__main__":
-    case = Ting()
+    case = SignedBench()
     try:
         case.setUp()
         benchmark(case)

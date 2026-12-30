@@ -38,9 +38,16 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 .as_object()
                 .map(|f| f.keys().collect::<Vec<_>>())
                 .unwrap_or_default();
-            Ok(object(
-                &json!({"path":path,"id":n.id,"owner":n.meta["owner"],"revision":n.rev,"content_revision":n.content_rev,"flags":flags,"approved":approved,"archived":n.meta["archived"]==true}),
-            ))
+            Ok(object(&json!({
+                "path": path,
+                "id": n.id,
+                "owner": n.meta["owner"],
+                "revision": n.rev,
+                "content_revision": n.content_rev,
+                "flags": flags,
+                "approved": approved,
+                "archived": n.meta["archived"]==true
+            })))
         }
         "_ting_send" => {
             let body = string(2)?;
@@ -160,8 +167,28 @@ fn input(t: &Tree, job: &Job) -> Result {
     let mut matches = vec![];
     let mut all = vec![];
     for (rid, path) in targets {
-        let reasons=db.prepare_cached("SELECT target,filters,because FROM hooks WHERE definition=? AND handler=? AND ting_hook(target,?,?) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))")?
-            .query_map(params![job.definition,job.handler,rid,path,event["type"].as_str()],|r|Ok(json!({"target":r.get::<_,String>(0)?,"events":filters(r.get(1)?),"because":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query=db.prepare_cached(
+            "SELECT target,filters,because FROM hooks WHERE definition=? AND handler=?
+                AND ting_hook(target,?,?) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))"
+        )?;
+        let reasons = query
+            .query_map(
+                params![
+                    job.definition,
+                    job.handler,
+                    rid,
+                    path,
+                    event["type"].as_str()
+                ],
+                |r| {
+                    Ok(json!({
+                        "target":r.get::<_,String>(0)?,
+                        "events":filters(r.get(1)?),
+                        "because":r.get::<_,String>(2)?
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         all.push(json!({"id":rid,"path":path}));
         if !reasons.is_empty() {
             matches.push(json!({"id":rid,"path":path,"subscriptions":reasons}));
@@ -251,7 +278,10 @@ pub(super) fn execute(app: &App, ting: &str, job: &Job) -> Result<()> {
             .map_err(|e| invalid(e.to_string()))?;
         let mut t = fs.0.lock().map_err(|_| unavailable())?;
         data["reads"] = json!(t.observed);
-        data["attempted"] = json!({"paths":t.staged.keys().filter(|p|!virtual_path(p)).collect::<Vec<_>>(),"actions":t.actions.len()});
+        data["attempted"] = json!({
+            "paths": t.staged.keys().filter(|p|!virtual_path(p)).collect::<Vec<_>>(),
+            "actions": t.actions.len()
+        });
         data["stdout"] = json!(result.stdout.to_string());
         data["stderr"] = json!(result.stderr.to_string());
         if result.stdout_truncated || result.stderr_truncated {
