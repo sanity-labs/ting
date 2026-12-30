@@ -26,20 +26,36 @@ switch tings.
 
 ## Navigation
 
-- `Enter` in the tree opens the node and moves to the canvas (File for files,
-  Chat for folders). `Shift+Enter` or `c` in the tree opens Chat directly.
-  `Esc` returns to the tree.
-- `Tab` switches between Chat and File for the current node from either pane.
-- `↑`/`↓` (`j`/`k`) move in the tree (`↑` from `/` selects the ting header to
-  switch tings) or scroll the canvas; in the composer `↑`/`↓` move between
-  draft lines first and scroll Chat at the first/last line.
-- `Shift+↑` / `Shift+↓` step through tree rows from anywhere while keeping
-  focus and your preferred view.
-- `←`/`→` (`h`/`l`) collapse and expand folders.
+There is one cursor in the tree. Every row has two positions: its name on the
+left and its chat marker on the right. On a file, the name shows **File** and
+the chat marker shows **Chat**. Folders show **Chat** on both positions: an
+open folder shows only its own messages and workflow, while a closed folder
+rolls up everything at or below it (and closed `/` shows every message in the
+ting).
+
+- `→` opens a closed folder from its name; on an open folder's name or a file's
+  name it moves to the chat marker; on a closed folder's chat marker it opens
+  the folder and jumps to the first chat inside.
+- `←` moves from a chat marker back to the name, closes an open folder from its
+  name, or moves to the parent folder's name.
+- `↑` / `↓` move between visible rows on names (`↑` from `/` selects the ting
+  name in the header to switch tings), or jump between rows with messages on
+  chat markers.
+- `Shift+↑ ↓ ← →` move the tree cursor from anywhere, including while typing,
+  without moving focus.
+- `Enter` moves focus from the tree to the canvas; `Esc` returns to the tree;
+  `Tab` switches focus between the two panes.
+- In File view, `↑`/`↓` scroll and `←`/`→` move the tree cursor. In Chat, focus
+  is always in the composer; when the draft is empty, `↑`/`↓` scroll and
+  `←`/`→` move the tree cursor.
+- `PgUp`/`PgDn`/`Home`/`End` scroll the canvas from either pane (in File: top
+  and bottom; in Chat: newest message; while typing, `Home`/`End` edit the
+  line).
 - `Ctrl+P` (or `/` in the tree or File view) opens Quick open with fuzzy path
   matching (`Names`) and Ting's own `Search`.
-- `Shift+Enter`, `Ctrl+J` or `Alt+Enter` inserts a newline in the composer (`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`).
-- `@` at the start of a word in the composer opens a recipient picker; choosing an actor removes the `@query` and adds them to the recipient line above the composer (`Backspace` at the start of the text removes the last recipient).
-- `Ctrl+O` toggles folder chat scope between this folder only and everything below.
+- `Shift+Enter`, `Ctrl+J` or `Alt+Enter` inserts a newline in the composer.
+- `@` at the start of a word in the composer opens a recipient picker; choosing
+  an actor removes the `@query` and adds them to the recipient line above the
+  composer (`Backspace` at the start of the text removes the last recipient).
 - `?` outside text fields or `F1` anywhere shows all keys; `q` in the tree or
   `Ctrl+C` anywhere quits.

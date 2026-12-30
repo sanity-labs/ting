@@ -357,11 +357,11 @@ class TuiE2E(unittest.TestCase):
         tui.send("?")
         tui.wait_for("Keys")
         tui.send("\x1b")
-        tui.wait_absent("Name ↔ Chat stop")
+        tui.wait_absent("File ↔ Chat")
 
         # Esc back to tree, `q` quits cleanly.
         tui.send("\x1b")
-        tui.wait_for("←→ stop/fold")
+        tui.wait_for("←→ file/chat")
         tui.send("q")
         self.assertEqual(tui.wait_exit(), 0)
 
@@ -443,7 +443,7 @@ class TuiE2E(unittest.TestCase):
 
         # Switch back to root chat to observe live incoming message + reconnect.
         tui.send("\x1b")  # return to tree
-        tui.wait_for("←→ stop/fold")
+        tui.wait_for("←→ file/chat")
         tui.send("\x1b[D")  # Left -> parent `/`
         tui.drain(0.1)
         tui.send("\r")
@@ -529,6 +529,89 @@ class TuiE2E(unittest.TestCase):
         # Process must exit within a few seconds rather than spinning at 100% CPU.
         rc = tui.proc.wait(timeout=5)
         self.assertIsNotNone(rc)
+
+    def test_closed_folder_counts_and_subtree_chat_follow_moves(self):
+        # Create /one/a.md, /one/sub (folder), /two/k.md and send messages to them.
+        self.call(
+            "exec",
+            "--in",
+            self.ting_id,
+            "mkdir -p /one/sub /two && printf 'A' > /one/a.md && printf 'X' > /one/sub/x.md && printf 'K' > /two/k.md",
+            identity="seed:luca",
+        )
+        self.call("send", "--in", self.ting_id, "--to", "/one/a.md", "--tldr", "msg-a1", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/one/a.md", "--tldr", "msg-a2", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/one/sub", "--tldr", "msg-sub", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/two/k.md", "--tldr", "msg-k", identity="seed:luca")
+
+        # Move /one/a.md -> /two/a.md and /one/sub -> /two/sub.
+        self.call(
+            "exec",
+            "--in",
+            self.ting_id,
+            "mv /one/a.md /two/a.md && mv /one/sub /two/sub",
+            identity="seed:luca",
+        )
+
+        def query(body):
+            import urllib.request
+
+            req = urllib.request.Request(
+                f"http://{self.listen_addr}/v1/query",
+                data=json.dumps(body).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.env['TING_TOKEN']}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode())
+
+        # Check messages.total on /one, /two, and /two/sub.
+        rows = query({
+            "type": "resources",
+            "ting": self.ting_id,
+            "path": "/*",
+            "include": ["messages"],
+        })["items"]
+        by_path = {r["path"]: r["messages"] for r in rows}
+        self.assertEqual(by_path["/one"]["total"], 0)
+        self.assertEqual(by_path["/two"]["total"], 4)
+
+        sub_rows = query({
+            "type": "resources",
+            "ting": self.ting_id,
+            "path": "/two/*",
+            "include": ["messages"],
+        })["items"]
+        sub_by_path = {r["path"]: r["messages"] for r in sub_rows}
+        self.assertEqual(sub_by_path["/two/sub"]["total"], 1)
+
+        # Check subtree: true message listing matches messages.total for /one, /two, and /two/sub.
+        one_msgs = query({
+            "type": "messages",
+            "ting": self.ting_id,
+            "to": "/one",
+            "subtree": True,
+        })["items"]
+        self.assertEqual(len(one_msgs), 0)
+
+        two_msgs = query({
+            "type": "messages",
+            "ting": self.ting_id,
+            "to": "/two",
+            "subtree": True,
+        })["items"]
+        self.assertEqual(len(two_msgs), 4)
+
+        sub_msgs = query({
+            "type": "messages",
+            "ting": self.ting_id,
+            "to": "/two/sub",
+            "subtree": True,
+        })["items"]
+        self.assertEqual(len(sub_msgs), 1)
 
 
 if __name__ == "__main__":

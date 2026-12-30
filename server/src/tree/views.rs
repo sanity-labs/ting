@@ -211,8 +211,11 @@ impl Tree {
                     let hi = format!("{p}0");
                     self.db
                         .prepare_cached(
-                            "SELECT count(DISTINCT t.seq) FROM event_targets t JOIN events e USING(seq)
-                            WHERE (t.path=?1 OR (t.path>=?2 AND t.path<?3))
+                            "SELECT count(DISTINCT t.seq)
+                            FROM resources r
+                            JOIN event_targets t ON t.resource = r.id
+                            JOIN events e ON e.seq = t.seq
+                            WHERE (r.path=?1 OR (r.path>=?2 AND r.path<?3))
                               AND e.type='message'
                               AND (?4 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?4)))",
                         )?
@@ -314,6 +317,41 @@ impl Tree {
                     " AND seq IN (SELECT event_seq FROM event_recipients WHERE actor_id=? AND event_seq>?1 AND event_seq<?2)",
                 );
                 args.push(to.to_string().into());
+            } else if s.subtree {
+                let folder_path: Option<String> = if valid(to, "res-", 8) {
+                    self.db
+                        .prepare_cached("SELECT path FROM resources WHERE id=?")?
+                        .query_row([to], |r| r.get(0))
+                        .ok()
+                } else {
+                    Some(clean(to)?)
+                };
+                match folder_path.as_deref() {
+                    Some("/") => {
+                        // Root subtree matches every visible message in the ting
+                        // (including direct messages and messages to deleted files).
+                    }
+                    Some(p) => {
+                        let lo = format!("{p}/");
+                        let hi = format!("{p}0");
+                        sql.push_str(
+                            " AND seq IN (
+                                SELECT t.seq
+                                FROM resources r
+                                JOIN event_targets t ON t.resource = r.id
+                                WHERE (r.path=? OR (r.path>=? AND r.path<?))
+                                  AND t.seq>?1 AND t.seq<?2
+                            )",
+                        );
+                        args.push(p.to_string().into());
+                        args.push(lo.into());
+                        args.push(hi.into());
+                    }
+                    None => {
+                        // Resource ID no longer exists in the current tree.
+                        sql.push_str(" AND 0");
+                    }
+                }
             } else if valid(to, "res-", 8) {
                 sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)");
                 args.push(to.to_string().into());

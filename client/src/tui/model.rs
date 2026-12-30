@@ -965,18 +965,6 @@ pub fn glob_escape(s: &str) -> String {
     out
 }
 
-/// Escape glob metacharacters including `,` for use inside `{a,b}` braces.
-pub fn glob_escape_braces(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\' | ',') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Pattern for direct children of `folder`: `/*` for root, `<escaped>/*` otherwise.
 pub fn folder_children_pattern(folder: &str) -> String {
     if folder == "/" {
@@ -1009,20 +997,22 @@ pub fn chat_to_filter(
             Some("/".to_owned())
         };
     }
-    if !include_below {
-        return Some(
-            resource_id
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.to_owned()),
-        );
-    }
-    let rel = path.trim_start_matches('/');
-    let esc = glob_escape_braces(rel);
-    Some(format!("/{{{esc},{esc}/**}}"))
+    let _ = include_below;
+    Some(
+        resource_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.to_owned()),
+    )
 }
 
 /// Build a `POST /v1/query` or live `messages` query object.
-pub fn messages_query(ting_id: &str, to: Option<&str>, before: Option<i64>, limit: usize) -> Value {
+pub fn messages_query(
+    ting_id: &str,
+    to: Option<&str>,
+    subtree: bool,
+    before: Option<i64>,
+    limit: usize,
+) -> Value {
     let mut q = json!({
         "type": "messages",
         "ting": ting_id,
@@ -1031,6 +1021,9 @@ pub fn messages_query(ting_id: &str, to: Option<&str>, before: Option<i64>, limi
     });
     if let Some(target) = to {
         q["to"] = json!(target);
+        if subtree {
+            q["subtree"] = json!(true);
+        }
     }
     if let Some(seq) = before {
         q["before"] = json!(seq);
@@ -1166,11 +1159,11 @@ mod tests {
         );
         assert_eq!(
             chat_to_filter("/design", ResourceKind::Folder, Some("res-qhemcy8a"), true),
-            Some("/{design,design/**}".to_owned())
+            Some("res-qhemcy8a".to_owned())
         );
         assert_eq!(
             chat_to_filter("/a,b/c*", ResourceKind::Folder, None, true),
-            Some(r"/{a\,b/c\*,a\,b/c\*/**}".to_owned())
+            Some("/a,b/c*".to_owned())
         );
     }
 

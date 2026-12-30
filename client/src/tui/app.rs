@@ -806,6 +806,22 @@ impl App {
                 }
                 if effect.tree_changed {
                     self.rebuild_tree_and_preserve_selection();
+                    if let Some(folder_path) = self.pending_first_chat_in.clone()
+                        && self.model.folders.contains_key(&folder_path)
+                    {
+                        self.pending_first_chat_in = None;
+                        if self.cursor_stop == CursorStop::Chat
+                            && self.selected_path == folder_path
+                            && let Some(TreeRow::Node { depth, .. }) =
+                                self.tree_rows.get(self.selected_index)
+                            && let Some(child_idx) =
+                                self.first_chat_descendant(self.selected_index, *depth)
+                        {
+                            self.select_index(child_idx, Instant::now());
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        }
+                    }
                 }
                 if effect.chat_appended > 0 && !self.chat_scroll.follow_bottom {
                     self.chat_scroll.has_new_below = true;
@@ -1210,6 +1226,9 @@ impl App {
             }
             return;
         }
+
+        // Any key cancels a pending jump into a loading folder's first chat.
+        self.pending_first_chat_in = None;
 
         // Modal overlays take priority over normal navigation.
         if self.overlay.is_some() {
@@ -2948,10 +2967,12 @@ impl App {
             self.canvas_target.id.as_deref(),
             self.current_chat_include_below(),
         );
+        let subtree = self.current_chat_include_below() && self.canvas_target.path != "/";
         self.outbound.push(NetCommand::LoadOlderMessages {
             ting_id,
             view_id: self.model.chat.view_id.clone(),
             to,
+            subtree,
             before,
         });
         true
@@ -3018,7 +3039,11 @@ impl App {
             self.canvas_target.id.as_deref(),
             self.current_chat_include_below(),
         );
-        views.insert(chat_id, messages_query(ting_id, to.as_deref(), None, 50));
+        let subtree = self.current_chat_include_below() && self.canvas_target.path != "/";
+        views.insert(
+            chat_id,
+            messages_query(ting_id, to.as_deref(), subtree, None, 50),
+        );
 
         // File view: only request `content` while File view is shown.
         if self.canvas_view == CanvasView::File && self.canvas_target.kind == ResourceKind::File {
@@ -3118,8 +3143,23 @@ impl App {
                 parts.push("? help");
             }
             Focus::Tree => {
-                parts.push("←→ stop/fold");
-                parts.push("Enter focus");
+                let on_file = matches!(
+                    self.tree_rows.get(self.selected_index),
+                    Some(TreeRow::Node {
+                        kind: ResourceKind::File,
+                        ..
+                    })
+                );
+                if on_file {
+                    parts.push("←→ file/chat");
+                } else {
+                    parts.push("←→ open/close");
+                }
+                if on_file && self.cursor_stop == CursorStop::Name {
+                    parts.push("Enter read");
+                } else {
+                    parts.push("Enter write");
+                }
                 parts.push("Ctrl+P find");
                 parts.push("? help");
             }
@@ -3777,6 +3817,114 @@ mod tests {
         );
         assert!(!app.model.file.loaded);
         assert_eq!(app.file_scroll.scroll, 0);
+    }
+
+    #[test]
+    fn right_on_closed_folder_chat_jumps_when_children_arrive_late() {
+        let t0 = Instant::now();
+
+        // Case A: closed `/src` (own=0, total=2) not yet loaded; Right on chat marker
+        // opens it and jumps to `/src/b.md` when `folder:/src` arrives later.
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        app.active_ting = Some("t-61tyx".into());
+        app.terminal_size = (120, 40);
+        app.sync_views();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![
+                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":2}}]}),
+                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":2}}]}),
+            ],
+            warnings: vec![],
+        });
+        app.on_key(key(KeyCode::Down), t0); // `/src` Name
+        app.cursor_stop = CursorStop::Chat;
+        app.on_key(key(KeyCode::Right), t0); // opens `/src`, sets pending_first_chat_in
+        assert!(app.expanded.contains("/src"));
+        assert_eq!(app.pending_first_chat_in.as_deref(), Some("/src"));
+        assert_eq!(app.selected_path, "/src");
+
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/src",
+                "snapshot": [
+                    {"id":"res-a","path":"/src/a.md","kind":"file","messages":{"count":0}},
+                    {"id":"res-b","path":"/src/b.md","kind":"file","messages":{"count":2}}
+                ]
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.selected_path, "/src/b.md");
+        assert_eq!(app.cursor_stop, CursorStop::Chat);
+        assert_eq!(app.canvas_target.path, "/src/b.md");
+        assert!(app.pending_first_chat_in.is_none());
+
+        // Case B: folder has no direct file chats, only a closed subfolder with messages.
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        app.active_ting = Some("t-61tyx".into());
+        app.terminal_size = (120, 40);
+        app.sync_views();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![
+                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":3}}]}),
+                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":3}}]}),
+            ],
+            warnings: vec![],
+        });
+        app.on_key(key(KeyCode::Down), t0);
+        app.cursor_stop = CursorStop::Chat;
+        app.on_key(key(KeyCode::Right), t0);
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/src",
+                "snapshot": [
+                    {"id":"res-sub","path":"/src/sub","kind":"folder","messages":{"count":0,"total":3}},
+                    {"id":"res-empty","path":"/src/empty.md","kind":"file","messages":{"count":0}}
+                ]
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.selected_path, "/src/sub");
+        assert_eq!(app.cursor_stop, CursorStop::Chat);
+
+        // Case C: pressing a key while waiting cancels the pending jump.
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        app.active_ting = Some("t-61tyx".into());
+        app.terminal_size = (120, 40);
+        app.sync_views();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![
+                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":2}}]}),
+                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":2}}]}),
+            ],
+            warnings: vec![],
+        });
+        app.on_key(key(KeyCode::Down), t0);
+        app.cursor_stop = CursorStop::Chat;
+        app.on_key(key(KeyCode::Right), t0);
+        assert_eq!(app.pending_first_chat_in.as_deref(), Some("/src"));
+        app.on_key(key(KeyCode::Left), t0); // user moves back to Name while waiting
+        assert!(app.pending_first_chat_in.is_none());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/src",
+                "snapshot": [{"id":"res-b","path":"/src/b.md","kind":"file","messages":{"count":2}}]
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.selected_path, "/src");
+        assert_eq!(app.cursor_stop, CursorStop::Name);
     }
 
     #[test]

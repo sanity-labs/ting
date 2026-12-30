@@ -65,6 +65,7 @@ pub enum NetCommand {
         ting_id: String,
         view_id: String,
         to: Option<String>,
+        subtree: bool,
         before: i64,
     },
     /// Stop all network threads cleanly (releasing any held lease).
@@ -178,6 +179,7 @@ enum ReqMsg {
         ting_id: String,
         view_id: String,
         to: Option<String>,
+        subtree: bool,
         before: i64,
     },
     UseAnonymous,
@@ -305,12 +307,14 @@ impl NetHandle {
                 ting_id,
                 view_id,
                 to,
+                subtree,
                 before,
             } => {
                 let _ = self.req_tx.send(ReqMsg::LoadOlderMessages {
                     ting_id,
                     view_id,
                     to,
+                    subtree,
                     before,
                 });
             }
@@ -884,9 +888,10 @@ fn run_requests(
                 ting_id,
                 view_id,
                 to,
+                subtree,
                 before,
             } => {
-                let q = messages_query(&ting_id, to.as_deref(), Some(before), 50);
+                let q = messages_query(&ting_id, to.as_deref(), subtree, Some(before), 50);
                 let res = client.call("POST", "query", q);
                 flush_warnings(&client, &tx);
                 let out = match res {

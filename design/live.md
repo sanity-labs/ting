@@ -93,8 +93,12 @@ The first ting yields one batch. The team roster arrives separately from
 the registry. An empty conversation still gets a frontier. When `include`
 requests `"messages"`, every resource row includes `messages.count` for
 messages addressed to that resource itself; folder rows also include
-`messages.total` for distinct visible messages at or below the folder (and
-every visible message in the ting for `/`).
+`messages.total` for distinct visible messages targeting any current resource
+at or below the folder (following moves; messages to deleted files no longer
+count under subfolders, while `/` counts and lists every visible message in the
+ting including direct messages and messages to deleted files). Message views
+accept `"subtree": true` with `to` set to a folder path or resource ID to list
+the exact same current-tree set.
 
 ```json
 {"generation":1,"ting":"t-12345","changes":[

@@ -21,7 +21,9 @@ pub fn draw_canvas(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
         return;
     }
 
-    let folder_wf_count = if app.canvas_target.kind == ResourceKind::Folder {
+    let folder_wf_count = if app.canvas_target.kind == ResourceKind::Folder
+        && !app.expanded.contains(&app.canvas_target.path)
+    {
         app.model
             .folder_workflow_counts
             .get(&app.canvas_target.path)
@@ -127,7 +129,10 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
             Span::styled(detail_shown, on(palette.soft, palette.canvas)),
         ]);
         frame.render_widget(Paragraph::new(line), row1);
-    } else if area.height >= 2 && app.canvas_target.kind == ResourceKind::Folder {
+    } else if area.height >= 2
+        && app.canvas_target.kind == ResourceKind::Folder
+        && !app.expanded.contains(&app.canvas_target.path)
+    {
         let count = app
             .model
             .folder_workflow_counts

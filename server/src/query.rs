@@ -91,6 +91,10 @@ pub struct Stream {
     pub until: Option<String>,
     #[serde(default)]
     pub bodies: bool,
+    /// When true and `to` names a resource path or ID, match messages targeting
+    /// any current resource at or below that folder (following moves).
+    #[serde(default)]
+    pub subtree: bool,
     #[serde(default = "limit")]
     pub limit: usize,
 }

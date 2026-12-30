@@ -599,8 +599,8 @@ fn draw_ting_picker(
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
-        ("← →", "Name ↔ Chat stop · Open/close folder"),
-        ("↑ ↓", "Prev/next row (or chat on chat stop)"),
+        ("← →", "File ↔ Chat · Open/close folder"),
+        ("↑ ↓", "Prev/next row (or next chat)"),
         ("Shift+↑↓←→", "Move tree cursor from anywhere"),
         ("Enter / Esc", "Focus canvas · Return to tree"),
         ("Tab", "Switch focus: tree ↔ canvas"),

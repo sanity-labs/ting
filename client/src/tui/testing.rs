@@ -258,8 +258,8 @@ fn wide_120x40_renders_both_panes_in_dark_and_light_themes() {
             "missing folder message count:\n{text}"
         );
         assert!(
-            text.contains("◐ 2"),
-            "missing folder workflow rollup:\n{text}"
+            !text.contains("active workflows below"),
+            "open folder should not show child workflow rollup:\n{text}"
         );
         assert!(text.contains("review.md"), "missing child file:\n{text}");
         assert!(text.contains("✉ 12"), "missing file message count:\n{text}");
