@@ -12,6 +12,7 @@ pub(super) enum Effect {
         direct: Set<String>,
         owners: Map<String, String>,
         resources: Set<String>,
+        paths: Map<String, String>,
         tldr: String,
         body: Option<String>,
         thread: String,
@@ -338,6 +339,7 @@ impl Tree {
                     direct,
                     owners,
                     resources,
+                    paths,
                     tldr,
                     body,
                     thread,
@@ -366,15 +368,27 @@ impl Tree {
                     for (actor, via) in owners {
                         // An owner who left meanwhile is skipped, not an error.
                         // The rule keeps the target that qualified at send time.
-                        if self.current_member(reg, actor) {
-                            tx.prepare_cached(
-                                "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
-                            )?
-                            .execute(params![seq, actor, format!("owner:{via}")])?;
+                        // The receipt counted this owner, so a change of membership
+                        // since then is a conflict the sender can retry.
+                        if !self.current_member(reg, actor) {
+                            return Err(Error(
+                                409,
+                                "conflict",
+                                format!(
+                                    "{actor} left before the message was published. Retry the send."
+                                ),
+                            ));
                         }
+                        tx.prepare_cached(
+                            "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
+                        )?
+                        .execute(params![seq, actor, format!("owner:{via}")])?;
                     }
                     for rid in resources {
-                        let p = Self::live(tx, rid)?;
+                        // Validate existence, but publish at the path the sender
+                        // addressed, which is also what the receipt matched.
+                        let live = Self::live(tx, rid)?;
+                        let p = paths.get(rid).cloned().unwrap_or(live);
                         tx.prepare_cached("INSERT INTO event_targets VALUES(?,?,?)")?
                             .execute(params![seq, rid, p])?;
                     }

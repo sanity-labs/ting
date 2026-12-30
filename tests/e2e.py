@@ -1122,6 +1122,17 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         two = [e for e in events if e["tldr"] == "two"][0]
         self.assertEqual(two["because"], "you own /doc (system rule)")
 
+    def test_send_then_move_publishes_at_the_addressed_path(self):
+        a, b = self.owner_setup()
+        c = self.call("join", self.ting_id, actor="c")["actor_id"]
+        self.call("feed", "subscribe", "/doc", actor="c")
+        out = self.call("exec", "ting --json send --to /doc --tldr note; mv /doc /moved",
+                        "--in", self.ting_id, actor="a")
+        receipt = json.loads(out["stdout"].strip().splitlines()[-1])["notified"]
+        self.assertEqual(sorted(x["id"] for x in receipt["actors"]), sorted([b, c]))
+        got = self.call("feed", "poll", "--wait", "0", actor="c")
+        self.assertIn("note", [e["tldr"] for e in got["events"]])
+
     def test_selector_free_join_and_connect_are_refused_by_the_server(self):
         self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
         self.http("POST", "connect", {"instance": "x"}, code=404)

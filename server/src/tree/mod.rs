@@ -614,6 +614,7 @@ impl Tree {
         let mut direct = Set::new();
         let mut resources = Set::new();
         let mut owners: Map<String, String> = Map::new();
+        let mut paths: Map<String, String> = Map::new();
         let mut thread = mid.clone();
         let mut parent = None;
         if let Some(reference) = &mut reply {
@@ -641,6 +642,7 @@ impl Tree {
                 owners
                     .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
                     .or_insert(path.clone());
+                paths.insert(node.id.clone(), path.clone());
                 resources.insert(node.id);
             }
             parent = Some(p);
@@ -662,6 +664,7 @@ impl Tree {
                     owners
                         .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
                         .or_insert(path.clone());
+                    paths.insert(node.id.clone(), path.clone());
                     resources.insert(node.id);
                 }
             }
@@ -700,6 +703,7 @@ impl Tree {
             direct,
             owners,
             resources,
+            paths,
             tldr,
             body,
             thread,
