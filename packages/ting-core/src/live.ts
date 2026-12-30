@@ -47,6 +47,11 @@ export interface LiveOptions {
   heartbeatIntervalMs?: number;
   /** Time in ms to wait for a response to a liveness probe before reconnecting. Default: 10_000. */
   heartbeatTimeoutMs?: number;
+  /**
+   * Time in ms to wait for `transport.live()` to resolve before aborting and retrying with backoff.
+   * Default: 30_000. Set to 0 to disable.
+   */
+  connectTimeoutMs?: number;
 }
 
 export interface LiveScheduler {
@@ -75,8 +80,11 @@ const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 
 const HEARTBEAT_ERROR_MESSAGE = "Send replace or open/close";
+const SERVER_STATE_LIMIT_MESSAGE = "Live state exceeds 32 MiB. Narrow views";
+const SERVER_RESPONSE_LIMIT_MESSAGE = "Live response exceeds 64 MiB. Narrow views";
 const TEXT_ENCODER = new TextEncoder();
 
 const DEFAULT_SCHEDULER: LiveScheduler = {
@@ -199,7 +207,10 @@ function isTemporaryErrorCode(code: string): boolean {
 }
 
 function isFatalSizeLimitError(code: string, message: string): boolean {
-  return code === "invalid_input" && /\b(?:32|64)\s*MiB\b/i.test(message);
+  return (
+    code === "invalid_input" &&
+    (message === SERVER_STATE_LIMIT_MESSAGE || message === SERVER_RESPONSE_LIMIT_MESSAGE)
+  );
 }
 
 function liveFrameError(code: string, message: string): TingError {
@@ -257,6 +268,17 @@ interface PendingEdit {
   closed: string[];
 }
 
+interface SubscriptionEntry {
+  readonly fn: () => void;
+  active: boolean;
+}
+
+interface InFlightLoadOlder {
+  readonly promise: Promise<void>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
 interface InternalView {
   readonly key: string;
   readonly query: TingQuery;
@@ -271,11 +293,11 @@ interface InternalView {
   through: number | null;
   resolvedTing: string | undefined;
   hasSynced: boolean;
-  subscribers: Set<() => void>;
+  subscriptions: Set<SubscriptionEntry>;
   closeTimer: unknown;
   reopenTimer: unknown;
   reopenAttempts: number;
-  loadOlderInFlight: Promise<void> | null;
+  loadOlderInFlight: InFlightLoadOlder | null;
   readonly handle: LiveStateView<unknown> | LiveStreamView<unknown>;
 }
 
@@ -298,11 +320,23 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     1,
     config.options?.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS,
   );
+  const connectTimeoutMs = Math.max(
+    0,
+    config.options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+  );
 
   // Strong references to currently open (active or close-delay) views, keyed by canonical query key.
   const activeByKey = new Map<string, InternalView>();
   // Weak references to created-but-not-yet-subscribed views so equal queries share one handle without leaking.
   const idleByKey = new Map<string, WeakRef<InternalView>>();
+  const idleRegistry =
+    typeof FinalizationRegistry !== "undefined"
+      ? new FinalizationRegistry<{ key: string; ref: WeakRef<InternalView> }>(({ key, ref }) => {
+          if (idleByKey.get(key) === ref) {
+            idleByKey.delete(key);
+          }
+        })
+      : null;
   // Active views indexed by their current wire ID.
   const viewsByWireId = new Map<string, InternalView>();
 
@@ -312,6 +346,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
   let socketState: "idle" | "connecting" | "open" | "waiting_reconnect" = "idle";
   let activeSocket: LiveSocket | null = null;
   let connectAbort: AbortController | null = null;
+  let connectTimer: unknown = null;
   let reconnectTimer: unknown = null;
   let reconnectAttempts = 0;
   let idleTimer: unknown = null;
@@ -376,22 +411,29 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     }, heartbeatTimeoutMs);
   }
 
+  function clearSubscriptions(view: InternalView): void {
+    for (const entry of view.subscriptions) {
+      entry.active = false;
+    }
+    view.subscriptions.clear();
+  }
+
   function notifyViews(views: InternalView[]): void {
     const notified = new Set<() => void>();
-    const snapshots: { view: InternalView; listeners: (() => void)[] }[] = [];
+    const snapshots: SubscriptionEntry[][] = [];
     for (const view of views) {
-      if (view.subscribers.size > 0) {
-        snapshots.push({ view, listeners: [...view.subscribers] });
+      if (view.subscriptions.size > 0) {
+        snapshots.push([...view.subscriptions]);
       }
     }
-    for (const { view, listeners } of snapshots) {
-      for (const listener of listeners) {
-        if (notified.has(listener)) continue;
-        // Skip listeners that were unsubscribed by an earlier callback in this batch.
-        if (!view.subscribers.has(listener)) continue;
-        notified.add(listener);
+    for (const entries of snapshots) {
+      for (const entry of entries) {
+        // Skip subscriptions that were unsubscribed by an earlier callback in this batch.
+        if (!entry.active) continue;
+        if (notified.has(entry.fn)) continue;
+        notified.add(entry.fn);
         try {
-          listener();
+          entry.fn();
         } catch {
           // One throwing callback must not affect other subscribers.
         }
@@ -411,13 +453,21 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     return out;
   }
 
-  function estimateOpenFrameBytes(wireId: string, wireQuery: Record<string, unknown>): number {
-    return utf8ByteLength(
-      JSON.stringify({
-        generation: generation + 1,
-        open: { [wireId]: wireQuery },
-      }),
-    );
+  function serializedFrameBytes(frame: Record<string, unknown>): number {
+    return utf8ByteLength(JSON.stringify(frame));
+  }
+
+  function estimateMinOpenFrameBytes(wireId: string, wireQuery: Record<string, unknown>): number {
+    return serializedFrameBytes({
+      generation: Math.max(1, generation + 1),
+      open: { [wireId]: wireQuery },
+    });
+  }
+
+  function abortLoadOlder(view: InternalView): void {
+    if (view.loadOlderInFlight !== null) {
+      view.loadOlderInFlight.controller.abort();
+    }
   }
 
   function closeViewCleanly(view: InternalView, sendWireClose: boolean): void {
@@ -432,7 +482,8 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     view.more = false;
     view.wireId = null;
     view.sentOnWire = false;
-    view.subscribers.clear();
+    abortLoadOlder(view);
+    clearSubscriptions(view);
 
     if (activeByKey.get(view.key) === view) {
       activeByKey.delete(view.key);
@@ -465,6 +516,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     view.more = false;
     view.wireId = null;
     view.sentOnWire = false;
+    abortLoadOlder(view);
 
     if (activeByKey.get(view.key) === view) {
       activeByKey.delete(view.key);
@@ -480,7 +532,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
 
     if (notify) {
       notifyViews([view]);
-      view.subscribers.clear();
+      clearSubscriptions(view);
     }
 
     if (activeByKey.size === 0) {
@@ -502,6 +554,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       view.more = false;
       view.wireId = null;
       view.sentOnWire = false;
+      abortLoadOlder(view);
       if (activeByKey.get(view.key) === view) {
         activeByKey.delete(view.key);
       }
@@ -514,12 +567,13 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     }
     notifyViews(victims);
     for (const view of victims) {
-      view.subscribers.clear();
+      clearSubscriptions(view);
     }
   }
 
   function shutdownSocketCleanly(): void {
     clearSocketTimers();
+    connectTimer = clearTimer(connectTimer);
     reconnectTimer = clearTimer(reconnectTimer);
     reconnectAttempts = 0;
     pendingEdits = [];
@@ -548,7 +602,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
 
   function evictOneClosingView(): boolean {
     for (const existing of activeByKey.values()) {
-      if (existing.subscribers.size === 0 && existing.closeTimer !== null) {
+      if (existing.subscriptions.size === 0 && existing.closeTimer !== null) {
         closeViewCleanly(existing, true);
         return true;
       }
@@ -625,8 +679,9 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     if (fatalErr !== null) {
       if (
         isAuthErrorCode(fatalErr.code) ||
+        fatalErr.code === "conflict" ||
         isFatalSizeLimitError(fatalErr.code, fatalErr.message) ||
-        (!hadBatch && fatalErr.code === "forbidden")
+        (!hadBatch && !isTemporaryErrorCode(fatalErr.code))
       ) {
         closeAllViewsTerminally(fatalErr);
         return;
@@ -637,15 +692,65 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       causeError ??
       fatalErr ??
       networkError(new Error("Live WebSocket connection closed"));
-    transitionOpenViewsToReconnecting(err);
+    // Schedule reconnect BEFORE notifying subscribers so reentrant subscribe() calls
+    // see `waiting_reconnect` and respect backoff instead of storm-connecting.
     scheduleReconnect();
+    transitionOpenViewsToReconnecting(err);
+  }
+
+  function sendCloseFrames(socket: LiveSocket, closeIds: string[]): boolean {
+    if (socket !== activeSocket || socketState !== "open" || closeIds.length === 0) {
+      return true;
+    }
+
+    let idx = 0;
+    while (idx < closeIds.length) {
+      const nextGen = generation + 1;
+      const chunk: string[] = [];
+      while (idx < closeIds.length) {
+        const candidate = [...chunk, closeIds[idx]!];
+        const frame = { generation: nextGen, close: candidate };
+        if (serializedFrameBytes(frame) > MAX_INCOMING_FRAME_BYTES && chunk.length > 0) {
+          break;
+        }
+        chunk.push(closeIds[idx]!);
+        idx += 1;
+      }
+      generation = nextGen;
+      try {
+        socket.send({ generation, close: chunk });
+      } catch (err) {
+        handleSocketDisconnect(socket, networkError(err));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function buildOpenOrReplaceFrame(
+    kind: "replace" | "open",
+    gen: number,
+    items: { wireId: string; wireQuery: Record<string, unknown> }[],
+  ): Record<string, unknown> {
+    const map: Record<string, unknown> = {};
+    for (const item of items) {
+      map[item.wireId] = item.wireQuery;
+    }
+    return kind === "replace" ? { generation: gen, replace: map } : { generation: gen, open: map };
+  }
+
+  function payloadTooLargeError(): TingError {
+    return new TingError({
+      status: 413,
+      code: "payload_too_large",
+      message: "Live view query exceeds 128 KiB frame limit",
+    });
   }
 
   function sendChunkedViews(
     socket: LiveSocket,
     mode: "replace" | "open",
     views: InternalView[],
-    closeIds: string[] = [],
   ): void {
     if (socket !== activeSocket || socketState !== "open") return;
 
@@ -656,100 +761,105 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       ),
     );
 
-    const eligible: { view: InternalView; wireId: string; wireQuery: Record<string, unknown> }[] =
-      [];
-    const oversized: { view: InternalView; err: TingError }[] = [];
-
+    const items: { view: InternalView; wireId: string; wireQuery: Record<string, unknown> }[] = [];
     for (const view of sorted) {
       if (view.lifecycle !== "active" || view.wireId === null) continue;
-      const wireQuery = buildWireQuery(view);
-      if (estimateOpenFrameBytes(view.wireId, wireQuery) > MAX_INCOMING_FRAME_BYTES) {
-        oversized.push({
-          view,
-          err: new TingError({
-            status: 413,
-            code: "payload_too_large",
-            message: "Live view query exceeds 128 KiB frame limit",
-          }),
-        });
+      items.push({ view, wireId: view.wireId, wireQuery: buildWireQuery(view) });
+    }
+    if (items.length === 0) return;
+
+    // Plan exact frames with real generations and exact UTF-8 byte sizes so no emitted frame
+    // ever exceeds tingd's 128 KiB limit (even across generation digit boundaries or `replace` vs `open`).
+    const plannedFrames: {
+      kind: "replace" | "open";
+      items: { view: InternalView; wireId: string; wireQuery: Record<string, unknown> }[];
+    }[] = [];
+    const oversizedViews: InternalView[] = [];
+
+    let currentItems: { view: InternalView; wireId: string; wireQuery: Record<string, unknown> }[] =
+      [];
+    let currentKind: "replace" | "open" = mode;
+    let plannedGen = generation;
+
+    const finalizeCurrent = () => {
+      if (currentItems.length === 0) return;
+      plannedFrames.push({ kind: currentKind, items: currentItems });
+      plannedGen += 1;
+      currentItems = [];
+      currentKind = "open";
+    };
+
+    for (const item of items) {
+      if (currentItems.length === 0) {
+        const nextGen = plannedGen + 1;
+        const preferredKind: "replace" | "open" = plannedFrames.length === 0 ? mode : "open";
+        const preferredBytes = serializedFrameBytes(
+          buildOpenOrReplaceFrame(preferredKind, nextGen, [item]),
+        );
+        if (preferredBytes <= MAX_INCOMING_FRAME_BYTES) {
+          currentKind = preferredKind;
+          currentItems = [item];
+          continue;
+        }
+        // On a freshly connected empty socket (`mode === "replace"`), `open` is semantically identical
+        // to `replace` and saves 3 bytes (`"open"` vs `"replace"`).
+        if (preferredKind === "replace") {
+          const openBytes = serializedFrameBytes(buildOpenOrReplaceFrame("open", nextGen, [item]));
+          if (openBytes <= MAX_INCOMING_FRAME_BYTES) {
+            currentKind = "open";
+            currentItems = [item];
+            continue;
+          }
+        }
+        oversizedViews.push(item.view);
         continue;
       }
-      eligible.push({ view, wireId: view.wireId, wireQuery });
-    }
 
-    for (const { view, err } of oversized) {
-      closeViewTerminally(view, err, true);
+      const nextGen = plannedGen + 1;
+      const candidate = [...currentItems, item];
+      const candidateBytes = serializedFrameBytes(
+        buildOpenOrReplaceFrame(currentKind, nextGen, candidate),
+      );
+      if (candidateBytes <= MAX_INCOMING_FRAME_BYTES) {
+        currentItems = candidate;
+        continue;
+      }
+
+      // Close out current chunk and place `item` into a new `open` chunk at the incremented generation.
+      finalizeCurrent();
+      const newGen = plannedGen + 1;
+      const singleOpenBytes = serializedFrameBytes(buildOpenOrReplaceFrame("open", newGen, [item]));
+      if (singleOpenBytes <= MAX_INCOMING_FRAME_BYTES) {
+        currentKind = "open";
+        currentItems = [item];
+      } else {
+        oversizedViews.push(item.view);
+      }
+    }
+    finalizeCurrent();
+
+    for (const view of oversizedViews) {
+      closeViewTerminally(view, payloadTooLargeError(), true);
     }
 
     if (socket !== activeSocket || socketState !== "open") return;
 
-    if (eligible.length === 0) {
-      if (mode === "open" && closeIds.length > 0) {
-        generation += 1;
-        try {
-          socket.send({ generation, close: closeIds });
-        } catch (err) {
-          handleSocketDisconnect(socket, networkError(err));
-        }
-      }
-      return;
-    }
+    for (const planned of plannedFrames) {
+      const liveItems = planned.items.filter(
+        (item) => item.view.lifecycle === "active" && item.view.wireId === item.wireId,
+      );
+      if (liveItems.length === 0) continue;
 
-    const chunks: { wireId: string; wireQuery: Record<string, unknown> }[][] = [];
-    let currentChunk: { wireId: string; wireQuery: Record<string, unknown> }[] = [];
-    let isFirstChunk = true;
-
-    const buildFrame = (
-      kind: "replace" | "open",
-      gen: number,
-      items: { wireId: string; wireQuery: Record<string, unknown> }[],
-      closes: string[],
-    ): Record<string, unknown> => {
-      const map: Record<string, unknown> = {};
-      for (const item of items) {
-        map[item.wireId] = item.wireQuery;
-      }
-      if (kind === "replace") {
-        return { generation: gen, replace: map };
-      }
-      const frame: Record<string, unknown> = { generation: gen };
-      if (items.length > 0) frame.open = map;
-      if (closes.length > 0) frame.close = closes;
-      return frame;
-    };
-
-    for (const item of eligible) {
-      const candidate = [...currentChunk, item];
-      const kind: "replace" | "open" = isFirstChunk ? mode : "open";
-      const closes = isFirstChunk && kind === "open" ? closeIds : [];
-      const bytes = utf8ByteLength(JSON.stringify(buildFrame(kind, generation + 1, candidate, closes)));
-      if (bytes > MAX_INCOMING_FRAME_BYTES && currentChunk.length > 0) {
-        chunks.push(currentChunk);
-        currentChunk = [item];
-        isFirstChunk = false;
-      } else {
-        currentChunk = candidate;
-      }
-    }
-    if (currentChunk.length > 0) {
-      chunks.push(currentChunk);
-    }
-
-    for (let i = 0; i < chunks.length; i += 1) {
-      const chunk = chunks[i]!;
-      const kind: "replace" | "open" = i === 0 ? mode : "open";
-      const closes = i === 0 && kind === "open" ? closeIds : [];
       generation += 1;
-      const frame = buildFrame(kind, generation, chunk, closes);
+      const frame = buildOpenOrReplaceFrame(planned.kind, generation, liveItems);
       pendingEdits.push({
         generation,
-        kind,
-        opened: chunk.map((item) => item.wireId),
-        closed: closes,
+        kind: planned.kind,
+        opened: liveItems.map((item) => item.wireId),
+        closed: [],
       });
-      for (const item of chunk) {
-        const v = viewsByWireId.get(item.wireId);
-        if (v !== undefined) v.sentOnWire = true;
+      for (const item of liveItems) {
+        item.view.sentOnWire = true;
       }
       try {
         socket.send(frame);
@@ -782,7 +892,14 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       queuedCloseIds.clear();
 
       if (opens.length === 0 && closes.length === 0) return;
-      sendChunkedViews(activeSocket, "open", opens, closes);
+      // Always send close-only frames BEFORE open frames so closes are guaranteed applied on tingd
+      // and cannot be rolled back by a malformed open or hit the 64-view limit.
+      if (closes.length > 0 && !sendCloseFrames(activeSocket, closes)) {
+        return;
+      }
+      if (opens.length > 0) {
+        sendChunkedViews(activeSocket, "open", opens);
+      }
     });
   }
 
@@ -794,9 +911,24 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     }
 
     reconnectTimer = clearTimer(reconnectTimer);
+    connectTimer = clearTimer(connectTimer);
     socketState = "connecting";
     const ac = new AbortController();
     connectAbort = ac;
+
+    if (connectTimeoutMs > 0) {
+      connectTimer = scheduler.setTimeout(() => {
+        connectTimer = null;
+        if (connectAbort !== ac) return;
+        connectAbort = null;
+        ac.abort();
+        socketState = "idle";
+        if (activeByKey.size === 0) return;
+        const err = networkError(new Error("Live WebSocket connection timed out"));
+        scheduleReconnect();
+        transitionOpenViewsToReconnecting(err);
+      }, connectTimeoutMs);
+    }
 
     transport.live(ac.signal).then(
       (socket) => {
@@ -809,6 +941,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
           return;
         }
         connectAbort = null;
+        connectTimer = clearTimer(connectTimer);
 
         if (activeByKey.size === 0) {
           socketState = "idle";
@@ -861,6 +994,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       (rawErr) => {
         if (connectAbort !== ac) return;
         connectAbort = null;
+        connectTimer = clearTimer(connectTimer);
         socketState = "idle";
 
         if (activeByKey.size === 0) return;
@@ -869,6 +1003,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
         if (
           isAuthErrorCode(err.code) ||
           err.code === "forbidden" ||
+          err.code === "conflict" ||
           err.status === 401 ||
           err.status === 403 ||
           err.status === 410
@@ -877,8 +1012,8 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
           return;
         }
 
-        transitionOpenViewsToReconnecting(err);
         scheduleReconnect();
+        transitionOpenViewsToReconnecting(err);
       },
     );
   }
@@ -1108,12 +1243,13 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       nextThrough = nextThrough === null ? through : Math.max(nextThrough, through);
     }
 
-    // Forward replay `more: true` means newer rows still remain to catch up — NOT older rows!
-    // Only become `live` once forwardMore is false.
+    // Forward `more: true` means newer rows still remain to catch up — NOT older rows!
+    // Stay `connecting` (initial `after`) or `reconnecting` (caught-up burst or reconnect replay)
+    // until the final append arrives with `more: false`.
     const nextStatus: LiveViewStatus = forwardMore
-      ? view.status === "live"
-        ? "live"
-        : view.status
+      ? view.hasSynced
+        ? "reconnecting"
+        : "connecting"
       : "live";
     const nextError = nextStatus === "live" ? null : view.error;
 
@@ -1172,53 +1308,74 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     const err = liveFrameError(code, message);
     lastTopLevelError = err;
 
-    // 2) Auth errors always close all views immediately and stop reconnecting.
-    if (isAuthErrorCode(code)) {
+    // 2) Auth errors and deterministic credential/profile conflicts (`sessions::binding`)
+    // always close all views immediately and stop reconnecting.
+    if (isAuthErrorCode(code) || code === "conflict") {
       closeAllViewsTerminally(err);
       return;
     }
 
-    // 3) Fatal server size limits close the socket immediately; let onClose or immediate close handle it.
+    // 3) Temporary top-level errors (`unavailable` / `busy`, e.g. during slug resolution or refresh):
+    // recover via backoff reconnect so stale pending edits are discarded and views are rebuilt cleanly.
+    if (isTemporaryErrorCode(code)) {
+      handleSocketDisconnect(socket, err);
+      return;
+    }
+
+    // 4) Fatal server size limits close the socket immediately; let onClose handle terminal closure.
     if (isFatalSizeLimitError(code, message)) {
       return;
     }
 
-    // 4) Edit validation error (malformed query / unknown slug / etc.) leaves the socket open.
-    if (!isTemporaryErrorCode(code) && pendingEdits.length > 0) {
+    // 5) Edit validation error (malformed query / unknown slug / etc.) leaves the socket open.
+    if (pendingEdits.length > 0) {
       const failedEdit = pendingEdits.shift()!;
-      // Because this was an edit error (socket stays open), do not treat it as a fatal close reason,
-      // except keep `forbidden` before the first batch in case a relay is rejecting login and about to close.
-      if (code !== "forbidden" || socketReceivedBatch) {
-        lastTopLevelError = null;
-      }
 
-      // Because the whole edit was rejected atomically by tingd, re-queue any closes it carried.
-      if (failedEdit.closed.length > 0) {
-        for (const id of failedEdit.closed) {
-          if (!viewsByWireId.has(id)) {
-            queuedCloseIds.add(id);
-          }
+      // Flush any pending closes synchronously BEFORE retrying individual opens so tingd
+      // never hits the 64-view limit because of rolled-back closes.
+      const closesToFlush: string[] = [];
+      for (const id of failedEdit.closed) {
+        if (!viewsByWireId.has(id)) {
+          closesToFlush.push(id);
+          queuedCloseIds.delete(id);
         }
-        scheduleEditFlush();
+      }
+      for (const id of queuedCloseIds) {
+        if (!viewsByWireId.has(id)) {
+          closesToFlush.push(id);
+        }
+      }
+      queuedCloseIds.clear();
+      if (closesToFlush.length > 0 && !sendCloseFrames(socket, closesToFlush)) {
+        return;
       }
 
       const stillOpen = failedEdit.opened
         .map((id) => viewsByWireId.get(id))
         .filter((v): v is InternalView => v !== undefined && v.lifecycle === "active");
 
-      if (stillOpen.length === 1) {
+      // Only attribute a rejection directly when the ORIGINAL edit opened a single view!
+      // If a multi-open edit shrank to 1 remaining view (because the bad sibling unsubscribed),
+      // re-send the surviving view individually so it is not falsely blamed.
+      if (failedEdit.opened.length === 1 && stillOpen.length === 1) {
+        if (socketReceivedBatch || code !== "forbidden") {
+          lastTopLevelError = null;
+        }
         closeViewTerminally(stillOpen[0]!, err, true);
         return;
       }
 
-      if (stillOpen.length > 1) {
-        // Atomic batch edit failed because one or more views had a bad query.
-        // Re-send each view individually so valid views succeed and only bad views fail.
+      if (socketReceivedBatch) {
+        lastTopLevelError = null;
+      }
+
+      if (stillOpen.length > 0) {
+        // Atomic batch edit failed because one or more views had a bad query (or a removed bad sibling).
+        // Re-send each surviving view individually so valid views succeed and only bad views fail.
         for (const view of stillOpen) {
           if (socket !== activeSocket || socketState !== "open") return;
           sendChunkedViews(socket, "open", [view]);
         }
-        return;
       }
     }
   }
@@ -1334,7 +1491,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       notifyViews(changedViews);
       for (const view of changedViews) {
         if (view.lifecycle === "closed") {
-          view.subscribers.clear();
+          clearSubscriptions(view);
         }
       }
     }
@@ -1360,43 +1517,61 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       return Promise.resolve();
     }
 
-    if (view.loadOlderInFlight !== null) {
-      const existing = view.loadOlderInFlight;
-      if (options?.signal === undefined) return existing;
-      if (options.signal.aborted) {
-        return Promise.reject(
-          new TingError({
-            status: 0,
-            code: "aborted",
-            message: "Request aborted",
-            cause: options.signal.reason,
-          }),
-        );
+    const makeAbortedError = (reason: unknown): TingError =>
+      new TingError({
+        status: 0,
+        code: "aborted",
+        message: "Request aborted",
+        cause: reason,
+      });
+
+    const attachWaiter = (inFlight: InFlightLoadOlder, signal?: AbortSignal): Promise<void> => {
+      if (signal?.aborted) {
+        return Promise.reject(makeAbortedError(signal.reason));
+      }
+      inFlight.waiters += 1;
+      if (signal === undefined) {
+        return inFlight.promise.finally(() => {
+          inFlight.waiters = Math.max(0, inFlight.waiters - 1);
+        });
       }
       return new Promise<void>((resolve, reject) => {
-        const sig = options.signal!;
+        let settled = false;
         const onAbort = () => {
-          reject(
-            new TingError({
-              status: 0,
-              code: "aborted",
-              message: "Request aborted",
-              cause: sig.reason,
-            }),
-          );
+          if (settled) return;
+          settled = true;
+          inFlight.waiters = Math.max(0, inFlight.waiters - 1);
+          if (inFlight.waiters === 0) {
+            inFlight.controller.abort();
+          }
+          reject(makeAbortedError(signal.reason));
         };
-        sig.addEventListener("abort", onAbort, { once: true });
-        existing.then(
+        signal.addEventListener("abort", onAbort, { once: true });
+        inFlight.promise.then(
           () => {
-            sig.removeEventListener("abort", onAbort);
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            inFlight.waiters = Math.max(0, inFlight.waiters - 1);
             resolve();
           },
           (err) => {
-            sig.removeEventListener("abort", onAbort);
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            inFlight.waiters = Math.max(0, inFlight.waiters - 1);
             reject(err);
           },
         );
       });
+    };
+
+    if (view.loadOlderInFlight !== null) {
+      return attachWaiter(view.loadOlderInFlight, options?.signal);
+    }
+
+    if (options?.signal?.aborted) {
+      return Promise.reject(makeAbortedError(options.signal.reason));
     }
 
     const streamType = view.query.type as StreamQuery["type"];
@@ -1420,9 +1595,18 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     delete baseQuery.after;
     baseQuery.before = before;
 
+    const controller = new AbortController();
+    const inFlight: InFlightLoadOlder = {
+      controller,
+      waiters: 0,
+      promise: Promise.resolve(),
+    };
+
     const task = (async () => {
       try {
-        const page = await runHttpQuery(baseQuery as unknown as TingQuery, options);
+        const page = await runHttpQuery(baseQuery as unknown as TingQuery, {
+          signal: controller.signal,
+        });
         if (view.lifecycle === "closed") {
           throw (
             view.error ??
@@ -1448,20 +1632,36 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
 
         view.rows = nextRows;
         view.more = nextMore;
-        if (view.through === null && typeof page.through === "number") {
-          view.through = page.through;
-        }
+        // Never seed or advance `view.through` from an HTTP backward page: `page.through` is the
+        // stream head, not the last applied forward position.
 
         if (changed) {
           notifyViews([view]);
         }
+      } catch (err) {
+        if (view.lifecycle === "closed") {
+          throw (
+            view.error ??
+            new TingError({
+              status: 409,
+              code: "closed",
+              message: "Live view is closed",
+            })
+          );
+        }
+        throw err;
       } finally {
-        view.loadOlderInFlight = null;
+        if (view.loadOlderInFlight === inFlight) {
+          view.loadOlderInFlight = null;
+        }
       }
     })();
+    (inFlight as { promise: Promise<void> }).promise = task;
+    // Prevent unhandled rejection if all waiters aborted independently before the shared task settles.
+    task.catch(() => {});
 
-    view.loadOlderInFlight = task;
-    return task;
+    view.loadOlderInFlight = inFlight;
+    return attachWaiter(inFlight, options?.signal);
   }
 
   function activateView(view: InternalView): void {
@@ -1481,6 +1681,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       closeViewTerminally(view, err, false);
       scheduler.queueMicrotask(() => {
         notifyViews([view]);
+        clearSubscriptions(view);
       });
       return;
     }
@@ -1488,15 +1689,11 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     // Validate single-view frame size upfront before touching the socket.
     const provisionalId = allocateWireId();
     const wireQuery = buildWireQuery(view);
-    if (estimateOpenFrameBytes(provisionalId, wireQuery) > MAX_INCOMING_FRAME_BYTES) {
-      const err = new TingError({
-        status: 413,
-        code: "payload_too_large",
-        message: "Live view query exceeds 128 KiB frame limit",
-      });
-      closeViewTerminally(view, err, false);
+    if (estimateMinOpenFrameBytes(provisionalId, wireQuery) > MAX_INCOMING_FRAME_BYTES) {
+      closeViewTerminally(view, payloadTooLargeError(), false);
       scheduler.queueMicrotask(() => {
         notifyViews([view]);
+        clearSubscriptions(view);
       });
       return;
     }
@@ -1520,7 +1717,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
   }
 
   function onSubscriberLeft(view: InternalView): void {
-    if (view.lifecycle !== "active" || view.subscribers.size > 0) return;
+    if (view.lifecycle !== "active" || view.subscriptions.size > 0) return;
     if (view.closeTimer !== null) return;
 
     if (closeDelayMs === 0) {
@@ -1530,7 +1727,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
 
     view.closeTimer = scheduler.setTimeout(() => {
       view.closeTimer = null;
-      if (view.lifecycle !== "active" || view.subscribers.size > 0) return;
+      if (view.lifecycle !== "active" || view.subscriptions.size > 0) return;
       closeViewCleanly(view, true);
     }, closeDelayMs);
   }
@@ -1553,7 +1750,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       through: null,
       resolvedTing: undefined,
       hasSynced: false,
-      subscribers: new Set<() => void>(),
+      subscriptions: new Set<SubscriptionEntry>(),
       closeTimer: null,
       reopenTimer: null,
       reopenAttempts: 0,
@@ -1565,14 +1762,14 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       if (view.lifecycle === "closed") {
         return () => {};
       }
-      view.subscribers.add(listener);
+      const entry: SubscriptionEntry = { fn: listener, active: true };
+      view.subscriptions.add(entry);
       activateView(view);
 
-      let stopped = false;
       return () => {
-        if (stopped) return;
-        stopped = true;
-        view.subscribers.delete(listener);
+        if (!entry.active) return;
+        entry.active = false;
+        view.subscriptions.delete(entry);
         onSubscriberLeft(view);
       };
     };
@@ -1638,7 +1835,9 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       }
 
       const created = createViewEntry(key, sanitized);
-      idleByKey.set(key, new WeakRef(created));
+      const ref = new WeakRef(created);
+      idleByKey.set(key, ref);
+      idleRegistry?.register(created, { key, ref });
       return created.handle as LiveView<Q>;
     },
   };

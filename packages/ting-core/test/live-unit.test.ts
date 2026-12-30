@@ -930,12 +930,10 @@ describe("live views unit state machine", () => {
     const stop66 = v66.subscribe(() => {});
     assert.equal(v66.status, "connecting");
     await h.clock.flushMicrotasks();
-    const lastFrame = sock.sent[sock.sent.length - 1] as {
-      open?: Record<string, unknown>;
-      close?: string[];
-    };
-    assert.equal(Object.keys(lastFrame.open ?? {}).length, 1);
-    assert.equal(lastFrame.close?.length, 1);
+    const closeFrame = sock.sent[sock.sent.length - 2] as { close?: string[] };
+    const openFrame = sock.sent[sock.sent.length - 1] as { open?: Record<string, unknown> };
+    assert.equal(closeFrame.close?.length, 1, "Close frame must be sent before open frame");
+    assert.equal(Object.keys(openFrame.open ?? {}).length, 1);
 
     // Single view > 128 KiB fails only that view without touching socket.
     stops[1]!();
@@ -1047,5 +1045,383 @@ describe("live views unit state machine", () => {
     const lateSock = await h.acceptNextSocket();
     assert.equal(lateSock.readyState, "closed");
     assert.equal(lateSock.sent.length, 0);
+  });
+
+  it("never advances forward cursor from loadOlder before initial live batch or after pre-batch drop", async () => {
+    const h = makeHarness({ closeDelayMs: 0, reconnectBaseMs: 50 }, async () => ({
+      items: [
+        { id: "m1", seq: 1, ting: "t-12345", tldr: "1" },
+        { id: "m2", seq: 2, ting: "t-12345", tldr: "2" },
+      ] as QueryRow<TingQuery>[],
+      more: false,
+      // Real tingd returns stream head (4) on a before:3 backward page.
+      through: 4,
+    }));
+
+    const v = h.manager.live({ type: "messages", ting: "t-12345", after: 2 });
+    const stop = v.subscribe(() => {});
+
+    // Run loadOlder() BEFORE the first socket finishes connecting.
+    await v.loadOlder();
+    assert.equal(v.through, null, "HTTP backward page must never set forward through");
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [1, 2],
+    );
+
+    // First socket connects -> must still send after: 2 (NOT after: 4!).
+    const sock1 = await h.acceptNextSocket();
+    const rep1 = (sock1.sent[0] as { replace: Record<string, Record<string, unknown>> }).replace;
+    const id1 = Object.keys(rep1)[0]!;
+    assert.equal(rep1[id1]!.after, 2);
+
+    // Drop first socket BEFORE any live batch arrives -> reconnect must STILL send after: 2!
+    sock1.emitClose(1006, "dropped before first batch");
+    await h.clock.advance(100);
+    const sock2 = await h.acceptNextSocket();
+    const rep2 = (sock2.sent[0] as { replace: Record<string, Record<string, unknown>> }).replace;
+    const id2 = Object.keys(rep2)[0]!;
+    assert.equal(rep2[id2]!.after, 2);
+
+    sock2.emitMessage({
+      generation: 2,
+      ting: "t-12345",
+      changes: [
+        {
+          view: id2,
+          append: [
+            { id: "m3", seq: 3, ting: "t-12345", tldr: "3" },
+            { id: "m4", seq: 4, ting: "t-12345", tldr: "4" },
+          ],
+          through: 4,
+          more: false,
+        },
+      ],
+    });
+
+    assert.equal(v.status, "live");
+    assert.equal(v.through, 4);
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [1, 2, 3, 4],
+    );
+    stop();
+  });
+
+  it("does not blame a surviving sibling when a malformed sibling unsubscribes before rejection arrives", async () => {
+    const h = makeHarness({ closeDelayMs: 0 });
+    const good = h.manager.live({ type: "tings", limit: 10 });
+    const bad = h.manager.live({ type: "tings", limit: 0 });
+    const stopGood = good.subscribe(() => {});
+    const stopBad = bad.subscribe(() => {});
+
+    const sock = await h.acceptNextSocket();
+    assert.equal(sock.sent.length, 1);
+
+    // Bad view unsubscribes BEFORE the server's rejection arrives.
+    stopBad();
+    assert.equal(bad.status, "closed");
+
+    // Server rejects the original 2-view replace with invalid_input.
+    sock.emitMessage({ error: "invalid_input", message: "Limit must be 1-500" });
+    await h.clock.flushMicrotasks();
+
+    // Surviving good view MUST NOT be blamed; it must be re-sent individually and become live!
+    assert.equal(good.status, "connecting");
+    assert.equal(good.error, null);
+    const retryFrame = sock.sent[sock.sent.length - 1] as {
+      generation: number;
+      open: Record<string, { limit?: number }>;
+    };
+    const retryId = Object.keys(retryFrame.open)[0]!;
+    assert.equal(retryFrame.open[retryId]!.limit, 10);
+
+    sock.emitMessage({
+      generation: retryFrame.generation,
+      changes: [{ view: retryId, snapshot: [], more: false }],
+    });
+    assert.equal(good.status, "live");
+    stopGood();
+  });
+
+  it("recovers from transient top-level errors without stalling or corrupting edit attribution, and does not misclassify user text containing 32 MiB", async () => {
+    const h = makeHarness({ closeDelayMs: 0, reconnectBaseMs: 50 });
+    const v1 = h.manager.live({ type: "messages", ting: "some-slug" });
+    const stop1 = v1.subscribe(() => {});
+
+    const sock1 = await h.acceptNextSocket();
+    // Transient top-level error (e.g. DB lock during slug resolution) -> must reconnect, not stall.
+    sock1.emitMessage({ error: "unavailable", message: "Try again" });
+    assert.equal(v1.status, "reconnecting");
+    assert.equal((v1.error as TingError | null)?.code, "unavailable");
+
+    await h.clock.advance(100);
+    const sock2 = await h.acceptNextSocket();
+    const id2 = Object.keys((sock2.sent[0] as { replace: Record<string, unknown> }).replace)[0]!;
+    sock2.emitMessage({
+      generation: 2,
+      ting: "t-12345",
+      changes: [{ view: id2, snapshot: [], through: 0, more: false }],
+    });
+    assert.equal(v1.status, "live");
+
+    // A validation error whose message mentions "32 MiB" from user input MUST NOT be treated as a fatal size limit.
+    const bad = h.manager.live({
+      type: "resources",
+      ting: "t-12345",
+      path: "/*",
+      include: ["32 MiB" as unknown as "workflow"],
+    });
+    const good2 = h.manager.live({ type: "tings" });
+    const stopBad = bad.subscribe(() => {});
+    const stopGood2 = good2.subscribe(() => {});
+    await h.clock.flushMicrotasks();
+
+    sock2.emitMessage({
+      error: "invalid_input",
+      message: "unknown variant `32 MiB`, expected one of `fields`, `workflow`, `messages`",
+    });
+    await h.clock.flushMicrotasks();
+
+    // Must split into individual opens rather than stalling waiting for a server close.
+    const lastTwo = sock2.sent.slice(-2) as {
+      generation: number;
+      open: Record<string, { type: string }>;
+    }[];
+    assert.equal(lastTwo.length, 2);
+    for (const frame of lastTwo) {
+      const [id, q] = Object.entries(frame.open)[0]!;
+      if (q.type === "tings") {
+        sock2.emitMessage({
+          generation: frame.generation,
+          changes: [{ view: id, snapshot: [], more: false }],
+        });
+      } else {
+        sock2.emitMessage({
+          error: "invalid_input",
+          message: "unknown variant `32 MiB`, expected one of `fields`, `workflow`, `messages`",
+        });
+      }
+    }
+
+    assert.equal(bad.status, "closed");
+    assert.equal(bad.error?.code, "invalid_input");
+    assert.equal(good2.status, "live");
+    assert.equal(v1.status, "live");
+
+    stop1();
+    stopBad();
+    stopGood2();
+  });
+
+  it("marks an already-live stream reconnecting during a split forward burst (more:true) until caught up", async () => {
+    const h = makeHarness({ closeDelayMs: 0 });
+    const res = h.manager.live({ type: "resource", ting: "t-12345", path: "/doc.md" });
+    const msgs = h.manager.live({ type: "messages", ting: "t-12345" });
+
+    const observed: { resStatus: string; msgStatus: string; msgMore: boolean; count: number }[] =
+      [];
+    const shared = () => {
+      observed.push({
+        resStatus: res.status,
+        msgStatus: msgs.status,
+        msgMore: msgs.more,
+        count: msgs.rows.length,
+      });
+    };
+    const stopRes = res.subscribe(shared);
+    const stopMsgs = msgs.subscribe(shared);
+
+    const sock = await h.acceptNextSocket();
+    const entries = Object.entries(
+      (sock.sent[0] as { replace: Record<string, { type: string }> }).replace,
+    );
+    const resId = entries.find(([, q]) => q.type === "resource")![0];
+    const msgId = entries.find(([, q]) => q.type === "messages")![0];
+
+    // Both views start live and empty (no older pages -> msgs.more === false).
+    sock.emitMessage({
+      generation: 1,
+      ting: "t-12345",
+      changes: [
+        { view: resId, snapshot: [{ id: "r1", path: "/doc.md", fields: { count: "0" } }], more: false },
+        { view: msgId, snapshot: [], through: 0, more: false },
+      ],
+    });
+    assert.equal(res.status, "live");
+    assert.equal(msgs.status, "live");
+    assert.equal(msgs.more, false);
+    observed.length = 0;
+
+    // Split forward burst: state shows 2 messages, stream delivers 1st with forward more: true.
+    sock.emitMessage({
+      generation: 1,
+      ting: "t-12345",
+      changes: [
+        {
+          view: resId,
+          upsert: [{ id: "r1", path: "/doc.md", fields: { count: "2" } }],
+          remove: [],
+          order: ["r1"],
+          more: false,
+        },
+        {
+          view: msgId,
+          append: [{ id: "m1", seq: 1, ting: "t-12345", tldr: "1" }],
+          through: 1,
+          more: true,
+        },
+      ],
+    });
+    assert.deepEqual(observed, [
+      { resStatus: "live", msgStatus: "reconnecting", msgMore: false, count: 1 },
+    ]);
+
+    // Second half arrives with more: false -> stream returns to live!
+    sock.emitMessage({
+      generation: 1,
+      ting: "t-12345",
+      changes: [
+        {
+          view: msgId,
+          append: [{ id: "m2", seq: 2, ting: "t-12345", tldr: "2" }],
+          through: 2,
+          more: false,
+        },
+      ],
+    });
+    assert.equal(msgs.status, "live");
+    assert.equal(msgs.more, false);
+    assert.equal(msgs.rows.length, 2);
+
+    stopRes();
+    stopMsgs();
+  });
+
+  it("never emits an oversized frame when a single query sits on the exact 128 KiB boundary", async () => {
+    const h = makeHarness({ closeDelayMs: 0 });
+    // Compute a search text whose `{generation:1,open:{v2:q}}` is EXACTLY 131072 bytes
+    // (so `{generation:1,replace:{v2:q}}` would be 131075 bytes!).
+    const baseQuery = { type: "search" as const, ting: "t-12345", text: "" };
+    const overhead = new TextEncoder().encode(
+      JSON.stringify({ generation: 1, open: { v2: baseQuery } }),
+    ).length;
+    const exactText = "a".repeat(MAX_INCOMING_FRAME_BYTES - overhead);
+
+    const exact = h.manager.live({ type: "search", ting: "t-12345", text: exactText });
+    const stopExact = exact.subscribe(() => {});
+
+    const sock = await h.acceptNextSocket();
+    assert.equal(sock.sent.length, 1);
+    const bytes = new TextEncoder().encode(JSON.stringify(sock.sent[0])).length;
+    assert.ok(bytes <= MAX_INCOMING_FRAME_BYTES, `Emitted frame exceeded 128 KiB: ${bytes}`);
+    assert.ok("open" in (sock.sent[0] as object), "Must fall back from replace to open on empty socket");
+    stopExact();
+
+    // Now test a query that is 1 byte OVER 131072 even in `open` -> must fail view-locally without sending!
+    const h2 = makeHarness({ closeDelayMs: 0 });
+    const overText = "a".repeat(MAX_INCOMING_FRAME_BYTES - overhead + 1);
+    const over = h2.manager.live({ type: "search", ting: "t-12345", text: overText });
+    const stopOver = over.subscribe(() => {});
+    const sock2 = h2.pendingConnects.length > 0 ? await h2.acceptNextSocket() : null;
+    if (sock2 !== null) {
+      assert.equal(sock2.sent.length, 0, "Must never send an oversized frame");
+    }
+    assert.equal(over.status, "closed");
+    assert.equal(over.error?.status, 413);
+    assert.equal(over.error?.code, "payload_too_large");
+    stopOver();
+  });
+
+  it("handles duplicate callback subscriptions independently, independent loadOlder abort signals, connect timeout, and backoff-safe reentrant subscribe", async () => {
+    let resolveHttp!: (res: QueryResult<QueryRow<TingQuery>>) => void;
+    let httpSignal: AbortSignal | undefined;
+    const h = makeHarness(
+      { closeDelayMs: 0, reconnectBaseMs: 200, connectTimeoutMs: 500 },
+      async (_q, opts) => {
+        httpSignal = opts?.signal;
+        return new Promise((r) => {
+          resolveHttp = r;
+        });
+      },
+    );
+
+    // 1) Hanging connect times out after connectTimeoutMs and retries with backoff.
+    const v = h.manager.live({ type: "messages", ting: "t-12345", limit: 2 });
+    let hits = 0;
+    const fn = () => {
+      hits += 1;
+    };
+    const stop1 = v.subscribe(fn);
+    const stop2 = v.subscribe(fn); // duplicate callback on same view
+
+    assert.equal(h.pendingConnects.length, 1);
+    await h.clock.advance(500);
+    assert.equal(h.pendingConnects[0]!.signal?.aborted, true, "Hanging connect must be aborted");
+    assert.equal(v.status, "reconnecting");
+    h.pendingConnects.shift();
+
+    await h.clock.advance(200);
+    const sock = await h.acceptNextSocket();
+    const id = Object.keys((sock.sent[0] as { replace: Record<string, unknown> }).replace)[0]!;
+    hits = 0;
+    sock.emitMessage({
+      generation: 1,
+      ting: "t-12345",
+      changes: [
+        {
+          view: id,
+          snapshot: [
+            { id: "m3", seq: 3, ting: "t-12345", tldr: "3" },
+            { id: "m4", seq: 4, ting: "t-12345", tldr: "4" },
+          ],
+          through: 4,
+          more: true,
+        },
+      ],
+    });
+    assert.equal(hits, 1, "Duplicate callback subscriptions still fire once per batch");
+
+    // Unsubscribing stop1 must NOT close the view while stop2 is still active!
+    stop1();
+    assert.equal(v.status, "live");
+
+    // 2) Independent AbortSignals on concurrent loadOlder calls.
+    const ac1 = new AbortController();
+    const p1 = v.loadOlder({ signal: ac1.signal });
+    const p2 = v.loadOlder();
+    ac1.abort();
+    await assert.rejects(() => p1, (e: unknown) => e instanceof TingError && e.code === "aborted");
+    assert.equal(httpSignal?.aborted, false, "Underlying HTTP query must continue for remaining waiter");
+
+    resolveHttp({
+      items: [{ id: "m1", seq: 1, ting: "t-12345", tldr: "1" }] as QueryRow<TingQuery>[],
+      more: false,
+      through: 4,
+    });
+    await p2;
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [1, 3, 4],
+    );
+
+    // 3) Reentrant subscribe during disconnect callback must respect scheduled backoff (no immediate connect).
+    const reentrantStops: (() => void)[] = [];
+    const stopGuard = v.subscribe(() => {
+      if (v.status === "reconnecting" && reentrantStops.length === 0) {
+        const extra = h.manager.live({ type: "tings" });
+        reentrantStops.push(extra.subscribe(() => {}));
+      }
+    });
+    sock.emitClose(1006, "drop");
+    assert.equal(
+      h.pendingConnects.length,
+      0,
+      "Reentrant subscribe during disconnect notification must not bypass backoff",
+    );
+
+    stopGuard();
+    for (const s of reentrantStops) s();
+    stop2();
   });
 });

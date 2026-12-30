@@ -453,6 +453,193 @@ describe("live views against real tingd", () => {
     stopClosing();
   });
 
+  it("handles pre-connect loadOlder, 64-view capacity rollback, credential conflict, and non-fatal 32 MiB validation errors against real tingd", async () => {
+    const ting = await client.tings.create({ title: "Review Regressions" });
+    const scoped = client.in(ting.id);
+    await scoped.join();
+
+    // Seed 4 messages.
+    for (let i = 1; i <= 4; i += 1) {
+      await scoped.messages.send({ to: ["/"], tldr: `m${i}` });
+    }
+
+    // 1) loadOlder() before initial socket connects must never skip forward rows (3 and 4).
+    const baseTransport = signedTransport({
+      url: daemon.url,
+      token,
+      identity: "test:live-preconnect",
+      keys: generateKeys(),
+    });
+    const joiner = createClient({ transport: baseTransport });
+    await joiner.in(ting.id).join();
+    let releaseSocket!: () => void;
+    const socketGate = new Promise<void>((r) => {
+      releaseSocket = r;
+    });
+    const delayedClient = createClient({
+      transport: {
+        request: (req) => baseTransport.request(req),
+        live: async (signal) => {
+          await socketGate;
+          return baseTransport.live(signal);
+        },
+      },
+      live: { closeDelayMs: 0, reconnectBaseMs: 50 },
+    });
+
+    const lagged = delayedClient.live({ type: "messages", ting: ting.id, after: 2 });
+    const stopLagged = lagged.subscribe(() => {});
+    try {
+      assert.equal(lagged.more, true);
+      await lagged.loadOlder();
+      assert.deepEqual(
+        lagged.rows.map((r) => r.tldr),
+        ["m1", "m2"],
+      );
+      releaseSocket();
+      await waitForStream(
+        lagged,
+        (v) => v.status === "live" && v.rows.length === 4,
+        5_000,
+        "lagged stream catches up to 4 rows",
+      );
+      assert.deepEqual(
+        lagged.rows.map((r) => r.tldr),
+        ["m1", "m2", "m3", "m4"],
+      );
+    } finally {
+      stopLagged();
+    }
+
+    // 2) At 64-view capacity: close 2 views and immediately open 1 malformed (limit:0) + 1 valid (limit:65).
+    const capClient = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:live-cap",
+        keys: generateKeys(),
+      }),
+      live: { closeDelayMs: 0, reconnectBaseMs: 50 },
+    });
+    const capStops: (() => void)[] = [];
+    const capViews = [];
+    try {
+      for (let i = 1; i <= 64; i += 1) {
+        const v = capClient.live({ type: "tings", limit: i });
+        capViews.push(v);
+        capStops.push(v.subscribe(() => {}));
+      }
+      await waitForView(capViews[63]!, (v) => v.status === "live", 5_000, "64 views live");
+
+      // Unsubscribe two and immediately open one bad + one good in the same tick.
+      capStops[0]!();
+      capStops[1]!();
+      const badCap = capClient.live({ type: "tings", limit: 0 });
+      const goodCap = capClient.live({ type: "tings", limit: 65 });
+      const stopBadCap = badCap.subscribe(() => {});
+      const stopGoodCap = goodCap.subscribe(() => {});
+      capStops.push(stopBadCap, stopGoodCap);
+
+      await Promise.all([
+        waitForView(badCap, (v) => v.status === "closed", 5_000, "badCap closed"),
+        waitForView(goodCap, (v) => v.status === "live", 5_000, "goodCap live"),
+      ]);
+      assert.equal(badCap.error?.code, "invalid_input");
+    } finally {
+      for (const s of capStops) s();
+    }
+
+    // 3) Credential conflict (`sessions::binding`) closes all views terminally with 409 conflict without reconnect storm.
+    const conflictIdentity = "test:live-conflict-alice";
+    const conflictKeys = generateKeys();
+    const aliceClient = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: conflictIdentity,
+        keys: conflictKeys,
+      }),
+      live: { closeDelayMs: 0, reconnectBaseMs: 50 },
+    });
+    await aliceClient.me.update({ name: "Alice" });
+    const restricted = await aliceClient.restrict({
+      identity: conflictIdentity,
+      name: "Bob",
+      tings: "*",
+      actions: "*",
+    });
+
+    let conflictSocketOpens = 0;
+    const conflictBase = signedTransport({
+      url: daemon.url,
+      token: restricted.token,
+      identity: conflictIdentity,
+      keys: conflictKeys,
+    });
+    const conflictClient = createClient({
+      transport: {
+        request: (req) => conflictBase.request(req),
+        live: (signal) => {
+          conflictSocketOpens += 1;
+          return conflictBase.live(signal);
+        },
+      },
+      live: { closeDelayMs: 0, reconnectBaseMs: 20 },
+    });
+
+    const cView1 = conflictClient.live({ type: "tings" });
+    const cView2 = conflictClient.live({ type: "messages", ting: ting.id });
+    const stopC1 = cView1.subscribe(() => {});
+    const stopC2 = cView2.subscribe(() => {});
+    try {
+      await Promise.all([
+        waitForView(cView1, (v) => v.status === "closed", 5_000, "cView1 closed on conflict"),
+        waitForStream(cView2, (v) => v.status === "closed", 5_000, "cView2 closed on conflict"),
+      ]);
+      assert.equal(cView1.error?.code, "conflict");
+      assert.equal(cView1.error?.status, 409);
+      assert.equal(cView2.error?.code, "conflict");
+      assert.equal(cView2.error?.status, 409);
+      await sleep(80);
+      assert.equal(conflictSocketOpens, 1, "Must not reconnect after deterministic credential conflict");
+    } finally {
+      stopC1();
+      stopC2();
+    }
+
+    // 4) Malformed `resources` include containing `"32 MiB"` must not be misclassified as fatal size limit.
+    const incClient = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:live-inc-32mib",
+        keys: generateKeys(),
+      }),
+      live: { closeDelayMs: 0, reconnectBaseMs: 50 },
+    });
+    await incClient.in(ting.id).join();
+    const badInc = incClient.live({
+      type: "resources",
+      ting: ting.id,
+      path: "/*",
+      include: ["32 MiB" as unknown as "workflow"],
+    });
+    const goodInc = incClient.live({ type: "messages", ting: ting.id });
+    const stopBadInc = badInc.subscribe(() => {});
+    const stopGoodInc = goodInc.subscribe(() => {});
+    try {
+      await Promise.all([
+        waitForView(badInc, (v) => v.status === "closed", 5_000, "badInc closed"),
+        waitForStream(goodInc, (v) => v.status === "live", 5_000, "goodInc live"),
+      ]);
+      assert.equal(badInc.error?.code, "invalid_input");
+      assert.equal(goodInc.rows.length, 4);
+    } finally {
+      stopBadInc();
+      stopGoodInc();
+    }
+  });
+
   it("measures loopback write-to-subscriber latency", async () => {
     const ting = await client.tings.create({ title: "Latency Bench" });
     const scoped = client.in(ting.id);
