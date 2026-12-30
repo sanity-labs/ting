@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createClient, TingError, type TingClient } from "ting-core";
+import { createClient, relayTransport, TingError, type TingClient } from "ting-core";
 import { generateKeys, signedTransport } from "ting-core/node";
 import { startDaemon, type TestDaemon } from "./harness.js";
 
@@ -725,5 +725,131 @@ describe("ting-core client against real tingd", () => {
       (err: unknown) =>
         err instanceof TingError && err.status === 410 && err.code === "identity_closed",
     );
+  });
+
+  it("exposes PR #7 message notified/warnings, owner rule delivery, DM membership, workflow event fields, and no_identity", async () => {
+    const warnings: string[] = [];
+    const sender = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:pr7-sender",
+        keys: generateKeys(),
+      }),
+      onWarning: (w) => warnings.push(w),
+    });
+    const receiver = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:pr7-receiver",
+        keys: generateKeys(),
+      }),
+    });
+
+    const senderMe = await sender.me.update({ name: "PR7 Sender" });
+    const receiverMe = await receiver.me.update({ name: "PR7 Receiver" });
+
+    // Create a dedicated ting with a slug so we can also test deprecated slug warnings.
+    const ting = await sender.tings.create({ title: "PR7 Ergonomics", slug: "pr7-old-slug" });
+    await sender.in(ting.id).join();
+    await receiver.in(ting.id).join();
+
+    // Receiver owns /owned.md and has never connected and has no subscriptions.
+    await receiver.in(ting.id).files.put("/owned.md", "# Owned\n");
+
+    // 1. DM to a joined actor that has never connected succeeds, returns notified, and warns unconnected sender.
+    const dm = await sender.in(ting.id).messages.send({
+      to: [receiverMe.actor_id],
+      tldr: "DM to never-connected member",
+    });
+    assert.equal(dm.notified.count, 1);
+    assert.deepEqual(dm.notified.actors, [{ id: receiverMe.actor_id, name: "PR7 Receiver" }]);
+    assert.ok(
+      warnings.some((w) => w.includes("not connected")),
+      `Expected unconnected warning, got: ${JSON.stringify(warnings)}`,
+    );
+
+    // 2. Resource message delivers to owner without a subscription, with rule: "owner" & because.
+    const resMsg = await sender.in(ting.id).messages.send({
+      to: ["/owned.md"],
+      tldr: "Comment on owned resource",
+    });
+    assert.equal(resMsg.notified.count, 1);
+    assert.deepEqual(resMsg.notified.actors, [{ id: receiverMe.actor_id, name: "PR7 Receiver" }]);
+
+    const polled = await receiver.feed.poll({ after: 0, ting: ting.id, wait: 2 });
+    let ownerItem = polled?.events.find((e) => e.id === resMsg.id);
+    if (!ownerItem) {
+      const feed = await receiver.feed.list({ ting: ting.id });
+      ownerItem = feed.items.find((e) => e.id === resMsg.id);
+    }
+    assert.ok(ownerItem, "Owner must receive message on owned resource");
+    assert.equal(ownerItem.rule, "owner");
+    assert.ok(ownerItem.because?.includes("/owned.md"));
+
+    const delivery = await receiver.feed.get(ownerItem.ordinal);
+    assert.equal(delivery.direct, false);
+    assert.ok(
+      delivery.subscriptions.some(
+        (s) => s.id === "system" && "rule" in s && s.rule === "owner" && s.because.includes("/owned.md"),
+      ),
+    );
+
+    // 3. Workflow events carry assignee & description, and actor's own workflow events do not wake its feed.
+    const senderFeedBefore = await sender.feed.list({ ting: ting.id });
+    const wf = await sender.in(ting.id).workflows.start({
+      target: "/owned.md",
+      assign: senderMe.actor_id,
+      description: "Verify PR7 workflow fields",
+    });
+    const events = await sender.query({ type: "events", ting: ting.id });
+    const wfEvent = events.items.find((e) => e.type.startsWith("workflow.") && e.workflow?.id === wf.id);
+    assert.ok(wfEvent?.workflow, "Expected workflow event with workflow ref");
+    assert.equal(wfEvent.workflow.state, wf.state);
+    assert.equal(wfEvent.workflow.assignee, senderMe.actor_id);
+    assert.equal(wfEvent.workflow.description, "Verify PR7 workflow fields");
+
+    const senderFeedAfter = await sender.feed.list({ ting: ting.id });
+    assert.equal(
+      senderFeedAfter.items.length,
+      senderFeedBefore.items.length,
+      "Actor's own workflow event must not be routed to its own feed",
+    );
+
+    // 4. Deprecated slug warning also flows through onWarning.
+    await sender.tings.update(ting.id, { slug: "pr7-new-slug" });
+    warnings.length = 0;
+    await sender.tings.get("pr7-old-slug");
+    assert.ok(
+      warnings.some((w) => w.includes("pr7-new-slug")),
+      `Expected deprecated slug warning, got: ${JSON.stringify(warnings)}`,
+    );
+
+    // 5. Leaving ends DM eligibility (422 invalid_input).
+    await receiver.in(ting.id).leave();
+    await assert.rejects(
+      () => sender.in(ting.id).messages.send({ to: [receiverMe.actor_id], tldr: "After leave" }),
+      (err: unknown) => err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+    );
+
+    // 6. Joining or connecting without an identity fails with 404 no_identity.
+    const anon = createClient({
+      transport: relayTransport({
+        url: daemon.url,
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      retries: 0,
+    });
+    await assert.rejects(
+      () => anon.in(ting.id).join(),
+      (err: unknown) => err instanceof TingError && err.status === 404 && err.code === "no_identity",
+    );
+    await assert.rejects(
+      () => anon.connection.hold(),
+      (err: unknown) => err instanceof TingError && err.status === 404 && err.code === "no_identity",
+    );
+
+    await Promise.all([sender.close(), receiver.close(), anon.close()]);
   });
 });

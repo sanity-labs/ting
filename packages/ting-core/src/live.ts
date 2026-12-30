@@ -70,6 +70,7 @@ export interface CreateLiveManagerOptions {
   ) => Promise<QueryResult<QueryRow<Q>>>;
   options?: LiveOptions;
   scheduler?: LiveScheduler;
+  onWarning?: (warning: string) => void;
 }
 
 export const MAX_LIVE_VIEWS = 64;
@@ -1396,6 +1397,14 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     resetIdleTimer(socket);
 
     if (!isRecord(frame)) return;
+
+    if (Array.isArray(frame.warnings) && config.onWarning !== undefined) {
+      for (const w of frame.warnings) {
+        if (typeof w === "string" && w.length > 0) {
+          config.onWarning(w);
+        }
+      }
+    }
 
     // Top-level error frame (no `changes` array).
     if (typeof frame.error === "string" && !Array.isArray(frame.changes)) {

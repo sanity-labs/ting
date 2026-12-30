@@ -104,6 +104,11 @@ export interface CreateClientOptions {
   retryDelayMs?: number;
   /** Timing configuration for live views. */
   live?: LiveOptions;
+  /**
+   * Called when `tingd` returns an `X-Ting-Warning` response header (such as
+   * deprecated slug warnings or unconnected-sender notices) or live frame warnings.
+   */
+  onWarning?: (warning: string) => void;
 }
 
 export interface RawRequestOptions extends WriteOptions {}
@@ -375,9 +380,18 @@ function encodeSegment(segment: string): string {
 }
 
 export function createClient(options: CreateClientOptions): TingClient {
-  const { transport } = options;
+  const { transport, onWarning } = options;
   const maxRetries = Math.max(0, options.retries ?? DEFAULT_RETRIES);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+
+  function emitWarning(warning: string): void {
+    if (onWarning === undefined || warning.length === 0) return;
+    try {
+      onWarning(warning);
+    } catch {
+      // Never let a warning listener fail a completed request.
+    }
+  }
   const CLOSE_LEASE_TIMEOUT_MS = 3_000;
   let closed = false;
   let closePromise: Promise<void> | undefined;
@@ -513,6 +527,10 @@ export function createClient(options: CreateClientOptions): TingClient {
       }
 
       if ((response.status >= 200 && response.status < 300) || (allow304 && response.status === 304)) {
+        const warning = response.headers.get("x-ting-warning");
+        if (warning !== null && warning.length > 0) {
+          emitWarning(warning);
+        }
         return response;
       }
 
@@ -1482,6 +1500,7 @@ export function createClient(options: CreateClientOptions): TingClient {
     transport,
     query: runQuery,
     options: options.live,
+    onWarning: emitWarning,
   });
 
   return {

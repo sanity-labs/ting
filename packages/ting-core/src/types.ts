@@ -157,6 +157,8 @@ export interface EventResourceTarget {
 export interface EventWorkflowRef {
   id: string;
   state: WorkflowState;
+  assignee: string | null;
+  description: string | null;
 }
 
 export interface EventCause {
@@ -201,6 +203,8 @@ export interface FeedEvent extends TingEvent {
   routed_ms: number;
   summary: string | null;
   kind: "resource" | "dm";
+  rule?: "owner";
+  because?: string;
 }
 
 export interface SubscriptionRecord {
@@ -218,7 +222,16 @@ export interface SystemWorkflowExplanation {
   because: string;
 }
 
-export type FeedSubscriptionExplanation = SubscriptionRecord | SystemWorkflowExplanation;
+export interface SystemOwnerExplanation {
+  id: "system";
+  rule: "owner";
+  because: string;
+}
+
+export type FeedSubscriptionExplanation =
+  | SubscriptionRecord
+  | SystemWorkflowExplanation
+  | SystemOwnerExplanation;
 
 export interface FeedDelivery extends FeedEvent {
   body: string | null;
@@ -285,12 +298,23 @@ export interface ReplyMessageParams {
   body?: string;
 }
 
+export interface NotifiedActor {
+  id: string;
+  name: string | null;
+}
+
+export interface SendMessageNotified {
+  count: number;
+  actors?: NotifiedActor[];
+}
+
 export interface SendMessageResult {
   id: string;
   reference: string;
   thread_id: string;
   reply_to: string | null;
   resources: string[];
+  notified: SendMessageNotified;
   commit: string;
   findings?: StructureFinding[];
 }
