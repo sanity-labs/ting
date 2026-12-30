@@ -24,7 +24,7 @@ This branch supports manual `monty` execution in `ting exec`. Custom commands ar
 
 Use the hidden `/.config` tree for ting configuration. Keep it out of ordinary listings and default search. Explicit paths and `-a` reveal it. Scripts are ordinary versioned resources with history, diffs and atomic edits. Hiding them confers no privacy.
 
-Treat `/.config/scripts/` as an implicit configuration directory alongside `/.config/structure/`. A project with a closed structure should be able to install a command without declaring scripts as project content. This needs a change to [structure validation](structure.md). Keep unrelated siblings subject to existing rules. Apply the project's rules to everything a script produces in the project.
+**The entire root `/.config` tree is outside [project structure enforcement](structure.md).** Skip the directory itself and all descendants during adoption, validation and commit. A closed project can install a command or a future configuration subsystem without modifying `root.yaml`. Each subsystem validates its own definitions, including structure files, templates and automation declarations. Normal permissions and transactional checks still apply. Project rules apply when a script writes project content or a file moves out of configuration into the project.
 
 ### Commands for agents
 
@@ -123,6 +123,8 @@ def review(event):
 
 Use the [same selector parser and matcher](../server/src/tree/ops.rs) for agents and automations. A path follows a location, even before it exists. A resource ID follows moves. `/docs` selects the folder, `/docs/*` its immediate children and `/docs/**` its descendants. Braces denote alternatives. Match the recorded paths at publication, including old and new paths on a move.
 
+For automation handlers, broad selectors such as `/**` exclude `/.config` and its descendants. Opt in with an explicit target such as `/.config/**`, `/.config/scripts/automations/implementation.py` or a specific resource ID. Apply this rule per target at publication. A move from the project into configuration still matches its old project path. Editing a handler cannot wake it through a general project subscription. Agent subscription behavior stays unchanged.
+
 Add the optional `--events` filter to agent subscriptions too. Omission means all eligible events. A filter matches its exact name or a descendant separated by a dot. Multiple entries mean any of them.
 
 | Filter | Matches |
@@ -147,11 +149,49 @@ The trigger explains **when to look**. The current project state determines **wh
 
 Start with explicit subscriptions. A future `@when` could track resources a predicate read, including missing files, and run on a transition. That raises separate questions about dynamic dependencies. Keep initial monitor discovery entirely predictable.
 
+## Engine and automation state
+
+Each ting has its own automation engine. **A handler can run only when the engine is running and its automation is enabled.** Persist both states across daemon restarts. Record every transition with its timestamp, reason and responsible actor or system. Use the supplied `--because` text or a specific default reason for the operation.
+
+```sh
+ting automation status
+ting automation stop --because "Restructuring project files"
+ting automation disable implementation --because "Investigating duplicate tasks"
+ting automation start
+ting automation enable implementation
+```
+
+| Scope | States | Effect |
+| --- | --- | --- |
+| Engine in one ting | `running`, `stopped` | Stopping prevents all new handler invocations in this ting. Starting preserves each automation's setting. |
+| One automation | `enabled`, `disabled` | Disabling prevents all its handlers from running. Enabling it while stopped leaves the engine stopped. |
+
+Allow inspection, log tailing, edits and individual enable or disable operations while stopped. Manual commands, agent feeds and other tings continue operating. A stop is useful for migrations and bulk imports as well as incident response. Only an authorized explicit start resumes a stopped engine. Editing a file or restarting the daemon cannot clear the stop.
+
+```text
+$ ting automation status
+Engine       Stopped
+Since        12 minutes ago
+By           system
+Reason       Causal depth limit exceeded in implementation.check_readiness
+Root event   evt-812abc
+Trace        ting automation trace evt-812abc
+Automations  12 enabled, 2 disabled
+```
+
+### Stop and restart boundaries
+
+Order state transitions with the ting's event sequence. Once a stop commits, reject new dispatches. Recheck the engine state and the run's original running interval at commit so an in-flight handler cannot publish after a stop, even across a quick restart. Preserve effects already committed.
+
+**Skip events published while stopped by default.** Retain the stop and start positions so an offline worker can distinguish a deliberate pause from an ordinary daemon outage. Record skipped work separately from successful runs with no effects. On start, resume automatic dispatch only for new events. Leave unfinished work from the previous interval available for investigation. Never automatically retry the chain that tripped the engine.
+
+Offer explicit recovery for an authorized operator. Reconciliation evaluates gates against current state, useful after a bulk import. Replay deliberately submits a selected range of past events with the usual deduplication and loop protections. Show the skipped range before either operation. An ordinary daemon restart while running still catches up from the last durable checkpoint.
+
 ## Execution and recovery
 
 1. After a ting commit, wake the automation worker. Use the [ting event log](routing.md) and subscription intervals to catch up after missed notifications or restarts. Store progress per ting independently of the agent delivery cursor. A notification carries no authority.
 2. Resolve the handler revision eligible at the event sequence. Expose the canonical event ID, type, ting, actor, time, resource targets, applicable message or workflow data and matching subscriptions. Use a fresh [execution snapshot](execution.md#from-snapshot-to-commit). Record its version separately from the triggering event.
-3. Bind the execution identity and scoped grants outside the script. Never inherit a triggering actor's credentials. Separate permission to edit code from permission to enable it with unattended authority. Recheck grants and enabled revision at commit. A disabled or superseded revision must not silently execute as its replacement. Record skipped work and its reason.
+3. Bind the execution identity and scoped grants outside the script. Never inherit a triggering actor's credentials. Separate permission to edit code from permission to enable it with unattended authority. Recheck grants, the engine's running interval and the enabled revision at commit. A disabled or superseded revision must not silently execute as its replacement. Record skipped work and its reason.
 4. Stage writes, sends, workflow actions and gate state together. Validate observations, including missing paths, before publishing. Errors, timeouts and conflicts discard the entire attempted change. Keep the ordinary shell and Monty budgets as ceilings.
 5. Deduplicate using the source event, automation resource, handler and eligible revision. Persist a completion receipt atomically with effects, including for successful runs with no effects. A crash after commit must permit recovery without another send. Track retries as attempts of the same invocation. Bound retries, expose conflicts and record a terminal outcome before advancing past failed work.
 
@@ -171,7 +211,7 @@ ting automation show run-7h2k9
 ting automation trace evt-812abc
 ```
 
-`explain` should work even when the file is missing or no handler ran. Show matching selectors and event filters, disabled or invalid definitions, progress, the last evaluation and the last recorded reason for waiting. Distinguish current coverage from the subscriptions recorded for a historical invocation. Include interested automations alongside agents in `ting meta` where visible.
+`explain` should work even when the file is missing or no handler ran. Show matching selectors and event filters, any engine stop or individual disable reason at the event position, invalid definitions, progress, the last evaluation and the last recorded reason for waiting. Distinguish current coverage from the subscriptions recorded for a historical invocation. Include interested automations alongside agents in `ting meta` where visible.
 
 ```text
 WHEN     AUTOMATION       HANDLER          TRIGGER             ELAPSED  RESULT
@@ -217,9 +257,12 @@ Bound bytes per run and per ting. Evict old diagnostics under pressure and show 
 
 ### Events and causality
 
+Publish `automation.stopped` and `automation.started` against the automation directory on engine transitions. Include the responsible actor or system, reason and time. A protective stop also records the breached limit, observed value and root event reference. Agent subscribers can receive the alert while the engine is stopped. Reserve engine control events for agent subscribers so a diagnostic cannot start another chain.
+
 Publish `automation.enabled`, `automation.disabled`, `automation.failed` and `automation.recovered` against the definition resource. Report failure and recovery on health transitions to avoid repeated alerts. Record individual outcomes, including successful runs with no effects, in execution history. Keep log records out of the event stream that invokes handlers.
 
 ```sh
+ting feed subscribe '/.config/scripts/automations' --events automation.stopped
 ting feed subscribe '/.config/scripts/automations/**' --events automation.failed
 ```
 
@@ -233,16 +276,23 @@ resource.updated  /projects/acme/security.md
             └── message  "Implementation is ready"
 ```
 
-## Open design question — loop protection
+## Loop protection
 
-**Resolve before enabling unattended execution.** Deduplicating one event does not stop a handler from creating a fresh event on every run. Consider a script writing its own watched path, two handlers triggering each other, and a failure reporter responding to its own failures.
+**A runaway chain stops the whole automation engine in the affected ting.** Preserve every individual enable setting. For example, A updates a status, B generates a report and C edits a file watched by A. The first invocation identifies where the chain began. Any of the three rules or their interaction could explain the loop.
 
-Evaluate these controls together.
+Track three independent limits across workers, commits, retries and restarts.
 
-- Track the causal chain across commits, retries and restarts. Decide when a handler may observe its own effects and whether repeated visits to the same handler and resource are legitimate.
-- Bound chain depth, total descendant invocations and fan-out. Add per-automation and per-ting rate and concurrency limits so several independent roots cannot exhaust the worker pool.
-- Prefer conditional writes, transition signals and idempotent stage keys. A stable result should settle without another edit.
-- Stop or quarantine the offending chain with a visible reason, the triggering path and a trace. Define who can resume it. Ensure the diagnostic itself cannot restart the loop.
+| Limit | What it catches |
+| --- | --- |
+| Causal depth | A handler or cycle repeatedly produces the next triggering event. |
+| Causal fan-out | Many shallow branches under one root event create too many total invocations. |
+| Execution rate | Several unrelated roots together exhaust the ting's execution budget over a time window. |
+
+Bound concurrency per automation and per ting to protect the shared worker pool. Check the three loop limits before dispatch. When a limit trips, atomically persist the stopped state, diagnostic and one `automation.stopped` event for that transition. Concurrent workers must observe the same stop. Preserve enough of the offending trace to explain the stop after detailed logs expire. For a rate incident involving several roots, record the time window and representative traces. A normal handler exception remains an individual failure.
+
+An authorized operator can inspect `status`, trace the chain, fix or disable the relevant automation and explicitly start the engine. The engine stays stopped until then. Prefer conditional writes, transition signals and idempotent stage keys so stable inputs settle without another event. Deduplicating one source event alone cannot stop a handler that keeps generating fresh events.
+
+Choose the numeric thresholds and rate window using realistic workloads. Test legitimate bursts, large project moves and multi-stage handoffs alongside runaway chains.
 
 ## Acceptance scenarios
 
@@ -251,4 +301,6 @@ Evaluate these controls together.
 3. Approve three reviews and tail the waiting reason. Approve the fourth and observe one task or one owner notification. Replay the event and then edit the approved document. Verify deduplication and approval invalidation.
 4. Revoke permission or change a reviewed file during evaluation. Verify rollback and an intelligible outcome. Restart after publication but before checkpoint advancement and confirm there is no second effect.
 5. Follow concurrent runs, disconnect, resume and inspect a failure after detailed logs expire. Verify that a revoked reader loses access and that the surviving causal references still explain the event.
-6. Exercise self-triggering and two-handler cycles alongside unrelated work. Verify bounded execution, visible intervention and continued progress elsewhere.
+6. Exercise self-triggering, two-handler cycles, wide fan-out and excessive rates across independent roots. Verify one protective stop, a useful trace, unchanged individual settings and uninterrupted agent delivery and execution in other tings.
+7. Stop during a run, perform a bulk import and restart the daemon. Verify the stop and reason survive, the interrupted run cannot publish, and starting skips paused events. Check explicit reconciliation and replay separately. Confirm a disabled automation stays disabled.
+8. Install scripts and an unrelated configuration subtree in a closed project. Check full and incremental validation, subsystem rejection of a malformed definition, broad versus explicit subscriptions, and a move across the configuration boundary.

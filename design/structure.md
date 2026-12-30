@@ -180,7 +180,11 @@ Both `workflow start` and `workflow create` check the resource’s final path at
 
 ## What a valid tree means
 
-A ting without a structure keeps its current behavior. **Once defined, the structure is closed by default.** Every child needs a matching declaration. An explicit `$additional: true` can open a folder to arbitrary extra entries and their subtrees. Ting checks `/.config/structure/` separately, including its templates. The virtual `/.actors/` tree sits outside the user-defined rules.
+A ting without a structure keeps its current behavior. **Once defined, the structure is closed by default.** Every project child needs a matching declaration. An explicit `$additional: true` can open a folder to arbitrary extra entries and their subtrees. The virtual `/.actors/` tree sits outside the user-defined rules.
+
+**Configuration boundary.** Exclude the root `/.config` directory and all its descendants from project rules during adoption, full validation and incremental checks. Each subsystem validates its own definitions. For example, Ting still validates the structure and its templates, and [automations](automations.md#keep-behavior-with-the-project) validate their subscriptions. Normal authorization, versioning and atomic commits apply throughout. Moving content into the project subjects it to the destination rules.
+
+This is a design change. The current validator exempts only `/.config/structure/` and its parent directory by default in closed projects.
 
 | `$presence` | If no child matches |
 | --- | --- |
