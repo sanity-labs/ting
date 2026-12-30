@@ -1022,6 +1022,17 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         quiet = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi3", actor="a")
         self.assertNotIn("You have not connected", quiet.stderr)
 
+    def test_assignment_guard_names_last_change(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="c")
+        task = self.call("workflow", "create", "/doc", "--assign", b,
+                         "--description", "Implement monsters", actor="a")["id"]
+        err = self.call("workflow", "update", task, "--assign", "none:me", actor="c", error="Assignment guard failed")
+        self.assertIn("last changed by", err)
+        self.assertIn("Implement monsters", err)
+        self.assertIn("assignee=" + b, err)
+
     def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
