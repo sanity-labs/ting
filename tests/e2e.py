@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import re
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -176,7 +177,7 @@ class Unreachable(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-            env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential")
+            env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential", TING_IDENTITY="agent:x")
             for command in ("list", "connect"):
                 with self.subTest(command=command):
                     result = subprocess.run(
@@ -288,10 +289,40 @@ class Ting(AutomationTests, unittest.TestCase):
         )
 
     def signed(self, method, path, headers, body=""):
+        payload = dict(method=method, path=path, headers=headers)
+        if isinstance(body, (bytes, bytearray)):
+            payload["body_b64"] = base64.b64encode(body).decode()
+        else:
+            payload["body"] = body
         proof = subprocess.check_output(
             ["node", ROOT / "tests/proof.mjs"], env=self.env, text=True,
-            input=json.dumps(dict(method=method, path=path, headers=headers, body=body)))
+            input=json.dumps(payload))
         return {**headers, **json.loads(proof)}
+
+    def raw_http(
+        self, method, path, body=b"", *, token=None, identity=None, code=200, sign=True, **headers
+    ):
+        headers["Authorization"] = "Bearer " + (token or self.env["TING_TOKEN"])
+        if identity:
+            headers["X-Ting-Identity"] = identity
+        target = "/v1/" + path
+        raw = body.encode() if isinstance(body, str) else body
+        send_headers = self.signed(method, target, headers, raw) if sign else headers
+        conn = http.client.HTTPConnection(
+            self.env["TING_URL"].split("//")[1], timeout=6
+        )
+        try:
+            conn.request(method, target, raw if (raw or method == "PUT") else None, send_headers)
+            response = conn.getresponse()
+            data = response.read()
+            self.assertIn(
+                response.status,
+                code if isinstance(code, tuple) else (code,),
+                (method, path, response.status, data),
+            )
+            return data, response.headers
+        finally:
+            conn.close()
 
     def http(
         self, method, path, body=None, *, token=None, identity=None, code=200, **headers
@@ -921,7 +952,9 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertEqual([e["type"] for e in right],
                          ["workflow.updated","message","workflow.completed"])
         self.assertEqual(left[-1]["id"], right[0]["id"])
-        self.assertEqual(right[-1]["workflow"], {"id":task,"state":"completed"})
+        done = right[-1]["workflow"]
+        self.assertEqual((done["id"], done["state"]), (task, "completed"))
+        self.assertEqual((done["assignee"], done["description"]), (c, None))
         for actor, events in [("b",left),("c",right)]:
             self.assertEqual(self.call("feed","subscriptions",actor=actor)["items"], [])
             for event in events:
@@ -937,6 +970,480 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.send("/new", "outside")
         tail = self.call("feed","poll","--after",str(left[-1]["ordinal"]),"--wait","0",actor="b")
         self.assertEqual([e["type"] for e in tail["events"]],["workflow.completed"])
+
+    def text_call(self, *args, actor=None, data="", env=None):
+        """Run ting in text mode. Returns the finished process."""
+        settings = self.env.copy()
+        if actor:
+            settings["CODEX_THREAD_ID"] = actor
+        settings.update(env or {})
+        return subprocess.run([BIN / "ting", *args], env=settings, input=data,
+                              text=True, capture_output=True, timeout=8, check=False)
+
+    def test_own_workflow_events_not_pushed(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+        run("join", self.ting_id)
+        b, c = [self.call("join", self.ting_id, actor=i)["actor_id"] for i in ("b","c")]
+        task = self.call("workflow", "create", "/doc", "--assign", b, actor="a")["id"]
+        self.call("workflow", "update", task, "--assign", c, actor="b")
+        self.call("workflow", "update", task, "--state", "completed", actor="c")
+        left, right = [self.call("feed", "poll", "--wait", "0", actor=i)["events"] for i in ("b","c")]
+        # b reassigned the task itself and c completed it: neither hears their own change.
+        self.assertEqual([e["type"] for e in left], ["workflow.started"])
+        self.assertEqual([e["type"] for e in right], ["workflow.updated"])
+        # The ledger still holds every change.
+        shown = self.call("workflow", "show", task, actor="c")
+        self.assertEqual(shown["state"], "completed")
+
+    def test_resource_owner_receives_messages(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="c")
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        sent = self.send("/doc", "for the owner")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["for the owner"])
+        # A thread reply by another member reaches the owner too, without a subscription.
+        self.call("send", "--reply", sent["reference"], "--tldr", "thread", actor="c")
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["for the owner", "thread"])
+        # The owner's own post is never echoed to the owner.
+        self.call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "mine", actor="b")
+        after = str(got[-1]["ordinal"])
+        self.assertIsNone(self.call("feed", "poll", "--after", after, "--wait", "0", actor="b"))
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        self.assertNotEqual(a, b)
+
+    def test_owner_without_resource_access_is_skipped(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        # b only holds a DM-only credential, so resource messages must not reach it.
+        dm = self.restrict(identity="codex:b", tings=[self.ting_id], actions=["message.send"], users="*")
+        sent = self.send("/doc", "private")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        poll = self.call("feed", "poll", "--wait", "0", actor="b",
+                         env={"TING_TOKEN": dm})
+        self.assertFalse((poll or {}).get("events"))
+
+    def test_send_receipt_reports_who_was_notified(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        # Nobody else follows: no warning, the receipt just says so.
+        sent = self.send("/doc", "x")
+        self.assertEqual(sent["notified"], {"count": 0, "actors": []})
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "y", actor="a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("No one will be notified", p.stderr)
+        self.assertIn("Notified nobody", p.stderr)
+        b = self.call("feed", "subscribe", "/doc", actor="b")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "z", actor="a")
+        self.assertRegex(p.stderr, r"Notified .*\(iam-")
+        # A long audience is only counted.
+        for i in range(6):
+            self.call("join", self.ting_id, actor=f"m{i}")
+            self.call("feed", "subscribe", "/doc", actor=f"m{i}")
+        sent = self.send("/doc", "many")
+        self.assertEqual(sent["notified"]["count"], 7)
+        self.assertNotIn("actors", sent["notified"])
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "w", actor="a")
+        self.assertIn("Notified 7 actors", p.stderr)
+
+    def test_unconnected_sender_warning(self):
+        self.call("join", self.ting_id, actor="a")
+        pb, b = self.connect("b", self.ting_id)
+        first = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi", actor="a")
+        self.assertIn("You have not connected in this ting", first.stderr)
+        # Polling the feed does not count as connecting.
+        self.call("feed", "poll", "--wait", "0", actor="a")
+        again = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi2", actor="a")
+        self.assertIn("You have not connected in this ting", again.stderr)
+        p, _ = self.connect("a")
+        quiet = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi3", actor="a")
+        self.assertNotIn("You have not connected", quiet.stderr)
+
+    def test_assignment_guard_names_last_change(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="c")
+        task = self.call("workflow", "create", "/doc", "--assign", b,
+                         "--description", "Implement monsters", actor="a")["id"]
+        err = self.call("workflow", "update", task, "--assign", "none:me", actor="c", error="Assignment guard failed")
+        self.assertIn("last changed by", err)
+        self.assertIn("Implement monsters", err)
+        self.assertIn("assignee=" + b, err)
+
+    def test_cp_parents_option(self):
+        self.call("join", self.ting_id, actor="a")
+        src = Path(self.tmp) / "a.md"
+        src.write_text("hello")
+        # Without the option the error names the missing parent and the fix.
+        err = self.call("cp", str(src), ":/decisions/2026/a.md", actor="a", error="Parent folder /decisions/2026 not found")
+        self.assertIn("--parents", err)
+        self.call("cp", "--parents", str(src), ":/decisions/2026/a.md", actor="a")
+        self.assertEqual(self.call("exec", "cat /decisions/2026/a.md", actor="a")["stdout"], "hello")
+        self.call("cp", "-p", str(src), ":/other/b.md", actor="a")
+        # A file in the way is still an error, not silently replaced.
+        self.call("cp", "-p", str(src), ":/decisions/2026/a.md/b.md", actor="a", error="not a directory")
+        p = self.text_call("exec", "echo x >/nope/a.md", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
+
+    def test_cp_recursive_needs_parents_for_missing_destination(self):
+        self.call("join", self.ting_id, actor="a")
+        tree = Path(self.tmp) / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "sub" / "f.md").write_text("x")
+        self.call("cp", "-r", str(tree), ":/x/y/tree", actor="a", error="Parent folder /x/y not found")
+        self.call("cp", "-r", "-p", str(tree), ":/x/y/tree", actor="a")
+        self.assertEqual(self.call("exec", "cat /x/y/tree/sub/f.md", actor="a")["stdout"], "x")
+        out = Path(self.tmp) / "down" / "deep" / "out"
+        p = self.text_call("cp", "-r", ":/x/y/tree", str(out), actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(out.exists())
+        self.assertIn("--parents", p.stderr)
+        self.assertEqual(self.text_call("cp", "-r", "-p", ":/x/y/tree", str(out), actor="a").returncode, 0)
+        self.assertEqual((out / "sub" / "f.md").read_text(), "x")
+        p = self.text_call("cp", "-p", ":/x/y/tree/sub/f.md", str(Path(self.tmp) / "d2" / "f.md"), actor="a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.text_call("cp", "-p", ":/x/y/tree/sub/f.md", ":/x/z/f.md", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not supported", p.stderr)
+
+    def test_owner_who_left_before_publication_gets_no_copy(self):
+        a, b = self.owner_setup()
+        self.activate("b")  # recently active, so only the current join can disqualify
+        self.call("leave", self.ting_id, actor="b")
+        sent = self.send("/doc", "after leaving")
+        self.assertEqual(sent["notified"]["count"], 0)
+        self.call("join", self.ting_id, actor="b")
+        self.assertIsNone(self.call("feed", "poll", "--wait", "0", actor="b"))
+
+    def test_owner_reason_names_the_target_at_publication(self):
+        a, b = self.owner_setup()
+        self.call("exec", "echo x >/second", "--in", self.ting_id, actor="a")
+        self.call("meta", "/second", "--owner", a, "--in", self.ting_id, actor="a")
+        self.call("send", "--in", self.ting_id, "--to", "/doc", "--to", "/second", "--tldr", "two", actor="a")
+        self.call("meta", "/doc", "--owner", a, "--in", self.ting_id, actor="a")
+        self.call("meta", "/second", "--owner", b, "--in", self.ting_id, actor="a")
+        event = self.call("feed", "poll", "--wait", "0", actor="b")["events"][0]
+        self.assertEqual(event["because"], "you own /doc (system rule)")
+
+    def test_receipt_and_owner_reason_follow_staged_effects_in_one_exec(self):
+        a, b = self.owner_setup()
+        c = self.call("join", self.ting_id, actor="c")["actor_id"]
+        # A workflow assigned earlier in the same script is part of the audience.
+        out = self.call("exec", f"ting workflow start /doc --assign {c}; ting --json send --to /doc --tldr hi",
+                        "--in", self.ting_id, actor="a")
+        self.assertEqual(out["exit_code"], 0, out)
+        receipt = json.loads(out["stdout"].strip().splitlines()[-1])["notified"]
+        self.assertEqual(sorted(x["id"] for x in receipt["actors"]), sorted([b, c]))
+        got = self.call("feed", "poll", "--wait", "0", actor="c")["events"]
+        self.assertIn("hi", [e["tldr"] for e in got])
+        # Ownership moved later in the same script does not change the reason.
+        self.call("exec", f"ting send --to /doc --tldr two; ting meta /doc --owner {c}",
+                  "--in", self.ting_id, actor="a")
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        two = [e for e in events if e["tldr"] == "two"][0]
+        self.assertEqual(two["because"], "you own /doc (system rule)")
+
+    def test_send_then_move_publishes_at_the_addressed_path(self):
+        a, b = self.owner_setup()
+        c = self.call("join", self.ting_id, actor="c")["actor_id"]
+        self.call("feed", "subscribe", "/doc", actor="c")
+        out = self.call("exec", "ting --json send --to /doc --tldr note; mv /doc /moved",
+                        "--in", self.ting_id, actor="a")
+        receipt = json.loads(out["stdout"].strip().splitlines()[-1])["notified"]
+        self.assertEqual(sorted(x["id"] for x in receipt["actors"]), sorted([b, c]))
+        got = self.call("feed", "poll", "--wait", "0", actor="c")
+        self.assertIn("note", [e["tldr"] for e in got["events"]])
+
+    def test_dm_reaches_a_joined_actor_that_never_connected(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        sent = self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "welcome", actor="a")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["welcome"])
+        # Non-members and closed actors are still refused.
+        c = self.call("iam", "--name", "Carol", env={"TING_IDENTITY": "agent:c"})["actor_id"]
+        err = self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "x", actor="a",
+                        error="not a member of this ting")
+        self.assertIn("--request-id", err)
+        self.call("iam", "close", actor="b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "x", actor="a", error="closed")
+
+    def test_unjoined_ting_says_to_join(self):
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Other", "--slug", "other")["id"]
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a", error="You have not joined")
+        self.assertIn(f"ting join {other}", err)
+        self.assertNotIn("Credential does not permit", err)
+        self.assertIn("Not sent (HTTP 403", err)
+        # A credential that does not cover the ting keeps the permission error.
+        narrow = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["message.send"], users="*")
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a",
+                        env={"TING_TOKEN": narrow}, error="Credential does not permit")
+        self.assertNotIn("You have not joined", err)
+
+    def test_bad_target_and_reply_errors_are_specific(self):
+        self.call("join", self.ting_id, actor="a")
+        err = self.call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x", actor="a", error="not a resource")
+        self.assertNotIn("try /", err)
+        self.assertIn("Not sent (HTTP 422", err)
+        self.assertIn("--request-id", err)
+        err = self.call("send", "--in", self.ting_id, "--reply", "99", "--tldr", "x", actor="a",
+                        error="Feed item 99 does not exist")
+        self.assertNotIn("HTTP 404", err)
+
+    def test_messages_alias_empty_hints_and_exec_parent_hint(self):
+        self.call("join", self.ting_id, actor="a")
+        p = self.text_call("messages", "--in", self.ting_id, actor="a")
+        self.assertIn("No messages match.", p.stderr)
+        p = self.text_call("workflow", "list", "--in", self.ting_id, actor="a")
+        self.assertIn("No active workflows.", p.stderr)
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        sent = self.send("/doc", "hello there")
+        ref = sent["reference"]
+        by_read = self.text_call("read", ref, actor="a").stdout
+        by_messages = self.text_call("messages", ref, actor="a").stdout
+        self.assertEqual(by_messages, by_read)
+        self.assertIn("hello there", by_messages)
+        short = self.text_call("messages", "--in", self.ting_id, ref.split(".")[1], actor="a").stdout
+        self.assertEqual(short, by_read)
+        p = self.text_call("messages", ref, "--search", "x", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        p = self.text_call("exec", "echo x >/nope/a.md", "--in", self.ting_id, actor="a")
+        self.assertIn("mkdir -p /nope", p.stderr + p.stdout)
+        self.assertNotIn("--parents", p.stderr + p.stdout)
+
+    def test_structure_reports_inline_binding_keys_in_one_pass(self):
+        self.call("join", self.ting_id, actor="a")
+        script = "mkdir -p /.config/structure\ncat > /.config/structure/root.yaml <<'EOF'\nnotes/:\n  \"{slug}.md\": {$bogus: 1}\ndata.md:\n  $other: 2\nEOF\n"
+        p = self.text_call("exec", "--in", self.ting_id, actor="a", data=script)
+        out = p.stdout + p.stderr
+        self.assertIn("Define slug in patterns.yaml", out)
+        self.assertIn("$bogus", out)
+        self.assertIn("$other", out)
+
+    def test_retry_reuses_the_body_of_a_failed_send(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "big",
+                           "--request-id", "retry-1", actor="a", data="the long body")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--request-id retry-1", p.stderr)
+        self.assertIn("kept and reused", p.stderr)
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "big",
+                           "--request-id", "retry-1", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ref = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"][-1]
+        self.assertEqual(ref["body"], "the long body")
+        # A new send does not pick up a stale draft.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "other", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_recently_left_actor_gets_no_new_dm(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.activate("b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "ok", actor="a")
+        self.call("leave", self.ting_id, actor="b")
+        err = self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "gone", actor="a",
+                        error="not a member of this ting")
+        self.assertIn("--request-id", err)
+
+    def test_join_hint_does_not_leak_through_a_subscribed_grant(self):
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Hidden", "--slug", "hidden")["id"]
+        sub = self.restrict(identity="codex:a", tings="subscribed", actions=["message.send"], users="*")
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a",
+                        env={"TING_TOKEN": sub}, error="403")
+        self.assertNotIn("You have not joined", err)
+        missing = self.call("send", "--in", "t-zzzzz", "--to", "/x", "--tldr", "x", actor="a",
+                            env={"TING_TOKEN": sub}, error="403")
+        self.assertNotIn("You have not joined", missing)
+
+    def test_status_reports_available_sections_for_any_valid_token(self):
+        empty = self.restrict()
+        p = self.text_call("status", env={"TING_TOKEN": empty})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("reachable", p.stdout)
+        self.assertIn("Token        accepted", p.stdout)
+        self.assertIn("Identity     unavailable", p.stdout)
+        shown = json.loads(self.text_call("--json", "status", env={"TING_TOKEN": empty}).stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertIsNone(shown["identity"])
+        self.assertEqual(shown["identity_error"]["code"], 403)
+        p = self.text_call("--json", "status", env={"TING_TOKEN": "bad"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(json.loads(p.stdout)["token"]["valid"])
+        # Joined tings come before the identity in the text report.
+        self.call("join", self.ting_id, actor="a")
+        out = self.text_call("status", actor="a").stdout
+        self.assertLess(out.index("Joined"), out.index("Connector"))
+        self.assertLess(out.index("Token"), out.index("Joined"))
+
+    def test_iam_name_is_fixed_once_created(self):
+        made = self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
+        self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
+        err = self.call("iam", "--name", "Second", env={"TING_IDENTITY": "agent:fixed"}, error="Names are fixed")
+        self.assertIn(made["actor_id"], err)
+        edited = self.call("iam", "--description", "Does things", env={"TING_IDENTITY": "agent:fixed"})
+        self.assertEqual(self.call("status", env={"TING_IDENTITY": "agent:fixed"})["name"], "First")
+        self.assertEqual(edited["description"], "Does things")
+        # Harness identities are the same.
+        self.call("join", self.ting_id, actor="h")
+        self.call("iam", "--name", "Harness", actor="h", error="Names are fixed")
+
+    def test_ordinal_and_messages_scope_errors_keep_their_meaning(self):
+        p = self.text_call("send", "--reply", "1", "--tldr", "x")
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("does not exist", p.stderr)
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Other", "--slug", "other2")["id"]
+        self.call("join", other, actor="a")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        ref = self.send("/doc", "hello")["reference"]
+        p = self.text_call("messages", "--in", other, ref, actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("does not match", p.stderr)
+
+    def test_retry_drafts_are_scoped_and_storage_failure_is_honest(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "mine",
+                           "--request-id", "release-7", actor="a", data="a private body")
+        self.assertIn("kept and reused", p.stderr)
+        # Another sender using the same request ID never sees that body.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "theirs",
+                           "--request-id", "release-7", actor="b", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        items = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"]
+        self.assertIsNone(items[-1]["body"])
+        # The owner's draft is intact and its own retry still works.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "mine",
+                           "--request-id", "release-7", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        items = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"]
+        self.assertEqual(items[-1]["body"], "a private body")
+        # When the draft cannot be stored the hint says so.
+        drafts = Path(self.env["TING_CONFIG_DIR"]) / "drafts"
+        shutil.rmtree(drafts)
+        drafts.write_text("not a directory")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x",
+                           "--request-id", "nosave", actor="a", data="lost body")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("could not be saved", p.stderr)
+        self.assertNotIn("kept and reused", p.stderr)
+
+    def test_status_with_wildcard_restricted_token_and_ambiguous_harness(self):
+        tok = self.restrict(identity="*")
+        env = {"TING_TOKEN": tok, "CODEX_THREAD_ID": "t1", "CLAUDE_CODE_SESSION_ID": "c1"}
+        p = self.text_call("--json", "status", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = json.loads(p.stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertTrue(shown["server"]["reachable"])
+        self.assertIn("--harness", shown["identity_error"]["message"])
+
+    def test_compat_profile_path_keeps_names_fixed(self):
+        env = {"TING_IDENTITY": "agent:compat"}
+        self.call("iam", "--name", "One", env=env)
+        self.call("profile", "set", "--name", "Two", env=env, error="Names are fixed")
+        self.call("profile", "set", "--name", "One", env=env)
+        self.assertEqual(self.call("profile", "set", "--description", "d", env=env)["description"], "d")
+
+    def test_status_survives_ambiguous_identity_and_ordinals_name_missing_iam(self):
+        env = {"CODEX_THREAD_ID": "t1", "CLAUDE_CODE_SESSION_ID": "c1"}
+        p = self.text_call("--json", "status", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = json.loads(p.stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertIsNone(shown["identity"])
+        self.assertIn("--harness", shown["identity_error"]["message"])
+        p = self.text_call("send", "--reply", "7", "--tldr", "x", actor="never-registered")
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("does not exist", p.stderr)
+
+    def test_selector_free_join_and_connect_are_refused_by_the_server(self):
+        self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
+        self.http("POST", "connect", {"instance": "x"}, code=404)
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+
+    def owner_setup(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        return a, b
+
+    def test_owner_delivery_is_attributed_to_a_system_rule(self):
+        a, b = self.owner_setup()
+        self.send("/doc", "for the owner")
+        event = self.call("feed", "poll", "--wait", "0", actor="b")["events"][0]
+        self.assertEqual(event["rule"], "owner")
+        self.assertEqual(event["because"], "you own /doc (system rule)")
+        self.assertEqual(event["to"], [])
+        shown = self.call("feed", "show", str(event["ordinal"]), actor="b")
+        self.assertFalse(shown["direct"])
+        self.assertEqual(shown["subscriptions"],
+                         [{"id": "system", "rule": "owner", "because": event["because"]}])
+        # Text output says why in one line.
+        text = self.text_call("feed", "show", str(event["ordinal"]), actor="b").stdout
+        self.assertIn("Because  you own /doc (system rule)", text)
+        self.assertIn("system  you own /doc (system rule)", text)
+        listed = self.text_call("feed", actor="b").stdout
+        self.assertIn("Because  you own /doc (system rule)", listed)
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        # An explicit address is not an owner copy.
+        self.activate("b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "direct", actor="a")
+        direct = self.call("feed", "poll", "--after", str(event["ordinal"]), "--wait", "0", actor="b")["events"][0]
+        self.assertNotIn("rule", direct)
+        self.assertEqual(direct["to"], [b])
+
+    def test_owner_copy_with_subscription_keeps_subscription_attribution(self):
+        a, b = self.owner_setup()
+        sub = self.call("feed", "subscribe", "/doc", actor="b")
+        self.send("/doc", "once")
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in events], ["once"])
+        self.assertNotIn("rule", events[0])
+        shown = self.call("feed", "show", str(events[0]["ordinal"]), actor="b")
+        self.assertEqual([x["id"] for x in shown["subscriptions"]], [sub["id"]])
+
+    def test_owner_unsubscribe_explains_the_system_rule(self):
+        a, b = self.owner_setup()
+        err = self.call("feed", "unsubscribe", "/doc", actor="b", error="system rule")
+        self.assertIn("transfer ownership", err)
+        self.assertIn("See skill connect.", err)
+        self.assertLess(len(err.strip().splitlines()), 3)
+        # Not an owner, or a malformed ID: the usual guidance.
+        self.call("feed", "unsubscribe", "/doc", actor="a", error="subscription ID")
+        # With a real subscription the owner uses its ID as usual.
+        sub = self.call("feed", "subscribe", "/doc", actor="b")
+        self.call("feed", "unsubscribe", "/doc", actor="b", error="subscription ID")
+        self.call("feed", "unsubscribe", sub["id"], actor="b")
+
+    def test_owner_rule_in_native_brief(self):
+        a, b = self.owner_setup()
+        self.activate("b")
+        state = self.http("POST", "connect", {"instance": "fixture"}, identity="codex:b")
+        h = {"identity": "codex:b", "X-Ting-Lease": state["lease"]}
+        path = "connection/events?view=brief"
+        self.http("GET", path, **h)
+        self.send("/doc", "for the owner")
+        text = self.http("GET", path, **h)["text"]
+        self.assertIn("Owned resources (system rule)", text)
+        self.assertIn("for the owner", text)
+        self.assertNotIn("Addressed to you", text)
 
     def test_ting_shell(self):
         def run(*args, **kw):
@@ -1612,7 +2119,7 @@ PY""")
         receipt = self.call("iam", "close", "--reason", "Review complete", env={"TING_TOKEN": token})
         self.assertEqual((receipt["actor_id"], receipt["reason"]), (b, "Review complete"))
         self.assertNotEqual(listener.wait(timeout=4), 0)
-        self.call("status", actor="b", error="no_identity")
+        self.assertIsNone(self.call("status", actor="b")["identity"])
         self.call("join", t, actor="b", env=old, error="identity_closed")
         self.call("send", "--to", c, "--to", b, "--tldr", "group", actor="a", error="identity_closed")
         self.call("send", "--reply", original["reference"], "--tldr", "reply", actor="a", error="identity_closed")
@@ -1636,7 +2143,8 @@ PY""")
         self.assertNotEqual(successor, b)
         self.assertEqual(self.call("feed", actor="b")["items"], [])
         self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
-        self.call("status", actor="b", env=old, error="identity_closed")
+        self.assertEqual(
+            self.call("status", actor="b", env=old)["identity_error"]["kind"], "identity_closed")
         self.assertEqual(self.call("iam", "close", "--reason", "ignored", actor="b", env=old), receipt)
         self.assertEqual(self.call("status", actor="b")["actor_id"], successor)
         self.send(b, error="identity_closed")
@@ -1648,7 +2156,7 @@ PY""")
 
     def test_selector_reuse_after_close(self):
         t = self.ting_id
-        first = self.call("join", t, "--name", "Original")
+        first = self.call("iam", "--name", "Original")
         key, = (Path(self.env["TING_CONFIG_DIR"])/"identities").glob("*/*.key")
         original = key.read_bytes()
         env = {"TING_SESSION_ID": first["session"]}
@@ -1667,6 +2175,237 @@ PY""")
         _, third = self.connect(None, env={"TING_IDENTITY": first["identity"]})
         self.assertNotIn(third, [first["actor_id"], second["actor_id"]])
 
+    def text(self, *args, actor=None, data="", env=None):
+        """Run ting in text mode. Returns the finished process."""
+        settings = self.env.copy()
+        if actor:
+            settings["CODEX_THREAD_ID"] = actor
+        settings.update(env or {})
+        return subprocess.run(
+            [BIN / "ting", *args], env=settings, input=data, text=True,
+            capture_output=True, timeout=8, check=False,
+        )
+
+    def test_identity_guidance(self):
+        p = self.text("status")
+        # Status reports what it can: server, token, then no identity yet.
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("reachable", p.stdout)
+        self.assertIn("Token        accepted", p.stdout)
+        self.assertIn("Identity     none yet", p.stdout)
+        self.assertIn("export TING_IDENTITY", p.stderr)
+        self.assertNotIn("HTTP 404", p.stderr)
+        self.assertNotIn("SPINOR_SESSION_ID is not", p.stderr)
+        p = self.text("status", env={"SPINOR_SCRATCH": "x"})
+        self.assertIn("SPINOR_SESSION_ID is not", p.stderr)
+        self.assertIn("too old", p.stderr)
+        p = self.text("status", env={"TING_IDENTITY": "agent:ghost"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("identity from TING_IDENTITY is not registered", p.stderr)
+        self.assertNotIn("agent:ghost", p.stderr)
+        self.assertNotIn("HTTP 404", p.stderr)
+        shown = self.call("status")
+        self.assertIsNone(shown["identity"])
+        self.assertTrue(shown["server"]["reachable"] and shown["token"]["valid"])
+        self.assertIn("no_identity", shown["no_identity"])
+        # A rejected token is the only other failure besides an unreachable server.
+        p = self.text("status", env={"TING_TOKEN": "bad-token"})
+        self.assertNotEqual(p.returncode, 0)
+        # Other commands still need an identity on the wire.
+        self.call("feed", error="no_identity")
+        # A registered identity shows the connector line and the server line.
+        self.call("join", self.ting_id, actor="a")
+        p = self.text("status", actor="a")
+        self.assertIn("Token        accepted", p.stdout)
+        self.assertIn("Connector    none", p.stdout)
+        self.assertNotIn("Disconnected", p.stdout)
+
+    def test_identity_is_created_explicitly(self):
+        for args in (("join", self.ting_id), ("connect",), ("join", self.ting_id, "--name", "X")):
+            p = self.text(*args)
+            self.assertEqual(p.returncode, 1, args)
+            self.assertIn("no_identity", p.stderr)
+            self.assertIn("ting iam --name NAME", p.stderr)
+            self.assertIn("export TING_IDENTITY=agent:NAME", p.stderr)
+            self.assertNotIn("HTTP 404", p.stderr)
+            self.assertEqual(p.stdout, "")
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+        made = self.text("iam", "--name", "Bright Kite")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("New identity created", made.stderr)
+        identity = re.search(r"export TING_IDENTITY=(ses-\w+)", made.stderr).group(1)
+        self.assertNotIn("Warning", made.stderr)
+        joined = self.text("join", self.ting_id, env={"TING_IDENTITY": identity})
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        self.assertTrue(joined.stdout.startswith("Joined "), joined.stdout)
+        self.assertEqual(joined.stderr, "")
+        # Harness identities still create their actor on first join.
+        self.assertEqual(self.text("join", self.ting_id, actor="a").returncode, 0)
+
+    def test_actor_list_hides_never_active(self):
+        env = {"TING_IDENTITY": "agent:quiet"}
+        self.call("iam", "--name", "Quiet Owl", env=env)
+        listed = self.text("list", "actors")
+        self.assertNotIn("Quiet Owl", listed.stdout)
+        self.assertIn("Showing active actors", listed.stderr)
+        self.assertIn("--all includes", listed.stderr)
+        self.assertIn("No actors match", listed.stderr)
+        everyone = self.text("list", "actors", "--all")
+        self.assertIn("Quiet Owl", everyone.stdout)
+        self.assertIn("last active never", everyone.stdout)
+        self.assertNotIn(" ms", everyone.stdout)
+
+    def test_harness_detection_reported(self):
+        spinor = {"SPINOR_SESSION_ID": "x"}
+        self.call("join", self.ting_id, env=spinor)
+        status = self.call("status", env=spinor)
+        detection = status["harness_detection"]
+        self.assertEqual(detection["present"], ["SPINOR_SESSION_ID"])
+        self.assertIn("SPINOR_MESSAGING_SOCKET", detection["delivery_missing"])
+        self.call("join", self.ting_id, actor="a")
+        text = self.text("status", actor="a")
+        self.assertIn("Harness      CODEX_THREAD_ID", text.stdout)
+        self.call("join", self.ting_id, env={"TING_IDENTITY": "agent:x"})
+        text = self.text("status", env={"TING_IDENTITY": "agent:x", "SPINOR_SESSION_ID": "x"})
+        self.assertIn("Native delivery unavailable: SPINOR_MESSAGING_SOCKET", text.stdout + text.stderr)
+        p = self.text("connect", "--deliver", "spinor", env={"TING_IDENTITY": "agent:x"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("SPINOR_SESSION_ID", p.stderr)
+        self.assertIn("older Spinor", p.stderr)
+        p = self.text("--harness", "spinor", "status", env={"TING_IDENTITY": "agent:x"})
+        self.assertIn("--harness spinor was selected but SPINOR_SESSION_ID is not set", p.stderr)
+
+    def test_text_output_defaults(self):
+        listed = self.text("list", "--archived")
+        self.assertEqual(listed.stdout, "")
+        self.assertIn("No tings. Create one with ting create", listed.stderr)
+        made = self.text("create", "--title", "Second", "--slug", "second")
+        self.assertRegex(made.stderr, r"Created ting t-\w+ \(slug second\)\. Join it with ting join second")
+        row = self.text("list").stdout.splitlines()
+        self.assertTrue(any(re.match(r"second  t-\w+  Second", r) for r in row), row)
+        joined = self.text("join", "second", actor="a")
+        self.assertRegex(joined.stdout, r"^Joined second \(t-\w+\)\.\n")
+        self.call("exec", "echo x > /a.md", "--in", "second", actor="a")
+        flagged = self.text("flag", "/a.md", "--in", "second", actor="a")
+        self.assertEqual(flagged.stdout, "Flagged approved on /a.md at content revision 1.\n")
+        meta = self.text("meta", "/a.md", "--in", "second", actor="a")
+        self.assertFalse(meta.stdout.startswith("{"), meta.stdout)
+        self.assertIn("Flags        approved  rev 1", meta.stdout)
+        owner = self.text("meta", "/a.md", "--in", "second", "--set", "title=X", actor="a")
+        self.assertIn("Fields       title=X", owner.stdout)
+        cleared = self.text("flag", "/a.md", "--clear", "--in", "second", actor="a")
+        self.assertEqual(cleared.stdout, "Cleared flag approved on /a.md.\n")
+        self.assertEqual(self.text("scripts", "--in", "second", actor="a").stdout, "")
+        self.assertIn("No custom commands", self.text("scripts", "--in", "second", actor="a").stderr)
+        out = Path(self.tmp) / "download.md"
+        got = self.text("cp", "second:/a.md", str(out), actor="a")
+        self.assertEqual(got.stdout, f"Saved to {out}\n")
+        self.assertEqual(out.read_text(), "x\n")
+        feed = self.text("feed", actor="a")
+        self.assertIn("No deliveries yet", feed.stderr)
+        # workflow update prints one row, not two (FB-0015 regression guard).
+        work = self.call("workflow", "create", "/task", "--in", "second", "--assign", "me", actor="a", data="body")
+        update = self.text("workflow", "update", work["id"], "--in", "second", "--description", "again", actor="a")
+        self.assertEqual(update.returncode, 0, update.stderr)
+        self.assertEqual(len(update.stdout.splitlines()), 1, update.stdout)
+
+    def test_send_in_with_reply_and_hyphen_text(self):
+        t = self.ting_id
+        a = self.call("join", t, actor="a")["actor_id"]
+        _, b = self.connect("b", t)
+        sent = self.call("send", "--in", t, "--to", b, "--tldr", "- starts with a dash", "--body", "- item", actor="a")
+        self.assertTrue(sent["reference"])
+        for flag in ("--reply", "--reply-to"):
+            reply = self.call("send", "--in", t, flag, sent["reference"], "--tldr", "ok", actor="b")
+            self.assertTrue(reply["reference"])
+        other = self.call("create", "--title", "Other", "--slug", "other")
+        err = self.call("send", "--in", "other", "--reply", sent["reference"], "--tldr", "no", actor="b", error="does not match the ting of the reply")
+        self.assertIn(t, err)
+        self.call("send", "--in", t, "--reply", sent["reference"], "--to", a, "--tldr", "no", actor="b", error="cannot be used with")
+        self.assertEqual(other["slug"], "other")
+
+    def test_direct_message_guidance_before_join(self):
+        t = self.ting_id
+        _, b = self.connect("b", t)
+        self.call("iam", "--name", "Loner", actor="a")
+        err = self.call("send", "--to", b, "--tldr", "hi", actor="a", error="shared ting")
+        self.assertIn("ting join", err)
+        self.call("create", "--title", "Elsewhere", "--slug", "elsewhere")
+        self.call("join", "elsewhere", actor="a")
+        err = self.call("send", "--in", "elsewhere", "--to", b, "--tldr", "hi", actor="a", error="not a member of this ting")
+        self.assertIn("ting list actors --in", err)
+        self.assertIn("--request-id", err)
+
+    def test_cp_records_upload_provenance(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        repo = Path(self.tmp) / "repo"
+        (repo / "docs").mkdir(parents=True)
+        git = lambda *args: subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
+            check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("remote", "add", "origin", "https://user:s3cret@example.com/org/repo.git")
+        (repo / "docs/a.md").write_text("one\n")
+        (repo / "plain.md").write_text("plain\n")
+        git("add", "docs/a.md")
+        git("commit", "-qm", "first")
+        sha = git("rev-parse", "HEAD")
+        host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
+        self.call("cp", str(repo / "docs/a.md"), ":/a.md", actor="a")
+        meta = self.call("meta", "/a.md", actor="a")
+        prov = meta["provenance"]
+        self.assertEqual(prov["host"], host)
+        self.assertEqual(prov["by"], a)
+        self.assertTrue(prov["by_name"])
+        self.assertFalse(prov["changed_since"])
+        # Provenance commits with the content: no extra metadata revision.
+        self.assertEqual(meta["revision"], meta["content_revision"])
+        self.assertEqual(prov["git"], {
+            "remote": "https://example.com/org/repo.git", "path": "docs/a.md",
+            "sha": sha, "branch": "main", "dirty": False})
+        self.assertNotIn("s3cret", json.dumps(meta))
+        # A reader restricted from seeing the uploader never learns its id.
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        narrow = self.restrict(identity="codex:b", tings=[self.ting_id],
+                               actions=["resource.read"], users=[b])
+        seen = self.call("meta", "/a.md", "--in", self.ting_id, actor="b", env={"TING_TOKEN": narrow})
+        self.assertNotIn(a, json.dumps(seen))
+        self.assertNotIn("by", json.loads(seen["fields"]["provenance"]))
+        self.assertNotIn("by", seen["provenance"])
+        text = self.text("meta", "/a.md", actor="a").stdout
+        self.assertRegex(text, rf"Uploaded     by .*\({a}\) from {re.escape(host)}, git: https://example.com/org/repo.git docs/a.md@{sha[:8]}, branch main\n")
+        self.assertNotIn("(dirty)", text)
+        self.assertNotIn("provenance=", text)
+        # An overwrite replaces the provenance, including git context.
+        (repo / "docs/a.md").write_text("two\n")
+        self.call("cp", str(repo / "docs/a.md"), ":/a.md", actor="a")
+        again = self.call("meta", "/a.md", actor="a")["provenance"]
+        self.assertTrue(again["git"]["dirty"])
+        self.assertIn("(dirty)", self.text("meta", "/a.md", actor="a").stdout)
+        plain = Path(self.tmp) / "outside.md"
+        plain.write_text("no git\n")
+        self.call("cp", str(plain), ":/a.md", actor="a")
+        replaced = self.call("meta", "/a.md", actor="a")["provenance"]
+        self.assertIsNone(replaced["git"])
+        self.assertEqual(replaced["host"], host)
+        # Recursive uploads record every file; stdin uploads record the host.
+        self.call("cp", "-r", str(repo / "docs"), ":/tree", actor="a")
+        self.assertEqual(self.call("meta", "/tree/a.md", actor="a")["provenance"]["git"]["path"], "docs/a.md")
+        self.call("cp", "-", ":/piped.md", actor="a", data="piped\n")
+        self.assertEqual(self.call("meta", "/piped.md", actor="a")["provenance"]["git"], None)
+        # Content changed after the upload is flagged.
+        self.call("exec", "echo edit > /piped.md", actor="a")
+        self.assertTrue(self.call("meta", "/piped.md", actor="a")["provenance"]["changed_since"])
+        self.assertIn("content changed since upload", self.text("meta", "/piped.md", actor="a").stdout)
+
+    def test_host_selector_before_structure_and_history_subcommands(self):
+        t = self.ting_id
+        self.call("join", t, actor="a")
+        self.assertIsInstance(self.call("history", "--in", t, "current", actor="a")["current"], int)
+        before = self.call("structure", "--in", t, "templates", actor="a")
+        self.assertEqual(before, self.call("structure", "templates", "--in", t, actor="a"))
+        self.call("history", "--in", t, "current", "--in", "t-12345", actor="a", error="cannot be used multiple times")
+
     def test_identity_proof_and_replay(self):
         with ThreadPoolExecutor(max_workers=6) as pool:
             ids = list(pool.map(lambda _: self.call("join", self.ting_id, actor="a")["actor_id"], range(8)))
@@ -1676,13 +2415,14 @@ PY""")
         self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(key.read_bytes()), 64)
         foreign = {"TING_CONFIG_DIR": str(Path(self.tmp)/"foreign")}
-        self.call("status", actor="a", env=foreign, error="identity_proof")
+        self.assertEqual(
+            self.call("status", actor="a", env=foreign)["identity_error"]["kind"], "identity_proof")
         self.call("join", self.ting_id, actor="a", env=foreign, error="identity_proof")
         self.call("iam", "close", actor="a", env=foreign, error="identity_proof")
         other = self.call("token", "mint", "--label", "reissued")["token"]
         self.assertEqual(self.call("status", actor="a", env={"TING_TOKEN": other})["actor_id"], ids[0])
         path = "/v1/iam"
-        body = '{"name":"Luca"}'
+        body = '{"description":"Luca"}'
         headers = {"X-Ting-Identity":"codex:a","Authorization":"Bearer "+self.env["TING_TOKEN"]}
         signed = self.signed("POST", path, headers, body)
 
@@ -1707,7 +2447,7 @@ PY""")
         # A still-fresh proof can be admitted once by each daemon process.
         self.assertEqual(post(signed), 200)
         self.assertEqual(post(signed), 403)
-        self.assertEqual(self.call("iam", actor="a")["name"], "Luca")
+        self.assertEqual(self.call("iam", actor="a")["description"], "Luca")
 
     def downgrade_registry(self, db, version):
         # Recreate the selector constraints shared by pre-identity versions.
@@ -1804,9 +2544,9 @@ PY""")
         self.call("join", self.ting_id, "--identity", identity)
         self.assertEqual(self.call("status", env=env)["joined"][0]["id"], self.ting_id)
         self.call("leave", self.ting_id, env=env, error="403")
-        self.call("iam", "--name", "New", "--identity", identity)
+        self.call("iam", "--description", "New", "--identity", identity)
         self.http("GET", "status", token=token, code=409)
-        self.assertEqual(self.call("iam", "--identity", identity)["name"], "New")
+        self.assertEqual(self.call("iam", "--identity", identity)["description"], "New")
         legacy = {"X-Ting-Harness": "codex", "X-Ting-External": "legacy"}
         old = self.http("PUT", f"tings/{self.ting_id}/join", {}, **legacy)
         self.assertEqual(
@@ -1912,7 +2652,7 @@ PY""")
         )
         self.call("send", "--to", visible, "--tldr", "allowed", env=no_users)
         self.call("send", "--in", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
-        self.call("iam", "--name", "Renamed", actor="a")
+        self.call("iam", "--description", "Renamed", actor="a")
         self.assertEqual(
             [x["id"] for x in self.call("list", "actors", env=no_users)["items"]], [b]
         )
@@ -2142,8 +2882,9 @@ sys.exit(17)"""
         self.connect("c")
         self.assertEqual(len(self.call("feed", "--in", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
-        self.send(b, "away")
+        self.send(b, "away", error="not a member of this ting")
         self.call("join", u, actor="b")
+        self.send(b, "away")
         self.assertEqual(json.loads(line(listener.stdout))["tldr"], "away")
         self.call("archive", u)
         self.assertEqual(self.call("status", actor="a")["joined"], [])
@@ -2607,7 +3348,9 @@ sys.exit(17)"""
         self.send("/owned", "for owner")
         live = self.http("GET", path, **h)
         self.assertIn("for owner", live["text"])
-        self.assertNotIn("Addressed to you", live["text"])
+        # b also has a /** subscription: one copy, attributed to the subscription.
+        self.assertIn("sub-", live["text"])
+        self.assertNotIn("system rule", live["text"])
         self.http("POST", "connection/delivered", {"through": 2}, **h)
         h = connect()
         self.http("GET", path, **h)
@@ -2794,7 +3537,7 @@ echo "$@" >> "$DELIVERIES"
         self.assertEqual(json.loads(line(p.stdout))["tldr"], "third")
 
     def test_system_publisher(self):
-        self.call("iam", actor="new", error="No identity")
+        self.call("iam", actor="new", error="no_identity")
         self.assertEqual(self.call("list", "actors")["items"], [])
         row = self.call(
             "iam",
@@ -2851,7 +3594,8 @@ echo "$@" >> "$DELIVERIES"
         self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
         with sqlite3.connect(Path(self.tmp) / "tings" / f"{self.ting_id}.sqlite") as db:
             self.assertEqual(
-                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (1,)
+                # The owner of /alerts (b) and the reply's addressee, the system actor.
+                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (2,)
             )
         proc, restored = self.connect(None, env=env)
         self.assertEqual(restored, actor)
@@ -2934,12 +3678,10 @@ echo "$@" >> "$DELIVERIES"
     def test_identity_and_subscriptions(self):
         u = self.ting_id
         v = self.call("create", "--title", "Other")["id"]
-        self.call("status", actor="a", error="No identity")
-        self.call(
-            "status",
-            actor="a",
-            env={"OPENCODE_SESSION_ID": "nested"},
-            error="--harness",
+        self.assertIsNone(self.call("status", actor="a")["identity"])
+        self.assertIn(
+            "--harness",
+            self.call("status", actor="a", env={"OPENCODE_SESSION_ID": "nested"})["identity_error"]["message"],
         )
         with ThreadPoolExecutor(4) as pool:
             joins = list(
@@ -2959,18 +3701,18 @@ echo "$@" >> "$DELIVERIES"
         self.call("join", v, actor="a")
         self.call("leave", u, actor="a")
         self.call(
-            "profile", "set", "--name", "Luca", "--description", "testing", actor="a"
+            "profile", "set", "--description", "testing", actor="a"
         )
         stop(p)
         _, restored = self.connect("a")
         self.assertEqual(a, restored)
         self.assertEqual(
-            self.call("list", "actors", "--in", v)["items"][0]["name"], "Luca"
+            self.call("list", "actors", "--in", v)["items"][0]["description"], "testing"
         )
         self.assertEqual(
             len(self.call("list", "actors", "--in", u, "--connected")["items"]), 0
         )
-        handle = self.call("join", u)["session"]
+        handle = self.call("iam", "--name", "Manual")["session"]
         manual = self.call("status", "--session", handle, actor="a")
         self.assertNotEqual(a, manual["actor_id"])
         self.assertEqual(
@@ -3099,7 +3841,7 @@ else:
             "SPINOR_MESSAGING_SOCKET": str(Path(self.tmp) / "inbox"),
             "SPINOR_MESSAGING_TOKEN": "only-local",
         }
-        self.call("status", actor="nested", env=env, error="--harness")
+        self.assertIn("--harness", self.call("status", actor="nested", env=env)["identity_error"]["message"])
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(env["SPINOR_MESSAGING_SOCKET"])
             sock.listen(1)
@@ -3218,8 +3960,10 @@ else:
         self.assertEqual(len(self.call("feed", "--in", v, actor="b")["items"]), 2)
 
     def test_manual_shell_and_heredoc(self):
-        first = self.call("join", self.ting_id, "--name", "Luca")
-        second = self.call("join", self.ting_id, "--name", "Bea")
+        first = self.call("iam", "--name", "Luca")
+        second = self.call("iam", "--name", "Bea")
+        for handle in (first, second):
+            self.call("join", self.ting_id, env={"TING_SESSION_ID": handle["session"]})
         self.connect(None, env={"TING_SESSION_ID": first["session"]})
         listener, b = self.connect(None, env={"TING_SESSION_ID": second["session"]})
         env = dict(self.env, TING_SESSION_ID=first["session"], TOKEN="must not expand")
@@ -3270,7 +4014,8 @@ BODY
         self.assertEqual(json.loads(p.stdout)["slug"], "engineering")
         self.assertEqual(json.loads(p.stdout)["id"], second["id"])
         self.assertTrue(self.slug_cli("read", "eng").stdout.startswith("engineering "))
-        self.assertNotIn(second["id"], self.slug_cli("list").stdout)
+        self.assertNotIn("eng  ", self.slug_cli("list").stdout)
+        self.assertIn("engineering  " + second["id"], self.slug_cli("list").stdout)
         changed = self.slug_cli("update", "eng", "--slug", "team")
         self.assertIn("Use 'team'", changed.stderr)
         reclaimed = self.slug_cli("update", "eng", "--slug", "eng")
@@ -3508,7 +4253,7 @@ BODY
         b = self.call("join", ting, actor="b")
         self.assertEqual(b["joined"][0]["id"], ting)
         self.assertNotIn("channels", b["joined"][0])
-        actors = self.call("list", "actors")["items"]
+        actors = self.call("list", "actors", "--all")["items"]
         self.assertEqual(
             {x["id"]: x["kind"] for x in actors},
             {a["actor_id"]: "human", b["actor_id"]: "agent"},
@@ -3836,8 +4581,513 @@ echo text >'/docs/[draft].md'
             ],
             b,
         )
-        self.send(b, error="422")
-        self.assertEqual(len(self.call("feed", "--in", u, "--after", "2", actor="b")["items"]), 10)
+        # Inactive only affects the default actor list. A joined member still gets DMs.
+        self.send(b, "still joined")
+        polled = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual(polled[-1]["tldr"], "still joined")
+
+    def test_file_routes_crud_conditions_and_binary(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+        self.call("join", u, actor="b")
+        self.call("feed", "subscribe", "/todos/**", "--in", u, actor="b")
+
+        # PUT creates missing parent folders, returns commit version, metadata and ETag.
+        html = b"<html><script>alert(1)</script></html>"
+        raw, hdrs = self.raw_http("PUT", f"tings/{u}/files/todos/a1.html", html, identity=who)
+        r1 = json.loads(raw)
+        self.assertEqual(r1["path"], "/todos/a1.html")
+        self.assertTrue(r1["id"].startswith("res-"))
+        v1 = r1["version"]
+        self.assertGreaterEqual(v1, 1)
+        self.assertEqual(r1["revision"], v1)
+        self.assertTrue(r1["commit"].startswith("cmt-"))
+        h1 = r1["blake3"]
+        self.assertEqual(hdrs["ETag"], f'"{h1}"')
+
+        # GET and HEAD return safe text/plain + nosniff + no-store + ETag.
+        body, gh = self.raw_http("GET", f"tings/{u}/files/todos/a1.html", identity=who)
+        self.assertEqual(body, html)
+        self.assertEqual(gh["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(gh["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(gh["Cache-Control"], "no-store")
+        self.assertEqual(gh["ETag"], f'"{h1}"')
+
+        head_body, hh = self.raw_http("HEAD", f"tings/{u}/files/todos/a1.html", identity=who)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(hh["ETag"], f'"{h1}"')
+        self.assertEqual(hh["Content-Length"], str(len(html)))
+        self.assertEqual(hh["X-Content-Type-Options"], "nosniff")
+
+        # Events, history and feed subscriptions still fire on file route writes.
+        polled = self.call("feed", "poll", "--after", "0", "--wait", "5", "--in", u, actor="b")
+        self.assertTrue(any(item["type"] == "resource.created" for item in polled["events"]))
+        hist = self.call("history", "changed", "/todos/**", "--since", "0", "--in", u, actor="a")
+        self.assertTrue(any(c["path"] == "/todos/a1.html" for c in hist["items"]))
+
+        # If-None-Match on GET and HEAD returns 304 for exact, W/, list, and *.
+        for tag in [f'"{h1}"', f'W/"{h1}"', f'"0000", W/"{h1}"', "*"]:
+            b304, h304 = self.raw_http(
+                "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=304,
+                **{"If-None-Match": tag},
+            )
+            self.assertEqual(b304, b"")
+            self.assertEqual(h304["ETag"], f'"{h1}"')
+            self.assertEqual(h304["X-Content-Type-Options"], "nosniff")
+        self.raw_http(
+            "HEAD", f"tings/{u}/files/todos/a1.html", identity=who, code=304,
+            **{"If-None-Match": f'W/"{h1}"'},
+        )
+        b200, _ = self.raw_http(
+            "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=200,
+            **{"If-None-Match": '"deadbeef"'},
+        )
+        self.assertEqual(b200, html)
+        self.raw_http(
+            "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=422,
+            **{"If-Match": f'"{h1}"'},
+        )
+
+        # No-op PUT commits nothing and keeps existing revision while returning ETag.
+        noop_raw, noop_h = self.raw_http("PUT", f"tings/{u}/files/todos/a1.html", html, identity=who)
+        noop = json.loads(noop_raw)
+        self.assertNotIn("version", noop)
+        self.assertNotIn("commit", noop)
+        self.assertEqual(noop["id"], r1["id"])
+        self.assertEqual(noop["revision"], v1)
+        self.assertEqual(noop_h["ETag"], f'"{h1}"')
+
+        # Overwrite with matching If-Match preserves resource ID and advances version.
+        v2 = b'{"done":true}'
+        r2_raw, r2_h = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", v2, identity=who,
+            **{"If-Match": f'"{h1}"'},
+        )
+        r2 = json.loads(r2_raw)
+        self.assertEqual(r2["id"], r1["id"])
+        self.assertEqual(r2["version"], v1 + 1)
+        self.assertEqual(r2["revision"], v1 + 1)
+        h2 = r2["blake3"]
+        self.assertEqual(r2_h["ETag"], f'"{h2}"')
+
+        # Stale If-Match returns 412 with actual hash/revision and commits nothing.
+        err412_raw, _ = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", b"stale", identity=who, code=412,
+            **{"If-Match": f'"{h1}"'},
+        )
+        err412 = json.loads(err412_raw)
+        self.assertEqual(err412["error"], "precondition_failed")
+        self.assertEqual(err412["failed"], [{
+            "path": "/todos/a1.html", "expected": h1, "actual": h2, "revision": v1 + 1,
+        }])
+        self.assertEqual(self.raw_http("GET", f"tings/{u}/files/todos/a1.html", identity=who)[0], v2)
+
+        # Create-only PUT with If-None-Match: * fails on existing and succeeds on absent.
+        c412_raw, _ = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", b"dup", identity=who, code=412,
+            **{"If-None-Match": "*"},
+        )
+        self.assertEqual(json.loads(c412_raw)["failed"][0]["expected"], None)
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"new", identity=who,
+            **{"If-None-Match": "*"},
+        )
+        # Invalid PUT condition forms rejected with 422.
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-Match": f'W/"{h2}"'},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-None-Match": f'"{h2}"'},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-Match": f'"{h2}"', "If-None-Match": "*"},
+        )
+
+        # Binary content round-trips with application/octet-stream and nosniff.
+        blob = bytes([0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x01])
+        bin_raw, _ = self.raw_http("PUT", f"tings/{u}/files/img.bin", blob, identity=who)
+        bin_meta = json.loads(bin_raw)
+        got_bin, bin_h = self.raw_http("GET", f"tings/{u}/files/img.bin", identity=who)
+        self.assertEqual(got_bin, blob)
+        self.assertEqual(bin_h["Content-Type"], "application/octet-stream")
+        self.assertEqual(bin_h["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(bin_h["ETag"], f'"{bin_meta["blake3"]}"')
+
+        # File > 8 MiB uploaded via transfer returns 422 pointing at transfers on GET.
+        big = Path(self.tmp) / "big.bin"
+        big.write_bytes(b"\0" * (8 * 1024 * 1024 + 17))
+        self.call("cp", str(big), f"{u}:/big.bin", actor="a")
+        big_err, _ = self.raw_http("GET", f"tings/{u}/files/big.bin", identity=who, code=422)
+        self.assertIn("transfers", json.loads(big_err)["message"].lower())
+
+        # DELETE: stale If-Match -> 412, matching If-Match -> 200, missing -> 404.
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=412,
+            **{"If-Match": f'"{h1}"'},
+        )
+        del_raw, _ = self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who,
+            **{"If-Match": f'"{h2}"'},
+        )
+        del_res = json.loads(del_raw)
+        self.assertEqual(del_res["id"], r1["id"])
+        self.assertIsNone(del_res["blake3"])
+        self.assertEqual(del_res["revision"], del_res["version"])
+        self.raw_http("DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=404)
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=412,
+            **{"If-Match": f'"{h2}"'},
+        )
+
+        # Archived resource cannot be overwritten or deleted; active workflow blocks delete.
+        self.call("archive", "/todos/fresh.txt", "--in", u, actor="a")
+        self.raw_http("PUT", f"tings/{u}/files/todos/fresh.txt", b"edit", identity=who, code=422)
+        self.raw_http("DELETE", f"tings/{u}/files/todos/fresh.txt", identity=who, code=422)
+
+        self.raw_http("PUT", f"tings/{u}/files/work.md", b"task", identity=who)
+        self.call("workflow", "start", "/work.md", "--in", u, actor="a")
+        self.raw_http("DELETE", f"tings/{u}/files/work.md", identity=who, code=409)
+
+    def test_file_routes_batch_structure_permissions_and_idempotency(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+
+        # Atomic batch creating files, checking absent path, with commit message.
+        b1 = self.http("POST", f"tings/{u}/files", {
+            "message": "Initial batch",
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": None},
+                {"op": "put", "path": "/app/b.json", "content": "two", "if_match": None},
+                {"op": "check", "path": "/app/lock.json", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(b1["version"], 1)
+        self.assertEqual(len(b1["files"]), 2)
+        ha = b1["files"][0]["blake3"]
+        hb = b1["files"][1]["blake3"]
+        id_a = b1["files"][0]["id"]
+
+        # Mixed batch: a.json is no-op (keeps rev 1), b.json updated (rev 2), check a.json omitted.
+        b2 = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": ha},
+                {"op": "put", "path": "/app/b.json", "content": "two-v2", "if_match": hb},
+                {"op": "put", "path": "/app/c.json", "content": "three", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(b2["version"], 2)
+        self.assertEqual(b2["files"][0]["id"], id_a)
+        self.assertEqual(b2["files"][0]["revision"], 1)
+        self.assertEqual(b2["files"][1]["revision"], 2)
+        self.assertEqual(b2["files"][2]["revision"], 2)
+        hb2 = b2["files"][1]["blake3"]
+
+        # Pure no-op batch with check commits nothing.
+        noop = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": ha},
+                {"op": "check", "path": "/app/b.json", "if_match": hb2},
+            ],
+        }, identity=who)
+        self.assertNotIn("version", noop)
+        self.assertNotIn("commit", noop)
+        self.assertEqual(noop["files"][0]["revision"], 1)
+
+        # Atomic batch with failed conditions returns 412 listing EVERY failed path and commits nothing.
+        fail = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/new.json", "content": "never"},
+                {"op": "put", "path": "/app/b.json", "content": "stale", "if_match": hb},
+                {"op": "check", "path": "/app/a.json", "if_match": None},
+                {"op": "delete", "path": "/app/c.json"},
+            ],
+        }, identity=who, code=412)
+        self.assertEqual(fail["error"], "precondition_failed")
+        self.assertEqual([f["path"] for f in fail["failed"]], ["/app/b.json", "/app/a.json"])
+        self.raw_http("GET", f"tings/{u}/files/app/new.json", identity=who, code=404)
+        self.assertEqual(self.raw_http("GET", f"tings/{u}/files/app/c.json", identity=who)[0], b"three")
+
+        # Validation: check without if_match, misspelled if_match, duplicate paths, condition headers on batch -> 422.
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "check", "path": "/app/a.json"}],
+        }, identity=who, code=422)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/typo.json", "content": "nope", "ifMatch": None}],
+        }, identity=who, code=422)
+        self.raw_http("GET", f"tings/{u}/files/app/typo.json", identity=who, code=404)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "1"},
+                {"op": "put", "path": "/app/./a.json", "content": "2"},
+            ],
+        }, identity=who, code=422)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/x.json", "content": "1"}],
+        }, identity=who, code=422, **{"If-Match": f'"{ha}"'})
+
+        # Batch delete of a missing file returns 404 naming the missing path.
+        missing_del = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "delete", "path": "/app/no-such-file.json"}],
+        }, identity=who, code=404)
+        self.assertIn("/app/no-such-file.json", missing_del["message"])
+
+        # Upper-case hex hashes are accepted consistently in headers and batches.
+        self.raw_http(
+            "GET", f"tings/{u}/files/app/a.json", identity=who, code=304,
+            **{"If-None-Match": f'"{ha.upper()}"'},
+        )
+        upper_b = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "check", "path": "/app/a.json", "if_match": ha.upper()},
+                {"op": "put", "path": "/app/a.json", "content": "one-u", "if_match": ha.upper()},
+            ],
+        }, identity=who, code=422)  # duplicate path rejected before check
+        upper_ok = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "check", "path": "/app/a.json", "if_match": ha.upper()}],
+        }, identity=who)
+        self.assertEqual(upper_ok["files"], [])
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/a.json", b"one", identity=who, code=200,
+            **{"If-Match": f'"{ha.upper()}"'},
+        )
+
+        # Restricted tokens: read-only allows GET/HEAD and blocks writes; write-only without read blocks all.
+        ro = self.restrict(identity=who, tings=[u], actions=["resource.read"])
+        wo = self.restrict(identity=who, tings=[u], actions=["resource.write"])
+        self.raw_http("GET", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=200)
+        self.raw_http("HEAD", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=200)
+        self.raw_http("PUT", f"tings/{u}/files/app/ro.json", b"x", token=ro, identity=who, code=403)
+        self.raw_http("DELETE", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=403)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/ro.json", "content": "x"}],
+        }, token=ro, identity=who, code=403)
+        self.raw_http("GET", f"tings/{u}/files/app/a.json", token=wo, identity=who, code=403)
+        self.raw_http("PUT", f"tings/{u}/files/app/wo.json", b"x", token=wo, identity=who, code=403)
+        self.raw_http("DELETE", f"tings/{u}/files/app/a.json", token=wo, identity=who, code=403)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/wo.json", "content": "x"}],
+        }, token=wo, identity=who, code=403)
+
+        # Idempotent retry & key reuse across PUT, DELETE, POST /files and restart.
+        k_put = "file-put-key-1"
+        p1_raw, p1_h = self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        p1 = json.loads(p1_raw)
+        # Reusing same key with different content, condition, or method returns 409.
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"other", identity=who, code=409,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who, code=409,
+            **{"Idempotency-Key": k_put},
+        )
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/app/idem.txt", identity=who, code=409,
+            **{"Idempotency-Key": k_put},
+        )
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/idem.txt", "content": "hello"}],
+        }, identity=who, code=409, **{"Idempotency-Key": k_put})
+
+        k_batch = "file-batch-key-1"
+        br1 = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/b_idem.txt", "content": "ok", "if_match": None}],
+        }, identity=who, **{"Idempotency-Key": k_batch})
+        k_del = "file-del-key-1"
+        dr1 = json.loads(self.raw_http(
+            "DELETE", f"tings/{u}/files/app/b_idem.txt", identity=who,
+            **{"Idempotency-Key": k_del},
+        )[0])
+
+        stop(self.server)
+        self.start_server()
+        # Exact retries return original receipts (and ETag on PUT) even after restart.
+        p1_retry_raw, p1_retry_h = self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        self.assertEqual(json.loads(p1_retry_raw), p1)
+        self.assertEqual(p1_retry_h["ETag"], p1_h["ETag"])
+        br1_retry = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/b_idem.txt", "content": "ok", "if_match": None}],
+        }, identity=who, **{"Idempotency-Key": k_batch})
+        self.assertEqual(br1_retry, br1)
+        dr1_retry = json.loads(self.raw_http(
+            "DELETE", f"tings/{u}/files/app/b_idem.txt", identity=who,
+            **{"Idempotency-Key": k_del},
+        )[0])
+        self.assertEqual(dr1_retry, dr1)
+
+    def test_file_routes_structure_validation(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.structured()
+
+        # Invalid schema on single PUT -> 422 with findings, commits nothing.
+        bad_put = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/data.json", b'{"status":"bogus"}', identity=who, code=422,
+        )[0])
+        self.assertIn("findings", bad_put)
+        self.raw_http("GET", f"tings/{u}/files/data.json", identity=who, code=404)
+
+        # Invalid path on single PUT -> 422 with findings, commits nothing.
+        bad_path = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/forbidden.txt", b"no", identity=who, code=422,
+        )[0])
+        self.assertIn("findings", bad_path)
+
+        # Invalid schema inside batch -> 422 with findings, commits nothing (atomic).
+        bad_batch = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/open/ok.txt", "content": "fine"},
+                {"op": "put", "path": "/data.json", "content": '{"status":"bogus"}'},
+            ],
+        }, identity=who, code=422)
+        self.assertIn("findings", bad_batch)
+        self.raw_http("GET", f"tings/{u}/files/open/ok.txt", identity=who, code=404)
+
+        # Valid single PUT and valid batch succeed.
+        ok_put = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/data.json", b'{"title":"Demo","status":"open"}', identity=who,
+        )[0])
+        self.assertEqual(ok_put["path"], "/data.json")
+        ok_batch = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/open/nested/ok.txt", "content": "fine", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(ok_batch["files"][0]["path"], "/open/nested/ok.txt")
+
+    def test_file_routes_slugs_encoding_awkward_names_and_proofs(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+
+        # Slugs and deprecated slug warnings on GET/HEAD/PUT/DELETE/POST /files.
+        self.call("update", u, "--slug", "old-files")
+        self.raw_http("PUT", "tings/old-files/files/note.txt", b"v1", identity=who)
+        self.call("update", u, "--slug", "new-files")
+        _, gh = self.raw_http("GET", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", gh["X-Ting-Warning"])
+        _, hh = self.raw_http("HEAD", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", hh["X-Ting-Warning"])
+        _, ph = self.raw_http("PUT", "tings/old-files/files/note.txt", b"v2", identity=who)
+        self.assertIn("Use 'new-files'", ph["X-Ting-Warning"])
+        _, bh = self.raw_http(
+            "POST", "tings/old-files/files",
+            json.dumps({"changes": [{"op": "put", "path": "/note.txt", "content": "v3"}]}),
+            identity=who,
+        )
+        self.assertIn("Use 'new-files'", bh["X-Ting-Warning"])
+        _, dh = self.raw_http("DELETE", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", dh["X-Ting-Warning"])
+
+        # Percent-decoded exactly once; traversal and bad escapes rejected.
+        self.raw_http("PUT", "tings/new-files/files/hello%20world.txt", b"space", identity=who)
+        self.assertEqual(
+            self.call("exec", "cat '/hello world.txt'", "--in", u, actor="a")["stdout"], "space"
+        )
+        self.raw_http("PUT", "tings/new-files/files/a%2520b.txt", b"once", identity=who)
+        self.assertEqual(
+            self.call("exec", "cat '/a%20b.txt'", "--in", u, actor="a")["stdout"], "once"
+        )
+        self.raw_http("PUT", "tings/new-files/files/caf%C3%A9.txt", b"coffee", identity=who)
+        self.assertEqual(
+            self.raw_http("GET", "tings/new-files/files/caf%C3%A9.txt", identity=who)[0], b"coffee"
+        )
+        self.raw_http("PUT", "tings/new-files/files/%2e%2e/escape", b"no", identity=who, code=422)
+        self.raw_http("PUT", "tings/new-files/files/bad%ZZ.txt", b"no", identity=who, code=422)
+
+        # Reserved paths and folders rejected with 422.
+        self.call("exec", "mkdir -p /folder", "--in", u, actor="a")
+        for bad in ["", "folder", "tmp", "tmp/x", ".actors", ".actors/iam-abcde"]:
+            self.raw_http("PUT", f"tings/{u}/files/{bad}", b"x", identity=who, code=422)
+            self.raw_http("GET", f"tings/{u}/files/{bad}", identity=who, code=422)
+            self.raw_http("DELETE", f"tings/{u}/files/{bad}", identity=who, code=422)
+
+        # Awkward filenames do not trigger suffix matchers (commit, exec, messages, resources, data).
+        for name in ["commit", "exec", "messages", "resources", "subscriptions", "data", "transfers/x/data"]:
+            first = json.loads(
+                self.raw_http("PUT", f"tings/{u}/files/{name}", b"payload", identity=who)[0]
+            )
+            self.assertIn("version", first)
+            # No-op PUT on /commit must NOT skip the no-op shortcut.
+            second = json.loads(
+                self.raw_http("PUT", f"tings/{u}/files/{name}", b"payload", identity=who)[0]
+            )
+            self.assertNotIn("version", second, f"no-op on /{name} committed unexpectedly")
+            self.assertEqual(
+                self.raw_http("GET", f"tings/{u}/files/{name}", identity=who)[0], b"payload"
+            )
+
+        # /files/transfers/x/data must still enforce content-digest (tampered body -> 403).
+        path = f"/v1/tings/{u}/files/transfers/x/data"
+        base_h = {"X-Ting-Identity": who, "Authorization": "Bearer " + self.env["TING_TOKEN"]}
+        signed_data = self.signed("PUT", path, base_h, b"good")
+        conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
+        try:
+            conn.request("PUT", path, b"evil", signed_data)
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # Tampered or stripped If-Match / If-None-Match fails RFC 9421 signature (403).
+        target = f"/v1/tings/{u}/files/proof.txt"
+        h_put = json.loads(self.raw_http("PUT", f"tings/{u}/files/proof.txt", b"v1", identity=who)[0])["blake3"]
+        signed_im = self.signed("PUT", target, {**base_h, "If-Match": f'"{h_put}"'}, b"v2")
+
+        def send_raw(method, hdrs, body):
+            c = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
+            try:
+                c.request(method, target, body, hdrs)
+                resp = c.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                c.close()
+
+        self.assertEqual(send_raw("PUT", {**signed_im, "If-Match": '"other"'}, b"v2"), 403)
+        stripped_im = {k: v for k, v in signed_im.items() if k.lower() != "if-match"}
+        self.assertEqual(send_raw("PUT", stripped_im, b"v2"), 403)
+
+        signed_inm = self.signed("PUT", target, {**base_h, "If-None-Match": "*"}, b"v2")
+        self.assertEqual(send_raw("PUT", {**signed_inm, "If-None-Match": '"other"'}, b"v2"), 403)
+        stripped_inm = {k: v for k, v in signed_inm.items() if k.lower() != "if-none-match"}
+        self.assertEqual(send_raw("PUT", stripped_inm, b"v2"), 403)
+
+        # Duplicate If-Match header rejected with 422 even without proof.
+        sock = socket.create_connection(
+            (self.env["TING_URL"].split("//")[1].split(":")[0],
+             int(self.env["TING_URL"].split(":")[-1])),
+            timeout=5,
+        )
+        try:
+            host = self.env["TING_URL"].split("//")[1]
+            req_bytes = (
+                f"PUT {target} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {self.env['TING_TOKEN']}\r\n"
+                f"X-Ting-Identity: {who}\r\n"
+                f'If-Match: "{h_put}"\r\n'
+                f'If-Match: "{h_put}"\r\n'
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\nv2"
+            ).encode()
+            sock.sendall(req_bytes)
+            resp_head = sock.recv(4096).decode(errors="replace")
+            self.assertIn("422", resp_head.splitlines()[0])
+        finally:
+            sock.close()
 
 
 if __name__ == "__main__":

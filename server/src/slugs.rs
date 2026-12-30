@@ -26,11 +26,30 @@ struct Resolution {
 #[derive(Default)]
 pub struct Resolver {
     resolved: BTreeMap<String, Resolution>,
+    extra: Vec<String>,
 }
 
 impl Resolver {
     pub fn warnings(&self) -> impl Iterator<Item = &str> {
-        self.resolved.values().filter_map(|r| r.warning.as_deref())
+        self.resolved
+            .values()
+            .filter_map(|r| r.warning.as_deref())
+            .chain(self.extra.iter().map(String::as_str))
+    }
+
+    pub fn extend<'a>(&mut self, warnings: impl Iterator<Item = &'a str>) {
+        // Header values are ASCII. Paths can hold other characters.
+        self.extra.extend(warnings.map(|w| {
+            w.chars()
+                .map(|c| {
+                    if c.is_ascii() && !c.is_control() {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect()
+        }));
     }
 
     // A PATCH through an older spelling can change the recommendation.
@@ -156,20 +175,20 @@ impl Resolver {
                 }
             }
             "query" => self.query(app, req, &mut body)?,
-            path if path.starts_with("tings/") => match path.rsplit('/').next() {
-                Some("messages") => {
+            path => match path.split('/').collect::<Vec<_>>().as_slice() {
+                ["tings", _, "messages"] => {
                     if let Some(Value::String(reply)) = body.get_mut("reply_to") {
                         self.reference(app, req, reply, true)?;
                     }
                     self.fields(app, req, &mut body, &["to"])?;
                 }
-                Some("subscriptions") => {
+                ["tings", _, "subscriptions"] => {
                     if let Some(Value::String(id)) = body.get_mut("id") {
                         self.reference(app, req, id, true)?;
                     }
                     self.fields(app, req, &mut body, &["target"])?;
                 }
-                Some("resources") => {
+                ["tings", _, "resources"] => {
                     self.fields(app, req, &mut body, &["target", "dest", "scope", "terms"])?;
                     if let Some(q) = body.get_mut("query") {
                         self.fields(app, req, q, &["target", "id", "glob"])?;
@@ -177,7 +196,6 @@ impl Resolver {
                 }
                 _ => {}
             },
-            _ => {}
         }
         req.body = body;
         Ok(())

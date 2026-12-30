@@ -50,7 +50,10 @@ pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Re
 pub fn subscribe(c: &Client, scope: Option<&str>, op: Subscription) -> Result<Value> {
     let explicit = match &op {
         Subscription::Subscribe { target, .. } => qualifier(target),
-        Subscription::Unsubscribe { id } => id.split_once('.').map(|p| p.0),
+        Subscription::Unsubscribe { id } => id
+            .split_once('.')
+            .map(|p| p.0)
+            .filter(|p| !p.starts_with('/')),
     };
     let ting_id = select(c, scope.into_iter().chain(explicit))?;
     c.send(&format!("tings/{ting_id}/subscriptions"), json!(op), &key())
@@ -76,7 +79,45 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             "Workflow file exceeds 65536 bytes. Use ting cp and then ting workflow start."
         );
     }
-    let v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    let flag = match &op {
+        Action::Flag {
+            target,
+            name,
+            clear,
+        } => Some((target.clone(), name.clone(), *clear)),
+        _ => None,
+    };
+    let scripts = matches!(op, Action::Scripts { command: None });
+    let is_meta = matches!(op, Action::Meta { .. });
+    let workflow_list = matches!(
+        op,
+        Action::Workflow {
+            query: ting_skills::workflow::Workflow::List { .. }
+        }
+    );
+    let mut v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    if is_meta {
+        provenance::attach(c, &mut v)
+    }
+    if !json && let Some((target, name, clear)) = flag {
+        let (target, name) = (ting_skills::escape(&target), ting_skills::escape(&name));
+        let path = v["path"].as_str().map_or(target, ting_skills::escape);
+        if clear {
+            println!("Cleared flag {name} on {path}.")
+        } else {
+            println!(
+                "Flagged {name} on {path} at content revision {}.",
+                v["content_revision"]
+            )
+        }
+        return Ok(());
+    }
+    if !json && scripts && v["items"].as_array().is_some_and(Vec::is_empty) {
+        eprintln!("No custom commands. See skill resources.")
+    }
+    if !json && workflow_list && v["items"].as_array().is_some_and(Vec::is_empty) {
+        eprintln!("No active workflows. See skill workflow.")
+    }
     if json {
         println!(
             "{}",

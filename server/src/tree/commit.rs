@@ -10,7 +10,9 @@ pub(super) enum Effect {
     Send {
         mid: String,
         direct: Set<String>,
+        owners: Map<String, String>,
         resources: Set<String>,
+        paths: Map<String, String>,
         tldr: String,
         body: Option<String>,
         thread: String,
@@ -335,7 +337,9 @@ impl Tree {
                 Effect::Send {
                     mid,
                     direct,
+                    owners,
                     resources,
+                    paths,
                     tldr,
                     body,
                     thread,
@@ -347,20 +351,39 @@ impl Tree {
                     )?.execute(params![mid, self.actor, at, thread, reply, tldr, resources.first()])?;
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
-                        if resources.is_empty() {
-                            if !sessions::active(reg, &self.ting, actor)? {
-                                return Err(invalid(format!(
-                                    "{actor} is not an active ting member"
-                                )));
-                            }
-                        } else {
-                            self.check_actor(reg, actor)?;
+                        // A joined member is reachable at once and the message waits
+                        // in its feed. Non-members, including actors who left,
+                        // and closed actors are refused.
+                        self.require_member(reg, actor)?;
+                        tx.prepare_cached(
+                            "INSERT INTO event_recipients(event_seq,actor_id) VALUES(?,?)",
+                        )?
+                        .execute(params![seq, actor])?;
+                    }
+                    for (actor, via) in owners {
+                        // An owner who left meanwhile is skipped, not an error.
+                        // The rule keeps the target that qualified at send time.
+                        // The receipt counted this owner, so a change of membership
+                        // since then is a conflict the sender can retry.
+                        if !self.current_member(reg, actor) {
+                            return Err(Error(
+                                409,
+                                "conflict",
+                                format!(
+                                    "{actor} left before the message was published. Retry the send."
+                                ),
+                            ));
                         }
-                        tx.prepare_cached("INSERT INTO event_recipients VALUES(?,?)")?
-                            .execute(params![seq, actor])?;
+                        tx.prepare_cached(
+                            "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
+                        )?
+                        .execute(params![seq, actor, format!("owner:{via}")])?;
                     }
                     for rid in resources {
-                        let p = Self::live(tx, rid)?;
+                        // Validate existence, but publish at the path the sender
+                        // addressed, which is also what the receipt matched.
+                        let live = Self::live(tx, rid)?;
+                        let p = paths.get(rid).cloned().unwrap_or(live);
                         tx.prepare_cached("INSERT INTO event_targets VALUES(?,?,?)")?
                             .execute(params![seq, rid, p])?;
                     }
@@ -413,6 +436,26 @@ impl Tree {
         Ok(None)
     }
     fn digest(&self, req: &Call) -> String {
+        if let Some(digest) = &req.digest {
+            return digest.clone();
+        }
+        if req.method == "POST"
+            && matches!(
+                req.path.split('/').collect::<Vec<_>>().as_slice(),
+                ["tings", _, "files"]
+            )
+        {
+            return hex(&hash(
+                &json!([
+                    "files",
+                    req.method,
+                    req.path,
+                    req.body,
+                    hex(&hash(&req.token))
+                ])
+                .to_string(),
+            ));
+        }
         hex(&hash(
             &json!([req.path, req.body, hex(&hash(&req.token))]).to_string(),
         ))
@@ -432,10 +475,17 @@ impl Tree {
         let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
+        let transfer_commit = req.is_some_and(|r| {
+            r.method == "POST"
+                && matches!(
+                    r.path.split('/').collect::<Vec<_>>().as_slice(),
+                    ["tings", _, "transfers", _, "commit"]
+                )
+        });
         if let Some(req) = req
             && self.actions.is_empty()
             && self.staged.is_empty()
-            && !req.path.ends_with("/commit")
+            && !transfer_commit
         {
             access(&*self.app.db()?, req, &self.ting, &self.actor)?;
             return Ok(out);
@@ -505,6 +555,16 @@ impl Tree {
                 out["version"] = json!(seq);
                 if out.get("revision").is_some() {
                     out["revision"] = json!(seq);
+                }
+                if let Some(files) = out.get_mut("files").and_then(Value::as_array_mut) {
+                    for file in files {
+                        if file["path"]
+                            .as_str()
+                            .is_some_and(|p| self.staged.contains_key(p))
+                        {
+                            file["revision"] = json!(seq);
+                        }
+                    }
                 }
                 if key.is_some() {
                     tx.execute(
@@ -577,16 +637,24 @@ impl Tree {
 // Deduplicate after the range scans to avoid a full scan in actor order.
 // Replay checks subscriptions at the event sequence.
 pub(super) fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
+    // An actor's own events are never pushed back, so they do not wake it.
+    // Other side effects (automations, workflows) are unaffected.
     strings(
         db,
         "SELECT DISTINCT actor_id FROM (
-         SELECT actor_id FROM event_recipients WHERE event_seq>?1
+         SELECT r.actor_id FROM event_recipients r JOIN events e ON e.seq=r.event_seq
+            WHERE r.event_seq>?1 AND e.actor_id!=r.actor_id
          UNION ALL SELECT actor FROM event_targets t JOIN responsibilities w
-            ON t.resource=w.resource AND t.seq BETWEEN w.first_seq AND w.last_seq WHERE t.seq>?1
+            ON t.resource=w.resource AND t.seq BETWEEN w.first_seq AND w.last_seq
+            JOIN events e ON e.seq=t.seq WHERE t.seq>?1 AND e.actor_id!=w.actor
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
+            JOIN events e ON e.seq=t.seq
             WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=0 AND s.target IN (t.resource,t.path)
+              AND e.actor_id!=s.actor
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
-            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND ting_match(s.target,t.path))",
+            JOIN events e ON e.seq=t.seq
+            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND ting_match(s.target,t.path)
+              AND e.actor_id!=s.actor)",
         [after],
     )
 }

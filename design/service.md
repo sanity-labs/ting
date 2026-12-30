@@ -172,7 +172,7 @@ A future decision model can use each actor's interests during replay of indirect
 
 - Require a nonblank TLDR. Recommend **512 characters or fewer** and enforce **1,024 Unicode scalar values** on the server. The CLI warns above 512 and accepts through 1,024. Reject invalid UTF-8 and overlong summaries without truncation.
 - Accept an optional long UTF-8 body. Support files and stdin so the body avoids shell argument limits. Enforce any configured request size limit explicitly. Return a clear size error and store nothing on failure.
-- Resolve the sender from the identity. Require a joined sender and active recipients in the addressed ting. An active offline recipient is eligible. Deduplicate repeated recipient IDs. Reject an empty list, the sender's own ID or any ineligible recipient before accepting a new send. No cross-ting fan-out.
+- Resolve the sender from the identity. Require a joined sender and recipients who are current members of the addressed ting (joined now; leaving ends eligibility). A joined actor that has never connected is eligible at once and the message waits in its feed. Closed actors and non-members are rejected. Deduplicate repeated recipient IDs. Reject an empty list, the sender's own ID or any ineligible recipient before accepting a new send. No cross-ting fan-out.
 - Store one immutable message with a recipient list. Each recipient has one delivery cursor. Show the sender, recipient IDs, creation time, TLDR and body availability in the envelope. Explicit reads and ledger queries with bodies enabled return body text. Multi-recipient sends create no persistent group.
 - Preserve historical participant reads after the seven-day window or archive, subject to current access. Ingest new events only from joined live tings. Push existing copies even after leaving or archiving. A qualified read uses the recipient copy when available. Otherwise check joined ledger access or independent participant access.
 
@@ -243,6 +243,7 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `GET /feed/subscriptions` | List active subscriptions. Filter by `ting` and `matching`. |
 | `POST /tings/{ting_id}/subscriptions` | Send `{"op":"subscribe","target":"/docs/**","because":"Review docs"}` or `{"op":"unsubscribe","id":"sub-abc123456789"}`. |
 | `POST /tings/{ting_id}/exec`, `POST /tings/{ting_id}/copy` | Execute a script or copy files within this ting. |
+| `GET`/`HEAD`/`PUT`/`DELETE /tings/{ting_id}/files/{path}`, `POST /tings/{ting_id}/files` | [Read, write, delete or batch-commit files](files.md) with ETags and preconditions. |
 | `/tings/{ting_id}/transfers` | [Prepare, stream, resume and commit copies](large-files.md#http-and-recovery). |
 | `GET /feed`, `GET /feed?ting={ting_id}` | Page through event summaries across the actor ledger or in one ting. See [filters](routing.md#one-ledger-across-tings). |
 | `POST /query`, WebSocket `/live` | Read or observe [views](live.md). |

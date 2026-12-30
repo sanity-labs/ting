@@ -145,6 +145,10 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
         }
         db.execute_batch(include_str!("tree/automation/schema.sql"))?;
     }
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 12 {
+        db.execute_batch(include_str!("tree/recipient_rule.sql"))?;
+    }
     verify(db, id)?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS old_path_history ON changes(old_path,commit_seq) WHERE old_path IS NOT NULL;",
@@ -153,7 +157,7 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
 }
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 12
+    if version != 13
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());

@@ -317,7 +317,7 @@ impl Tree {
             if valid(to, "iam-", 5) {
                 policy::require(self.visible(to))?;
                 sql.push_str(
-                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE actor_id=? AND event_seq>?1 AND event_seq<?2)",
+                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)",
                 );
                 args.push(to.to_string().into());
             } else if s.subtree {
@@ -395,7 +395,9 @@ impl Tree {
             )?;
             let mut v = event.value;
             v["seq"] = json!(row.get::<_, i64>(0)?);
-            if let Some(res) = v["resources"].as_array_mut() {
+            if subtree_path.is_some()
+                && let Some(res) = v["resources"].as_array_mut()
+            {
                 let mut cur_path = self
                     .db
                     .prepare_cached("SELECT path FROM resources WHERE id=?")?;

@@ -51,6 +51,9 @@ pub fn summary(v: &Value) -> String {
             s += &format!("\nThread   {}", safe(&json!(root)))
         }
     }
+    if v["rule"] == "owner" {
+        s += &format!("\nBecause  {}", safe(&v["because"]));
+    }
     s += &format!("\nTLDR     {}", v["tldr"]);
     if v["has_body"] == true && v.get("body").is_none() && qualified(reference).is_ok() {
         if let Some(n) = v["ordinal"].as_i64() {
@@ -70,11 +73,31 @@ pub fn render(page: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
-fn stream(page: &Value) -> Result<()> {
+// With --bodies, fetch what the summary omits. A failed read is reported in the
+// line itself, because the connector must keep streaming.
+fn inline_body(client: &Client, event: &Value) -> Value {
+    let mut event = event.clone();
+    if event["has_body"] != true {
+        return event;
+    }
+    let read = qualified(text(&event["reference"])).and_then(|(ting, mid)| {
+        client.call("GET", &format!("tings/{ting}/events/{mid}"), Value::Null)
+    });
+    match read {
+        Ok(full) => event["body"] = full["body"].clone(),
+        Err(e) => event["body_error"] = json!(e.to_string()),
+    }
+    event
+}
+fn stream(client: &Client, page: &Value, bodies: bool) -> Result<()> {
     let rows = page["events"].as_array().context("Missing events")?;
     let mut out = io::stdout().lock();
     for event in rows {
-        writeln!(out, "{event}")?;
+        if bodies {
+            writeln!(out, "{}", inline_body(client, event))?;
+        } else {
+            writeln!(out, "{event}")?;
+        }
         out.flush()?;
     }
     Ok(())
@@ -204,9 +227,9 @@ fn opencode(sid: &str, page: &Value, notice: &str) -> Result<()> {
     Ok(())
 }
 
-fn deliver(client: &Client, route: &str, page: &Value, once: bool) -> Result<()> {
+fn deliver(client: &Client, route: &str, page: &Value, once: bool, bodies: bool) -> Result<()> {
     if route == "stdout" {
-        return stream(page);
+        return stream(client, page, bodies);
     }
     let notice = page["text"].as_str().context("Missing prepared brief")?;
     match route {
@@ -250,7 +273,7 @@ fn exchange(client: &Client, method: &str, path: &str, body: Value) -> Result<Va
     client.call(method, path, body)
 }
 
-fn listen(client: &Client, route: &str) -> Result<()> {
+fn listen(client: &Client, route: &str, bodies: bool) -> Result<()> {
     let mut renewed = Instant::now();
     let native = route != "stdout";
     let once = route == "opencode" && private_opencode(&client.external)?;
@@ -309,7 +332,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
                 client.call("POST", "connection/renew", json!({}))?;
                 renewed = Instant::now();
             }
-            match deliver(client, route, &page, once) {
+            match deliver(client, route, &page, once, bodies) {
                 Ok(()) => break,
                 Err(e)
                     if route == "stdout"
@@ -346,21 +369,61 @@ fn listen(client: &Client, route: &str) -> Result<()> {
         }
     }
 }
+fn preflight(route: &str, harness: &str) -> Result<()> {
+    if route != harness {
+        if route == "spinor" {
+            bail!(
+                "--deliver spinor needs a Spinor session: SPINOR_SESSION_ID selects it (not detected; an older Spinor does not set it) and SPINOR_MESSAGING_SOCKET is the inbox. SPINOR_MESSAGING_TOKEN is optional. Use --deliver stdout elsewhere."
+            )
+        }
+        let key = http::HARNESS_KEYS
+            .iter()
+            .find(|(h, _)| *h == route)
+            .map_or("a harness session ID", |(_, key)| key);
+        bail!(
+            "--deliver {route} needs {key}, which is not set. Run inside {route} or use --deliver stdout."
+        )
+    }
+    let missing: Vec<_> = http::delivery_keys(route)
+        .iter()
+        .filter(|key| http::env_value(key).is_none())
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "--deliver {route} needs {}, which {} not set.",
+        missing
+            .iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(" and "),
+        if missing.len() == 1 { "is" } else { "are" }
+    );
+    Ok(())
+}
 pub fn connect(
     mut client: Client,
     tings: Vec<String>,
     mut body: Value,
     deliver: String,
+    bodies: bool,
     structured: bool,
 ) -> Result<()> {
     let route = match deliver.as_str() {
-        "auto" if client.harness.is_empty() => "stdout".to_string(),
+        "auto" if client.harness.is_empty() => {
+            eprintln!(
+                "No harness session detected; streaming JSON lines to stdout. See skill connect."
+            );
+            "stdout".to_string()
+        }
         "auto" => client.harness.clone(),
         _ => deliver,
     };
+    if route != "stdout" {
+        preflight(&route, &client.harness)?
+    }
     ensure!(
-        route == "stdout" || route == client.harness,
-        "Native delivery requires a matching harness session"
+        !bodies || route == "stdout",
+        "--bodies applies to --deliver stdout only. Native deliveries stay summary-only. Read a body with ting read REF or ting feed show N"
     );
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     body["instance"] = json!(key());
@@ -387,11 +450,6 @@ pub fn connect(
                     .and_then(|m| m.remove("lease"))
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .context("Missing lease")?;
-                if let Some(identity) = state.as_object_mut().and_then(|m| m.remove("identity")) {
-                    state.as_object_mut().unwrap().remove("session");
-                    client.identity = text(&identity).to_owned();
-                    eprintln!("TING_IDENTITY={}", client.identity);
-                }
                 if structured {
                     eprintln!("{state}")
                 } else {
@@ -402,7 +460,7 @@ pub fn connect(
                 body = json!({"instance":body["instance"],"route":route});
                 delay = 1;
                 started = true;
-                match listen(&client, &route) {
+                match listen(&client, &route, bodies) {
                     Ok(()) => {
                         let _ = client.call("DELETE", "connection", Value::Null);
                         return Ok(());

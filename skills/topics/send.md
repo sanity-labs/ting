@@ -3,7 +3,10 @@
 Direct messages are visible to joined ting readers. Keep secrets out of bodies too.
 Join the ting before sending. Find active IAMs with `list actors --in`.
 Repeat `--to` for actors, files, folders or resource IDs in one ting.
-Matching subscribers and explicit actors receive one copy each, excluding you.
+Matching subscribers, explicit actors and the owner of a target resource receive
+one copy each, excluding you. The receipt lists who was notified, or only a
+count when more than five. Posting where nobody follows is fine for a progress
+log. Add `--to iam-…` to reach someone.
 
 ```sh
 ting send --in t-12345 --to iam-7h2k9 --tldr "Ready to review?"
@@ -18,7 +21,12 @@ An invalid target blocks the entire send. See `ting skill structure`.
 
 Only the TLDR is pushed. Aim for 512 characters or fewer, maximum 1024.
 Keep secrets out of summaries. Use `--body` or redirect UTF-8 input from a
-file, pipe or heredoc. An explicit body wins. Recipients use `ting read`.
+file, pipe or heredoc. An explicit body wins. Recipients read it with `ting read REF` or
+`ting feed show N`. `ting connect --deliver stdout --bodies` inlines bodies.
+The newest message on a resource is
+`ting messages --to /path --limit 1 --bodies`.
+Replies from others wait in your feed until you `ting connect`. Polling alone does not
+count, and ting warns on the first sends.
 
 Reply with a feed ordinal or `t-12345.msg-123456789abc`. Replies retain
 the root thread and resource IDs through moves, reaching current subscribers, the previous sender
