@@ -71,10 +71,10 @@ fn missing_or_mismatched_database_is_never_silently_created() {
 
 #[test]
 fn roster_clock_is_per_ting() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("registry.sql")).unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    init_registry(&mut db).unwrap();
     db.execute_batch(
-        "INSERT INTO agents VALUES ('handle','iam-abcde','default','manual','ext','Alice','','agent');
+        "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES ('handle','iam-abcde','default','manual','ext','Alice','','agent');
         INSERT INTO tings(id,title,description,state) VALUES ('t-12345','One','','live'),('t-abc12','Two','','live');",
     )
     .unwrap();
@@ -91,15 +91,16 @@ fn roster_clock_is_per_ting() {
 #[test]
 fn indexed_catch_up_across_pages_and_subscription_changes() {
     let root = tempfile::tempdir().unwrap();
-    let reg = Connection::open_in_memory().unwrap();
-    reg.execute_batch(include_str!("registry.sql")).unwrap();
-    reg.execute_batch("INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
+    let mut reg = Connection::open_in_memory().unwrap();
+    init_registry(&mut reg).unwrap();
+    reg.execute_batch("INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES ('s','iam-abcde','default','manual','x','a','','agent');
         INSERT INTO tings(id,title,description,state) VALUES ('t-12345','Ting','','live');
         INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
         INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL,NULL);").unwrap();
     let app = App {
         structures: Default::default(),
         retention: 86400000,
+        nonces: Default::default(),
         registry: Arc::new(Mutex::new(reg)),
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
@@ -114,7 +115,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     app.db()
         .unwrap()
         .execute(
-            "INSERT INTO agents VALUES('s2','iam-other','default','manual','y','b','','agent')",
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES('s2','iam-other','default','manual','y','b','','agent')",
             [],
         )
         .unwrap();
@@ -163,4 +164,53 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn registry_upgrade_releases_closed_selectors_and_keeps_history() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=11;
+         CREATE TABLE agents(session_id TEXT PRIMARY KEY,agent_id TEXT UNIQUE,scope_id TEXT,
+             harness TEXT,external_id TEXT,display_name TEXT,description TEXT,kind TEXT,
+             UNIQUE(scope_id,harness,external_id));
+         CREATE TABLE identity_keys(agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id),
+             keys TEXT,closed_ms INTEGER,reason TEXT);
+         CREATE TABLE identity_tings(agent_id TEXT REFERENCES identity_keys(agent_id),ting_id TEXT);
+         CREATE TABLE tings(id TEXT PRIMARY KEY,title TEXT,description TEXT,state TEXT,welcome TEXT);
+         CREATE TABLE joined_tings(agent_id TEXT REFERENCES agents(agent_id),ting_id TEXT,epoch TEXT);
+         CREATE TRIGGER remember_join AFTER INSERT ON joined_tings
+         BEGIN INSERT INTO identity_tings VALUES(NEW.agent_id,NEW.ting_id); END;
+         INSERT INTO tings VALUES('t-12345','T','','live','');
+         INSERT INTO agents VALUES('s','iam-abcde','default','identity','test','Old','','agent');
+         INSERT INTO agents VALUES('r','iam-fghij','default','identity','live','Live','','agent');
+         INSERT INTO identity_keys VALUES('iam-abcde','old keys',42,'done');
+         INSERT INTO identity_keys VALUES('iam-fghij','live keys',NULL,NULL);
+         INSERT INTO joined_tings VALUES('iam-fghij','t-12345','epoch');
+         INSERT INTO identity_tings VALUES('iam-abcde','t-12345');",
+    ).unwrap();
+    init_registry(&mut db).unwrap();
+    assert_eq!(identity::live(&db, "iam-abcde").unwrap_err().0, 410);
+    assert_eq!(sessions::joined(&db, "iam-fghij").unwrap(), ["t-12345"]);
+    assert_eq!(
+        strings(&db, "SELECT keys FROM agents ORDER BY agent_id", []).unwrap(),
+        ["old keys", "live keys"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT agent_id FROM identity_tings ORDER BY agent_id",
+            []
+        )
+        .unwrap(),
+        ["iam-abcde", "iam-fghij"]
+    );
+    db.execute(
+        "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,keys)
+                VALUES('s','iam-klmno','identity','test','New','','new keys')",
+        [],
+    )
+    .unwrap();
+    assert!(db.execute("INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,keys)
+                VALUES('x','iam-pqrst','identity','test','Conflict','','other keys')", []).is_err());
 }

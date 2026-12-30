@@ -74,6 +74,16 @@ pub enum Token {
 }
 
 #[derive(Subcommand)]
+pub enum IdentityAction {
+    /// Permanently close this IAM in every ting and release its identity for reuse
+    Close {
+        /// Public final statement
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Edit {
     Set(Profile),
 }
@@ -289,8 +299,16 @@ pub enum Cmd {
         query: String,
     },
     /// Inspect or edit your actor profile without connecting
-    #[command(after_help = "See ting skill identity for stable identities and harness selection.")]
-    Iam(Profile),
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "See ting skill identity for stable identities and harness selection."
+    )]
+    Iam {
+        #[command(flatten)]
+        profile: Profile,
+        #[command(subcommand)]
+        action: Option<IdentityAction>,
+    },
     #[command(subcommand, hide = true)]
     Profile(Edit),
     /// Show the current actor, connection, welcomes and active assignments

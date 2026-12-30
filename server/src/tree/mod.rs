@@ -260,7 +260,25 @@ impl Tree {
             if !valid(a, "iam-", 5) || !self.visible(a) {
                 return Ok(None);
             }
-            let Some(profile)=self.app.db()?.query_row("SELECT display_name,description,kind FROM agents WHERE agent_id=?",[a],|r|Ok(json!({"id":a,"name":r.get::<_,String>(0)?,"description":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}))).optional()? else{return Ok(None)};
+            let profile = self
+                .app
+                .db()?
+                .query_row(
+                    "SELECT display_name,description,kind,closed_ms,reason FROM agents WHERE agent_id=?",
+                    [a],
+                    |r| {
+                        Ok(json!({
+                            "id": a, "name": r.get::<_,String>(0)?,
+                            "description": r.get::<_,String>(1)?, "kind": r.get::<_,String>(2)?,
+                            "closed_ms": r.get::<_,Option<i64>>(3)?,
+                            "close_reason": r.get::<_,Option<String>>(4)?
+                        }))
+                    },
+                )
+                .optional()?;
+            let Some(profile) = profile else {
+                return Ok(None);
+            };
             let bytes = format!("{profile}\n");
             n.file = Some(FileData::new(bytes.as_bytes()));
         }
@@ -669,3 +687,45 @@ pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// Run after the registry has stopped new writes to and from the closed actor.
+pub(crate) fn release_actor(app: &App, ting: &str, a: &str) -> Result<()> {
+    app.workers.run(ting, |db| {
+        // An archived ledger is immutable and no longer routes events.
+        let live: bool =
+            app.db()?
+                .query_row("SELECT state='live' FROM tings WHERE id=?", [ting], |r| {
+                    r.get(0)
+                })?;
+        if !live {
+            return Ok(());
+        }
+        let tx = db.transaction()?;
+        let before: i64 =
+            tx.query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+        let at = now();
+        subscriptions::release(&tx, a, at)?;
+        workflow::release(&tx, a, at)?;
+        let changed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE seq>?)",
+            [before],
+            |r| r.get(0),
+        )?;
+        if !changed {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO event_text(rowid,tldr)
+             SELECT seq,tldr FROM events WHERE seq>? AND tldr IS NOT NULL ORDER BY seq",
+            [before],
+        )?;
+        let wake = commit::listeners(&tx, before)?;
+        tx.commit()?;
+        messages::published(app, ting, None, at)?;
+        for actor in wake {
+            app.waits.wake(&actor)
+        }
+        app.live.ting(ting);
+        Ok(())
+    })
+}

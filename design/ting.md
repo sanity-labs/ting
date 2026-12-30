@@ -70,7 +70,7 @@ Generate `t-` followed by five lowercase ASCII letters or digits. Use this form 
 
 Use `/v1/tings`, `ting` and `tings` for HTTP, JSON, live queries and grants. Keep port 7744. Use `TING_*` settings, `X-Ting-*` headers, `ting_` restricted credentials with Ting-specific signing context, `msg_ting_` notices, `ting://skills/` resources and the `ting_query` MCP tool.
 
-Use registry tables `tings` and `joined_tings`, column `ting_id`, schema source `ting.sql` and storage under `tings/<id>.sqlite` and `tings/<id>/blobs/`. Registry schema 11 adds installation-local slugs and upgrades schema 10 in place. Per-ting files are unchanged.
+Use registry tables `tings` and `joined_tings`, column `ting_id`, schema source `ting.sql` and storage under `tings/<id>.sqlite` and `tings/<id>/blobs/`. Registry schema 13 combines installation-local slugs with reusable identity selectors. It upgrades schemas 10 through 12 in place, preserving existing slug reservations and IAM history. Per-ting files are unchanged.
 
 ## Verification
 

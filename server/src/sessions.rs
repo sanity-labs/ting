@@ -61,6 +61,34 @@ fn locked<'a>(value: Option<&'a str>, limit: Option<&'a str>) -> Result<Option<&
     }
 }
 
+fn binding(req: &Call, row: &rusqlite::Row<'_>) -> Result<(String, Option<String>)> {
+    let policy = &req.auth.policy;
+    for (i, lock) in [
+        (1, &policy.name),
+        (2, &policy.description),
+        (3, &policy.identity),
+    ] {
+        if let Some(fixed) = lock.as_deref().filter(|s| *s != "*")
+            && row.get_ref(i)?.as_str().ok() != Some(fixed)
+        {
+            return Err(conflict(
+                "Stored identity or profile conflicts with credential",
+            ));
+        }
+    }
+    let a: String = row.get(0)?;
+    identity::check(
+        req,
+        &a,
+        row.get_ref(4)?
+            .as_str_or_null()
+            .map_err(|_| unavailable())?,
+        row.get(5)?,
+        row.get(6)?,
+    )?;
+    Ok((a, None))
+}
+
 pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Option<String>)> {
     let policy = &req.auth.policy;
     require(policy.identity.is_some())?;
@@ -69,29 +97,60 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
     if !manual {
         let selector = if legacy { &req.session } else { &req.identity };
         let sql = if legacy {
-            "SELECT agent_id,display_name,description,identity FROM agents WHERE scope_id='default' AND session_id=?"
+            "SELECT agent_id,display_name,description,identity,keys,closed_ms,reason
+             FROM agents WHERE scope_id='default' AND session_id=? AND closed_ms IS NULL"
         } else {
-            "SELECT agent_id,display_name,description,identity FROM agents WHERE scope_id='default' AND identity=?"
+            "SELECT agent_id,display_name,description,identity,keys,closed_ms,reason
+             FROM agents WHERE scope_id='default' AND identity=? AND closed_ms IS NULL"
         };
         let mut q = db.prepare_cached(sql)?;
         let mut rows = q.query([selector])?;
-        if let Some(row) = rows.next()? {
-            for (i, lock) in [
-                (1, &policy.name),
-                (2, &policy.description),
-                (3, &policy.identity),
-            ] {
-                if let Some(fixed) = lock.as_deref().filter(|s| *s != "*")
-                    && row.get_ref(i)?.as_str().ok() != Some(fixed)
-                {
-                    return Err(conflict(
-                        "Stored identity or profile conflicts with credential",
-                    ));
-                }
+        let live = rows.next()?;
+        if let Some(row) = live {
+            let saved = row
+                .get_ref(4)?
+                .as_str_or_null()
+                .map_err(|_| unavailable())?;
+            if saved.is_none()
+                || req
+                    .proof
+                    .as_ref()
+                    .is_none_or(|p| Some(p.keys.as_str()) == saved)
+            {
+                return binding(req, row);
             }
-            return Ok((row.get(0)?, None));
         }
-        if legacy {
+
+        // A delayed close or stale connector still belongs to its original IAM.
+        // Check history only on a miss or key mismatch, never on the hot path.
+        let mut reusable_session = false;
+        if let Some(proof) = &req.proof {
+            let sql = if legacy {
+                "SELECT agent_id,display_name,description,identity,keys,closed_ms,reason
+                 FROM agents WHERE scope_id='default' AND session_id=? AND closed_ms IS NOT NULL"
+            } else {
+                "SELECT agent_id,display_name,description,identity,keys,closed_ms,reason
+                 FROM agents WHERE scope_id='default' AND identity=? AND closed_ms IS NOT NULL"
+            };
+            let mut history = db.prepare_cached(sql)?;
+            let mut previous = history.query([selector])?;
+            while let Some(row) = previous.next()? {
+                let keys = row.get_ref(4)?.as_str().map_err(|_| unavailable())?;
+                if keys
+                    .split(' ')
+                    .zip(proof.keys.split(' '))
+                    .any(|(old, new)| old == new)
+                {
+                    return binding(req, row);
+                }
+                reusable_session |=
+                    legacy && row.get_ref(3)?.as_str().ok() == Some(selector.as_str());
+            }
+        }
+        if let Some(row) = live {
+            return binding(req, row);
+        }
+        if legacy && !reusable_session {
             return Err(missing());
         }
     }
@@ -107,23 +166,39 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
     } else {
         profile(req)?
     };
-    let handle = format!("ses-{}", secret());
+    let handle = if legacy {
+        req.session.clone()
+    } else if req.identity.starts_with("ses-") {
+        req.identity.clone()
+    } else {
+        format!("ses-{}", secret())
+    };
     let name = locked(name, policy.name.as_deref())?
         .map(str::to_owned)
         .unwrap_or_else(generated);
     let desc = locked(desc, policy.description.as_deref())?.unwrap_or_default();
-    let (h, ext) = if manual {
+    let (h, ext) = if manual || legacy {
         ("manual", &handle)
     } else {
         ("identity", &req.identity)
     };
+    let keys = identity::enrollment_keys(req)?;
     loop {
         let a = id("iam-", 5);
-        let insert = "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,kind)
-                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
+        let insert = "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,kind,keys)
+                      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
         if db.execute(
             insert,
-            params![handle, a, h, ext, name, desc, kind(req)?.unwrap_or("agent")],
+            params![
+                handle,
+                a,
+                h,
+                ext,
+                name,
+                desc,
+                kind(req)?.unwrap_or("agent"),
+                keys
+            ],
         )? == 1
         {
             return Ok((a, manual.then_some(handle)));
@@ -183,6 +258,7 @@ pub fn feed_tings(
     Ok(tings)
 }
 pub fn active(db: &Connection, ting_id: &str, a: &str) -> Result<bool> {
+    identity::live(db, a)?;
     let sql = "SELECT EXISTS(SELECT 1 FROM participation
                WHERE ting_id=? AND agent_id=? AND last_activity_ms>?)";
     Ok(db
@@ -243,6 +319,7 @@ fn touch(db: &Connection, a: &str, only: Option<&str>, policy: &Policy) -> Resul
     Ok(())
 }
 pub fn add(db: &Connection, a: &str, ting_id: &str) -> Result<()> {
+    identity::live(db, a)?;
     target(db, ting_id, true)?;
     db.execute(
         "INSERT OR IGNORE INTO joined_tings VALUES(?,?,?)",
@@ -252,13 +329,15 @@ pub fn add(db: &Connection, a: &str, ting_id: &str) -> Result<()> {
 }
 pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     let profile = "SELECT display_name,description,NULLIF(harness,'identity'),
-        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind FROM agents WHERE agent_id=?1";
+        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind,keys IS NOT NULL
+        FROM agents WHERE agent_id=?1";
     let mut result = db.query_row(profile, params![a, now()], |r| {
         Ok(json!({
             "actor_id": a, "agent_id": a, "kind":r.get::<_,String>(4)?,
             "name": r.get::<_,String>(0)?,
             "description": r.get::<_,String>(1)?,
             "harness": r.get::<_,Option<String>>(2)?,
+            "protected":r.get::<_,bool>(5)?,
             "route": r.get::<_,Option<String>>(3)?
         }))
     })?;
@@ -445,7 +524,8 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
     let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),max(p.last_activity_ms),
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2)))
-        FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
+        ,a.closed_ms,a.reason,a.keys FROM agents a
+        LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
         WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
     let mut q = db.prepare(sql)?;
@@ -455,7 +535,8 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
         let last: Option<i64> = row.get(4)?;
         let activity: Option<i64> = row.get(5)?;
         let online: bool = row.get(6)?;
-        let active = activity.is_some_and(|ts| ts > t - WEEK);
+        let closed: Option<i64> = row.get(7)?;
+        let active = closed.is_none() && activity.is_some_and(|ts| ts > t - WEEK);
         if match filter {
             "all" => true,
             "inactive" => !active,
@@ -469,6 +550,7 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
             rows.push(json!({
                 "id":id,"actor_id":id,"agent_id":id,"name":row.get::<_,String>(1)?,
                 "description":row.get::<_,String>(2)?,"kind":row.get::<_,String>(3)?,
+                "closed_ms":closed,"close_reason":row.get::<_,Option<String>>(8)?,"public_keys":row.get::<_,Option<String>>(9)?,
                 "last_connected_ms":last,"last_activity_ms":activity,"connected":online,"active":active
             }));
         }

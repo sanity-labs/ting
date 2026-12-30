@@ -28,7 +28,9 @@ impl<'a> Transfer<'a> {
         self.client.raw(method, &format!("{}/data", self.url), None)
     }
     fn offset(&self) -> Result<u64> {
-        let response = self.client.response(self.data("HEAD").call())?;
+        let response = self
+            .client
+            .response(self.client.signed(self.data("HEAD"), Some(&[]))?.call())?;
         Ok(response
             .header("Upload-Offset")
             .context("Missing accepted byte offset")?
@@ -58,11 +60,12 @@ impl Drop for Transfer<'_> {
         if self.url.is_empty() {
             return;
         }
-        let _ = self
+        if let Ok(req) = self
             .client
-            .raw("DELETE", &self.url, None)
-            .timeout(std::time::Duration::from_secs(2))
-            .call();
+            .signed(self.client.raw("DELETE", &self.url, None), Some(&[]))
+        {
+            let _ = req.timeout(std::time::Duration::from_secs(2)).call();
+        }
     }
 }
 
@@ -79,7 +82,10 @@ impl Remote<'_> {
         if self.offset != 0 {
             req = req.set("Range", &format!("bytes={}-", self.offset));
         }
-        let r = self.transfer.client.response(req.call())?;
+        let r = self
+            .transfer
+            .client
+            .response(self.transfer.client.signed(req, Some(&[]))?.call())?;
         ensure!(
             self.offset == 0 || r.status() == 206,
             "Server declined the requested range"
@@ -446,10 +452,14 @@ pub fn run(
             }
             &mut local
         };
-        let sent = upload
-            .data("PATCH")
-            .set("Upload-Offset", &offset.to_string())
-            .set("Content-Type", "application/octet-stream")
+        let sent = c
+            .signed(
+                upload
+                    .data("PATCH")
+                    .set("Upload-Offset", &offset.to_string())
+                    .set("Content-Type", "application/octet-stream"),
+                None,
+            )?
             .send(reader);
         if let Some(error) = local.failure {
             bail!("Upload failed. {error}")

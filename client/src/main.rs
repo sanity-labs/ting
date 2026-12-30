@@ -2,6 +2,7 @@ mod cli;
 mod copy;
 mod delivery;
 mod http;
+mod keys;
 mod resources;
 mod restricted;
 
@@ -259,7 +260,9 @@ fn display(v: &Value) {
     } else if v["state"] == "archived" && v["slug"].is_string() {
         println!("{}  archived", handle(v));
     } else if v["actor_id"].is_string() {
-        let state = if v["connected"] == true {
+        let state = if v["closed_ms"].is_number() {
+            "closed"
+        } else if v["connected"] == true {
             "connected"
         } else if v["active"] == true {
             "offline"
@@ -279,7 +282,10 @@ fn display(v: &Value) {
                 .as_i64()
                 .map(|n| format!("{n} ms"))
                 .unwrap_or_else(|| "never".to_owned())
-        )
+        );
+        if v["close_reason"].is_string() {
+            println!("  {}", safe(&v["close_reason"]));
+        }
     } else {
         println!("{v}")
     }
@@ -333,7 +339,7 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             Ok(key)
         }
     };
-    let identity = matches!(cli.cmd, Cmd::Iam(_));
+    let identity = matches!(cli.cmd, Cmd::Iam { action: None, .. });
     let mut out = match cli.cmd {
         Cmd::Exec {
             ting,
@@ -440,7 +446,26 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
         }
         Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
         Cmd::Status => get("status"),
-        Cmd::Iam(p) => {
+        Cmd::Iam {
+            action: Some(IdentityAction::Close { reason }),
+            ..
+        } => {
+            let mut body = json!({});
+            if let Some(reason) = reason {
+                body["reason"] = json!(reason)
+            }
+            let receipt = client.close_iam(body)?;
+            if cli.json {
+                println!("{receipt}")
+            } else {
+                println!("Permanently closed {}", text(&receipt["actor_id"]))
+            }
+            return Ok(());
+        }
+        Cmd::Iam {
+            profile: p,
+            action: None,
+        } => {
             let body = p.body();
             if body == json!({}) {
                 get("status")
@@ -630,6 +655,9 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             eprintln!("TING_IDENTITY={identity}")
         }
         if identity {
+            if out["protected"] == false {
+                eprintln!("Legacy identity. No signing key is registered.");
+            }
             println!(
                 "{}  {}\n{}",
                 attribution(&out),

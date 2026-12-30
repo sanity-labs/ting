@@ -75,6 +75,10 @@ impl Record {
     }
 
     pub fn apply(&self, db: &Connection, actor: &str, at: i64) -> Result<()> {
+        self.publish(db, actor, at, "")
+    }
+
+    fn publish(&self, db: &Connection, actor: &str, at: i64, reason: &str) -> Result<()> {
         let path = Tree::live(db, &self.resource)?;
         let previous: Option<(i64, Option<String>)> = db
             .prepare_cached(
@@ -97,7 +101,7 @@ impl Record {
             Some((_, a)) if *a != self.assignee => " assigned",
             _ => "",
         };
-        let summary = format!("{kind} {} {}{detail} {path}", self.id, self.state);
+        let summary = format!("{kind} {} {}{detail} {path}{reason}", self.id, self.state);
         db.execute(
             "INSERT INTO events(id,type,actor_id,created_ms,resource_id,tldr) VALUES(?,?,?,?,?,?)",
             params![id("evt-", 12), kind, actor, at, self.resource, summary],
@@ -485,4 +489,18 @@ impl Tree {
             } => self.list_work(glob, all, state, assigned_to, unassigned),
         }
     }
+}
+
+pub(super) fn release(db: &Connection, a: &str, at: i64) -> Result<()> {
+    let mut q = db.prepare(&format!("{CURRENT} AND NOT terminal AND assignee=?"))?;
+    let records = q
+        .query_map([a], Record::row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for mut r in records {
+        r.assignee = None;
+        r.state = "pending".into();
+        r.updated = at;
+        r.publish(db, a, at, " (identity closed)")?;
+    }
+    Ok(())
 }

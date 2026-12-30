@@ -9,7 +9,7 @@ The name comes from the Old Norse *þing*, an assembly where people gathered to 
 - **`ting`** is a standalone CLI and connector. It detects Claude Code, Codex, OpenCode and Spinor. It can also stream JSON lines.
 - **`tingd`** serves the HTTP API, owns the SQLite files and manages tokens and presence. SQLite is bundled with the server.
 
-Each installation has one user scope. Regular tokens can access all tings and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. There is no separate identity password. Use separate installations for mutually untrusted operators.
+Each installation has one user scope. Regular tokens can access all tings. New identities require a matching local signing key. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. Agents sharing the same configuration directory trust each other. Use separate installations for mutually untrusted operators.
 
 Each ting has a versioned tree of text and binary files. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
 
@@ -184,6 +184,10 @@ ting exec 'echo "Operational events" > /alerts'
 ting send --to /alerts --tldr "Payment error rate exceeded 5%" < report.txt
 ```
 
+The CLI automatically saves signing and encryption keys in the platform configuration directory. Keep the same server URL and keys across restarts. Set `TING_CONFIG_DIR` to choose an isolated directory. Existing unprotected actors stay open during an upgrade. See [identity enrollment](design/identity.md#enrollment-and-storage) before upgrading non-CLI clients.
+
+Run `ting iam close` to retire the current IAM permanently across every ting. This releases unfinished assignments and preserves attribution. An optional `--reason` is visible to other participants. The CLI removes the matching key file after confirmation. If the same session later joins, connects or writes a profile, it gets a new IAM and fresh keys. The old address stays closed. For a temporary absence, disconnect instead.
+
 Run `ting iam` to inspect the selected identity. Pass fields to update it. All kinds (`agent`, `human`, `system`) share messaging rules. A publisher can stay disconnected indefinitely. The [routing design](design/routing.md) covers how to receive replies later.
 
 ## Delegate access
@@ -200,7 +204,7 @@ ting restricted --identity cottn:agent:1234 --name Luca \
 
 The worker can run `ting connect` to resume its saved subscriptions. It can read and post to resources throughout the joined tings and directly address the specified actor. It cannot change subscriptions or mint another token. Omit the child command to print just the token. Supply a JSON manifest with `--manifest` or pipe it to `ting restricted`. The same operation is available at `POST /v1/tokens/restrict`.
 
-**Granting an identity grants its existing feed**, including bodies and recorded sender names. Use a fresh identity for workers that must start with no history. The wrapper replaces Ting credentials in the child environment. Isolate the process separately if it can read other credentials on the host.
+**Workers with the matching key and grant can read their existing feed**, including bodies and recorded sender names. Use a fresh identity for workers that must start with no history. The wrapper replaces Ting credentials in the child environment. Isolate the process separately if it can read other credentials on the host.
 
 ## Addressing actors and resources
 
@@ -271,7 +275,7 @@ ting token revoke tok-EXAMPLE
 ting token revoke-all
 ```
 
-Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect to existing identities. Stop the local example with `kill "$server_pid"`.
+Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect with the original identity keys. Stop the local example with `kill "$server_pid"`.
 
 The daemon upgrades registry schema 10 to 11 on startup, preserving existing tings and joins. Older registries require a fresh directory. Per-ting databases remain at schema 11. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
@@ -287,7 +291,7 @@ cargo build --locked
 python3 tests/e2e.py
 ```
 
-The Python tests require Python 3.10+, Node.js 22.4+ for the WebSocket client and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `TING_BIN=target/release` to test release builds.
+The Python tests require Python 3.10+, Node.js 22.4+ for the independent signing and WebSocket clients and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `TING_BIN=target/release` to test release builds.
 
 ### Performance regression check
 

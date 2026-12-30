@@ -30,7 +30,7 @@ pub struct Options {
     /// Addressable IAM (repeatable) or *
     #[arg(long)]
     users: Vec<String>,
-    /// Allowed action, resource.read, resource.write, message.send or *
+    /// Allowed action, resource.read, resource.write, message.send, identity.close or *
     #[arg(long, alias = "actions")]
     action: Vec<String>,
     /// List, create, edit and archive ting metadata

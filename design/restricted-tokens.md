@@ -27,7 +27,7 @@ Cottn could supply this manifest.
 }
 ```
 
-The child starts with its own Ting credential. When an authorized operation first creates the actor, the server assigns its IAM and initializes the locked profile. An application can set up the subscriptions before the worker connects. Restarting the child with the same identity and a fresh credential restores the same actor. The parent may run in another harness or have a different identity.
+The child starts with its own Ting credential. When an authorized operation first creates the actor, the server assigns its IAM and initializes the locked profile. An application can set up the subscriptions before the worker connects. Restarting the child with the same identity and a fresh credential restores the same actor until explicit closure. The parent may run in another harness or have a different identity.
 
 ## Scope semantics
 
@@ -44,6 +44,8 @@ A scope is independent. A grant in one field cannot satisfy a missing grant else
 | `manage.subscriptions` | Boolean | False |
 | `actions` | Action names or `"*"` | No actions |
 | `expires` | Absolute UTC deadline | Inherit the parent's deadline |
+
+An identity grant still requires the matching signing key. Permanent closure requires `identity.close` or wildcard actions. Closure applies across all tings, including those outside the worker’s visibility. An exact identity grant follows the selector through re-enrollment. A grant listing IAMs in `users` continues to name only the original addresses.
 
 The resource tree requires a joined identity with ting visibility and `resource.read`. File, metadata and workflow edits also require `resource.write`. Posting requires `message.send` and changing subscriptions requires `manage.subscriptions`. These permissions cover the ting tree. Resource ownership and workflow assignment record responsibility without granting access.
 

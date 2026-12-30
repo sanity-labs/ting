@@ -22,7 +22,7 @@ WATCH = r"""
 from pathlib import Path
 import json, os, subprocess, time
 cfg = json.loads(Path("fixture.json").read_text())
-os.environ.update(TING_URL=cfg["url"], TING_TOKEN=cfg["token"])
+os.environ.update(TING_URL=cfg["url"], TING_TOKEN=cfg["token"], TING_CONFIG_DIR=str(Path("config").resolve()))
 
 def wait(name):
     for _ in range(400):
@@ -138,7 +138,7 @@ def test(mode, tmp):
     root = tmp / "home"
     root.mkdir()
     shutil.copy(BIN / "ting", root)
-    env = dict(ENV, TING_ADMIN_TOKEN=secrets.token_hex(32))
+    env = dict(ENV, TING_CONFIG_DIR=str(root / "config"), TING_ADMIN_TOKEN=secrets.token_hex(32))
     server = subprocess.Popen(
         [BIN / "tingd", "--listen", "127.0.0.1:0", "--data-dir", tmp / "data"],
         env=env,

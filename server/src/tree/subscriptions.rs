@@ -217,3 +217,15 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
     }
     req.page(actor, items)
 }
+
+pub(super) fn release(db: &Connection, a: &str, at: i64) -> Result<()> {
+    let mut q = db
+        .prepare("SELECT id,target,because FROM subscriptions WHERE actor=? AND end_seq IS NULL")?;
+    let records = q
+        .query_map([a], Record::row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for r in records {
+        r.apply(db, a, at, false)?
+    }
+    Ok(())
+}

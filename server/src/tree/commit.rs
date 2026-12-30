@@ -468,8 +468,22 @@ impl Tree {
                 }
                 None => vec![],
             };
-            auth::user(&*self.app.db()?, req)?;
+            // Linearize addressing and publication with permanent closure.
+            let reg = self.app.db()?;
+            auth::user(&reg, req)?;
+            identity::live(&reg, &self.actor)?;
+            for actor in &self.addressed {
+                identity::live(&reg, actor)?
+            }
+            for action in &self.actions {
+                if let Effect::Send { direct, .. } = action {
+                    for a in direct {
+                        identity::live(&reg, a)?
+                    }
+                }
+            }
             tx.commit()?;
+            drop(reg);
             if notify {
                 messages::published(
                     &self.app,
@@ -490,7 +504,7 @@ impl Tree {
 // IDs and literal paths share an index. Only patterns need to match paths.
 // Deduplicate after the range scans to avoid a full scan in actor order.
 // Replay checks subscriptions at the event sequence.
-fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
+pub(super) fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
     strings(
         db,
         "SELECT DISTINCT actor_id FROM (

@@ -16,14 +16,19 @@ server. Pass `{"query":{"type":"tings"}}`. Default MCP serves offline guides.
 
 Use one `/v1/live` socket across tings. Authenticate with HTTP headers or
 send the following login as the first text frame within 5 seconds. Use WSS
-outside loopback. Keep tokens out of URLs. Example for Node.js 22.4+.
+outside loopback. Keep tokens out of URLs. For an enrolled actor, supply a fresh proof for GET /v1/live with the
+same token and identity. This Node example uses the repository fixture
+from the project root and a local key store selected by TING_CONFIG_DIR.
 
 ```js
+import {proof} from "./tests/proof.mjs"
 const {TING_URL, TING_TOKEN, TING_IDENTITY, TING_IN: ting} = process.env
 const ws = new WebSocket(TING_URL.replace(/^http/, "ws") + "/v1/live")
 const send = v => ws.send(JSON.stringify(v))
-ws.onopen = () => {
-  send({token: TING_TOKEN, identity: TING_IDENTITY})
+ws.onopen = async () => {
+  send({token: TING_TOKEN, identity: TING_IDENTITY,
+    proof: await proof("GET", new URL(TING_URL).host, "/v1/live",
+      {authorization: "Bearer " + TING_TOKEN, "x-ting-identity": TING_IDENTITY}, "", TING_URL)})
   send({generation: 1, replace: {
     tree: {type: "resources", ting, path: "/*", include: ["workflow"]},
     chat: {type: "messages", ting, to: "/docs/**", limit: 30, bodies: true}

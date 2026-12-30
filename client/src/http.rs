@@ -4,6 +4,8 @@ use url::Url;
 
 pub struct Client {
     http: ureq::Agent,
+    keys: Option<keys::Keys>,
+    manual: bool,
     base: String,
     token: String,
     pub identity: String,
@@ -80,6 +82,8 @@ impl Client {
             }
         }
         let mut client = Self {
+            keys: None,
+            manual: false,
             http: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(5))
@@ -165,18 +169,54 @@ impl Client {
             }
             .into();
         } else if !auto {
+            client.identity = grant.clone().unwrap_or_default();
             client.source = "TING_TOKEN".into();
         } else if !client.harness.is_empty() {
             client.identity = format!("{}:{}", client.harness, client.external);
         }
+        let provision = match &cli.cmd {
+            Cmd::Join { .. } | Cmd::Connect { .. } => true,
+            Cmd::Iam {
+                profile: p,
+                action: None,
+            } => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
+            _ => false,
+        };
+        if provision && auto && client.identity.is_empty() && client.session.is_empty() {
+            client.identity = format!("ses-{}{}", key(), key());
+            client.manual = true;
+        }
         header(&client.identity)?;
         header(&client.session)?;
         header(&client.external)?;
+        let selector = if client.session.is_empty() {
+            &client.identity
+        } else {
+            &client.session
+        };
+        client.keys = keys::Keys::load(
+            &client.base,
+            selector,
+            provision || matches!(cli.cmd, Cmd::Create(_)),
+        )?;
         Ok(client)
     }
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let body = (!body.is_null()).then(|| body.to_string());
         self.request(method, path, body.as_deref(), None)
+    }
+    pub fn close_iam(&self, body: Value) -> Result<Value> {
+        let receipt = self.call("POST", "iam/close", body)?;
+        ensure!(
+            receipt["closed_ms"].is_i64() && receipt["actor_id"].is_string(),
+            "Invalid closure receipt"
+        );
+        if let Some(keys) = &self.keys {
+            keys.retire().context(
+                "IAM closed, but failed to remove its local keys. Retry ting iam close.",
+            )?;
+        }
+        Ok(receipt)
     }
     pub fn send(&self, path: &str, body: Value, key: &str) -> Result<Value> {
         self.request("POST", path, Some(&body.to_string()), Some(key))
@@ -195,19 +235,31 @@ impl Client {
         if self.names {
             req = req.set("X-Ting-Names", "true");
         }
+        let req = self.signed(req, Some(body.unwrap_or_default().as_bytes()))?;
         let result = match body {
             Some(json) => req
                 .set("Content-Type", "application/json")
                 .send_string(json),
             None => req.call(),
         };
-        let mut result = serde_json::from_reader(self.response(result)?.into_reader())?;
+        let mut result: Value = serde_json::from_reader(self.response(result)?.into_reader())?;
+        if self.manual && result["joined"].is_array() {
+            result["identity"] = json!(self.identity);
+            result["session"] = json!(self.identity);
+        }
         if self.names {
             ting_skills::intelligible(&mut result);
         }
         Ok(result)
     }
+    pub fn signed(&self, r: ureq::Request, bytes: Option<&[u8]>) -> Result<ureq::Request> {
+        match &self.keys {
+            Some(k) => k.sign(r, bytes),
+            None => Ok(r),
+        }
+    }
     pub fn raw(&self, method: &str, path: &str, key: Option<&str>) -> ureq::Request {
+        let path = path.strip_suffix('?').unwrap_or(path);
         let mut req = self
             .http
             .request(method, &format!("{}/v1/{path}", self.base))

@@ -1,7 +1,7 @@
 # Delegate a narrow role to a worker
 
 Use a regular token. Start with a fresh identity if the worker must have no
-history. An identity grant includes its existing feed and bodies.
+history. A worker with the grant and keys inherits the existing feed and bodies.
 
 ```sh
 ting --identity app:reviewer join t-12345 --name Bea
@@ -22,7 +22,11 @@ ting restricted --manifest - < role.json
 ```
 
 Omitted permissions grant nothing. Quote `'*'` to allow all in one field.
-`--identity '*'` allows selecting any open identity. Profile locks must match
+`--identity '*'` allows free selection. Enrolled identities still require
+the matching local keys. Grant `--action identity.close` only to allow
+permanent IAM closure across every ting. Wildcard actions include closure.
+An identity grant follows the selector if it is reused. A user allowlist
+names specific IAMs and does not transfer to their successors. Profile locks must match
 stored values. Catalog management, subscription management and content access
 are separate grants. Only regular tokens can issue restricted tokens.
 
