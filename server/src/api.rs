@@ -181,6 +181,18 @@ pub async fn handle(
                 if req.method == "PATCH" {
                     slugs.renamed(&result);
                 }
+                // Send warnings travel as headers, like deprecated slugs.
+                if req.method == "POST"
+                    && req.path.ends_with("/messages")
+                    && let Some(list) = result.as_object_mut().and_then(|o| o.remove("warnings"))
+                {
+                    slugs.extend(
+                        list.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    );
+                }
                 if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
                     messages::with_names(&a, &mut result)?;
                 }

@@ -529,6 +529,40 @@ impl Tree {
 }
 
 impl Tree {
+    // Warn when a message on resources will reach nobody but its sender.
+    fn lonely_warning(&mut self, resources: &Set<String>) -> Result<()> {
+        let mut quiet = Vec::new();
+        let mut own = true;
+        for rid in resources {
+            let path = self.resolve(rid)?;
+            let followed: bool = self.db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM subscriptions s WHERE s.end_seq IS NULL AND s.actor!=?1
+                    AND ting_accepts(s.filters,'message')
+                    AND (s.target=?2 OR (s.glob=0 AND s.target=?3) OR (s.glob=1 AND ting_match(s.target,?3))))
+                 OR EXISTS(SELECT 1 FROM workflow_versions w WHERE w.resource=?2 AND w.next_seq IS NULL
+                    AND NOT w.terminal AND w.assignee IS NOT NULL AND w.assignee!=?1)",
+            )?.query_row(params![self.actor, rid, path], |r| r.get(0))?;
+            if followed {
+                return Ok(());
+            }
+            own &= self.node(&path)?.meta["owner"].as_str() == Some(self.actor.as_str());
+            quiet.push(path);
+        }
+        let Some(first) = quiet.first() else {
+            return Ok(());
+        };
+        let more = if quiet.len() > 1 {
+            format!(" and {} more", quiet.len() - 1)
+        } else {
+            String::new()
+        };
+        let who = if own { " and you own it" } else { "" };
+        let text = format!(
+            "Nobody else follows {first}{more}{who}. No one will be notified. Add --to iam-ADDRESS to reach someone."
+        );
+        self.warnings.borrow_mut().insert(text);
+        Ok(())
+    }
     fn post(
         &mut self,
         to: Vec<String>,
@@ -543,6 +577,7 @@ impl Tree {
         let mid = id("msg-", 12);
         let mut direct = Set::new();
         let mut resources = Set::new();
+        let mut owners = Set::new();
         let mut thread = mid.clone();
         let mut parent = None;
         if let Some(reference) = &mut reply {
@@ -566,7 +601,9 @@ impl Tree {
             )? {
                 policy::require(self.policy.actions.allows("resource.read"))?;
                 let path = self.resolve(&rid)?;
-                resources.insert(self.node(&path)?.id);
+                let node = self.node(&path)?;
+                owners.insert(node.meta["owner"].as_str().unwrap_or_default().to_owned());
+                resources.insert(node.id);
             }
             parent = Some(p);
         } else {
@@ -583,7 +620,9 @@ impl Tree {
                     if virtual_path(&path) {
                         return Err(invalid("Use an IAM address for actors"));
                     }
-                    resources.insert(self.node(&path)?.id);
+                    let node = self.node(&path)?;
+                    owners.insert(node.meta["owner"].as_str().unwrap_or_default().to_owned());
+                    resources.insert(node.id);
                 }
             }
         }
@@ -599,10 +638,33 @@ impl Tree {
                 "Staged data exceeds 8 MiB. Split the operation or transfer the file with ting cp.",
             );
         }
-        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
+        // Owners hear about messages on their resources without a subscription.
+        // Only a live ting member the sender may address qualifies, and only
+        // when the owner's own credential can read resources at delivery.
+        let owners: Set<String> = owners
+            .into_iter()
+            .filter(|o| {
+                valid(o, "iam-", 5)
+                    && *o != self.actor
+                    && !direct.contains(o)
+                    && self.policy.users.allows(o)
+                    && self
+                        .app
+                        .db()
+                        .is_ok_and(|reg| self.check_actor(&reg, o).is_ok())
+            })
+            .collect();
+        if direct.is_empty() && owners.is_empty() {
+            self.lonely_warning(&resources)?;
+        }
+        let mut result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
+        if !owners.is_empty() {
+            result["notified_owners"] = json!(owners);
+        }
         self.actions.push(commit::Effect::Send {
             mid,
             direct,
+            owners,
             resources,
             tldr,
             body,
@@ -646,7 +708,13 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
             if msg.to.is_some() == msg.reply_to.is_some() {
                 return Err(invalid("Supply either to or reply_to"));
             }
-            tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?
+            let mut v = tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?;
+            let mut warnings: Vec<String> = tree.warnings.borrow().iter().cloned().collect();
+            warnings.extend(sessions::unconnected_warning(app, ting, a)?);
+            if !warnings.is_empty() {
+                v["warnings"] = json!(warnings);
+            }
+            v
         }
         _ => return Err(missing()),
     };

@@ -10,6 +10,7 @@ pub(super) enum Effect {
     Send {
         mid: String,
         direct: Set<String>,
+        owners: Set<String>,
         resources: Set<String>,
         tldr: String,
         body: Option<String>,
@@ -335,6 +336,7 @@ impl Tree {
                 Effect::Send {
                     mid,
                     direct,
+                    owners,
                     resources,
                     tldr,
                     body,
@@ -358,6 +360,15 @@ impl Tree {
                         }
                         tx.prepare_cached("INSERT INTO event_recipients VALUES(?,?)")?
                             .execute(params![seq, actor])?;
+                    }
+                    for actor in owners {
+                        // An owner who left meanwhile is skipped, not an error.
+                        if self.check_actor(reg, actor).is_ok() {
+                            tx.prepare_cached(
+                                "INSERT OR IGNORE INTO event_recipients VALUES(?,?)",
+                            )?
+                            .execute(params![seq, actor])?;
+                        }
                     }
                     for rid in resources {
                         let p = Self::live(tx, rid)?;

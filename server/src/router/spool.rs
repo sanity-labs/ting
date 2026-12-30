@@ -56,7 +56,7 @@ WITH interests AS (
 SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
 FROM eligible CROSS JOIN events USING(seq)
 WHERE (?5 OR resource_id IS NULL) AND (filters='' OR ting_accepts(filters,type))
-    AND (subscription IS NULL OR subscription GLOB 'wf-*' OR (actor_id!=?1 AND created_ms>=?4))
+    AND (subscription IS NULL OR (actor_id!=?1 AND (subscription GLOB 'wf-*' OR created_ms>=?4)))
 GROUP BY seq ORDER BY seq LIMIT 128";
 
 #[derive(Clone, Copy)]
