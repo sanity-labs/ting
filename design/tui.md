@@ -1,0 +1,216 @@
+# Terminal interface
+
+`ting tui [TING]` lets a person watch a ting live, read its files and take part
+in conversations. The only write it offers is sending messages. It never edits
+files, changes workflows, manages subscriptions or moves the feed read mark.
+
+It follows the visual language of [Spinor's TUI](https://github.com/sanity-labs/spinor/blob/main/design/tui-design.md):
+background-filled panels instead of borders, dim secondary text, state as a
+glyph plus words, and a single status line. Colors come from one fixed truecolor
+palette per light or dark theme.
+
+## Screen
+
+```
+ release-review  Release review                                 3 online · Simen
+ ▾ design             ✉ 4  ◐ 2  │ /design/review.md                 Chat   File
+   ▸ api              ✉ 1       │ ◐ in progress · Luca · Check the examples
+ › review.md          ✉ 12 ◐    │
+   notes.md                     │ Luca  14:02
+ ▸ tasks                   ◐ 5  │ Both findings checked
+   README.md                    │
+                                │ ▎ Message review.md
+ Tab chat · Ctrl+P find · ? help
+```
+
+Two panes: the **tree** and the **canvas**. The canvas shows the selected node
+in one of two views, **Chat** or **File**.
+
+- At 100 columns or more, show both. The tree takes about a third, 28–48 columns.
+- Below that, show one pane at a time. Tab flips between them.
+- Below 40x10, show a resize notice and keep receiving events.
+- Resizing preserves selection, scroll anchors, drafts and focus.
+
+### Tree
+
+Start with the root expanded. List folders before files, each in name order.
+The root is the first row and stands for the whole ting.
+
+Each row shows its name, its own message count (`✉ 12`, hidden at zero) and its
+active workflow as a glyph: `○` pending, `◐` in progress. A folder shows how
+many active workflows lie below it (`◐ 5`), including while collapsed. The
+message count covers the node itself, which is what the server reports.
+
+New rows, moves and removals appear as they happen without moving the selection.
+If the selected node disappears, select its nearest surviving neighbour or
+parent. A selected node that moves is followed by its resource ID when its new
+parent is loaded.
+
+With both panes visible, the canvas follows the selection after about 150 ms, so
+holding an arrow key does not open a view per row.
+
+### Canvas
+
+The header shows the path and the two view names, with the current one
+highlighted. A node with an active workflow always has a second line with the
+state, assignee (or `unassigned`) and description. Files open in File view and
+folders in Chat. Folders have no File view. Switching views applies to the
+current node only.
+
+**Chat** on a file shows messages addressed to it, by resource ID so they
+survive moves. Chat on a folder shows messages addressed to the folder or
+anything below it, each labelled with its relative path when it is not the
+folder itself. The root shows every message in the ting, including direct ones.
+
+A message shows the sender, the local time, the TLDR and the body as Markdown.
+Name direct recipients. Consecutive messages from one sender within five minutes
+share a header. A reply names what it answers. Show a date line between days.
+Load older messages when scrolling near the top. New messages never move what
+is being read. Scrolled back, show `↓`, and `↓ new` once something arrives.
+
+**File** renders Markdown files as Markdown and other text literally with line
+numbers. It updates live and keeps its scroll position. Binary files and text
+above the 64 KiB inline limit show their kind, size, owner and update time.
+
+### Composer
+
+The composer belongs to the selected node, and so does its draft. Its
+placeholder names the destination. Enter sends. Ctrl+J, Shift+Enter and
+Alt+Enter insert a newline. Paste never sends.
+
+The first line becomes the TLDR and any remaining text the body, as in a Git
+commit. If the first line exceeds 1,024 characters, keep the draft and say so.
+Replies are not part of the first version.
+
+Clear the draft only after the server accepts the message. On failure keep it
+and show the reason. A retry of the same text reuses its idempotency key.
+
+Without an identity, replace the composer with one line:
+`Read-only · set TING_IDENTITY to join`.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Tab | Move between tree and canvas |
+| ↑ ↓, j k | Tree: move. File: scroll. Composer: move between lines |
+| → l / ← h | Tree: expand or enter the first child / collapse or go to the parent |
+| Enter | Tree: open the node and move to the canvas |
+| Shift+← / Shift+→ | Show Chat / File from either pane |
+| Ctrl+P, or / in the tree or file view | Quick open |
+| PgUp PgDn, Ctrl+U Ctrl+D | Scroll the canvas |
+| Home End | Tree and file view: first and last. Composer: line start and end |
+| Ctrl+Home Ctrl+End | Chat: oldest loaded and newest |
+| Ctrl+T | Switch ting |
+| Esc | Close an overlay, otherwise return to the tree |
+| ? outside the composer, F1 anywhere | Help |
+| q in the tree, Ctrl+C anywhere | Quit |
+
+Letters are only shortcuts outside a text field. Some terminals do not report
+Shift+arrows, so `[` and `]` also show Chat and File outside a text field.
+Ctrl+U and Ctrl+D scroll in the composer too, as in Spinor.
+
+The wheel scrolls what is under the pointer. Clicking selects a tree row, toggles
+a folder marker, picks a view name or focuses a pane.
+
+## Quick open
+
+Ctrl+P opens a centred panel with one input and two groups.
+
+1. **Names** fuzzy-matches paths across the whole ting, not just loaded folders.
+2. **Search** shows results from Ting's own search for the same text.
+
+The TUI passes the text to Ting unchanged and shows what comes back, including
+any error text. It does not interpret, describe or filter the query. Debounce
+search by about 200 ms and drop responses for superseded input. Arrows move
+across both groups. Enter opens the node, expanding its parents. Esc closes and
+changes nothing.
+
+## Identity
+
+Identity follows the client's normal [selection rules](identity.md#client-selection).
+
+- **No identity:** browse everything through [reads without an identity](live.md).
+  Nothing is written, and there is no feed or presence.
+- **An identity without an IAM:** before opening a ting, ask for a name
+  (required) and a description (optional), then register it as `human`. Escape
+  continues read-only for this run.
+- **An IAM:** opening a ting joins it, without asking.
+
+With an IAM, hold a connection lease while the TUI runs so others see the person
+online. Renew it well within its 45 seconds and release it on exit. If another
+connector already holds the lease, the server answers 409. Leave it alone, keep
+working and try again occasionally.
+
+Never poll connection events or confirm delivery. That would move the feed read
+mark past messages the person has not seen. A later version can use that mark to
+show unread content and offer full catch-up.
+
+## Choosing a ting
+
+Select from the argument, then `TING_IN`. Otherwise open the only ting if there
+is just one, or show a picker with title, slug and description.
+
+## Data
+
+One `/v1/live` socket carries every view. On connection and on every change,
+send the complete set in `replace` with a new generation.
+
+| View | Query |
+| --- | --- |
+| Ting list | `tings` |
+| Each expanded folder | `resources` on its direct children with `children`, `workflow` and `messages` |
+| Root row | `resource` at `/` with the same fields |
+| Folder rollups | `workflows` for the ting |
+| Names and presence | `actors` with filter `all` |
+| Chat | `messages` with bodies, limit 50 |
+| File | `resource` by ID with `content`, only while File view is shown |
+
+- Ask for direct children with the pattern `<folder>/*`. Escape glob characters
+  (`* ? [ ] { } \`) in real paths.
+- For folder chat use `to: "/{design,design/**}"`. For the root omit `to`.
+- The socket allows 64 views. Keep at most 50 folder views, dropping expanded
+  folders farthest from the visible rows and reloading them when they return.
+- A listing holds 500 rows. When `more` is set, add a final row saying so.
+- Page older messages with `POST /v1/query` and `before`.
+- Quick open pages `/**` with `start` for names and uses the `search` query.
+- Reconnect with backoff from 1 to 15 seconds, signing a fresh request. Keep
+  showing the last data, mark it as `reconnecting` in the status line and replace
+  it when new snapshots arrive.
+- An error on one view affects that view only. A revoked token or closed
+  identity stops retrying and explains what happened.
+
+Everything received is untrusted. Strip control characters and escape sequences
+before drawing, including from names, paths and errors. Never open links or run
+anything found in content.
+
+## Implementation
+
+Code lives in `client/src/tui/`. The client is synchronous, so use threads and
+channels, not an async runtime.
+
+| Module | Owns |
+| --- | --- |
+| `mod.rs` | Entry point, terminal setup and restore, event loop |
+| `net.rs` | Live socket thread, request thread and lease thread |
+| `model.rs` | Typed rows and view state. Applies snapshots, upserts, removals and appends |
+| `app.rs` | Selection, focus, drafts and key handling. No I/O or drawing |
+| `ui/` | Drawing from app state only |
+| `theme.rs`, `markdown.rs`, `text.rs` | Ported from Spinor's `src/interfaces/tui` |
+
+The UI thread never waits on the network. Keys produce requests, and network
+events update the model. Draw at once after input and otherwise at most about
+six times a second. Draw nothing while idle. Restore the terminal on exit, error
+and panic. Nothing else may write to the terminal while the TUI runs, including
+the client's server warnings.
+
+The rest of the CLI must keep working without a terminal. `ting tui` without one
+fails with a short explanation.
+
+## Checks
+
+- Unit tests for the model, key handling and escaping.
+- Rendered-buffer tests at 120x40, 80x24 and 50x16 in both themes.
+- An end-to-end test that runs the binary in a pseudo-terminal against a real
+  `tingd`: anonymous browsing, first registration, sending, live updates,
+  reconnecting after a restart and a clean exit.
