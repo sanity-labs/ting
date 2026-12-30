@@ -134,6 +134,14 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
                 .query_row([r.get::<_,i64>(8)?],|r|Ok(json!({"run":r.get::<_,String>(0)?,"event":r.get::<_,String>(1)?,"root":r.get::<_,String>(2)?}))).optional()?{
             value["cause"]=cause;
         }
+        // Automations have no registry profile. Name them after their definition.
+        if let Some(rid) = value["sender"].as_str().and_then(|a| a.strip_prefix("automation-"))
+            && let Ok(Some(name)) = db
+                .prepare_cached("SELECT name FROM definitions WHERE resource=? ORDER BY seq DESC LIMIT 1")
+                .and_then(|mut q| q.query_row([rid], |r| r.get::<_, String>(0)).optional())
+        {
+            value["sender_name"] = json!(format!("{name} (automation)"));
+        }
         Ok(Event { value, body_id })
     })?)
 }
@@ -142,7 +150,9 @@ pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
     if let Some(id) = v["sender"].as_str()
         && (id.starts_with("automation-") || id == "system")
     {
-        v["sender_name"] = json!(id);
+        if v.get("sender_name").is_none() {
+            v["sender_name"] = json!(id);
+        }
         return Ok(());
     }
     let name: String = reg
