@@ -55,6 +55,7 @@ topics! {
     Restricted => "restricted",
     Messages => "messages",
     Live => "live",
+    Tui => "tui",
     Api => "api",
     Admin => "admin",
 }
@@ -95,6 +96,7 @@ impl Audience {
                 Restricted,
                 Api,
                 Live,
+                Tui,
             ],
             Self::Server => &[Admin, Api, Live, Messages, Restricted],
         }

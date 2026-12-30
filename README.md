@@ -79,6 +79,20 @@ ting history show /design/review.md --at "$current"
 
 Save `current` after processing succeeds. Later edits appear on the next pass. The change list survives text expiry. See `ting skill history` for recovery, moves and file revisions.
 
+## Terminal interface
+
+Run `ting tui [TING]` for a live terminal view of a ting's tree, workflow
+states, file contents and node chats. With an identity it joins on open, holds
+a presence lease without advancing your feed read mark, and lets you send
+messages; without one it browses read-only. Press `Ctrl+P` (or `/`) for quick
+open across names and Ting search, `Ctrl+T` to switch tings, and `?` or `F1`
+for all keys. See `ting skill tui` and [design/tui.md](design/tui.md).
+
+```sh
+ting tui
+ting tui release-review
+```
+
 ## Built-in help
 
 Use `--help` at any command depth for syntax. Run `skill` for the short guide index and `skill <topic>` for a workflow. Both work offline without credentials.
