@@ -31,6 +31,7 @@ in one of two views, **Chat** or **File**.
 - Below 40x10, show a resize notice and keep receiving events.
 - Resizing preserves selection, scroll anchors, drafts and focus.
 - The bottom hint line sits on the plain canvas background with an empty row above it, separate from the composer panel.
+- In the two-pane layout, the tree mutes (text, counts, glyphs and selection) while the canvas or composer has focus, keeping the selected row findable, and returns to full strength with a clearly active selection when the tree has focus. The canvas always stays at full strength.
 
 ### Tree
 
@@ -80,6 +81,8 @@ numbers. It updates live and keeps its scroll position. Binary files and text
 above the 64 KiB inline limit show their kind, size, owner and update time.
 
 ### Composer
+
+Sender names render in the palette's accent signal colour so they stand apart from message text, distinct from links, code, warnings and errors. Leave one empty line between the last message and the composer when the chat is scrolled to the bottom.
 
 The composer sits in its own filled panel with half-cell top and bottom padding
 (as in Spinor), visually separated from the bottom hint line. It belongs to the
