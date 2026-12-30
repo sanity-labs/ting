@@ -509,6 +509,7 @@ pub struct BatchEffect {
     pub tree_changed: bool,
     pub chat_snapshot: bool,
     pub chat_appended: usize,
+    pub transient_view_closed: bool,
 }
 
 impl Model {
@@ -550,6 +551,12 @@ impl Model {
             .find(|r| r.path == path)
     }
 
+    /// Drop listings for folders that are no longer subscribed so moved or
+    /// removed nodes in collapsed folders cannot leak stale paths.
+    pub fn retain_folders(&mut self, active: &BTreeSet<String>) {
+        self.folders.retain(|path, _| active.contains(path));
+    }
+
     pub fn find_resource_by_id(&self, id: &str) -> Option<&ResourceRow> {
         if let Some(root) = &self.root
             && root.id == id
@@ -568,6 +575,9 @@ impl Model {
             let Some(view) = change["view"].as_str() else {
                 continue;
             };
+            if change["closed"] == true && change["error"].as_str() == Some("unavailable") {
+                effect.transient_view_closed = true;
+            }
             if view == VIEW_TINGS {
                 apply_state_vec(
                     &mut self.tings,
@@ -654,11 +664,30 @@ impl Model {
             return;
         }
         if let Some(items) = change["snapshot"].as_array() {
-            let rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
-            self.chat.messages.clear();
-            self.chat.merge_rows(rows);
+            let mut rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
+            rows.sort_by_key(|m| m.seq);
+            let snapshot_more = change["more"].as_bool().unwrap_or(false);
+            let overlaps = self.chat.loaded
+                && !self.chat.messages.is_empty()
+                && rows
+                    .first()
+                    .zip(self.chat.messages.last())
+                    .is_some_and(|(min_new, max_old)| min_new.seq <= max_old.seq);
+            if overlaps {
+                let oldest_before = self.chat.oldest_seq();
+                let added = self.chat.merge_rows(rows);
+                if let (Some(old_min), Some(new_min)) = (oldest_before, self.chat.oldest_seq())
+                    && new_min < old_min
+                {
+                    self.chat.more_older = snapshot_more;
+                }
+                effect.chat_appended += added;
+            } else {
+                self.chat.messages.clear();
+                self.chat.merge_rows(rows);
+                self.chat.more_older = snapshot_more;
+            }
             self.chat.through = change["through"].as_i64();
-            self.chat.more_older = change["more"].as_bool().unwrap_or(false);
             self.chat.loading_older = false;
             self.chat.loaded = true;
             self.chat.error = None;
@@ -678,19 +707,13 @@ impl Model {
     pub fn recompute_workflow_rollups(&mut self) {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for wf in &self.workflows {
-            if wf.path.is_empty() {
+            if wf.path.is_empty() || wf.path == "/" {
                 continue;
             }
+            // Count strictly below each folder; a folder's own workflow is
+            // drawn separately on its row.
             *counts.entry("/".to_owned()).or_insert(0) += 1;
             let mut cur = wf.path.as_str();
-            // Include the path itself if it's a folder, plus every ancestor folder.
-            if self
-                .find_resource_by_path(cur)
-                .is_some_and(|r| r.kind == ResourceKind::Folder)
-                && cur != "/"
-            {
-                *counts.entry(cur.to_owned()).or_insert(0) += 1;
-            }
             while let Some((dir, _)) = cur.rsplit_once('/') {
                 if dir.is_empty() {
                     break;

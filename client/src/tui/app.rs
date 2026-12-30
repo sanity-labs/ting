@@ -76,7 +76,11 @@ impl NodeTarget {
     }
 
     pub fn draft_key(&self) -> String {
-        self.id.clone().unwrap_or_else(|| self.path.clone())
+        if self.path == "/" {
+            "/".to_owned()
+        } else {
+            self.id.clone().unwrap_or_else(|| self.path.clone())
+        }
     }
 
     pub fn chat_view_id(&self) -> String {
@@ -182,6 +186,7 @@ pub struct App {
     pub quit: bool,
     pub terminal_size: (u16, u16),
 
+    pub has_identity: bool,
     pub identity: IdentityMode,
     pub connection: ConnectionState,
     pub lease: Option<LeaseStatus>,
@@ -189,6 +194,7 @@ pub struct App {
     pub requested_ting: Option<String>,
     pub active_ting: Option<String>,
     pub joined_tings: BTreeSet<String>,
+    pub joining_tings: BTreeSet<String>,
 
     pub model: Model,
 
@@ -208,20 +214,25 @@ pub struct App {
     pub file_scroll: FileScroll,
 
     pub composer: Composer,
-    pub drafts: HashMap<String, Draft>,
+    pub drafts: HashMap<(String, String), Draft>,
     pub notice: Option<Notice>,
     pub overlay: Option<Overlay>,
     pub layout: UiLayout,
 
     pub names_index: Vec<NameEntry>,
+    names_pending: Vec<NameEntry>,
     pub names_loading: bool,
     pub names_error: Option<String>,
     names_ting: Option<String>,
     names_generation: u64,
+    next_search_seq: u64,
     pending_select: Option<(String, String)>,
 
     pub outbound: Vec<NetCommand>,
     last_views: BTreeMap<String, Value>,
+    views_generation: u64,
+    view_retry_at: Option<Instant>,
+    older_retry_at: Option<Instant>,
 }
 
 impl App {
@@ -233,6 +244,7 @@ impl App {
         let mut app = Self {
             quit: false,
             terminal_size: (120, 40),
+            has_identity,
             identity: if has_identity {
                 IdentityMode::Checking
             } else {
@@ -245,6 +257,7 @@ impl App {
                 .filter(|s| !s.is_empty()),
             active_ting: None,
             joined_tings: BTreeSet::new(),
+            joining_tings: BTreeSet::new(),
             model: Model::default(),
             expanded,
             tree_rows: Vec::new(),
@@ -265,13 +278,18 @@ impl App {
             overlay: None,
             layout: UiLayout::default(),
             names_index: Vec::new(),
+            names_pending: Vec::new(),
             names_loading: false,
             names_error: None,
             names_ting: None,
             names_generation: 0,
+            next_search_seq: 0,
             pending_select: None,
             outbound: Vec::new(),
             last_views: BTreeMap::new(),
+            views_generation: 0,
+            view_retry_at: None,
+            older_retry_at: None,
         };
         app.tree_rows = app.model.flatten_tree(&app.expanded);
         app.model.chat.reset(app.canvas_target.chat_view_id());
@@ -280,9 +298,8 @@ impl App {
             // sees the registration form first.
             app.outbound.push(NetCommand::CheckStatus);
         } else {
-            if let Some(sel) = app.requested_ting.clone() {
-                app.active_ting = Some(sel);
-            }
+            // Always load `tings` first so a requested slug is resolved to its
+            // canonical ID before opening ting-scoped views.
             app.sync_views();
         }
         app
@@ -361,6 +378,22 @@ impl App {
             .find(|w| w.path == self.canvas_target.path)
     }
 
+    pub fn active_notice(&self) -> Option<(&str, bool)> {
+        if let Some(ref n) = self.notice {
+            return Some((&n.text, n.is_error));
+        }
+        [
+            self.model.tings_error.as_deref(),
+            self.model.root_error.as_deref(),
+            self.model.actors_error.as_deref(),
+            self.model.workflows_error.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .map(|msg| (msg, true))
+    }
+
     pub fn drain_outbound(&mut self) -> Vec<NetCommand> {
         std::mem::take(&mut self.outbound)
     }
@@ -390,13 +423,21 @@ impl App {
                 state.search_error = None;
                 state.search_loading = false;
             } else if let Some(ting_id) = self.active_ting.clone() {
-                state.search_seq = state.search_seq.wrapping_add(1);
+                self.next_search_seq = self.next_search_seq.wrapping_add(1);
+                state.search_seq = self.next_search_seq;
                 state.search_loading = true;
                 state.search_error = None;
                 let seq = state.search_seq;
                 self.outbound
                     .push(NetCommand::Search { ting_id, text, seq });
             }
+            changed = true;
+        }
+        if let Some(deadline) = self.view_retry_at
+            && now >= deadline
+        {
+            self.view_retry_at = None;
+            self.sync_views_force();
             changed = true;
         }
         if self.maybe_request_older_messages() {
@@ -410,12 +451,15 @@ impl App {
             Some(Overlay::QuickOpen(s)) => s.search_debounce_at,
             _ => None,
         };
-        match (self.canvas_follow_at, search_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        [
+            self.canvas_follow_at,
+            search_at,
+            self.view_retry_at,
+            self.older_retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     // ── Network events ───────────────────────────────────────────────────────
@@ -425,22 +469,12 @@ impl App {
             NetEvent::StatusChecked(check) => match check {
                 IdentityCheck::Anonymous => {
                     self.identity = IdentityMode::Anonymous;
-                    if self.active_ting.is_none()
-                        && let Some(sel) = self.requested_ting.clone()
-                    {
-                        self.active_ting = Some(sel);
-                    }
                     self.resolve_active_ting();
                     self.sync_views();
                 }
                 IdentityCheck::Registered { actor_id, name } => {
                     self.identity = IdentityMode::Registered { actor_id, name };
                     self.outbound.push(NetCommand::StartLease);
-                    if self.active_ting.is_none()
-                        && let Some(sel) = self.requested_ting.clone()
-                    {
-                        self.active_ting = Some(sel);
-                    }
                     self.resolve_active_ting();
                     self.sync_views();
                 }
@@ -512,8 +546,21 @@ impl App {
                 });
             }
             NetEvent::LiveBatch {
-                changes, warnings, ..
+                generation,
+                ting,
+                changes,
+                warnings,
             } => {
+                if let Some(g) = generation
+                    && g < self.views_generation
+                {
+                    return;
+                }
+                if let Some(ref t) = ting
+                    && self.active_ting.as_deref() != Some(t.as_str())
+                {
+                    return;
+                }
                 if !matches!(self.connection, ConnectionState::Fatal(_)) {
                     self.connection = ConnectionState::Live;
                 }
@@ -525,6 +572,9 @@ impl App {
                 }
                 let active_chat_id = self.canvas_target.chat_view_id();
                 let effect = self.model.apply_changes(&changes, &active_chat_id);
+                if effect.transient_view_closed && self.view_retry_at.is_none() {
+                    self.view_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                }
                 if effect.tings_changed {
                     self.resolve_active_ting();
                 }
@@ -546,28 +596,39 @@ impl App {
                 });
             }
             NetEvent::JoinedTing { ting_id, result } => {
-                if let Err(err) = result {
-                    self.joined_tings.remove(&ting_id);
-                    self.notice = Some(Notice {
-                        text: format!("Join failed: {err}"),
-                        is_error: true,
-                    });
+                self.joining_tings.remove(&ting_id);
+                match result {
+                    Ok(()) => {
+                        self.joined_tings.insert(ting_id);
+                        self.sync_views();
+                    }
+                    Err(err) => {
+                        self.joined_tings.remove(&ting_id);
+                        self.notice = Some(Notice {
+                            text: format!("Join failed: {err}"),
+                            is_error: true,
+                        });
+                    }
                 }
             }
             NetEvent::SendResult {
+                ting_id,
                 draft_key,
                 sent_text,
                 result,
             } => {
-                let is_current = self.canvas_target.draft_key() == draft_key;
+                let full_key = (ting_id.clone(), draft_key.clone());
+                let is_current = self.active_ting.as_deref() == Some(ting_id.as_str())
+                    && self.canvas_target.draft_key() == draft_key;
                 match result {
                     Ok(()) => {
                         if is_current {
                             if self.composer.text == sent_text {
                                 self.composer.clear();
                             }
-                            self.drafts.remove(&draft_key);
-                        } else if let Some(d) = self.drafts.get_mut(&draft_key) {
+                            self.drafts.remove(&full_key);
+                            self.chat_scroll.jump_bottom();
+                        } else if let Some(d) = self.drafts.get_mut(&full_key) {
                             d.sending = false;
                             d.pending_key = None;
                             if d.text == sent_text {
@@ -584,7 +645,7 @@ impl App {
                     }
                     Err(reason) => {
                         // Keep the draft and its idempotency key so retrying reuses it.
-                        if let Some(d) = self.drafts.get_mut(&draft_key) {
+                        if let Some(d) = self.drafts.get_mut(&full_key) {
                             d.sending = false;
                         }
                         self.notice = Some(Notice {
@@ -594,13 +655,25 @@ impl App {
                     }
                 }
             }
-            NetEvent::OlderMessages { view_id, result } => {
-                if self.model.chat.view_id != view_id {
+            NetEvent::OlderMessages {
+                ting_id,
+                view_id,
+                before,
+                result,
+            } => {
+                if self.active_ting.as_deref() != Some(ting_id.as_str())
+                    || self.model.chat.view_id != view_id
+                {
                     return;
                 }
                 self.model.chat.loading_older = false;
                 match result {
                     Ok((items, more)) => {
+                        if self.model.chat.oldest_seq() != Some(before) {
+                            // A newer snapshot replaced the chat while this page was in flight.
+                            return;
+                        }
+                        self.older_retry_at = None;
                         let parsed = items
                             .iter()
                             .filter_map(crate::tui::model::MessageRow::parse)
@@ -609,6 +682,7 @@ impl App {
                         self.model.chat.more_older = more;
                     }
                     Err(err) => {
+                        self.older_retry_at = Some(Instant::now() + Duration::from_secs(5));
                         self.notice = Some(Notice {
                             text: format!("Older messages: {err}"),
                             is_error: true,
@@ -639,13 +713,18 @@ impl App {
                     return;
                 }
                 let mut seen: BTreeSet<String> =
-                    self.names_index.iter().map(|e| e.path.clone()).collect();
+                    self.names_pending.iter().map(|e| e.path.clone()).collect();
                 for item in &items {
                     if let Some(entry) = NameEntry::parse(item)
                         && seen.insert(entry.path.clone())
                     {
-                        self.names_index.push(entry);
+                        self.names_pending.push(entry);
                     }
+                }
+                if done && error.is_none() {
+                    self.names_index = std::mem::take(&mut self.names_pending);
+                } else if self.names_index.is_empty() {
+                    self.names_index = self.names_pending.clone();
                 }
                 self.names_loading = !done;
                 self.names_error = error;
@@ -686,6 +765,7 @@ impl App {
     fn resolve_active_ting(&mut self) {
         if self.identity == IdentityMode::Checking
             || matches!(self.overlay, Some(Overlay::Register(_)))
+            || !self.model.tings_loaded
         {
             return;
         }
@@ -699,15 +779,29 @@ impl App {
             }
             return;
         }
+        if let Some(req) = self.requested_ting.take() {
+            if let Some(row) = self.model.tings.iter().find(|t| t.matches_selector(&req)) {
+                self.active_ting = Some(row.id.clone());
+                self.load_active_draft();
+                self.maybe_join_active_ting();
+            } else {
+                self.notice = Some(Notice {
+                    text: format!("Unknown ting: {req}"),
+                    is_error: true,
+                });
+                if self.overlay.is_none() {
+                    self.overlay = Some(Overlay::TingPicker(TingPickerState { selected: 0 }));
+                }
+            }
+            return;
+        }
         // No explicit ting yet: open the sole ting if there is just one, or
         // show the picker when multiple live tings exist.
         if self.model.tings.len() == 1 {
             self.active_ting = Some(self.model.tings[0].id.clone());
+            self.load_active_draft();
             self.maybe_join_active_ting();
-        } else if self.model.tings.len() > 1
-            && self.requested_ting.is_none()
-            && self.overlay.is_none()
-        {
+        } else if self.model.tings.len() > 1 && self.overlay.is_none() {
             self.overlay = Some(Overlay::TingPicker(TingPickerState { selected: 0 }));
         }
     }
@@ -718,6 +812,9 @@ impl App {
         if same {
             return;
         }
+        // Preserve any draft being typed in the outgoing ting.
+        self.sync_active_draft();
+
         self.model.clear_ting_data();
         self.active_ting = Some(ting_id);
         self.expanded.clear();
@@ -734,17 +831,19 @@ impl App {
         self.file_scroll.reset();
         self.model.chat.reset(self.canvas_target.chat_view_id());
         self.model.file.reset(self.canvas_target.file_view_id());
-        self.composer.clear();
-        self.drafts.clear();
+        self.load_active_draft();
         self.names_index.clear();
+        self.names_pending.clear();
         self.names_loading = false;
         self.names_error = None;
         self.names_ting = None;
         self.pending_select = None;
         self.notice = None;
+        self.view_retry_at = None;
+        self.older_retry_at = None;
         self.tree_rows = self.model.flatten_tree(&self.expanded);
         self.maybe_join_active_ting();
-        self.sync_views();
+        self.sync_views_force();
     }
 
     fn maybe_join_active_ting(&mut self) {
@@ -754,6 +853,9 @@ impl App {
         let Some(ting_id) = self.active_ting.clone() else {
             return;
         };
+        if self.joined_tings.contains(&ting_id) {
+            return;
+        }
         if self
             .active_ting_row()
             .is_some_and(|t| t.joined == Some(true))
@@ -761,7 +863,7 @@ impl App {
             self.joined_tings.insert(ting_id);
             return;
         }
-        if self.joined_tings.insert(ting_id.clone()) {
+        if self.joining_tings.insert(ting_id.clone()) {
             self.outbound.push(NetCommand::JoinTing { ting_id });
         }
     }
@@ -1244,12 +1346,13 @@ impl App {
     }
 
     fn schedule_quick_open_search(state: &mut QuickOpenState, now: Instant) {
+        // Invalidate any in-flight search response immediately while debouncing.
+        state.search_seq = 0;
         if state.query.trim().is_empty() {
             state.search_debounce_at = None;
             state.search_hits.clear();
             state.search_error = None;
             state.search_loading = false;
-            state.search_seq = state.search_seq.wrapping_add(1);
         } else {
             state.search_debounce_at = Some(now + SEARCH_DEBOUNCE);
         }
@@ -1265,27 +1368,29 @@ impl App {
                 self.names_index.clear();
                 self.names_ting = Some(ting_id.clone());
             }
-            // Seed with already-known tree nodes so Names responds immediately
-            // while the full `/**` listing streams in.
-            let mut seen: BTreeSet<String> =
-                self.names_index.iter().map(|e| e.path.clone()).collect();
-            if let Some(root) = &self.model.root
-                && seen.insert(root.path.clone())
-            {
-                self.names_index.push(NameEntry {
-                    id: root.id.clone(),
-                    path: root.path.clone(),
-                    kind: root.kind,
-                });
-            }
-            for listing in self.model.folders.values() {
-                for row in &listing.rows {
-                    if seen.insert(row.path.clone()) {
-                        self.names_index.push(NameEntry {
-                            id: row.id.clone(),
-                            path: row.path.clone(),
-                            kind: row.kind,
-                        });
+            self.names_pending.clear();
+            // Seed with currently subscribed tree nodes only when the index is
+            // empty so removed/moved nodes aren't resurrected.
+            if self.names_index.is_empty() {
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                if let Some(root) = &self.model.root
+                    && seen.insert(root.path.clone())
+                {
+                    self.names_index.push(NameEntry {
+                        id: root.id.clone(),
+                        path: root.path.clone(),
+                        kind: root.kind,
+                    });
+                }
+                for listing in self.model.folders.values() {
+                    for row in &listing.rows {
+                        if seen.insert(row.path.clone()) {
+                            self.names_index.push(NameEntry {
+                                id: row.id.clone(),
+                                path: row.path.clone(),
+                                kind: row.kind,
+                            });
+                        }
                     }
                 }
             }
@@ -1544,6 +1649,13 @@ impl App {
     }
 
     fn set_canvas_view(&mut self, view: CanvasView) {
+        if self.focus == Focus::Tree {
+            self.canvas_follow_at = None;
+            self.open_selected_in_canvas();
+            if !self.is_wide() {
+                self.focus = Focus::Canvas;
+            }
+        }
         if view == CanvasView::File && self.canvas_target.kind == ResourceKind::Folder {
             // Folders have no File view.
             return;
@@ -1786,35 +1898,53 @@ impl App {
         self.canvas_view = Self::default_view_for(kind);
 
         // Restore destination node's draft.
-        let key = self.canvas_target.draft_key();
-        let draft_text = self
-            .drafts
-            .get(&key)
-            .map(|d| d.text.clone())
-            .unwrap_or_default();
-        self.composer.set(&draft_text);
+        self.load_active_draft();
 
         // Switch chat view cleanly and reset scroll to bottom.
+        let mut cleared_view = false;
         let new_view_id = self.canvas_target.chat_view_id();
         if self.model.chat.view_id != new_view_id {
             self.model.chat.reset(new_view_id);
             self.chat_scroll.reset();
+            self.older_retry_at = None;
+            cleared_view = true;
         }
         // Reset file view state & scroll for the newly opened target.
         let new_file_id = self.canvas_target.file_view_id();
         if self.model.file.view_id != new_file_id {
             self.model.file.reset(new_file_id);
             self.file_scroll.reset();
+            cleared_view = true;
         }
         self.notice = None;
-        self.sync_views();
+        if cleared_view {
+            self.sync_views_force();
+        } else {
+            self.sync_views();
+        }
         true
     }
 
     // ── Composer & sending ───────────────────────────────────────────────────
 
+    fn current_draft_key(&self) -> Option<(String, String)> {
+        let ting_id = self.active_ting.clone()?;
+        Some((ting_id, self.canvas_target.draft_key()))
+    }
+
+    fn load_active_draft(&mut self) {
+        let draft_text = self
+            .current_draft_key()
+            .and_then(|k| self.drafts.get(&k))
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
+        self.composer.set(&draft_text);
+    }
+
     fn sync_active_draft(&mut self) {
-        let key = self.canvas_target.draft_key();
+        let Some(key) = self.current_draft_key() else {
+            return;
+        };
         if self.composer.text.is_empty() {
             if let Some(d) = self.drafts.get_mut(&key) {
                 d.text.clear();
@@ -1862,7 +1992,10 @@ impl App {
         }
 
         let draft_key = self.canvas_target.draft_key();
-        let entry = self.drafts.entry(draft_key.clone()).or_default();
+        let entry = self
+            .drafts
+            .entry((ting_id.clone(), draft_key.clone()))
+            .or_default();
         if entry.sending {
             return;
         }
@@ -1910,6 +2043,7 @@ impl App {
             || self.chat_scroll.follow_bottom
             || !self.model.chat.more_older
             || self.model.chat.loading_older
+            || self.older_retry_at.is_some_and(|t| Instant::now() < t)
         {
             return false;
         }
@@ -1946,6 +2080,13 @@ impl App {
         let Some(ting_id) = &self.active_ting else {
             return views;
         };
+        // Wait for join to succeed before opening ting-scoped views when
+        // authenticated, so the server never rejects them with 403.
+        if matches!(self.identity, IdentityMode::Registered { .. })
+            && !self.joined_tings.contains(ting_id)
+        {
+            return views;
+        }
 
         views.insert(
             VIEW_ACTORS.to_owned(),
@@ -2055,10 +2196,24 @@ impl App {
     }
 
     pub fn sync_views(&mut self) {
+        self.sync_views_inner(false);
+    }
+
+    pub fn sync_views_force(&mut self) {
+        self.sync_views_inner(true);
+    }
+
+    fn sync_views_inner(&mut self, force: bool) {
+        let active_folders: BTreeSet<String> = self.active_folder_views().into_iter().collect();
+        self.model.retain_folders(&active_folders);
         let views = self.compute_views();
-        if views != self.last_views {
+        if force || views != self.last_views {
+            self.views_generation = self.views_generation.wrapping_add(1);
             self.last_views = views.clone();
-            self.outbound.push(NetCommand::SetViews(views));
+            self.outbound.push(NetCommand::SetViews {
+                generation: self.views_generation,
+                views,
+            });
         }
     }
 
@@ -2128,12 +2283,17 @@ mod tests {
     }
 
     fn seed_tree(app: &mut App) {
-        let batch = json!([
-            {
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: None,
+            changes: vec![json!({
                 "view": "tings",
                 "snapshot": [{"id": "t-61tyx", "slug": "release-review", "title": "Release review", "state": "live", "joined": true}],
                 "more": false
-            },
+            })],
+            warnings: vec![],
+        });
+        let batch = json!([
             {
                 "view": "root",
                 "snapshot": [{"id": "res-root", "path": "/", "kind": "folder", "messages": {"count": 1}}],
@@ -2149,7 +2309,7 @@ mod tests {
             }
         ]);
         app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(1),
+            generation: None,
             ting: Some("t-61tyx".into()),
             changes: batch.as_array().unwrap().clone(),
             warnings: vec![],
@@ -2275,6 +2435,7 @@ mod tests {
 
         // Failure keeps draft and reuses idempotency key on retry.
         app.apply_net_event(NetEvent::SendResult {
+            ting_id: app.active_ting.clone().unwrap(),
             draft_key: app.canvas_target.draft_key(),
             sent_text: "First line\n\nBody text".into(),
             result: Err("structure rejected".into()),
@@ -2294,6 +2455,7 @@ mod tests {
 
         // Success clears draft.
         app.apply_net_event(NetEvent::SendResult {
+            ting_id: app.active_ting.clone().unwrap(),
             draft_key: app.canvas_target.draft_key(),
             sent_text: "First line\n\nBody text".into(),
             result: Ok(()),
@@ -2304,6 +2466,7 @@ mod tests {
     #[test]
     fn folder_views_capped_at_50() {
         let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
         for i in 0..70 {
             app.expanded.insert(format!("/dir-{i:03}"));
         }
@@ -2362,6 +2525,7 @@ mod tests {
     #[test]
     fn folder_eviction_drops_farthest_and_reloads_on_scroll_back() {
         let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
         let mut root_items = Vec::new();
         for i in 0..65 {
             let path = format!("/d-{i:03}");
@@ -2369,7 +2533,7 @@ mod tests {
             root_items.push(json!({"id": format!("res-{i:03}"), "path": path, "kind": "folder"}));
         }
         app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(1),
+            generation: None,
             ting: Some("t-61tyx".into()),
             changes: vec![
                 json!({"view": "root", "snapshot": [{"id": "res-root", "path": "/", "kind": "folder"}], "more": false}),
@@ -2395,7 +2559,7 @@ mod tests {
         let cmds = app.drain_outbound();
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, NetCommand::SetViews(v) if v.contains_key("folder:/d-000")))
+                .any(|c| matches!(c, NetCommand::SetViews { views: v, .. } if v.contains_key("folder:/d-000")))
         );
     }
 
@@ -2656,5 +2820,214 @@ mod tests {
         assert_eq!(app.overlay, Some(Overlay::Help));
         app.on_key(key(KeyCode::F(1)), t0);
         assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn authenticated_join_gates_ting_views_until_joined() {
+        let mut app = App::new(true, Some("release-review".into()));
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-1".into(),
+            name: "Simen".into(),
+        }));
+        app.drain_outbound();
+        // Ting is not joined yet.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [{"id": "t-1", "slug": "release-review", "title": "Release", "state": "live", "joined": false}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        let cmds = app.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::JoinTing { ting_id } if ting_id == "t-1"))
+        );
+        // Ting-scoped views must NOT be subscribed before join completes.
+        assert!(!app.compute_views().contains_key(VIEW_ROOT));
+
+        // Once JoinedTing succeeds, ting-scoped views are subscribed.
+        app.apply_net_event(NetEvent::JoinedTing {
+            ting_id: "t-1".into(),
+            result: Ok(()),
+        });
+        assert!(app.compute_views().contains_key(VIEW_ROOT));
+    }
+
+    #[test]
+    fn switch_ting_preserves_drafts_per_ting_and_node() {
+        let mut app = App::new(false, Some("t-1".into()));
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [
+                    {"id": "t-1", "slug": "one", "title": "One", "state": "live"},
+                    {"id": "t-2", "slug": "two", "title": "Two", "state": "live"}
+                ],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        app.composer.set("Draft in ting one");
+        app.sync_active_draft();
+        app.switch_ting("t-2".into());
+        assert!(app.composer.text.is_empty());
+        app.composer.set("Draft in ting two");
+        app.sync_active_draft();
+        app.switch_ting("t-1".into());
+        assert_eq!(app.composer.text, "Draft in ting one");
+    }
+
+    #[test]
+    fn unknown_ting_shows_notice_and_opens_picker() {
+        let mut app = App::new(false, Some("nosuch".into()));
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [{"id": "t-1", "slug": "real", "title": "Real", "state": "live"}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        assert!(app.active_ting.is_none());
+        assert!(matches!(app.overlay, Some(Overlay::TingPicker(_))));
+        assert!(
+            app.active_notice()
+                .is_some_and(|(m, err)| err && m.contains("nosuch"))
+        );
+    }
+
+    #[test]
+    fn failed_older_paging_backs_off_and_stale_replies_are_dropped() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let chat_id = app.canvas_target.chat_view_id();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": chat_id,
+                "snapshot": [{"id": "m-10", "seq": 10, "tldr": "ten", "from": "a", "created_ms": 1}],
+                "more": true
+            })],
+            warnings: vec![],
+        });
+        app.chat_scroll.follow_bottom = false;
+        app.chat_scroll.near_top = true;
+        assert!(app.maybe_request_older_messages());
+        app.drain_outbound();
+
+        // Wrong ting reply is ignored.
+        app.apply_net_event(NetEvent::OlderMessages {
+            ting_id: "t-other".into(),
+            view_id: chat_id.clone(),
+            before: 10,
+            result: Ok((
+                vec![json!({"id": "m-5", "seq": 5, "tldr": "wrong", "from": "a", "created_ms": 1})],
+                false,
+            )),
+        });
+        assert_eq!(app.model.chat.messages.len(), 1);
+
+        // Error backs off retries.
+        app.apply_net_event(NetEvent::OlderMessages {
+            ting_id: "t-61tyx".into(),
+            view_id: chat_id,
+            before: 10,
+            result: Err("timeout".into()),
+        });
+        assert!(!app.maybe_request_older_messages());
+    }
+
+    #[test]
+    fn reconnect_snapshot_keeps_older_loaded_messages_and_marks_new() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let chat_id = app.canvas_target.chat_view_id();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": chat_id,
+                "snapshot": [
+                    {"id": "m-1", "seq": 1, "tldr": "old", "from": "a", "created_ms": 1},
+                    {"id": "m-2", "seq": 2, "tldr": "mid", "from": "a", "created_ms": 2}
+                ],
+                "more": true
+            })],
+            warnings: vec![],
+        });
+        app.chat_scroll.follow_bottom = false;
+        // Reconnect sends an overlapping snapshot with a newer message (seq 3).
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": chat_id,
+                "snapshot": [
+                    {"id": "m-2", "seq": 2, "tldr": "mid", "from": "a", "created_ms": 2},
+                    {"id": "m-3", "seq": 3, "tldr": "new", "from": "a", "created_ms": 3}
+                ],
+                "more": true
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.model.chat.messages.len(), 3);
+        assert_eq!(app.model.chat.oldest_seq(), Some(1));
+        assert!(app.chat_scroll.has_new_below);
+    }
+
+    #[test]
+    fn stale_generation_and_wrong_ting_batches_are_dropped() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let gen_now = app.views_generation;
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(gen_now.saturating_sub(1)),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "root",
+                "snapshot": [{"id": "res-stale", "path": "/", "kind": "folder"}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.model.root.as_ref().unwrap().id, "res-root");
+
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(gen_now),
+            ting: Some("t-other".into()),
+            changes: vec![json!({
+                "view": "root",
+                "snapshot": [{"id": "res-other", "path": "/", "kind": "folder"}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.model.root.as_ref().unwrap().id, "res-root");
+    }
+
+    #[test]
+    fn names_index_replaces_removed_nodes_on_completion() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        app.open_quick_open();
+        let g = app.names_generation;
+        app.apply_net_event(NetEvent::NamesPage {
+            ting_id: "t-61tyx".into(),
+            generation: g,
+            items: vec![json!({"id": "r1", "path": "/only-new.md", "kind": "file"})],
+            done: true,
+            error: None,
+        });
+        assert_eq!(app.names_index.len(), 1);
+        assert_eq!(app.names_index[0].path, "/only-new.md");
     }
 }

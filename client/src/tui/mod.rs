@@ -15,7 +15,9 @@ mod theme_probe;
 pub mod ui;
 
 use std::io::{self, IsTerminal, Stdout};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -39,11 +41,17 @@ const NETWORK_REDRAW_INTERVAL: Duration = Duration::from_millis(160);
 const POLL_SLICE: Duration = Duration::from_millis(40);
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
 pub fn run(client: Client, requested_ting: Option<String>) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("ting tui requires an interactive terminal");
     }
+
+    let _ = UI_THREAD.set(std::thread::current().id());
+    SIGNAL_STOP.store(false, Ordering::SeqCst);
+    install_signal_handler();
 
     // Probe light/dark terminal background BEFORE raw mode or any event reader.
     let palette = theme::detect_terminal();
@@ -92,7 +100,7 @@ fn event_loop(
             }
         }
 
-        if app.quit {
+        if app.quit || SIGNAL_STOP.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -211,6 +219,16 @@ fn restore_terminal() {
     );
 }
 
+fn install_signal_handler() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = ctrlc::set_handler(|| {
+        SIGNAL_STOP.store(true, Ordering::SeqCst);
+    });
+}
+
 fn install_panic_hook() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -218,7 +236,12 @@ fn install_panic_hook() {
     }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        let on_ui_thread = UI_THREAD
+            .get()
+            .is_none_or(|&id| id == std::thread::current().id());
+        if on_ui_thread {
+            restore_terminal();
+        }
         prev(info);
     }));
 }

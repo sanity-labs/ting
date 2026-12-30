@@ -195,13 +195,18 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) 
         avail.saturating_sub(2)
     };
 
-    let hints = truncate(&app.status_hints(), left_budget);
-    let hints_w = width(&hints);
-    let hints_color = if matches!(app.connection, ConnectionState::Fatal(_)) {
-        palette.err
+    let (left_text, hints_color) = if matches!(app.connection, ConnectionState::Fatal(_)) {
+        (app.status_hints(), palette.err)
+    } else if let Some((msg, is_err)) = app.active_notice() {
+        (
+            msg.to_owned(),
+            if is_err { palette.err } else { palette.warn },
+        )
     } else {
-        palette.muted
+        (app.status_hints(), palette.muted)
     };
+    let hints = truncate(&left_text, left_budget);
+    let hints_w = width(&hints);
 
     let mut spans = vec![
         Span::styled(" ", bg_fill(bg)),

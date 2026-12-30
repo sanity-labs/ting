@@ -24,8 +24,11 @@ use crate::tui::text::sanitize_inline;
 
 #[derive(Debug)]
 pub enum NetCommand {
-    /// Replace the active `/v1/live` view set.
-    SetViews(BTreeMap<String, Value>),
+    /// Replace the active `/v1/live` view set at the given monotonic generation.
+    SetViews {
+        generation: u64,
+        views: BTreeMap<String, Value>,
+    },
     /// Check current identity status (`GET /v1/status`).
     CheckStatus,
     /// Start the presence lease thread (once an IAM is known).
@@ -94,16 +97,12 @@ pub enum NetEvent {
     },
     LiveFatal(String),
     LiveBatch {
-        #[allow(dead_code)]
         generation: Option<u64>,
-        #[allow(dead_code)]
         ting: Option<String>,
         changes: Vec<Value>,
         warnings: Vec<String>,
     },
     LiveTopError {
-        #[allow(dead_code)]
-        error: String,
         message: String,
     },
     JoinedTing {
@@ -111,12 +110,15 @@ pub enum NetEvent {
         result: Result<(), String>,
     },
     SendResult {
+        ting_id: String,
         draft_key: String,
         sent_text: String,
         result: Result<(), String>,
     },
     OlderMessages {
+        ting_id: String,
         view_id: String,
+        before: i64,
         result: Result<(Vec<Value>, bool), String>,
     },
     IamRegistered(Result<(String, String), String>),
@@ -136,7 +138,10 @@ pub enum NetEvent {
 }
 
 enum LiveMsg {
-    SetViews(BTreeMap<String, Value>),
+    SetViews {
+        generation: u64,
+        views: BTreeMap<String, Value>,
+    },
     UseAnonymous,
     ReloadIdentity,
     Shutdown,
@@ -211,9 +216,10 @@ impl NetHandle {
 
         let req_client = base_client.duplicate();
         let req_events = event_tx.clone();
+        let req_stop = Arc::clone(&stop);
         let req_thread = thread::Builder::new()
             .name("ting-tui-req".into())
-            .spawn(move || run_requests(req_client, req_rx, req_events))
+            .spawn(move || run_requests(req_client, req_rx, req_events, req_stop))
             .expect("spawn request thread");
 
         let handle = Self {
@@ -230,8 +236,8 @@ impl NetHandle {
 
     pub fn send(&mut self, cmd: NetCommand) {
         match cmd {
-            NetCommand::SetViews(views) => {
-                let _ = self.live_tx.send(LiveMsg::SetViews(views));
+            NetCommand::SetViews { generation, views } => {
+                let _ = self.live_tx.send(LiveMsg::SetViews { generation, views });
             }
             NetCommand::CheckStatus => {
                 let _ = self.req_tx.send(ReqMsg::CheckStatus);
@@ -320,9 +326,24 @@ impl NetHandle {
         }
         let _ = self.live_tx.send(LiveMsg::Shutdown);
         let _ = self.req_tx.send(ReqMsg::Shutdown);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pending = std::mem::take(&mut self.threads);
+        while !pending.is_empty() && Instant::now() < deadline {
+            let mut still_running = Vec::with_capacity(pending.len());
+            for t in pending {
+                if t.is_finished() {
+                    let _ = t.join();
+                } else {
+                    still_running.push(t);
+                }
+            }
+            pending = still_running;
+            if !pending.is_empty() {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
+        // Any thread still blocked on a stalled socket after the 2 s grace
+        // window is detached so quitting never hangs.
     }
 }
 
@@ -334,14 +355,16 @@ impl Drop for NetHandle {
 
 // ── Live WebSocket thread ────────────────────────────────────────────────────
 
+const LIVE_PING_IDLE: Duration = Duration::from_secs(10);
+const LIVE_PONG_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn run_live(
     mut client: Client,
     rx: Receiver<LiveMsg>,
     tx: Sender<NetEvent>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut desired_views: Option<BTreeMap<String, Value>> = None;
-    let mut generation: u64 = 0;
+    let mut desired_views: Option<(u64, BTreeMap<String, Value>)> = None;
     let mut backoff_secs: u64 = 1;
     let mut fatal = false;
 
@@ -349,7 +372,9 @@ fn run_live(
     // don't open a socket with an empty set before App configures views.
     while desired_views.is_none() && !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(LiveMsg::SetViews(v)) => desired_views = Some(v),
+            Ok(LiveMsg::SetViews { generation, views }) => {
+                desired_views = Some((generation, views));
+            }
             Ok(LiveMsg::UseAnonymous) => client = client.duplicate_anonymous(),
             Ok(LiveMsg::ReloadIdentity) => {
                 let _ = client.reload_keys();
@@ -363,7 +388,9 @@ fn run_live(
         // Drain any queued view updates before connecting.
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                LiveMsg::SetViews(v) => desired_views = Some(v),
+                LiveMsg::SetViews { generation, views } => {
+                    desired_views = Some((generation, views));
+                }
                 LiveMsg::UseAnonymous => client = client.duplicate_anonymous(),
                 LiveMsg::ReloadIdentity => {
                     let _ = client.reload_keys();
@@ -376,8 +403,7 @@ fn run_live(
             Ok(mut ws) => {
                 backoff_secs = 1;
                 let _ = tx.send(NetEvent::LiveConnected);
-                if let Some(views) = &desired_views {
-                    generation += 1;
+                if let Some((generation, views)) = &desired_views {
                     let frame = json!({ "generation": generation, "replace": views }).to_string();
                     if ws.send(Message::Text(frame.into())).is_err() {
                         let _ = tx.send(NetEvent::LiveDisconnected {
@@ -389,6 +415,9 @@ fn run_live(
                     }
                 }
 
+                let mut last_rx = Instant::now();
+                let mut ping_sent_at: Option<Instant> = None;
+
                 let disconnect_reason = loop {
                     if stop.load(Ordering::Relaxed) {
                         let _ = ws.close(None);
@@ -399,8 +428,8 @@ fn run_live(
                     let mut views_dirty = false;
                     while let Ok(msg) = rx.try_recv() {
                         match msg {
-                            LiveMsg::SetViews(v) => {
-                                desired_views = Some(v);
+                            LiveMsg::SetViews { generation, views } => {
+                                desired_views = Some((generation, views));
                                 views_dirty = true;
                             }
                             LiveMsg::UseAnonymous => {
@@ -421,8 +450,7 @@ fn run_live(
                         let _ = ws.close(None);
                         break None;
                     }
-                    if views_dirty && let Some(views) = &desired_views {
-                        generation += 1;
+                    if views_dirty && let Some((generation, views)) = &desired_views {
                         let frame =
                             json!({ "generation": generation, "replace": views }).to_string();
                         if let Err(e) = ws.send(Message::Text(frame.into())) {
@@ -432,6 +460,8 @@ fn run_live(
 
                     match ws.read() {
                         Ok(Message::Text(text)) => {
+                            last_rx = Instant::now();
+                            ping_sent_at = None;
                             if handle_live_frame(&text, &tx) {
                                 fatal = true;
                                 let _ = ws.close(None);
@@ -439,9 +469,14 @@ fn run_live(
                             }
                         }
                         Ok(Message::Ping(payload)) => {
+                            last_rx = Instant::now();
+                            ping_sent_at = None;
                             let _ = ws.send(Message::Pong(payload));
                         }
-                        Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {}
+                        Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {
+                            last_rx = Instant::now();
+                            ping_sent_at = None;
+                        }
                         Ok(Message::Close(_)) => {
                             break Some("server closed socket".into());
                         }
@@ -449,7 +484,20 @@ fn run_live(
                             if matches!(
                                 e.kind(),
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
+                            ) =>
+                        {
+                            if let Some(sent) = ping_sent_at {
+                                if sent.elapsed() >= LIVE_PONG_TIMEOUT {
+                                    let _ = ws.close(None);
+                                    break Some("connection timed out".into());
+                                }
+                            } else if last_rx.elapsed() >= LIVE_PING_IDLE {
+                                if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+                                    break Some(sanitize_inline(&e.to_string()));
+                                }
+                                ping_sent_at = Some(Instant::now());
+                            }
+                        }
                         Err(e) => {
                             break Some(sanitize_inline(&e.to_string()));
                         }
@@ -605,10 +653,7 @@ fn handle_live_frame(text: &str, tx: &Sender<NetEvent>) -> bool {
             let _ = tx.send(NetEvent::LiveFatal(msg));
             return true;
         }
-        let _ = tx.send(NetEvent::LiveTopError {
-            error: err_s,
-            message: msg,
-        });
+        let _ = tx.send(NetEvent::LiveTopError { message: msg });
     }
     false
 }
@@ -618,7 +663,7 @@ fn handle_live_frame(text: &str, tx: &Sender<NetEvent>) -> bool {
 fn sleep_or_control(
     rx: &Receiver<LiveMsg>,
     stop: &AtomicBool,
-    desired_views: &mut Option<BTreeMap<String, Value>>,
+    desired_views: &mut Option<(u64, BTreeMap<String, Value>)>,
     client: &mut Client,
     secs: u64,
 ) -> bool {
@@ -628,7 +673,9 @@ fn sleep_or_control(
             return false;
         };
         match rx.recv_timeout(left.min(Duration::from_millis(100))) {
-            Ok(LiveMsg::SetViews(v)) => *desired_views = Some(v),
+            Ok(LiveMsg::SetViews { generation, views }) => {
+                *desired_views = Some((generation, views));
+            }
             Ok(LiveMsg::UseAnonymous) => *client = client.duplicate_anonymous(),
             Ok(LiveMsg::ReloadIdentity) => {
                 let _ = client.reload_keys();
@@ -642,8 +689,16 @@ fn sleep_or_control(
 
 // ── Request thread ───────────────────────────────────────────────────────────
 
-fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) {
+fn run_requests(
+    mut client: Client,
+    rx: Receiver<ReqMsg>,
+    tx: Sender<NetEvent>,
+    stop: Arc<AtomicBool>,
+) {
     while let Ok(msg) = rx.recv() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         match msg {
             ReqMsg::Shutdown => return,
             ReqMsg::UseAnonymous => {
@@ -718,8 +773,12 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                 ting_id,
                 generation,
             } => {
+                const MAX_NAMES_PAGES: usize = 20;
                 let mut start: Option<String> = None;
-                for _page in 0..20 {
+                for page in 0..MAX_NAMES_PAGES {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let mut q = json!({
                         "type": "resources",
                         "ting": ting_id,
@@ -739,7 +798,8 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                                 .last()
                                 .and_then(|item| item["path"].as_str())
                                 .map(str::to_owned);
-                            let done = !more || last_path.is_none();
+                            let capped = page + 1 == MAX_NAMES_PAGES && more;
+                            let done = !more || last_path.is_none() || capped;
                             let _ = tx.send(NetEvent::NamesPage {
                                 ting_id: ting_id.clone(),
                                 generation,
@@ -804,6 +864,7 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                 flush_warnings(&client, &tx);
                 let out = res.map(|_| ()).map_err(|e| format_anyhow_error(&e));
                 let _ = tx.send(NetEvent::SendResult {
+                    ting_id,
                     draft_key,
                     sent_text,
                     result: out,
@@ -827,7 +888,9 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                     Err(e) => Err(format_anyhow_error(&e)),
                 };
                 let _ = tx.send(NetEvent::OlderMessages {
+                    ting_id,
                     view_id,
+                    before,
                     result: out,
                 });
             }

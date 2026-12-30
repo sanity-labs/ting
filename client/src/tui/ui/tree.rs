@@ -128,24 +128,7 @@ fn render_row(
                 right_spans.push((s, st));
             }
 
-            if *kind == ResourceKind::Folder {
-                if *workflow_rollup > 0 {
-                    if !right_spans.is_empty() {
-                        right_spans.push(("  ".to_owned(), bg_fill(bg)));
-                        right_w += 2;
-                    }
-                    let has_active = folder_has_in_progress(app, path);
-                    let wf_glyph = if has_active { "◐" } else { "○" };
-                    let s = format!("{wf_glyph} {workflow_rollup}");
-                    right_w += width(&s);
-                    let col = if has_active {
-                        palette.warn
-                    } else {
-                        palette.muted
-                    };
-                    right_spans.push((s, on(col, bg)));
-                }
-            } else if let Some(wf) = workflow {
+            if let Some(wf) = workflow {
                 if !right_spans.is_empty() {
                     right_spans.push(("  ".to_owned(), bg_fill(bg)));
                     right_w += 2;
@@ -153,6 +136,22 @@ fn render_row(
                 let s = wf.glyph().to_owned();
                 right_w += width(&s);
                 let col = if wf.is_in_progress() {
+                    palette.warn
+                } else {
+                    palette.muted
+                };
+                right_spans.push((s, on(col, bg)));
+            }
+            if *kind == ResourceKind::Folder && *workflow_rollup > 0 {
+                if !right_spans.is_empty() {
+                    right_spans.push(("  ".to_owned(), bg_fill(bg)));
+                    right_w += 2;
+                }
+                let has_active = folder_has_in_progress(app, path);
+                let wf_glyph = if has_active { "◐" } else { "○" };
+                let s = format!("{wf_glyph} {workflow_rollup}");
+                right_w += width(&s);
+                let col = if has_active {
                     palette.warn
                 } else {
                     palette.muted
@@ -199,13 +198,16 @@ fn render_row(
 }
 
 fn folder_has_in_progress(app: &App, folder: &str) -> bool {
-    let prefix = if folder == "/" {
-        "/".to_owned()
-    } else {
-        format!("{folder}/")
-    };
+    if folder == "/" {
+        return app
+            .model
+            .workflows
+            .iter()
+            .any(|w| w.is_in_progress() && w.path != "/" && w.path.starts_with('/'));
+    }
+    let prefix = format!("{folder}/");
     app.model
         .workflows
         .iter()
-        .any(|w| w.is_in_progress() && (w.path == folder || w.path.starts_with(&prefix)))
+        .any(|w| w.is_in_progress() && w.path.starts_with(&prefix))
 }

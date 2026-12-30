@@ -212,10 +212,18 @@ fn seeded_app(registered: bool) -> App {
         }
     ]);
     app.expanded.insert("/design".into());
+    let mut all = batch.as_array().unwrap().clone();
+    let tings_change = all.remove(0);
     app.apply_net_event(NetEvent::LiveBatch {
-        generation: Some(1),
+        generation: None,
+        ting: None,
+        changes: vec![tings_change],
+        warnings: vec![],
+    });
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: None,
         ting: Some("t-61tyx".into()),
-        changes: batch.as_array().unwrap().clone(),
+        changes: all,
         warnings: vec![],
     });
     app
@@ -479,7 +487,7 @@ fn file_view_renders_markdown_numbered_text_and_binary_metadata_in_both_themes()
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
         let view_id = app.canvas_target.file_view_id();
         app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(2),
+            generation: None,
             ting: Some("t-61tyx".into()),
             changes: vec![json!({
                 "view": view_id,

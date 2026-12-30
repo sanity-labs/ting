@@ -364,7 +364,7 @@ class TuiE2E(unittest.TestCase):
         tui = self.spawn_tui(identity="human:ada", cols=120, rows=40)
         tui.wait_for("Register human identity")
         tui.send("\x1b")
-        tui.wait_for("Read-only · set TING_IDENTITY to join")
+        tui.wait_for("Read-only · not registered")
         tui.wait_for("Welcome to release review")
         tui.send("\x03")
         self.assertEqual(tui.wait_exit(), 0)

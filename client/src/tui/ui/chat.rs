@@ -467,6 +467,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     if !app.can_send() {
         let msg = match &app.identity {
             IdentityMode::Checking => " Connecting…",
+            _ if app.has_identity => " Read-only · not registered",
             _ => " Read-only · set TING_IDENTITY to join",
         };
         let shown = truncate(msg, area.width as usize);

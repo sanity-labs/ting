@@ -116,31 +116,35 @@ fn draw_quick_open(
         frame.set_cursor_position(Position::new(input_rect.x + 3 + cx, input_rect.y));
     }
 
-    // Body rows: Names group + Search group.
-    let mut y = rect.y + 3;
+    // Build all body rows (Names group + Search group), then scroll so the
+    // selected item is always visible even at 50x16 or 80x24.
+    let body_y = rect.y + 3;
     let max_y = rect.y + rect.height.saturating_sub(1);
-
-    let names = state.filtered_names(&app.names_index);
-    let mut item_idx = 0usize;
-
-    // Group 1: Names.
-    if y < max_y {
-        let header = if app.names_loading && app.names_index.is_empty() {
-            " Names (loading…)"
-        } else {
-            " Names"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(header, inner_w),
-                bold_on(palette.muted, bg),
-            ))),
-            Rect::new(rect.x + 1, y, rect.width - 2, 1),
-        );
-        y += 1;
+    let visible = max_y.saturating_sub(body_y) as usize;
+    if visible == 0 {
+        return;
     }
 
-    if names.is_empty() && y < max_y {
+    let names = state.filtered_names(&app.names_index);
+    let mut rows: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+    let mut item_idx = 0usize;
+    let mut selected_row: Option<usize> = None;
+
+    // Group 1: Names.
+    let names_header = if app.names_loading && app.names_index.is_empty() {
+        " Names (loading…)"
+    } else {
+        " Names"
+    };
+    rows.push((
+        Line::from(Span::styled(
+            truncate(names_header, inner_w),
+            bold_on(palette.muted, bg),
+        )),
+        None,
+    ));
+
+    if names.is_empty() {
         let empty = if let Some(err) = &app.names_error {
             format!("  ! {err}")
         } else {
@@ -151,21 +155,16 @@ fn draw_quick_open(
         } else {
             palette.dim
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(&empty, inner_w),
-                on(color, bg),
-            ))),
-            Rect::new(rect.x + 1, y, rect.width - 2, 1),
-        );
-        y += 1;
+        rows.push((
+            Line::from(Span::styled(truncate(&empty, inner_w), on(color, bg))),
+            None,
+        ));
     } else {
         for entry in &names {
-            if y >= max_y {
-                break;
-            }
-            let row_rect = Rect::new(rect.x + 1, y, rect.width - 2, 1);
             let sel = item_idx == state.selected;
+            if sel {
+                selected_row = Some(rows.len());
+            }
             let row_bg = if sel { palette.panel_hi } else { bg };
             let marker = if sel { "› " } else { "  " };
             let kind_suffix = if entry.kind == ResourceKind::Folder && entry.path != "/" {
@@ -195,118 +194,117 @@ fn draw_quick_open(
                 ),
                 Span::styled(" ".repeat(pad), bg_fill(row_bg)),
             ]);
-            frame.render_widget(Paragraph::new(line), row_rect);
-            app.layout.overlay_rows.push((row_rect, item_idx));
+            rows.push((line, Some(item_idx)));
             item_idx += 1;
-            y += 1;
         }
     }
 
     // Blank spacer before Search group.
-    if y < max_y {
-        y += 1;
-    }
+    rows.push((Line::from(Span::styled("", bg_fill(bg))), None));
 
     // Group 2: Search.
-    if y < max_y {
-        let header = if state.search_loading {
-            " Search (searching…)"
-        } else {
-            " Search"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(header, inner_w),
-                bold_on(palette.muted, bg),
-            ))),
-            Rect::new(rect.x + 1, y, rect.width - 2, 1),
-        );
-        y += 1;
+    let search_header = if state.search_loading {
+        " Search (searching…)"
+    } else {
+        " Search"
+    };
+    rows.push((
+        Line::from(Span::styled(
+            truncate(search_header, inner_w),
+            bold_on(palette.muted, bg),
+        )),
+        None,
+    ));
+
+    if let Some(err) = &state.search_error {
+        rows.push((
+            Line::from(Span::styled(
+                truncate(&format!("  {err}"), inner_w),
+                on(palette.err, bg),
+            )),
+            None,
+        ));
+    } else if state.query.trim().is_empty() {
+        rows.push((
+            Line::from(Span::styled(
+                truncate("  Type to search file contents", inner_w),
+                on(palette.dim, bg),
+            )),
+            None,
+        ));
+    } else if state.search_hits.is_empty() && !state.search_loading {
+        rows.push((
+            Line::from(Span::styled(
+                truncate("  No search matches", inner_w),
+                on(palette.dim, bg),
+            )),
+            None,
+        ));
+    } else {
+        for hit in &state.search_hits {
+            let sel = item_idx == state.selected;
+            if sel {
+                selected_row = Some(rows.len());
+            }
+            let row_bg = if sel { palette.panel_hi } else { bg };
+            let marker = if sel { "› " } else { "  " };
+            let path_budget = (inner_w / 2).max(12);
+            let path_shown = truncate(&hit.path, path_budget);
+            let path_w = width(&path_shown);
+            let excerpt_budget = inner_w.saturating_sub(2 + path_w + 3);
+            let excerpt_shown = if !hit.excerpt.is_empty() && excerpt_budget >= 4 {
+                truncate(&hit.excerpt, excerpt_budget)
+            } else {
+                String::new()
+            };
+            let used = 2
+                + path_w
+                + if excerpt_shown.is_empty() {
+                    0
+                } else {
+                    2 + width(&excerpt_shown)
+                };
+            let pad = inner_w.saturating_sub(used);
+
+            let mut spans = vec![
+                Span::styled(
+                    marker,
+                    if sel {
+                        bold_on(palette.accent, row_bg)
+                    } else {
+                        bg_fill(row_bg)
+                    },
+                ),
+                Span::styled(
+                    path_shown,
+                    if sel {
+                        bold_on(palette.peak, row_bg)
+                    } else {
+                        on(palette.text, row_bg)
+                    },
+                ),
+            ];
+            if !excerpt_shown.is_empty() {
+                spans.push(Span::styled("  ", bg_fill(row_bg)));
+                spans.push(Span::styled(excerpt_shown, on(palette.muted, row_bg)));
+            }
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), bg_fill(row_bg)));
+            }
+            rows.push((Line::from(spans), Some(item_idx)));
+            item_idx += 1;
+        }
     }
 
-    if y < max_y {
-        if let Some(err) = &state.search_error {
-            // Display Ting's search error verbatim (sanitized).
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate(&format!("  {err}"), inner_w),
-                    on(palette.err, bg),
-                ))),
-                Rect::new(rect.x + 1, y, rect.width - 2, 1),
-            );
-        } else if state.query.trim().is_empty() {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate("  Type to search file contents", inner_w),
-                    on(palette.dim, bg),
-                ))),
-                Rect::new(rect.x + 1, y, rect.width - 2, 1),
-            );
-        } else if state.search_hits.is_empty() && !state.search_loading {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate("  No search matches", inner_w),
-                    on(palette.dim, bg),
-                ))),
-                Rect::new(rect.x + 1, y, rect.width - 2, 1),
-            );
-        } else {
-            for hit in &state.search_hits {
-                if y >= max_y {
-                    break;
-                }
-                let row_rect = Rect::new(rect.x + 1, y, rect.width - 2, 1);
-                let sel = item_idx == state.selected;
-                let row_bg = if sel { palette.panel_hi } else { bg };
-                let marker = if sel { "› " } else { "  " };
-                let path_budget = (inner_w / 2).max(12);
-                let path_shown = truncate(&hit.path, path_budget);
-                let path_w = width(&path_shown);
-                let excerpt_budget = inner_w.saturating_sub(2 + path_w + 3);
-                let excerpt_shown = if !hit.excerpt.is_empty() && excerpt_budget >= 4 {
-                    truncate(&hit.excerpt, excerpt_budget)
-                } else {
-                    String::new()
-                };
-                let used = 2
-                    + path_w
-                    + if excerpt_shown.is_empty() {
-                        0
-                    } else {
-                        2 + width(&excerpt_shown)
-                    };
-                let pad = inner_w.saturating_sub(used);
-
-                let mut spans = vec![
-                    Span::styled(
-                        marker,
-                        if sel {
-                            bold_on(palette.accent, row_bg)
-                        } else {
-                            bg_fill(row_bg)
-                        },
-                    ),
-                    Span::styled(
-                        path_shown,
-                        if sel {
-                            bold_on(palette.peak, row_bg)
-                        } else {
-                            on(palette.text, row_bg)
-                        },
-                    ),
-                ];
-                if !excerpt_shown.is_empty() {
-                    spans.push(Span::styled("  ", bg_fill(row_bg)));
-                    spans.push(Span::styled(excerpt_shown, on(palette.muted, row_bg)));
-                }
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), bg_fill(row_bg)));
-                }
-                frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-                app.layout.overlay_rows.push((row_rect, item_idx));
-                item_idx += 1;
-                y += 1;
-            }
+    let scroll = match selected_row {
+        Some(sr) if sr >= visible => (sr + 1).saturating_sub(visible),
+        _ => 0,
+    };
+    for (offset, (line, idx)) in rows.into_iter().skip(scroll).take(visible).enumerate() {
+        let row_rect = Rect::new(rect.x + 1, body_y + offset as u16, rect.width - 2, 1);
+        frame.render_widget(Paragraph::new(line), row_rect);
+        if let Some(i) = idx {
+            app.layout.overlay_rows.push((row_rect, i));
         }
     }
 }
@@ -571,30 +569,22 @@ fn draw_ting_picker(
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
-        ("Tab", "Move between tree and canvas"),
-        ("↑ ↓  j k", "Tree: move · File: scroll · Composer: lines"),
-        ("→ l  ← h", "Tree: expand/first child · collapse/parent"),
-        ("Enter", "Tree: open node · Composer: send message"),
-        ("Ctrl+J / Shift+Enter", "Composer: insert newline"),
+        ("Tab / Esc", "Switch tree & canvas · Esc closes overlay"),
+        ("↑ ↓ j k  ← → h l", "Tree: move & fold · File: scroll"),
         (
-            "Shift+← / Shift+→",
-            "Show Chat / File ([ ] outside text fields)",
+            "Enter / Ctrl+J",
+            "Open node or send · Ctrl+J / Shift+Enter newline",
         ),
+        ("Shift+←→  or  [ ]", "Switch Chat / File view"),
         ("Ctrl+P  or  /", "Quick open (Names and Search)"),
         (
-            "PgUp PgDn  Ctrl+U/D",
-            "Scroll canvas (works inside composer)",
+            "PgUp/Dn  Ctrl+U/D",
+            "Scroll canvas · Ctrl+Home/End oldest/newest",
         ),
-        ("Home / End", "Tree & File: top/bottom · Composer: line"),
-        ("Ctrl+Home / Ctrl+End", "Chat: oldest loaded / newest"),
         ("Ctrl+T", "Switch ting"),
-        ("Esc", "Close overlay or return to tree"),
         ("?  or  F1", "Toggle this help"),
         ("q  /  Ctrl+C", "Quit (q in tree, Ctrl+C anywhere)"),
-        (
-            "Mouse",
-            "Wheel scrolls · Click selects, folds, switches view",
-        ),
+        ("Mouse", "Click & wheel · Shift+drag selects text"),
     ];
 
     let rect = centered(area, 74, (ROWS.len() + 4) as u16);
