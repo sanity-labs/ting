@@ -26,11 +26,16 @@ switch tings.
 
 ## Navigation
 
-- `Tab` flips between the tree and the canvas (`Esc` returns to the tree).
-- `↑`/`↓` (`j`/`k`) move in the tree or scroll the File view; `←`/`→` (`h`/`l`)
-  collapse and expand folders; `Enter` opens a node or sends a message.
-- `Shift+←` / `Shift+→` (or `[` / `]` outside text fields) switch between Chat
-  and File views. Files open in File view; folders open in Chat.
+- `Enter` in the tree opens the node and moves to the canvas (File for files,
+  Chat for folders). `Shift+Enter` or `c` in the tree opens Chat directly.
+  `Esc` returns to the tree.
+- `Tab` switches between Chat and File for the current node from either pane.
+- `↑`/`↓` (`j`/`k`) move in the tree (`↑` from `/` selects the ting header to
+  switch tings) or scroll the canvas; in the composer `↑`/`↓` move between
+  draft lines first and scroll Chat at the first/last line.
+- `Shift+↑` / `Shift+↓` step through tree rows from anywhere while keeping
+  focus and your preferred view.
+- `←`/`→` (`h`/`l`) collapse and expand folders.
 - `Ctrl+P` (or `/` in the tree or File view) opens Quick open with fuzzy path
   matching (`Names`) and Ting's own `Search`.
 - `Ctrl+J`, `Shift+Enter` or `Alt+Enter` inserts a newline in the composer.

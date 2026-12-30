@@ -27,19 +27,23 @@ Two panes: the **tree** and the **canvas**. The canvas shows the selected node
 in one of two views, **Chat** or **File**.
 
 - At 100 columns or more, show both. The tree takes about a third, 28–48 columns.
-- Below that, show one pane at a time. Tab flips between them.
+- Below that, show one pane at a time: Enter opens the canvas and Esc returns to the tree.
 - Below 40x10, show a resize notice and keep receiving events.
 - Resizing preserves selection, scroll anchors, drafts and focus.
+- The bottom hint line sits on the plain canvas background with an empty row above it, separate from the composer panel.
 
 ### Tree
 
 Start with the root expanded. List folders before files, each in name order.
-The root is the first row and stands for the whole ting.
+The root is the first row and stands for the whole ting. Moving up from the
+root row selects the ting name in the top header; Enter there opens the ting
+list and Down returns to the root.
 
 Each row shows its name, its own message count (`✉ 12`, hidden at zero) and its
 active workflow as a glyph: `○` pending, `◐` in progress. A folder shows how
-many active workflows lie below it (`◐ 5`), including while collapsed. The
-message count covers the node itself, which is what the server reports.
+many active workflows lie below it in a form clearly distinct from message
+counts (`◐ 5 wf`), including while collapsed. The message count covers the node
+itself, which is what the server reports.
 
 New rows, moves and removals appear as they happen without moving the selection.
 If the selected node disappears, select its nearest surviving neighbour or
@@ -53,9 +57,12 @@ holding an arrow key does not open a view per row.
 
 The header shows the path and the two view names, with the current one
 highlighted. A node with an active workflow always has a second line with the
-state, assignee (or `unassigned`) and description. Files open in File view and
-folders in Chat. Folders have no File view. Switching views applies to the
-current node only.
+state, assignee (or `unassigned`) and description; a folder with active
+workflows below it states that in words (for example `2 active workflows below`).
+Files open in File view and folders in Chat. Folders have no File view.
+Switching views with Tab updates the preferred view; stepping across tree rows
+with Shift+↑/↓ keeps focus and the preferred view (a folder shows Chat without
+forgetting that File was preferred).
 
 **Chat** on a file shows messages addressed to it, by resource ID so they
 survive moves. Chat on a folder shows messages addressed to the folder or
@@ -74,9 +81,11 @@ above the 64 KiB inline limit show their kind, size, owner and update time.
 
 ### Composer
 
-The composer belongs to the selected node, and so does its draft. Its
-placeholder names the destination. Enter sends. Ctrl+J, Shift+Enter and
-Alt+Enter insert a newline. Paste never sends.
+The composer sits in its own filled panel with half-cell top and bottom padding
+(as in Spinor), visually separated from the bottom hint line. It belongs to the
+selected node, and so does its draft. Its placeholder names the destination.
+Enter sends. Ctrl+J, Shift+Enter and Alt+Enter insert a newline. Paste never
+sends.
 
 The first line becomes the TLDR and any remaining text the body, as in a Git
 commit. If the first line exceeds 1,024 characters, keep the draft and say so.
@@ -92,23 +101,23 @@ Without an identity, replace the composer with one line:
 
 | Key | Action |
 | --- | --- |
-| Tab | Move between tree and canvas |
-| ↑ ↓, j k | Tree: move. File: scroll. Composer: move between lines |
+| Enter | Tree: open the node and move to the canvas (File for files, Chat for folders). Header: open the ting list. Composer: send |
+| Shift+Enter, or c in the tree | Tree: open the node in Chat and move to the canvas |
+| Esc | Close an overlay, otherwise return to the tree |
+| Tab | Switch Chat / File for the current node from either pane |
+| ↑ ↓, j k | Tree: move (↑ from `/` selects the ting header). Canvas: scroll. Composer: move between draft lines, then scroll Chat at the first or last line |
+| Shift+↑ / Shift+↓ | Select the previous / next visible tree row from anywhere, keeping focus and preferred view |
 | → l / ← h | Tree: expand or enter the first child / collapse or go to the parent |
-| Enter | Tree: open the node and move to the canvas |
-| Shift+← / Shift+→ | Show Chat / File from either pane |
 | Ctrl+P, or / in the tree or file view | Quick open |
-| PgUp PgDn, Ctrl+U Ctrl+D | Scroll the canvas |
+| PgUp PgDn | Scroll the canvas |
 | Home End | Tree and file view: first and last. Composer: line start and end |
 | Ctrl+Home Ctrl+End | Chat: oldest loaded and newest |
 | Ctrl+T | Switch ting |
-| Esc | Close an overlay, otherwise return to the tree |
-| ? outside the composer, F1 anywhere | Help |
+| ? outside text fields, F1 anywhere | Help |
 | q in the tree, Ctrl+C anywhere | Quit |
 
-Letters are only shortcuts outside a text field. Some terminals do not report
-Shift+arrows, so `[` and `]` also show Chat and File outside a text field.
-Ctrl+U and Ctrl+D scroll in the composer too, as in Spinor.
+Letters are only shortcuts outside a text field. Ctrl+U and Ctrl+D belong to
+the text field, not canvas scrolling.
 
 The wheel scrolls what is under the pointer. Clicking selects a tree row, toggles
 a folder marker, picks a view name or focuses a pane.
@@ -173,7 +182,16 @@ send the complete set in `replace` with a new generation.
   folders farthest from the visible rows and reloading them when they return.
 - A listing holds 500 rows. When `more` is set, add a final row saying so.
 - Page older messages with `POST /v1/query` and `before`.
-- Quick open pages `/**` with `start` for names and uses the `search` query.
+- Keep loaded chats and files, with their scroll positions, cached per ting for
+  30 minutes after they were last viewed (within a memory bound). Returning to
+  a node shows the cached view at once where the person left it (or at newest
+  if left following the bottom), then updates in place from the live view
+  without a flash or jump. Never show stale content as current: replace on
+  revision change or fresh snapshot, and clear the cache for deleted or
+  inaccessible nodes. Show a loading message only when nothing is cached and
+  one second has passed.
+- Quick open pages `/**` with `start` for names (noting the 10,000-path cap
+  whenever it applies) and uses the `search` query.
 - Reconnect with backoff from 1 to 15 seconds, signing a fresh request. Keep
   showing the last data, mark it as `reconnecting` in the status line and replace
   it when new snapshots arrive.
