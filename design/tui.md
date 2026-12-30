@@ -101,7 +101,7 @@ Sender names render in the palette's accent signal colour so they stand apart fr
 The composer sits in its own filled panel with half-cell top and bottom padding
 (as in Spinor), visually separated from the bottom hint line. It belongs to the
 selected node, and so does its draft. Its placeholder names the destination.
-Enter sends. Ctrl+J, Shift+Enter and Alt+Enter insert a newline. Paste never
+Enter sends. Shift+Enter, Ctrl+J and Alt+Enter insert a newline (`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`). Paste never
 sends.
 
 The first line becomes the TLDR and any remaining text the body, as in a Git

@@ -189,7 +189,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) 
         ConnectionState::Reconnecting { .. } => (Some("reconnecting"), palette.warn),
         ConnectionState::Fatal(_) => (Some("stopped"), palette.err),
         ConnectionState::Live => match &app.lease {
-            Some(LeaseStatus::Conflict) => (Some("lease held elsewhere"), palette.warn),
+            Some(LeaseStatus::Conflict) => (Some("connected elsewhere"), palette.warn),
             _ => (None, palette.ok),
         },
     };

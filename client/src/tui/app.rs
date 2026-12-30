@@ -280,6 +280,8 @@ pub struct App {
     file_cache: HashMap<(String, String), CachedFile>,
     pub chat_loading_since: Option<Instant>,
     pub file_loading_since: Option<Instant>,
+    pub chat_loading_shown: bool,
+    pub file_loading_shown: bool,
 
     pub composer: Composer,
     pub active_mentions: Vec<MentionBinding>,
@@ -349,8 +351,10 @@ impl App {
             file_scroll: FileScroll::default(),
             chat_cache: HashMap::new(),
             file_cache: HashMap::new(),
-            chat_loading_since: Some(Instant::now()),
+            chat_loading_since: None,
             file_loading_since: None,
+            chat_loading_shown: false,
+            file_loading_shown: false,
             composer,
             active_mentions: Vec::new(),
             mention_picker: None,
@@ -539,18 +543,24 @@ impl App {
             self.notice = None;
             changed = true;
         }
-        if let Some(since) = self.chat_loading_since
+        if self.active_ting.is_some()
+            && !self.chat_loading_shown
+            && let Some(since) = self.chat_loading_since
             && !self.model.chat.loaded
             && self.model.chat.error.is_none()
             && now >= since + LOADING_DELAY
         {
+            self.chat_loading_shown = true;
             changed = true;
         }
-        if let Some(since) = self.file_loading_since
+        if self.active_ting.is_some()
+            && !self.file_loading_shown
+            && let Some(since) = self.file_loading_since
             && !self.model.file.loaded
             && self.model.file.error.is_none()
             && now >= since + LOADING_DELAY
         {
+            self.file_loading_shown = true;
             changed = true;
         }
         if self.maybe_request_older_messages() {
@@ -565,12 +575,18 @@ impl App {
             _ => None,
         };
         let notice_at = self.notice.as_ref().and_then(|n| n.expires_at);
-        let chat_load_at = if !self.model.chat.loaded && self.model.chat.error.is_none() {
+        let chat_load_at = if self.active_ting.is_some()
+            && !self.chat_loading_shown
+            && !self.model.chat.loaded
+            && self.model.chat.error.is_none()
+        {
             self.chat_loading_since.map(|t| t + LOADING_DELAY)
         } else {
             None
         };
-        let file_load_at = if self.canvas_view == CanvasView::File
+        let file_load_at = if self.active_ting.is_some()
+            && !self.file_loading_shown
+            && self.canvas_view == CanvasView::File
             && !self.model.file.loaded
             && self.model.file.error.is_none()
         {
@@ -764,9 +780,11 @@ impl App {
                 let effect = self.model.apply_changes(&filtered, &active_chat_id);
                 if self.model.chat.loaded {
                     self.chat_loading_since = None;
+                    self.chat_loading_shown = false;
                 }
                 if self.model.file.loaded {
                     self.file_loading_since = None;
+                    self.file_loading_shown = false;
                 }
                 if !effect.transient_closed_views.is_empty() {
                     self.transient_closed_views
@@ -1088,6 +1106,7 @@ impl App {
             self.chat_scroll.reset();
             self.model.chat.reset(root_chat_id);
             self.chat_loading_since = Some(now);
+            self.chat_loading_shown = false;
         }
         self.load_active_draft();
         self.names_index.clear();
@@ -1156,8 +1175,7 @@ impl App {
         }
         if self.composer_active() {
             self.composer.paste(text);
-            self.sync_active_draft();
-            self.clear_transient_notice();
+            self.after_composer_edit();
         }
     }
 
@@ -2230,11 +2248,51 @@ impl App {
         }
         self.ensure_selected_visible();
 
-        // Keep canvas target's path/ID up to date if the open node moved or learned its ID.
+        // Keep canvas target's path/ID up to date if the open node moved, learned its ID,
+        // or was replaced at the same path while open.
         if let Some(cid) = self.canvas_target.id.clone() {
             if let Some(res) = self.model.find_resource_by_id(&cid) {
                 self.canvas_target.path = res.path.clone();
                 self.canvas_target.name = res.name().to_owned();
+            } else if let Some(res) = self
+                .model
+                .find_resource_by_path(&self.canvas_target.path)
+                .cloned()
+            {
+                let old_path = self.canvas_target.path.clone();
+                if let Some(ting_id) = self.active_ting.clone() {
+                    self.invalidate_node_cache(&ting_id, &cid, &old_path);
+                }
+                self.canvas_target.id = Some(res.id.clone());
+                self.canvas_target.kind = res.kind;
+                self.canvas_target.path = res.path.clone();
+                self.canvas_target.name = res.name().to_owned();
+                if res.kind == ResourceKind::Folder && self.canvas_view == CanvasView::File {
+                    self.canvas_view = CanvasView::Chat;
+                }
+                let chat_vid = self.current_chat_view_id();
+                self.model.chat.reset(chat_vid);
+                self.model.file.reset(self.canvas_target.file_view_id());
+                let now = Instant::now();
+                self.chat_loading_since = Some(now);
+                self.chat_loading_shown = false;
+                self.file_loading_since = if self.canvas_view == CanvasView::File {
+                    Some(now)
+                } else {
+                    None
+                };
+                self.file_loading_shown = false;
+                let msg = if !self.composer.text.is_empty() {
+                    "Node replaced — draft kept; review before sending"
+                } else {
+                    "Node replaced"
+                };
+                self.notice = Some(Notice {
+                    text: msg.to_owned(),
+                    is_error: false,
+                    expires_at: Some(now + NOTICE_TTL),
+                });
+                self.sync_views();
             }
         } else if let Some(res) = self.model.find_resource_by_path(&self.canvas_target.path) {
             self.canvas_target.id = Some(res.id.clone());
@@ -2290,6 +2348,7 @@ impl App {
                 self.canvas_view = desired_view;
                 if self.canvas_view == CanvasView::File && !self.model.file.loaded {
                     self.file_loading_since = Some(now);
+                    self.file_loading_shown = false;
                 }
                 self.sync_views();
                 return true;
@@ -2326,6 +2385,7 @@ impl App {
                 self.model.chat.reset(new_view_id);
                 self.chat_scroll.reset();
                 self.chat_loading_since = Some(now);
+                self.chat_loading_shown = false;
             }
         }
 
@@ -2466,14 +2526,23 @@ impl App {
     }
 
     pub fn invalidate_node_cache(&mut self, ting_id: &str, resource_id: &str, path: &str) {
-        let chat_id = format!("chat:{resource_id}");
-        let chat_path = format!("chat:{path}");
-        let file_id = format!("file:{resource_id}");
-        let file_path = format!("file:{path}");
-        self.chat_cache.remove(&(ting_id.to_owned(), chat_id));
-        self.chat_cache.remove(&(ting_id.to_owned(), chat_path));
-        self.file_cache.remove(&(ting_id.to_owned(), file_id));
-        self.file_cache.remove(&(ting_id.to_owned(), file_path));
+        let t = ting_id.to_owned();
+        self.chat_cache
+            .remove(&(t.clone(), format!("chat:{resource_id}")));
+        self.chat_cache.remove(&(t.clone(), format!("chat:{path}")));
+        self.chat_cache
+            .remove(&(t.clone(), format!("chat:dir:{path}:self")));
+        self.chat_cache
+            .remove(&(t.clone(), format!("chat:dir:{path}:below")));
+        if path == "/" {
+            self.chat_cache
+                .remove(&(t.clone(), "chat:root:self".to_owned()));
+            self.chat_cache
+                .remove(&(t.clone(), "chat:root:below".to_owned()));
+        }
+        self.file_cache
+            .remove(&(t.clone(), format!("file:{resource_id}")));
+        self.file_cache.remove(&(t, format!("file:{path}")));
     }
 
     // ── Composer & sending ───────────────────────────────────────────────────
@@ -2536,6 +2605,7 @@ impl App {
             self.model.chat.reset(new_view_id);
             self.chat_scroll.reset();
             self.chat_loading_since = Some(now);
+            self.chat_loading_shown = false;
         }
         self.sync_views();
     }
@@ -2598,8 +2668,31 @@ impl App {
 
     fn reconcile_mentions(&mut self) {
         let text = &self.composer.text;
-        self.active_mentions
-            .retain(|m| contains_token_at_boundary(text, &m.token));
+        let mut order: Vec<usize> = (0..self.active_mentions.len()).collect();
+        // Match longest tokens first so `@Bea Smith` claims its span before `@Bea`.
+        order.sort_by(|&a, &b| {
+            self.active_mentions[b]
+                .token
+                .len()
+                .cmp(&self.active_mentions[a].token.len())
+                .then_with(|| a.cmp(&b))
+        });
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+        let mut keep = vec![false; self.active_mentions.len()];
+        for idx in order {
+            if let Some(span) =
+                find_unclaimed_token_at_boundary(text, &self.active_mentions[idx].token, &claimed)
+            {
+                claimed.push(span);
+                keep[idx] = true;
+            }
+        }
+        let mut i = 0;
+        self.active_mentions.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
     }
 
     fn update_mention_picker(&mut self) {
@@ -2978,7 +3071,9 @@ impl App {
             Focus::Tree => {
                 parts.push("Enter open");
                 parts.push("c chat");
-                parts.push("Tab view");
+                if self.is_wide() {
+                    parts.push("Tab view");
+                }
                 parts.push("Ctrl+P find");
                 parts.push("? help");
                 parts.push("q quit");
@@ -2994,6 +3089,7 @@ impl App {
                 } else {
                     if self.composer_active() {
                         parts.push("Enter send");
+                        parts.push("@ mention");
                         parts.push("Ctrl+J newline");
                     }
                     parts.push("↑↓ scroll");
@@ -3010,30 +3106,35 @@ impl App {
 
 /// Split composer text into `(tldr, Option<body>)` like a Git commit message:
 /// first line is TLDR, remaining lines (stripping leading blank lines) are body.
-fn contains_token_at_boundary(text: &str, token: &str) -> bool {
+fn find_unclaimed_token_at_boundary(
+    text: &str,
+    token: &str,
+    claimed: &[(usize, usize)],
+) -> Option<(usize, usize)> {
     if token.is_empty() {
-        return false;
+        return None;
     }
     let mut start = 0;
     while let Some(pos) = text[start..].find(token) {
         let abs = start + pos;
+        let after = abs + token.len();
+        let overlaps = claimed.iter().any(|&(cs, ce)| abs < ce && after > cs);
         let before_ok = abs == 0
             || text[..abs]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_whitespace());
-        let after = abs + token.len();
         let after_ok = after == text.len()
             || text[after..].chars().next_back().is_none()
             || text[after..].chars().next().is_some_and(|c| {
                 c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?')
             });
-        if before_ok && after_ok {
-            return true;
+        if !overlaps && before_ok && after_ok {
+            return Some((abs, after));
         }
-        start = abs + token.len();
+        start = abs + token.chars().next().map_or(1, char::len_utf8);
     }
-    false
+    None
 }
 
 pub fn split_tldr_body(raw: &str) -> (String, Option<String>) {
@@ -4137,5 +4238,208 @@ mod tests {
                 .is_some()
         );
         assert!(app.model.find_resource_by_path("/added.txt").is_some());
+    }
+
+    #[test]
+    fn deleted_prefix_mention_does_not_receive_message_when_longer_mention_remains() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-me".into(),
+            name: "Ada".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "actors",
+                "snapshot": [
+                    {"id": "iam-bea1", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "One"},
+                    {"id": "iam-bea2", "name": "Bea Smith", "kind": "agent", "connected": true, "active": true, "description": "Two"}
+                ]
+            })],
+            warnings: vec![],
+        });
+        app.focus = Focus::Canvas;
+        app.canvas_view = CanvasView::Chat;
+
+        // Pick Bea, then Bea Smith.
+        app.on_key(key(KeyCode::Char('@')), now);
+        app.on_key(key(KeyCode::Enter), now); // @Bea
+        app.on_key(key(KeyCode::Char('@')), now);
+        app.on_key(key(KeyCode::Down), now);
+        app.on_key(key(KeyCode::Enter), now); // @Bea Smith
+        assert_eq!(app.active_mentions.len(), 2);
+
+        // Delete `@Bea ` from the start, leaving `@Bea Smith only smith`.
+        app.composer.set("@Bea Smith only smith");
+        app.after_composer_edit();
+        assert_eq!(app.active_mentions.len(), 1);
+        assert_eq!(app.active_mentions[0].actor_id, "iam-bea2");
+
+        // Send and verify only `iam-bea2` is in `to`.
+        let _ = app.drain_outbound();
+        app.on_key(key(KeyCode::Enter), now);
+        let cmds = app.drain_outbound();
+        let send_to = cmds.iter().find_map(|c| match c {
+            NetCommand::SendMessage { to, .. } => Some(to.clone()),
+            _ => None,
+        });
+        assert_eq!(send_to, Some(vec!["/".to_owned(), "iam-bea2".to_owned()]));
+
+        // Now test reverse deletion order: pick both, delete `@Bea Smith`, leave `@Bea`.
+        app.composer.set("");
+        app.active_mentions.clear();
+        app.on_key(key(KeyCode::Char('@')), now);
+        app.on_key(key(KeyCode::Enter), now); // @Bea
+        app.on_key(key(KeyCode::Char('@')), now);
+        app.on_key(key(KeyCode::Down), now);
+        app.on_key(key(KeyCode::Enter), now); // @Bea Smith
+        app.composer.set("@Bea only bea");
+        app.after_composer_edit();
+        assert_eq!(app.active_mentions.len(), 1);
+        assert_eq!(app.active_mentions[0].actor_id, "iam-bea1");
+
+        // A manually typed `@Bea` that was never picked addresses nobody.
+        app.composer.set("");
+        app.active_mentions.clear();
+        app.composer.set("@Bea plain text");
+        app.after_composer_edit();
+        assert!(app.active_mentions.is_empty());
+    }
+
+    #[test]
+    fn paste_after_at_updates_picker_and_enter_does_not_replace_pasted_text() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-me".into(),
+            name: "Ada".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "actors",
+                "snapshot": [
+                    {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "Dev"}
+                ]
+            })],
+            warnings: vec![],
+        });
+        app.focus = Focus::Canvas;
+        app.canvas_view = CanvasView::Chat;
+
+        app.on_key(key(KeyCode::Char('@')), now);
+        assert!(app.mention_picker.is_some());
+        app.on_paste("todo list", now);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.composer.text, "@todo list");
+
+        let _ = app.drain_outbound();
+        app.on_key(key(KeyCode::Enter), now);
+        let cmds = app.drain_outbound();
+        let sent = cmds.iter().find_map(|c| match c {
+            NetCommand::SendMessage { tldr, to, .. } => Some((tldr.clone(), to.clone())),
+            _ => None,
+        });
+        assert_eq!(sent, Some(("@todo list".to_owned(), vec!["/".to_owned()])));
+    }
+
+    #[test]
+    fn replaced_folder_while_open_clears_old_chat_updates_target_and_keeps_draft() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-me".into(),
+            name: "Ada".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        // Load `/fold` with old ID `res-old`, open it, load a message, and type a draft.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-old", "path": "/fold", "kind": "folder", "messages": {"count": 1}}
+                ],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        app.selected_index = 1; // `/fold`
+        assert!(app.open_selected_in_canvas());
+        assert_eq!(app.canvas_target.id.as_deref(), Some("res-old"));
+
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "chat:dir:/fold:self",
+                "snapshot": [{"seq": 1, "id": "m-1", "tldr": "old msg", "sender": "iam-bea", "sender_name": "Bea", "targets": ["/fold"], "created_ms": 1}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.model.chat.messages.len(), 1);
+        app.composer.set("unsent draft");
+        app.after_composer_edit();
+
+        // Replace `/fold` with `res-new` in a live snapshot.
+        let _ = app.drain_outbound();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-new", "path": "/fold", "kind": "folder", "messages": {"count": 0}}
+                ],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+
+        assert_eq!(app.canvas_target.id.as_deref(), Some("res-new"));
+        assert!(app.model.chat.messages.is_empty());
+        assert!(!app.model.chat.loaded);
+        assert_eq!(app.composer.text, "unsent draft");
+        assert!(app.active_notice().is_some());
+        let cmds = app.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::SetViews { .. })),
+            "expected live views resync after folder replacement"
+        );
+        let _ = now;
+    }
+
+    #[test]
+    fn loading_timer_fires_once_and_does_not_spin_when_no_ting_selected() {
+        let mut app = App::new(false, None);
+        // No ting selected yet -> no loading timer deadline.
+        assert_eq!(app.next_timer_deadline(), None);
+
+        // Select a ting -> loading timer is scheduled once.
+        let t0 = Instant::now();
+        seed_tree(&mut app);
+        app.chat_loading_since = Some(t0);
+        app.chat_loading_shown = false;
+        let deadline = app.next_timer_deadline();
+        assert!(deadline.is_some());
+
+        // Once the 1s delay fires in tick(), next_timer_deadline must not keep returning a past deadline.
+        let after = t0 + LOADING_DELAY + Duration::from_millis(50);
+        assert!(app.tick(after));
+        assert!(
+            app.next_timer_deadline().is_none_or(|d| d > after),
+            "loading timer should not spin after firing"
+        );
     }
 }

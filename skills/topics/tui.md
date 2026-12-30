@@ -38,6 +38,6 @@ switch tings.
 - `←`/`→` (`h`/`l`) collapse and expand folders.
 - `Ctrl+P` (or `/` in the tree or File view) opens Quick open with fuzzy path
   matching (`Names`) and Ting's own `Search`.
-- `Ctrl+J`, `Shift+Enter` or `Alt+Enter` inserts a newline in the composer.
+- `Shift+Enter`, `Ctrl+J` or `Alt+Enter` inserts a newline in the composer (`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`).
 - `?` outside text fields or `F1` anywhere shows all keys; `q` in the tree or
   `Ctrl+C` anywhere quits.

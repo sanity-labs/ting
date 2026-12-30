@@ -41,6 +41,7 @@ const NETWORK_REDRAW_INTERVAL: Duration = Duration::from_millis(160);
 const POLL_SLICE: Duration = Duration::from_millis(40);
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
@@ -185,6 +186,17 @@ impl TerminalGuard {
             return Err(e.into());
         }
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        if ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                ratatui::crossterm::event::PushKeyboardEnhancementFlags(
+                    ratatui::crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = match Terminal::new(backend) {
             Ok(t) => t,
@@ -211,6 +223,12 @@ fn restore_terminal() {
     }
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(
+            stdout,
+            ratatui::crossterm::event::PopKeyboardEnhancementFlags
+        );
+    }
     let _ = execute!(
         stdout,
         DisableMouseCapture,
