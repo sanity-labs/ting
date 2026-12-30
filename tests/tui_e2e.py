@@ -475,6 +475,49 @@ class TuiE2E(unittest.TestCase):
         ada_after = next(a for a in actors_after["items"] if a["name"] == "Ada")
         self.assertFalse(ada_after["connected"])
 
+    def test_bare_ting_launches_tui_or_prints_help(self):
+        # 1. Non-TTY -> prints help and exits with code 2.
+        proc = subprocess.run(
+            [str(BIN / "ting")],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("Usage:", proc.stderr)
+
+        # 2. TTY with agent harness env var -> prints help and exits with code 2.
+        harness_env = dict(self.env)
+        harness_env["CLAUDE_CODE_SESSION_ID"] = "session-123"
+        tui_harness = PtySession([str(BIN / "ting")], harness_env, rows=24, cols=100)
+        self.addCleanup(tui_harness.close)
+        self.assertEqual(tui_harness.wait_exit(), 2)
+        self.assertIn("Usage:", tui_harness.screen.text())
+
+        # 3. TTY with --json -> prints help and exits with code 2.
+        tui_json = PtySession([str(BIN / "ting"), "--json"], self.env, rows=24, cols=100)
+        self.addCleanup(tui_json.close)
+        self.assertEqual(tui_json.wait_exit(), 2)
+        self.assertIn("Usage:", tui_json.screen.text())
+
+        # 4. TTY without TING_TOKEN -> shows TING_TOKEN error + ting --help pointer.
+        no_token_env = {k: v for k, v in self.env.items() if k != "TING_TOKEN"}
+        tui_no_tok = PtySession([str(BIN / "ting")], no_token_env, rows=24, cols=100)
+        self.addCleanup(tui_no_tok.close)
+        self.assertNotEqual(tui_no_tok.wait_exit(), 0)
+        no_tok_text = tui_no_tok.screen.text()
+        self.assertIn("TING_TOKEN", no_tok_text)
+        self.assertIn("ting --help", no_tok_text)
+
+        # 5. Clean TTY -> opens the TUI directly and exits cleanly on `q`.
+        tui = PtySession([str(BIN / "ting")], self.env, rows=32, cols=120)
+        self.addCleanup(tui.close)
+        tui.wait_for("release-review")
+        tui.wait_for("Read-only")
+        tui.send("q")
+        self.assertEqual(tui.wait_exit(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,7 +81,7 @@ Save `current` after processing succeeds. Later edits appear on the next pass. T
 
 ## Terminal interface
 
-Run `ting tui [TING]` for a live terminal view of a ting's tree, workflow
+Run `ting` in an interactive terminal (or `ting tui [TING]`) for a live terminal view of a ting's tree, workflow
 states, file contents and node chats. With an identity it joins on open, holds
 a presence lease without advancing your feed read mark, and lets you send
 messages; without one it browses read-only. Press `Ctrl+P` (or `/`) for quick

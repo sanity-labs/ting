@@ -1,6 +1,6 @@
 # Watch a ting in the terminal
 
-`ting tui [TING]` opens a live terminal interface for browsing a ting's tree,
+`ting` (in an interactive terminal outside an agent harness session) or `ting tui [TING]` opens a live terminal interface for browsing a ting's tree,
 reading files, watching workflow states and taking part in conversations. The
 only write action it performs is sending messages; it never edits files,
 changes workflows or moves the feed read mark.

@@ -1,7 +1,14 @@
 # Terminal interface
 
-`ting tui [TING]` lets a person watch a ting live, read its files and take part
-in conversations. The only write it offers is sending messages. It never edits
+`ting` (with no subcommand in an interactive terminal outside an agent harness
+session) or `ting tui [TING]` lets a person watch a ting live, read its files
+and take part in conversations. When stdin or stdout is not a terminal,
+`--json` is set, or any agent harness session variable
+(`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`,
+`SPINOR_SESSION_ID`) is set, bare `ting` prints help to stderr and exits with
+code 2. Global options such as `--identity` work with bare `ting`; if
+`TING_TOKEN` is missing, it shows the normal error plus a pointer to
+`ting --help` without entering the alternate screen. The only write it offers is sending messages. It never edits
 files, changes workflows, manages subscriptions or moves the feed read mark.
 
 It follows the visual language of [Spinor's TUI](https://github.com/sanity-labs/spinor/blob/main/design/tui-design.md):

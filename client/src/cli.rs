@@ -8,7 +8,7 @@ use ting_skills::resources::{Action, Subscription};
     version,
     mut_subcommands = scope_help,
     about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Set TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
+    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Global options", value_parser = ["claude","codex","opencode","spinor"])]
     pub harness: Option<String>,
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub cmd: Option<Cmd>,
 }
 
 #[derive(Args)]

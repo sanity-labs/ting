@@ -20,6 +20,20 @@ pub struct Client {
     pending_warnings: std::cell::RefCell<Vec<String>>,
     page: Vec<(String, String)>,
 }
+pub const HARNESS_SESSION_VARS: &[(&str, &str)] = &[
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("codex", "CODEX_THREAD_ID"),
+    ("opencode", "OPENCODE_SESSION_ID"),
+    ("spinor", "SPINOR_SESSION_ID"),
+];
+
+/// Returns `true` when any known agent harness session variable is present.
+pub fn in_agent_session() -> bool {
+    HARNESS_SESSION_VARS
+        .iter()
+        .any(|(_, key)| env_value(key).is_some())
+}
+
 fn env_value(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
@@ -64,17 +78,19 @@ impl Client {
         let base =
             endpoint(&env_value("TING_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
         let mut page = vec![];
-        if let Cmd::List { page: options, .. }
-        | Cmd::Feed {
-            action: None,
-            page: options,
-            ..
-        }
-        | Cmd::Feed {
-            action: Some(FeedAction::Subscriptions { page: options, .. }),
-            ..
-        }
-        | Cmd::Token(Token::List(options)) = &cli.cmd
+        if let Some(
+            Cmd::List { page: options, .. }
+            | Cmd::Feed {
+                action: None,
+                page: options,
+                ..
+            }
+            | Cmd::Feed {
+                action: Some(FeedAction::Subscriptions { page: options, .. }),
+                ..
+            }
+            | Cmd::Token(Token::List(options)),
+        ) = &cli.cmd
         {
             if let Some(c) = &options.cursor {
                 page.push(("cursor".into(), c.clone()))
@@ -106,16 +122,18 @@ impl Client {
             names: !cli.json
                 && matches!(
                     cli.cmd,
-                    Cmd::Feed { .. }
-                        | Cmd::Read { .. }
-                        | Cmd::Messages { .. }
-                        | Cmd::Resource(_)
-                        | Cmd::Send { .. }
-                        | Cmd::Cp { .. }
+                    Some(
+                        Cmd::Feed { .. }
+                            | Cmd::Read { .. }
+                            | Cmd::Messages { .. }
+                            | Cmd::Resource(_)
+                            | Cmd::Send { .. }
+                            | Cmd::Cp { .. }
+                    )
                 ),
             page,
         };
-        if admin || matches!(cli.cmd, Cmd::Restricted(_)) {
+        if admin || matches!(cli.cmd, Some(Cmd::Restricted(_))) {
             return Ok(client);
         }
         // An unverified hint only suppresses ambient defaults. The server
@@ -129,18 +147,14 @@ impl Client {
             bail!("Conflicting identity selectors")
         }
         let auto = explicit.is_none() && grant.as_deref().is_none_or(|v| v == "*");
-        let delivering = matches!(cli.cmd,Cmd::Connect{ref deliver,..} if deliver!="stdout");
+        let delivering =
+            matches!(cli.cmd, Some(Cmd::Connect { ref deliver, .. }) if deliver != "stdout");
         if let Some(session) = &cli.session {
             ensure!(!session.is_empty(), "Empty session handle");
             client.session = session.clone();
             client.source = "--session".into()
         } else if auto || delivering || cli.harness.is_some() {
-            for (h, key) in [
-                ("claude", "CLAUDE_CODE_SESSION_ID"),
-                ("codex", "CODEX_THREAD_ID"),
-                ("opencode", "OPENCODE_SESSION_ID"),
-                ("spinor", "SPINOR_SESSION_ID"),
-            ] {
+            for &(h, key) in HARNESS_SESSION_VARS {
                 if cli.harness.as_ref().is_some_and(|v| v != h) {
                     continue;
                 }
@@ -180,11 +194,11 @@ impl Client {
             client.source = "TING_IDENTITY".into();
         }
         let provision = match &cli.cmd {
-            Cmd::Join { .. } | Cmd::Connect { .. } => true,
-            Cmd::Iam {
+            Some(Cmd::Join { .. } | Cmd::Connect { .. }) => true,
+            Some(Cmd::Iam {
                 profile: p,
                 action: None,
-            } => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
+            }) => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
             _ => false,
         };
         if provision && auto && client.identity.is_empty() && client.session.is_empty() {
@@ -202,7 +216,7 @@ impl Client {
         client.keys = keys::Keys::load(
             &client.base,
             selector,
-            provision || matches!(cli.cmd, Cmd::Create(_)),
+            provision || matches!(cli.cmd, Some(Cmd::Create(_))),
         )?
         .map(std::sync::Arc::new);
         Ok(client)
