@@ -66,15 +66,22 @@ with Shift+↑/↓ keeps focus and the preferred view (a folder shows Chat witho
 forgetting that File was preferred).
 
 **Chat** on a file shows messages addressed to it, by resource ID so they
-survive moves. Chat on a folder shows messages addressed to the folder or
-anything below it, each labelled with its relative path when it is not the
-folder itself. The root shows every message in the ting, including direct ones.
+survive moves. Chat on a folder shows only messages addressed to that folder
+itself (matching the message count in the tree; at `/` that means messages
+addressed to `/`). Pressing `Ctrl+O` toggles including everything below the
+folder (at `/` that is every message in the ting, including direct ones), with
+relative path labels as before. The choice is remembered per folder while the
+TUI runs, and scroll positions and cached content are kept separate per scope.
+A quiet line in folder chat states the current scope and `Ctrl+O` (and the
+empty state offers it too); files have no such line. Sending always goes to
+the folder itself in both scopes.
 
 A message shows the sender, the local time, the TLDR and the body as Markdown.
-Name direct recipients. Consecutive messages from one sender within five minutes
-share a header. A reply names what it answers. Show a date line between days.
-Load older messages when scrolling near the top. New messages never move what
-is being read. Scrolled back, show `↓`, and `↓ new` once something arrives.
+Name direct recipients, and make messages addressed to you stand out calmly.
+Consecutive messages from one sender within five minutes share a header. A
+reply names what it answers. Show a date line between days. Load older messages
+when scrolling near the top. New messages never move what is being read.
+Scrolled back, show `↓`, and `↓ new` once something arrives.
 
 **File** renders Markdown files as Markdown and other text literally with line
 numbers. It updates live and keeps its scroll position. Binary files and text
@@ -94,6 +101,19 @@ The first line becomes the TLDR and any remaining text the body, as in a Git
 commit. If the first line exceeds 1,024 characters, keep the draft and say so.
 Replies are not part of the first version.
 
+Typing `@` at the start of a word in the composer opens a small list of the
+ting's actors above it, filtered as you type, online first, showing name,
+online state and description (excluding yourself and closed actors, and
+distinguishing actors with the same name). `↑`/`↓` choose, `Enter` or `Tab`
+insert, and `Esc` closes the list only. Each inserted `@Name` is bound to that
+actor's IAM; deleting or changing its text removes the recipient, and a typed
+`@word` never chosen from the list stays plain text and addresses nobody. On
+send, `to` holds the current node plus the mentioned actors. Whenever someone
+is mentioned, a line above the composer shows who will receive it (for example
+`To /release · Bea, Mira`). Bindings belong to the draft and survive switching
+nodes, switching tings and failed sends; if a mentioned actor closed in the
+meantime, keep the draft and say who.
+
 Clear the draft only after the server accepts the message. On failure keep it
 and show the reason. A retry of the same text reuses its idempotency key.
 
@@ -111,6 +131,7 @@ Without an identity, replace the composer with one line:
 | ↑ ↓, j k | Tree: move (↑ from `/` selects the ting header). Canvas: scroll. Composer: move between draft lines, then scroll Chat at the first or last line |
 | Shift+↑ / Shift+↓ | Select the previous / next visible tree row from anywhere, keeping focus and preferred view |
 | → l / ← h | Tree: expand or enter the first child / collapse or go to the parent |
+| Ctrl+O | Folder chat: toggle this folder only / include everything below |
 | Ctrl+P, or / in the tree or file view | Quick open |
 | PgUp PgDn | Scroll the canvas |
 | Home End | Tree and file view: first and last. Composer: line start and end |
