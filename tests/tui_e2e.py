@@ -404,7 +404,8 @@ class TuiE2E(unittest.TestCase):
             f"sent message not found in {msgs}",
         )
 
-        # Mention @Luca via the @-picker and verify Luca receives it in his feed.
+        # Add Luca via the @ recipient picker and verify Luca receives it in his feed
+        # with NO `@Luca` in the message text.
         tui.send("@Lu")
         tui.wait_for("Luca")
         tui.send("\t")
@@ -413,14 +414,14 @@ class TuiE2E(unittest.TestCase):
         tui.send("\r")
         # Wait for the composer to clear (placeholder returns), confirming the send succeeded.
         tui.wait_for("Message release-review")
-        tui.wait_for("@Luca please check")
+        tui.wait_for("please check")
         feed = self.call("feed", "poll", "--wait", "0", identity="seed:luca")
         self.assertTrue(
             any(
-                ev.get("tldr") == "@Luca please check"
+                ev.get("tldr") == "please check"
                 for ev in (feed or {}).get("events", [])
             ),
-            f"direct @Luca message not found in Luca's feed: {feed}",
+            f"direct message not found in Luca's feed (or contained @Luca): {feed}",
         )
 
         # Jump to /README.md in File view and verify live content edit appears automatically.
@@ -517,6 +518,17 @@ class TuiE2E(unittest.TestCase):
         tui.wait_for("Read-only")
         tui.send("q")
         self.assertEqual(tui.wait_exit(), 0)
+
+    def test_closing_terminal_exits_promptly(self):
+        tui = self.spawn_tui(self.ting_id, cols=100, rows=28)
+        self.addCleanup(tui.close)
+        tui.wait_for("release-review")
+        # Close the master PTY fd to simulate closing the terminal window / losing SSH.
+        os.close(tui.master)
+        tui.master = -1
+        # Process must exit within a few seconds rather than spinning at 100% CPU.
+        rc = tui.proc.wait(timeout=5)
+        self.assertIsNotNone(rc)
 
 
 if __name__ == "__main__":

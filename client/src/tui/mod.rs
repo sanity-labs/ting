@@ -53,6 +53,7 @@ pub fn run(client: Client, requested_ting: Option<String>) -> Result<()> {
     let _ = UI_THREAD.set(std::thread::current().id());
     SIGNAL_STOP.store(false, Ordering::SeqCst);
     install_signal_handler();
+    spawn_tty_hangup_watcher();
 
     // Probe light/dark terminal background BEFORE raw mode or any event reader.
     let palette = theme::detect_terminal();
@@ -237,13 +238,69 @@ fn restore_terminal() {
     );
 }
 
+#[cfg(unix)]
+fn spawn_tty_hangup_watcher() {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("ting-tui-tty-watch".into())
+        .spawn(|| {
+            // Poll stdin with POLLIN (never reading from it): on macOS and Linux, poll(2)
+            // reports POLLHUP/POLLERR/POLLNVAL as soon as the controlling terminal closes.
+            let mut pfd = PollFd {
+                fd: 0,
+                events: POLLIN,
+                revents: 0,
+            };
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if !TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+                    continue;
+                }
+                pfd.revents = 0;
+                let n = unsafe { poll(&mut pfd, 1, 0) };
+                if n > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    SIGNAL_STOP.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(500));
+                    restore_terminal();
+                    std::process::exit(1);
+                }
+            }
+        });
+}
+
+#[cfg(not(unix))]
+fn spawn_tty_hangup_watcher() {}
+
 fn install_signal_handler() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static WATCHDOG: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
     let _ = ctrlc::set_handler(|| {
         SIGNAL_STOP.store(true, Ordering::SeqCst);
+        if !WATCHDOG.swap(true, Ordering::SeqCst) {
+            let _ = std::thread::Builder::new()
+                .name("ting-tui-exit".into())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_millis(600));
+                    restore_terminal();
+                    std::process::exit(1);
+                });
+        }
     });
 }
 

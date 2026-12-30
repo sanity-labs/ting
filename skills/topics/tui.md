@@ -39,5 +39,7 @@ switch tings.
 - `Ctrl+P` (or `/` in the tree or File view) opens Quick open with fuzzy path
   matching (`Names`) and Ting's own `Search`.
 - `Shift+Enter`, `Ctrl+J` or `Alt+Enter` inserts a newline in the composer (`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`).
+- `@` at the start of a word in the composer opens a recipient picker; choosing an actor removes the `@query` and adds them to the recipient line above the composer (`Backspace` at the start of the text removes the last recipient).
+- `Ctrl+O` toggles folder chat scope between this folder only and everything below.
 - `?` outside text fields or `F1` anywhere shows all keys; `q` in the tree or
   `Ctrl+C` anywhere quits.

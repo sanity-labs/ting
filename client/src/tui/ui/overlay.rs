@@ -601,7 +601,10 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
         ("Enter / Esc", "Open node · Esc to tree"),
         ("Shift+Enter / c", "Open Chat from tree"),
-        ("@ in composer", "Address a person (mention)"),
+        (
+            "@ in composer",
+            "Add recipient (Backspace at start removes)",
+        ),
         ("Ctrl+O", "Toggle folder chat scope"),
         ("Tab", "Switch Chat / File view"),
         ("↑↓ jk  ←→ hl", "Tree move/fold · Scroll"),

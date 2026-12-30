@@ -112,14 +112,18 @@ Typing `@` at the start of a word in the composer opens a small list of the
 ting's actors above it, filtered as you type, online first, showing name,
 online state and description (excluding yourself and closed actors, and
 distinguishing actors with the same name). `↑`/`↓` choose, `Enter` or `Tab`
-insert, and `Esc` closes the list only. Each inserted `@Name` is bound to that
-actor's IAM; deleting or changing its text removes the recipient, and a typed
-`@word` never chosen from the list stays plain text and addresses nobody. On
-send, `to` holds the current node plus the mentioned actors. Whenever someone
-is mentioned, a line above the composer shows who will receive it (for example
-`To /release · Bea, Mira`). Bindings belong to the draft and survive switching
-nodes, switching tings and failed sends; if a mentioned actor closed in the
-meantime, keep the draft and say who.
+adds that actor to the recipient line above the composer (for example
+`To /release · Bea, Mira`) and removes the typed `@query` from the draft —
+nothing about the recipient is inserted into the message text. `Esc` closes
+the picker and leaves what was typed as literal text; typing a space or a
+non-matching query closes it automatically, and once closed for an `@word` it
+does not reopen for that word. `@` inside a word (such as an email address)
+and pasted text never open the picker. The recipient line is the only source
+of explicit recipients alongside the current node; editing text never changes
+recipients, `Backspace` at the very start of the text removes the last
+recipient, and choosing someone already listed changes nothing. Recipients
+belong to the draft and survive switching nodes, switching tings and failed
+sends; if a recipient closed in the meantime, keep the draft and say who.
 
 Clear the draft only after the server accepts the message. On failure keep it
 and show the reason. A retry of the same text reuses its idempotency key.

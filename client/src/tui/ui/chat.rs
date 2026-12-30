@@ -168,12 +168,14 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     } else {
         0
     };
-    let to_preview_h: u16 =
-        if app.can_send() && !app.active_mentions.is_empty() && area.height >= composer_rows + 3 {
-            1
-        } else {
-            0
-        };
+    let to_preview_h: u16 = if app.can_send()
+        && !app.active_recipients.is_empty()
+        && area.height >= composer_rows + 3
+    {
+        1
+    } else {
+        0
+    };
     let picker_h: u16 = if app.composer_active()
         && let Some(ref picker) = app.mention_picker
     {
@@ -587,12 +589,18 @@ fn draw_folder_scope_line(frame: &mut Frame, area: Rect, app: &App, palette: &Pa
 }
 
 fn draw_recipient_preview(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let names: Vec<&str> = app
-        .active_mentions
+    let names: Vec<String> = app
+        .active_recipients
         .iter()
-        .map(|m| m.display_name.as_str())
+        .map(|r| app.recipient_label(r))
         .collect();
-    let label = format!(" To {} · {}", app.canvas_target.path, names.join(", "));
+    let base = format!(" To {} · {}", app.canvas_target.path, names.join(", "));
+    let hint = " · Backspace at start removes";
+    let label = if base.len() + hint.len() <= area.width as usize {
+        format!("{base}{hint}")
+    } else {
+        base
+    };
     let shown = truncate(&label, area.width as usize);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

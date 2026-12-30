@@ -173,8 +173,7 @@ impl ChatScroll {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MentionBinding {
-    pub token: String,
+pub struct Recipient {
     pub actor_id: String,
     pub display_name: String,
 }
@@ -189,7 +188,7 @@ pub struct MentionPicker {
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub text: String,
-    pub mentions: Vec<MentionBinding>,
+    pub recipients: Vec<Recipient>,
     /// `(text_that_was_sent, idempotency_key)` so retries of identical text
     /// reuse the same idempotency key.
     pub pending_key: Option<(String, String)>,
@@ -284,8 +283,9 @@ pub struct App {
     pub file_loading_shown: bool,
 
     pub composer: Composer,
-    pub active_mentions: Vec<MentionBinding>,
+    pub active_recipients: Vec<Recipient>,
     pub mention_picker: Option<MentionPicker>,
+    pub dismissed_mention_start: Option<usize>,
     pub folder_scope_below: BTreeSet<(String, String)>,
     pub drafts: HashMap<(String, String), Draft>,
     pub notice: Option<Notice>,
@@ -356,8 +356,9 @@ impl App {
             chat_loading_shown: false,
             file_loading_shown: false,
             composer,
-            active_mentions: Vec::new(),
+            active_recipients: Vec::new(),
             mention_picker: None,
+            dismissed_mention_start: None,
             folder_scope_below: BTreeSet::new(),
             drafts: HashMap::new(),
             notice: None,
@@ -845,8 +846,9 @@ impl App {
                         if is_current {
                             if self.composer.text == sent_text {
                                 self.composer.clear();
-                                self.active_mentions.clear();
+                                self.active_recipients.clear();
                                 self.mention_picker = None;
+                                self.dismissed_mention_start = None;
                             }
                             self.drafts.remove(&full_key);
                             self.chat_scroll.jump_bottom();
@@ -855,7 +857,7 @@ impl App {
                             d.pending_key = None;
                             if d.text == sent_text {
                                 d.text.clear();
-                                d.mentions.clear();
+                                d.recipients.clear();
                             }
                         }
                         if self
@@ -872,7 +874,7 @@ impl App {
                             .drafts
                             .get(&full_key)
                             .map(|d| {
-                                d.mentions
+                                d.recipients
                                     .iter()
                                     .filter(|m| {
                                         reason.contains(&m.actor_id)
@@ -1175,7 +1177,10 @@ impl App {
         }
         if self.composer_active() {
             self.composer.paste(text);
-            self.after_composer_edit();
+            self.mention_picker = None;
+            self.dismissed_mention_start = None;
+            self.sync_active_draft();
+            self.clear_transient_notice();
         }
     }
 
@@ -1257,6 +1262,8 @@ impl App {
                 return;
             }
             if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                self.dismissed_mention_start =
+                    self.mention_picker.as_ref().map(|p| p.trigger_start);
                 self.mention_picker = None;
                 return;
             }
@@ -1987,8 +1994,14 @@ impl App {
                 self.update_mention_picker();
             }
             (KeyCode::Backspace, KeyModifiers::NONE) => {
-                self.composer.backspace();
-                self.after_composer_edit();
+                if self.composer.cursor_byte_offset() == 0 && !self.active_recipients.is_empty() {
+                    self.active_recipients.pop();
+                    self.sync_active_draft();
+                    self.clear_transient_notice();
+                } else {
+                    self.composer.backspace();
+                    self.after_composer_edit();
+                }
             }
             (KeyCode::Delete, KeyModifiers::NONE) => {
                 self.composer.delete();
@@ -2650,49 +2663,26 @@ impl App {
             > 1
     }
 
-    fn mention_token_for(&self, actor: &crate::tui::model::ActorRow) -> String {
-        if self.has_duplicate_actor_name(&actor.name) {
-            let short: String = actor.id.chars().take(7).collect();
-            format!("@{} ({short})", actor.name)
+    pub fn recipient_label(&self, r: &Recipient) -> String {
+        let same_name = self.has_duplicate_actor_name(&r.display_name)
+            || self
+                .active_recipients
+                .iter()
+                .filter(|other| other.display_name.eq_ignore_ascii_case(&r.display_name))
+                .count()
+                > 1;
+        if same_name {
+            let short: String = r.actor_id.chars().take(7).collect();
+            format!("{} ({short})", r.display_name)
         } else {
-            format!("@{}", actor.name)
+            r.display_name.clone()
         }
     }
 
     fn after_composer_edit(&mut self) {
-        self.reconcile_mentions();
         self.update_mention_picker();
         self.sync_active_draft();
         self.clear_transient_notice();
-    }
-
-    fn reconcile_mentions(&mut self) {
-        let text = &self.composer.text;
-        let mut order: Vec<usize> = (0..self.active_mentions.len()).collect();
-        // Match longest tokens first so `@Bea Smith` claims its span before `@Bea`.
-        order.sort_by(|&a, &b| {
-            self.active_mentions[b]
-                .token
-                .len()
-                .cmp(&self.active_mentions[a].token.len())
-                .then_with(|| a.cmp(&b))
-        });
-        let mut claimed: Vec<(usize, usize)> = Vec::new();
-        let mut keep = vec![false; self.active_mentions.len()];
-        for idx in order {
-            if let Some(span) =
-                find_unclaimed_token_at_boundary(text, &self.active_mentions[idx].token, &claimed)
-            {
-                claimed.push(span);
-                keep[idx] = true;
-            }
-        }
-        let mut i = 0;
-        self.active_mentions.retain(|_| {
-            let k = keep[i];
-            i += 1;
-            k
-        });
     }
 
     fn update_mention_picker(&mut self) {
@@ -2703,27 +2693,38 @@ impl App {
             .rfind(|c: char| c.is_whitespace())
             .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
             .unwrap_or(0);
+        if self
+            .dismissed_mention_start
+            .is_some_and(|s| s != word_start)
+        {
+            self.dismissed_mention_start = None;
+        }
         let word = &before[word_start..];
         if let Some(filter) = word.strip_prefix('@') {
+            if self.dismissed_mention_start == Some(word_start) {
+                self.mention_picker = None;
+                return;
+            }
             let count = self.mention_candidates(filter).len();
+            if count == 0 {
+                self.mention_picker = None;
+                self.dismissed_mention_start = Some(word_start);
+                return;
+            }
             let prev_sel = self
                 .mention_picker
                 .as_ref()
                 .filter(|p| p.trigger_start == word_start)
                 .map(|p| p.selected)
                 .unwrap_or(0);
-            let selected = if count == 0 {
-                0
-            } else {
-                prev_sel.min(count - 1)
-            };
             self.mention_picker = Some(MentionPicker {
                 trigger_start: word_start,
                 filter: filter.to_owned(),
-                selected,
+                selected: prev_sel.min(count - 1),
             });
         } else {
             self.mention_picker = None;
+            self.dismissed_mention_start = None;
         }
     }
 
@@ -2736,34 +2737,36 @@ impl App {
             self.mention_picker = None;
             return;
         };
-        let token = self.mention_token_for(&actor);
         let cursor = self.composer.cursor_byte_offset();
-        let replacement = format!("{token} ");
+        // Remove the typed `@query` from the draft; nothing about the recipient enters the text.
         self.composer
-            .replace_byte_range(picker.trigger_start, cursor, &replacement);
-        if !self.active_mentions.iter().any(|m| m.actor_id == actor.id) {
-            self.active_mentions.push(MentionBinding {
-                token,
+            .replace_byte_range(picker.trigger_start, cursor, "");
+        if !self
+            .active_recipients
+            .iter()
+            .any(|r| r.actor_id == actor.id)
+        {
+            self.active_recipients.push(Recipient {
                 actor_id: actor.id,
                 display_name: actor.name,
             });
         }
         self.mention_picker = None;
-        self.reconcile_mentions();
+        self.dismissed_mention_start = None;
         self.sync_active_draft();
         self.clear_transient_notice();
     }
 
     fn load_active_draft(&mut self) {
-        let (draft_text, mentions) = self
+        let (draft_text, recipients) = self
             .current_draft_key()
             .and_then(|k| self.drafts.get(&k))
-            .map(|d| (d.text.clone(), d.mentions.clone()))
+            .map(|d| (d.text.clone(), d.recipients.clone()))
             .unwrap_or_default();
         self.composer.set(&draft_text);
-        self.active_mentions = mentions;
+        self.active_recipients = recipients;
         self.mention_picker = None;
-        self.reconcile_mentions();
+        self.dismissed_mention_start = None;
     }
 
     fn sync_active_draft(&mut self) {
@@ -2773,7 +2776,7 @@ impl App {
         if self.composer.text.is_empty() {
             if let Some(d) = self.drafts.get_mut(&key) {
                 d.text.clear();
-                d.mentions.clear();
+                d.recipients.clear();
                 if !d.sending {
                     d.pending_key = None;
                 }
@@ -2781,7 +2784,7 @@ impl App {
         } else {
             let entry = self.drafts.entry(key).or_default();
             entry.text = self.composer.text.clone();
-            entry.mentions = self.active_mentions.clone();
+            entry.recipients = self.active_recipients.clone();
         }
     }
 
@@ -2850,11 +2853,10 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| self.canvas_target.path.clone())
         };
-        self.reconcile_mentions();
         let mut to = vec![primary_to];
-        for m in &self.active_mentions {
-            if !to.iter().any(|existing| existing == &m.actor_id) {
-                to.push(m.actor_id.clone());
+        for r in &self.active_recipients {
+            if !to.iter().any(|existing| existing == &r.actor_id) {
+                to.push(r.actor_id.clone());
             }
         }
 
@@ -3089,7 +3091,7 @@ impl App {
                 } else {
                     if self.composer_active() {
                         parts.push("Enter send");
-                        parts.push("@ mention");
+                        parts.push("@ recipient");
                         parts.push("Ctrl+J newline");
                     }
                     parts.push("↑↓ scroll");
@@ -3106,37 +3108,6 @@ impl App {
 
 /// Split composer text into `(tldr, Option<body>)` like a Git commit message:
 /// first line is TLDR, remaining lines (stripping leading blank lines) are body.
-fn find_unclaimed_token_at_boundary(
-    text: &str,
-    token: &str,
-    claimed: &[(usize, usize)],
-) -> Option<(usize, usize)> {
-    if token.is_empty() {
-        return None;
-    }
-    let mut start = 0;
-    while let Some(pos) = text[start..].find(token) {
-        let abs = start + pos;
-        let after = abs + token.len();
-        let overlaps = claimed.iter().any(|&(cs, ce)| abs < ce && after > cs);
-        let before_ok = abs == 0
-            || text[..abs]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace());
-        let after_ok = after == text.len()
-            || text[after..].chars().next_back().is_none()
-            || text[after..].chars().next().is_some_and(|c| {
-                c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?')
-            });
-        if !overlaps && before_ok && after_ok {
-            return Some((abs, after));
-        }
-        start = abs + token.chars().next().map_or(1, char::len_utf8);
-    }
-    None
-}
-
 pub fn split_tldr_body(raw: &str) -> (String, Option<String>) {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     match normalized.split_once('\n') {
@@ -3538,7 +3509,7 @@ mod tests {
     }
 
     #[test]
-    fn mention_picker_binds_actors_sends_recipients_and_removes_on_edit() {
+    fn recipient_picker_adds_removes_and_sends_without_inserting_at_name_in_text() {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "i-self".into(),
@@ -3554,6 +3525,7 @@ mod tests {
                 "snapshot": [
                     {"id": "i-self", "name": "Simen", "kind": "human", "connected": true},
                     {"id": "i-bea", "name": "Bea", "kind": "human", "connected": true, "description": "Release lead"},
+                    {"id": "i-mira", "name": "Mira", "kind": "agent", "connected": true, "description": "Reviewer"},
                     {"id": "i-closed", "name": "Old", "kind": "human", "connected": false, "closed_ms": 12345}
                 ]
             })],
@@ -3565,51 +3537,80 @@ mod tests {
         // Type `@B` -> picker opens with Bea only (self and closed excluded).
         app.on_key(key(KeyCode::Char('@')), t0);
         app.on_key(key(KeyCode::Char('B')), t0);
-        let picker = app.mention_picker.as_ref().expect("mention picker open");
+        let picker = app.mention_picker.as_ref().expect("picker open");
         let cands = app.mention_candidates(&picker.filter);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].id, "i-bea");
 
-        // Tab inserts `@Bea ` and binds `i-bea`.
+        // Tab removes `@B` from the draft and adds Bea to recipients (no `@Bea` in text).
         app.on_key(key(KeyCode::Tab), t0);
         assert!(app.mention_picker.is_none());
-        assert_eq!(app.composer.text, "@Bea ");
-        assert_eq!(app.active_mentions.len(), 1);
-        assert_eq!(app.active_mentions[0].actor_id, "i-bea");
+        assert_eq!(app.composer.text, "");
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.active_recipients[0].actor_id, "i-bea");
 
-        // Plain typed `@ghost` never chosen from picker addresses nobody.
-        for ch in "check @ghost".chars() {
+        // Choosing Bea again changes nothing (no duplicate).
+        app.on_key(key(KeyCode::Char('@')), t0);
+        app.on_key(key(KeyCode::Char('B')), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.composer.text, "");
+
+        // Add Mira too, then type body text; editing text never changes recipients.
+        app.on_key(key(KeyCode::Char('@')), t0);
+        app.on_key(key(KeyCode::Char('M')), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert_eq!(app.active_recipients.len(), 2);
+        for ch in "please check".chars() {
             app.on_key(key(KeyCode::Char(ch)), t0);
         }
-        // Close picker opened by `@ghost` with Esc (stays on canvas!).
-        app.on_key(key(KeyCode::Esc), t0);
-        assert_eq!(app.focus, Focus::Canvas);
-        assert!(app.mention_picker.is_none());
-        assert_eq!(app.active_mentions.len(), 1);
+        assert_eq!(app.composer.text, "please check");
+        assert_eq!(app.active_recipients.len(), 2);
 
-        // Send -> `to` holds `["/", "i-bea"]` (not `@ghost`).
+        // Backspace at the very start of the text removes the last recipient (Mira).
+        app.on_key(key(KeyCode::Home), t0);
+        app.on_key(key(KeyCode::Backspace), t0);
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.active_recipients[0].actor_id, "i-bea");
+        assert_eq!(app.composer.text, "please check");
+
+        // Send -> `to` holds `["/", "i-bea"]`, `tldr` is `"please check"` (no `@Name`), `body` is None.
         app.outbound.clear();
         app.on_key(key(KeyCode::Enter), t0);
-        let sent_to = app.outbound.iter().find_map(|c| match c {
-            NetCommand::SendMessage { to, .. } => Some(to.clone()),
+        let sent = app.outbound.iter().find_map(|c| match c {
+            NetCommand::SendMessage { to, tldr, body, .. } => {
+                Some((to.clone(), tldr.clone(), body.clone()))
+            }
             _ => None,
         });
-        assert_eq!(sent_to, Some(vec!["/".to_owned(), "i-bea".to_owned()]));
+        assert_eq!(
+            sent,
+            Some((
+                vec!["/".to_owned(), "i-bea".to_owned()],
+                "please check".to_owned(),
+                None
+            ))
+        );
 
-        // Simulate failed send -> draft and mention binding survive.
+        // Failed send keeps draft and recipients.
         app.apply_net_event(NetEvent::SendResult {
             ting_id: "t-61tyx".into(),
             draft_key: "/".into(),
             sent_text: app.composer.text.clone(),
             result: Err("actor i-bea is closed".into()),
         });
-        assert_eq!(app.active_mentions.len(), 1);
-        assert!(app.notice.as_ref().unwrap().text.contains("Bea"));
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.composer.text, "please check");
 
-        // Editing `@Bea` removes the binding.
-        app.composer.set("@Be check");
-        app.after_composer_edit();
-        assert!(app.active_mentions.is_empty());
+        // Successful send clears both text and recipients.
+        app.apply_net_event(NetEvent::SendResult {
+            ting_id: "t-61tyx".into(),
+            draft_key: "/".into(),
+            sent_text: app.composer.text.clone(),
+            result: Ok(()),
+        });
+        assert!(app.active_recipients.is_empty());
+        assert!(app.composer.text.is_empty());
     }
 
     #[test]
@@ -4241,7 +4242,7 @@ mod tests {
     }
 
     #[test]
-    fn deleted_prefix_mention_does_not_receive_message_when_longer_mention_remains() {
+    fn at_picker_never_gets_in_the_way_of_literal_at_text() {
         let mut app = App::new(true, Some("t-61tyx".into()));
         let now = Instant::now();
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
@@ -4256,8 +4257,7 @@ mod tests {
             changes: vec![json!({
                 "view": "actors",
                 "snapshot": [
-                    {"id": "iam-bea1", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "One"},
-                    {"id": "iam-bea2", "name": "Bea Smith", "kind": "agent", "connected": true, "active": true, "description": "Two"}
+                    {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "Dev"}
                 ]
             })],
             warnings: vec![],
@@ -4265,49 +4265,58 @@ mod tests {
         app.focus = Focus::Canvas;
         app.canvas_view = CanvasView::Chat;
 
-        // Pick Bea, then Bea Smith.
-        app.on_key(key(KeyCode::Char('@')), now);
-        app.on_key(key(KeyCode::Enter), now); // @Bea
-        app.on_key(key(KeyCode::Char('@')), now);
-        app.on_key(key(KeyCode::Down), now);
-        app.on_key(key(KeyCode::Enter), now); // @Bea Smith
-        assert_eq!(app.active_mentions.len(), 2);
+        // 1. `@` inside a word (email address) never opens the picker.
+        for ch in "user@example.com".chars() {
+            app.on_key(key(KeyCode::Char(ch)), now);
+            assert!(app.mention_picker.is_none());
+        }
+        assert_eq!(app.composer.text, "user@example.com");
 
-        // Delete `@Bea ` from the start, leaving `@Bea Smith only smith`.
-        app.composer.set("@Bea Smith only smith");
+        // 2. Esc closes picker, leaves `@B` literal, and does not reopen while editing that word.
+        app.composer.set("");
+        app.on_key(key(KeyCode::Char('@')), now);
+        assert!(app.mention_picker.is_some());
+        app.on_key(key(KeyCode::Esc), now);
+        assert!(app.mention_picker.is_none());
+        app.on_key(key(KeyCode::Char('B')), now);
+        assert!(
+            app.mention_picker.is_none(),
+            "dismissed @word must not reopen"
+        );
+        assert_eq!(app.composer.text, "@B");
+
+        // 3. Space closes picker, leaving text untouched.
+        app.composer.set("");
         app.after_composer_edit();
-        assert_eq!(app.active_mentions.len(), 1);
-        assert_eq!(app.active_mentions[0].actor_id, "iam-bea2");
+        app.on_key(key(KeyCode::Char('@')), now);
+        assert!(app.mention_picker.is_some());
+        app.on_key(key(KeyCode::Char(' ')), now);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.composer.text, "@ ");
 
-        // Send and verify only `iam-bea2` is in `to`.
+        // 4. Non-matching query auto-closes picker, does not reopen for that word, and Enter sends.
+        app.composer.set("");
+        app.on_key(key(KeyCode::Char('@')), now);
+        assert!(app.mention_picker.is_some());
+        app.on_key(key(KeyCode::Char('z')), now);
+        assert!(app.mention_picker.is_none());
+        // Backspacing `z` back to `@` stays closed for that word.
+        app.on_key(key(KeyCode::Backspace), now);
+        assert!(app.mention_picker.is_none());
         let _ = app.drain_outbound();
         app.on_key(key(KeyCode::Enter), now);
         let cmds = app.drain_outbound();
-        let send_to = cmds.iter().find_map(|c| match c {
-            NetCommand::SendMessage { to, .. } => Some(to.clone()),
+        let sent = cmds.iter().find_map(|c| match c {
+            NetCommand::SendMessage { tldr, to, .. } => Some((tldr.clone(), to.clone())),
             _ => None,
         });
-        assert_eq!(send_to, Some(vec!["/".to_owned(), "iam-bea2".to_owned()]));
+        assert_eq!(sent, Some(("@".to_owned(), vec!["/".to_owned()])));
 
-        // Now test reverse deletion order: pick both, delete `@Bea Smith`, leave `@Bea`.
+        // 5. Pasted `@Bea` never opens the picker.
         app.composer.set("");
-        app.active_mentions.clear();
-        app.on_key(key(KeyCode::Char('@')), now);
-        app.on_key(key(KeyCode::Enter), now); // @Bea
-        app.on_key(key(KeyCode::Char('@')), now);
-        app.on_key(key(KeyCode::Down), now);
-        app.on_key(key(KeyCode::Enter), now); // @Bea Smith
-        app.composer.set("@Bea only bea");
-        app.after_composer_edit();
-        assert_eq!(app.active_mentions.len(), 1);
-        assert_eq!(app.active_mentions[0].actor_id, "iam-bea1");
-
-        // A manually typed `@Bea` that was never picked addresses nobody.
-        app.composer.set("");
-        app.active_mentions.clear();
-        app.composer.set("@Bea plain text");
-        app.after_composer_edit();
-        assert!(app.active_mentions.is_empty());
+        app.on_paste("@Bea", now);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.composer.text, "@Bea");
     }
 
     #[test]
