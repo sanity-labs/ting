@@ -341,7 +341,10 @@ impl Tree {
                     thread,
                     reply,
                 } => {
-                    tx.execute("INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id) VALUES(?,'message',?,?,?,?,?,?)",params![mid,self.actor,at,thread,reply,tldr,resources.first()])?;
+                    tx.prepare_cached(
+                        "INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id)
+                         VALUES(?,'message',?,?,?,?,?,?)"
+                    )?.execute(params![mid, self.actor, at, thread, reply, tldr, resources.first()])?;
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
                         if resources.is_empty() {
@@ -353,23 +356,17 @@ impl Tree {
                         } else {
                             self.check_actor(reg, actor)?;
                         }
-                        tx.execute(
-                            "INSERT INTO event_recipients VALUES(?,?)",
-                            params![seq, actor],
-                        )?;
+                        tx.prepare_cached("INSERT INTO event_recipients VALUES(?,?)")?
+                            .execute(params![seq, actor])?;
                     }
                     for rid in resources {
                         let p = Self::live(tx, rid)?;
-                        tx.execute(
-                            "INSERT INTO event_targets VALUES(?,?,?)",
-                            params![seq, rid, p],
-                        )?;
+                        tx.prepare_cached("INSERT INTO event_targets VALUES(?,?,?)")?
+                            .execute(params![seq, rid, p])?;
                     }
                     if let Some(body) = body {
-                        tx.execute(
-                            "INSERT INTO event_bodies(event_seq,body) VALUES(?,?)",
-                            params![seq, body],
-                        )?;
+                        tx.prepare_cached("INSERT INTO event_bodies(event_seq,body) VALUES(?,?)")?
+                            .execute(params![seq, body])?;
                     }
                 }
             }

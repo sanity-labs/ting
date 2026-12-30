@@ -28,23 +28,30 @@ impl Record {
         } else {
             "subscription.ended"
         };
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
-            params![id("evt-", 12), kind, actor, at, self.target],
-        )?;
+        )?
+        .execute(params![id("evt-", 12), kind, actor, at, self.target])?;
         let seq = tx.last_insert_rowid();
         let changed = if start {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO subscriptions(id,actor,target,glob,because,start_seq,filters)
                 VALUES(?1,?2,?3,ting_is_glob(?3),?4,?5,?6)
                 ON CONFLICT(actor,target,filters) WHERE end_seq IS NULL DO NOTHING",
-                params![self.id, actor, self.target, self.because, seq, &self.events],
             )?
+            .execute(params![
+                self.id,
+                actor,
+                self.target,
+                self.because,
+                seq,
+                &self.events
+            ])?
         } else {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE subscriptions SET end_seq=? WHERE id=? AND actor=? AND end_seq IS NULL",
-                params![seq, self.id, actor],
             )?
+            .execute(params![seq, self.id, actor])?
         };
         if changed == 0 {
             return Err(conflict("Subscription changed during execution. Retry"));

@@ -60,11 +60,12 @@ impl Tree {
         }
         policy::require(self.policy.users.allows(a))?;
         identity::live(reg, a)?;
-        if !reg.query_row(
-            "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
-            params![self.ting, a],
-            |r| r.get::<_, bool>(0),
-        )? && !sessions::active(reg, &self.ting, a)?
+        if !reg
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+            )?
+            .query_row(params![self.ting, a], |r| r.get::<_, bool>(0))?
+            && !sessions::active(reg, &self.ting, a)?
         {
             return Err(invalid("Actor is not a ting member"));
         }

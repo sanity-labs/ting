@@ -81,7 +81,11 @@ def benchmark(t):
         while time.monotonic() < until:
             rows = post("automation", op="runs")["items"]
             assert not any(r["status"] in ("failed", "skipped") for r in rows), rows
-            if len(rows) == count and rows[0]["status"] == status:
+            if (
+                len(rows) == count
+                and rows[0]["status"] == status
+                and all(r["status"] == "succeeded" for r in rows[1:])
+            ):
                 return rows
             time.sleep(0.005)
         raise AssertionError(rows)
@@ -143,13 +147,16 @@ END""")
     wait(5, "running")
     execute("echo x >/quick")
     i = 0
-    while True:
+    until = time.monotonic() + 9
+    while time.monotonic() < until:
         probe(i, latencies)
         i += 1
         rows = post("automation", op="runs")["items"]
         if len(rows) == 6 and rows[1]["status"] != "running":
             break
         time.sleep(0.003)
+    else:
+        raise AssertionError(rows)
     fast, slow = wait(6)[:2]
     assert fast["name"] == "quick" and slow["status"] == "succeeded"
     assert (

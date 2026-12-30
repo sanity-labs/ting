@@ -303,6 +303,27 @@ def loop(event):
         self.shell("echo again >/two")
         self.assertEqual(self.wait_runs(14)[0]["status"], "succeeded")
 
+    def test_automation_loop_isolation(self):
+        self.automation_setup()
+        original = self.ting_id
+        self.install('@subscribe("/tick")\ndef check(e): print("healthy")')
+        self.ting_id = self.call("create", "--title", "Loop")["id"]
+        self.automation_setup()
+        self.install(
+            """from pathlib import Path
+@subscribe("/tick")
+def check(e):
+    Path("/tick").write_text(e.id)""",
+            allow=["resource.write"],
+        )
+        self.shell("echo start >/tick")
+        self.wait_runs(13)
+        self.assertEqual(self.automation("status")["state"], "stopped")
+        self.ting_id = original
+        self.shell("echo start >/tick")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        self.assertEqual(self.automation("status")["state"], "running")
+
     def test_automation_signaling_and_receipts(self):
         self.automation_setup()
         self.shell("mkdir /project; echo test >/project/design")

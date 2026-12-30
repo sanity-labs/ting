@@ -80,18 +80,18 @@ pub(crate) fn reply_address(
 pub(crate) fn published(state: &App, ting: &str, sender: Option<&str>, ts: i64) -> Result<()> {
     let db = state.db()?;
     if let Some(sender) = sender {
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO participation(ting_id,agent_id,last_activity_ms) VALUES(?,?,?)
          ON CONFLICT(ting_id,agent_id) DO UPDATE SET last_activity_ms=excluded.last_activity_ms
          WHERE last_activity_ms < excluded.last_activity_ms",
-            params![ting, sender, ts],
-        )?;
+        )?
+        .execute(params![ting, sender, ts])?;
     }
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO activity VALUES(?,1)
          ON CONFLICT(ting_id) DO UPDATE SET revision=revision+1",
-        [ting],
-    )?;
+    )?
+    .execute([ting])?;
 
     Ok(())
 }
