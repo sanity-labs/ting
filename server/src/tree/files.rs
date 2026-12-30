@@ -103,7 +103,7 @@ impl NoneMatch {
         match self {
             Self::None => false,
             Self::Any => true,
-            Self::Tags(tags) => tags.iter().any(|t| t == digest),
+            Self::Tags(tags) => tags.iter().any(|t| t.eq_ignore_ascii_case(digest)),
         }
     }
 }
@@ -220,7 +220,7 @@ fn validate_hash(s: &str) -> Result<String> {
     if blake3::Hash::from_hex(s).is_err() {
         return Err(invalid("Expected 64 hexadecimal digits per BLAKE3 digest"));
     }
-    Ok(s.to_owned())
+    Ok(s.to_ascii_lowercase())
 }
 
 fn check_condition(path: &str, condition: &Condition, existing: Option<&Node>) -> Option<Value> {
@@ -239,7 +239,7 @@ fn check_condition(path: &str, condition: &Condition, existing: Option<&Node>) -
             })
         }),
         Condition::Match(expected) => {
-            if actual == Some(expected.as_str()) {
+            if actual.is_some_and(|a| a.eq_ignore_ascii_case(expected)) {
                 None
             } else {
                 Some(json!({
@@ -397,7 +397,7 @@ impl Tree {
         }
         for (op, existing) in &evaluated {
             if matches!(op, BatchOp::Delete { .. }) && existing.is_none() {
-                return Err(missing());
+                return Err(Error(404, "not_found", format!("Not found: {}", op.path())));
             }
         }
 
@@ -407,6 +407,11 @@ impl Tree {
             match op {
                 BatchOp::Check { .. } => {}
                 BatchOp::Put { path, content, .. } => {
+                    if content.len() > BUDGET.saturating_sub(self.bytes) {
+                        return Err(invalid(format!(
+                            "{path} exceeds the 8 MiB staging limit. Use transfers instead."
+                        )));
+                    }
                     let existing_rev = existing.as_ref().map_or(0, |n| n.rev);
                     if existing.is_none() {
                         self.ensure_parent(&path)?;
@@ -670,7 +675,7 @@ mod tests {
 
         assert_eq!(parse_if_none_match_get(None).unwrap(), NoneMatch::None);
         assert_eq!(parse_if_none_match_get(Some("*")).unwrap(), NoneMatch::Any);
-        let list = parse_if_none_match_get(Some("\"aaa\", W/\"bbb\", \"ccc\"")).unwrap();
+        let list = parse_if_none_match_get(Some("\"aaa\", W/\"BBB\", \"ccc\"")).unwrap();
         assert!(list.matches("aaa"));
         assert!(list.matches("bbb"));
         assert!(list.matches("ccc"));
@@ -678,6 +683,9 @@ mod tests {
         assert!(parse_if_none_match_get(Some("w/\"bbb\"")).is_err());
         assert!(parse_if_none_match_get(Some("\"aaa\",")).is_err());
         assert!(parse_if_none_match_get(Some("*, \"aaa\"")).is_err());
+
+        let h = blake3::hash(b"upper").to_hex().to_string();
+        assert_eq!(validate_hash(&h.to_ascii_uppercase()).unwrap(), h);
     }
 
     #[test]

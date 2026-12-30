@@ -4038,10 +4038,14 @@ echo text >'/docs/[draft].md'
         self.raw_http("GET", f"tings/{u}/files/app/new.json", identity=who, code=404)
         self.assertEqual(self.raw_http("GET", f"tings/{u}/files/app/c.json", identity=who)[0], b"three")
 
-        # Validation: check without if_match, duplicate paths, condition headers on batch -> 422.
+        # Validation: check without if_match, misspelled if_match, duplicate paths, condition headers on batch -> 422.
         self.http("POST", f"tings/{u}/files", {
             "changes": [{"op": "check", "path": "/app/a.json"}],
         }, identity=who, code=422)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/typo.json", "content": "nope", "ifMatch": None}],
+        }, identity=who, code=422)
+        self.raw_http("GET", f"tings/{u}/files/app/typo.json", identity=who, code=404)
         self.http("POST", f"tings/{u}/files", {
             "changes": [
                 {"op": "put", "path": "/app/a.json", "content": "1"},
@@ -4051,6 +4055,32 @@ echo text >'/docs/[draft].md'
         self.http("POST", f"tings/{u}/files", {
             "changes": [{"op": "put", "path": "/app/x.json", "content": "1"}],
         }, identity=who, code=422, **{"If-Match": f'"{ha}"'})
+
+        # Batch delete of a missing file returns 404 naming the missing path.
+        missing_del = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "delete", "path": "/app/no-such-file.json"}],
+        }, identity=who, code=404)
+        self.assertIn("/app/no-such-file.json", missing_del["message"])
+
+        # Upper-case hex hashes are accepted consistently in headers and batches.
+        self.raw_http(
+            "GET", f"tings/{u}/files/app/a.json", identity=who, code=304,
+            **{"If-None-Match": f'"{ha.upper()}"'},
+        )
+        upper_b = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "check", "path": "/app/a.json", "if_match": ha.upper()},
+                {"op": "put", "path": "/app/a.json", "content": "one-u", "if_match": ha.upper()},
+            ],
+        }, identity=who, code=422)  # duplicate path rejected before check
+        upper_ok = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "check", "path": "/app/a.json", "if_match": ha.upper()}],
+        }, identity=who)
+        self.assertEqual(upper_ok["files"], [])
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/a.json", b"one", identity=who, code=200,
+            **{"If-Match": f'"{ha.upper()}"'},
+        )
 
         # Restricted tokens: read-only allows GET/HEAD and blocks writes; write-only without read blocks all.
         ro = self.restrict(identity=who, tings=[u], actions=["resource.read"])
