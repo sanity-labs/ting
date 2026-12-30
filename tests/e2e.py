@@ -921,7 +921,9 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertEqual([e["type"] for e in right],
                          ["workflow.updated","message","workflow.completed"])
         self.assertEqual(left[-1]["id"], right[0]["id"])
-        self.assertEqual(right[-1]["workflow"], {"id":task,"state":"completed"})
+        done = right[-1]["workflow"]
+        self.assertEqual((done["id"], done["state"]), (task, "completed"))
+        self.assertEqual((done["assignee"], done["description"]), (c, None))
         for actor, events in [("b",left),("c",right)]:
             self.assertEqual(self.call("feed","subscriptions",actor=actor)["items"], [])
             for event in events:

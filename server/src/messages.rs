@@ -124,7 +124,7 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
-                value["workflow"]=db.prepare_cached("SELECT id,state FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?})))?;
+                value["workflow"]=db.prepare_cached("SELECT id,state,assignee,description FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"assignee":r.get::<_,Option<String>>(2)?,"description":r.get::<_,Option<String>>(3)?})))?;
             }
         }
         if value["sender"].as_str().is_some_and(|a|a.starts_with("automation-") || a=="system")
@@ -160,6 +160,14 @@ pub fn recipients(req: &Call, a: &str, rows: &mut [Value]) {
         for row in rows {
             if let Some(to) = row["to"].as_array_mut() {
                 to.retain(|v| v.as_str().is_some_and(|id| id == a || users.allows(id)));
+            }
+            // A workflow assignee is as visible as a recipient.
+            if let Some(w) = row["workflow"].as_object_mut()
+                && w.get("assignee")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id != a && !users.allows(id))
+            {
+                w.insert("assignee".into(), Value::Null);
             }
         }
     }

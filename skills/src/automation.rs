@@ -110,6 +110,21 @@ pub enum Automation {
         #[serde(default)]
         apply: bool,
     },
+    /// Run a handler on a past event. Dry run unless --apply is given
+    Test {
+        /// Automation name without .py
+        name: String,
+        /// Event ledger sequence or ID (evt-… or msg-…)
+        #[arg(long)]
+        event: String,
+        /// Handler function name, when the automation has several
+        #[arg(long)]
+        handler: Option<String>,
+        /// Commit the effects as a run with trigger "test"
+        #[arg(long)]
+        #[serde(default)]
+        apply: bool,
+    },
     /// Preview current matching resources. Add --apply to evaluate them
     Reconcile {
         /// Automation name without .py

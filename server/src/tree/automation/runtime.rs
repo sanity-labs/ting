@@ -204,97 +204,154 @@ fn input(t: &Tree, job: &Job) -> Result {
 pub(super) fn execute(app: &App, ting: &str, job: &Job) -> Result<()> {
     let mut data = json!({});
     let mut base = 0;
-    let result = (|| {
-        job.authorize(&*app.db()?, ting)?;
-        let policy = policy::Policy {
-            actions: serde_json::from_value(job.grants["actions"].clone())
-                .map_err(|_| unavailable())?,
-            users: policy::Selector::All,
-            tings: policy::Selector::Ids(Set::from([ting.to_owned()])),
-            ..Default::default()
-        };
-        let mut t = Tree::snapshot(
-            app,
-            ting,
-            &format!("automation-{}", job.resource),
-            false,
-            policy,
-        )?;
-        base = t.base;
-        job.check(&t.db)?;
-        let path = child(DIR, &format!("{}.py", job.name));
-        let n = t.node(&path)?;
-        let source = t.content(&n)?;
-        let mut m = parse::parse(&path, text(&path, &source)?)?;
-        if !m.hooks.iter().any(|h| h.handler == job.handler) {
-            return Err(invalid("Missing declared handler"));
-        }
-        data["input"] = input(&t, job)?;
-        m.source
-            .push_str(&format!("\n{}(_ting_event())\n", job.handler));
-        t.put("/tmp/handler.py", m.source.as_bytes())?;
-        let fs = Fs(Arc::new(Mutex::new(t)));
-        let host = fs.clone();
-        let event = object(&data["input"]);
-        let run = job.id.clone();
-        let mut bash = shell::build(&fs, |limits| {
-            Box::new(
-                Python::with_limits(limits).with_external_handler_and_prelude(
-                    [
-                        "_ting_event",
-                        "_ting_resource",
-                        "_ting_send",
-                        "_ting_task",
-                        "_ting_signal",
-                    ]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
-                    Arc::new(move |func, args, _| {
-                        let result = if func == "_ting_event" {
-                            Ok(event.clone())
-                        } else {
-                            host.0
-                                .lock()
-                                .map_err(|_| unavailable())
-                                .and_then(|mut t| binding(&mut t, &run, &func, &args))
-                        };
-                        Box::pin(async move {
-                            match result {
-                                Ok(v) => ExtFunctionResult::Return(v),
-                                Err(e) => ExtFunctionResult::Error(MontyException::new(
-                                    ExcType::RuntimeError,
-                                    Some(e.2),
-                                )),
-                            }
-                        })
-                    }),
-                    include_str!("prelude.py").into(),
-                ),
-            )
-        });
-        let result = tokio::runtime::Handle::current()
-            .block_on(bash.exec("monty /tmp/handler.py"))
-            .map_err(|e| invalid(e.to_string()))?;
-        let mut t = fs.0.lock().map_err(|_| unavailable())?;
-        data["reads"] = json!(t.observed);
-        data["attempted"] = json!({
-            "paths": t.staged.keys().filter(|p|!virtual_path(p)).collect::<Vec<_>>(),
-            "actions": t.actions.len()
-        });
-        data["stdout"] = json!(result.stdout.to_string());
-        data["stderr"] = json!(result.stderr.to_string());
-        if result.stdout_truncated || result.stderr_truncated {
-            return Err(invalid("Output limit exceeded"));
-        }
-        if result.exit_code != 0 {
-            return Err(invalid("Monty execution failed"));
-        }
-        t.commit(commit::Origin::Automation(job), data.clone())?;
-        Ok(())
-    })();
-    if let Err(e) = result {
+    if job.test {
+        data["trigger"] = json!("test");
+    }
+    if let Err(e) = handler(app, ting, job, false, &mut data, &mut base) {
         job.failure(app, ting, e, base, data)?;
     }
     Ok(())
+}
+// A dry run stops before the commit and reports what the handler staged.
+pub(super) fn handler(
+    app: &App,
+    ting: &str,
+    job: &Job,
+    dry: bool,
+    data: &mut Value,
+    base: &mut i64,
+) -> Result<()> {
+    job.authorize(&*app.db()?, ting)?;
+    let policy = policy::Policy {
+        actions: serde_json::from_value(job.grants["actions"].clone())
+            .map_err(|_| unavailable())?,
+        users: policy::Selector::All,
+        tings: policy::Selector::Ids(Set::from([ting.to_owned()])),
+        ..Default::default()
+    };
+    let mut t = Tree::snapshot(
+        app,
+        ting,
+        &format!("automation-{}", job.resource),
+        false,
+        policy,
+    )?;
+    *base = t.base;
+    if !dry {
+        job.check(&t.db)?;
+    }
+    let path = child(DIR, &format!("{}.py", job.name));
+    let n = t.node(&path)?;
+    let source = t.content(&n)?;
+    let mut m = parse::parse(&path, text(&path, &source)?)?;
+    if !m.hooks.iter().any(|h| h.handler == job.handler) {
+        return Err(invalid("Missing declared handler"));
+    }
+    data["input"] = input(&t, job)?;
+    if dry
+        && data["input"]["matches"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        data["warnings"] = json!([format!(
+            "{}.{} has no subscription matching this event, so a real run would not fire",
+            job.name, job.handler
+        )]);
+    }
+    m.source
+        .push_str(&format!("\n{}(_ting_event())\n", job.handler));
+    t.put("/tmp/handler.py", m.source.as_bytes())?;
+    let fs = Fs(Arc::new(Mutex::new(t)));
+    let host = fs.clone();
+    let event = object(&data["input"]);
+    let run = job.id.clone();
+    let mut bash = shell::build(&fs, |limits| {
+        Box::new(
+            Python::with_limits(limits).with_external_handler_and_prelude(
+                [
+                    "_ting_event",
+                    "_ting_resource",
+                    "_ting_send",
+                    "_ting_task",
+                    "_ting_signal",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                Arc::new(move |func, args, _| {
+                    let result = if func == "_ting_event" {
+                        Ok(event.clone())
+                    } else {
+                        host.0
+                            .lock()
+                            .map_err(|_| unavailable())
+                            .and_then(|mut t| binding(&mut t, &run, &func, &args))
+                    };
+                    Box::pin(async move {
+                        match result {
+                            Ok(v) => ExtFunctionResult::Return(v),
+                            Err(e) => ExtFunctionResult::Error(MontyException::new(
+                                ExcType::RuntimeError,
+                                Some(e.2),
+                            )),
+                        }
+                    })
+                }),
+                include_str!("prelude.py").into(),
+            ),
+        )
+    });
+    let result = tokio::runtime::Handle::current()
+        .block_on(bash.exec("monty /tmp/handler.py"))
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut t = fs.0.lock().map_err(|_| unavailable())?;
+    data["reads"] = json!(t.observed);
+    data["attempted"] = json!({
+        "paths": t.staged.keys().filter(|p|!virtual_path(p)).collect::<Vec<_>>(),
+        "actions": t.actions.len()
+    });
+    data["stdout"] = json!(result.stdout.to_string());
+    data["stderr"] = json!(result.stderr.to_string());
+    if result.stdout_truncated || result.stderr_truncated {
+        return Err(invalid("Output limit exceeded"));
+    }
+    if result.exit_code != 0 {
+        return Err(invalid("Monty execution failed"));
+    }
+    if dry {
+        let mut effects = vec![];
+        for (p, n) in &t.staged {
+            if !virtual_path(p) {
+                effects.push(json!({"kind":"write","path":p,"deleted":n.is_none()}));
+            }
+        }
+        let actions: Vec<Value> = t.actions.iter().map(|a| describe(&t.db, a)).collect();
+        effects.extend(actions);
+        data["effects"] = json!(effects);
+        return Ok(());
+    }
+    t.commit(commit::Origin::Automation(job), data.clone())?;
+    Ok(())
+}
+// What a staged action would do, without committing it.
+fn describe(db: &Connection, action: &Effect) -> Value {
+    let path = |rid: &String| Tree::live(db, rid).unwrap_or_else(|_| rid.clone());
+    match action {
+        Effect::Send {
+            direct,
+            resources,
+            tldr,
+            body,
+            ..
+        } => {
+            json!({"kind":"send","to":direct.iter().cloned().chain(resources.iter().map(path)).collect::<Vec<_>>(),"tldr":tldr,"body":body})
+        }
+        Effect::Workflow(_) => json!({"kind":"workflow"}),
+        Effect::Subscription(r, on) => {
+            json!({"kind":if *on {"subscribe"} else {"unsubscribe"},"target":r.target})
+        }
+        Effect::Restore(rid) => json!({"kind":"restore","target":path(rid)}),
+        Effect::Stage { key, .. } => json!({"kind":"stage","key":key}),
+        Effect::Gate { key, ready, .. } => json!({"kind":"signal","key":key,"ready":ready}),
+    }
 }
