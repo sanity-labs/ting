@@ -39,6 +39,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(area);
 
@@ -72,7 +73,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
         }
     }
 
-    draw_status_bar(frame, chunks[2], app, palette);
+    // chunks[2] is the blank canvas row separating the panes/composer from the bottom hint line.
+    draw_status_bar(frame, chunks[3], app, palette);
     overlay::draw_overlay(frame, area, app, palette);
 }
 
@@ -139,9 +141,14 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         String::new()
     };
 
+    let handle_style = if app.focus == Focus::Tree && app.header_selected {
+        bold_on(palette.peak, palette.panel_hi)
+    } else {
+        bold_on(palette.peak, bg)
+    };
     let mut spans = vec![
         Span::styled(" ", bg_fill(bg)),
-        Span::styled(handle_shown, bold_on(palette.peak, bg)),
+        Span::styled(handle_shown, handle_style),
     ];
     let mut used = 1 + handle_w;
     if !title_shown.is_empty() {
@@ -171,7 +178,7 @@ fn draw_vertical_rule(frame: &mut Frame, area: Rect, palette: &Palette) {
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let bg = palette.panel;
+    let bg = palette.canvas;
     frame.render_widget(Block::default().style(on(palette.muted, bg)), area);
     if area.width < 4 {
         return;

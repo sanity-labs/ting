@@ -344,13 +344,21 @@ fn narrow_80x24_and_50x16_flip_between_tree_and_canvas_in_both_themes() {
                 file_text.contains("Luca"),
                 "{w}x{h} file canvas missing workflow assignee:\n{file_text}"
             );
+            // Loading text is hidden during the first second, then appears after 1s.
             assert!(
-                file_text.contains("Loading file"),
-                "{w}x{h} file canvas should show loading before snapshot:\n{file_text}"
+                !file_text.contains("Loading file"),
+                "{w}x{h} file canvas should not flash loading immediately:\n{file_text}"
+            );
+            app.file_loading_since = Some(t0 - std::time::Duration::from_secs(2));
+            let buf_file_delayed = render(&mut app, &palette, w, h);
+            let file_text_delayed = lines_of(&buf_file_delayed).join("\n");
+            assert!(
+                file_text_delayed.contains("Loading file"),
+                "{w}x{h} file canvas should show loading after 1s:\n{file_text_delayed}"
             );
 
-            // Switch to Chat view via `[` -> shows node-specific composer placeholder.
-            app.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), t0);
+            // Switch to Chat view via `Tab` -> shows node-specific composer placeholder.
+            app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), t0);
             assert_eq!(app.canvas_view, CanvasView::Chat);
             let buf_canvas = render(&mut app, &palette, w, h);
             crate::tui::theme::assert_rgb_buffer(&buf_canvas);
@@ -767,5 +775,99 @@ fn overlays_clear_background_text_behind_panel() {
     assert!(
         last_row.trim().is_empty(),
         "expected blank bottom padding row in overlay, got: {last_row:?}"
+    );
+}
+
+#[test]
+fn chat_leaves_blank_line_before_composer_and_renders_sender_in_accent() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+    app.focus = Focus::Canvas;
+    let buf = render(&mut app, &palette, 120, 40);
+    let lines = lines_of(&buf);
+
+    // Find the composer top half-cell padding row (`▄`) and the last message line.
+    let composer_top = lines
+        .iter()
+        .position(|l| l.contains('▄'))
+        .expect("composer half-cell top padding missing");
+    assert!(composer_top >= 2);
+    // The row immediately above the composer's top half-cell padding in the canvas area must be blank.
+    let canvas_x = app.layout.canvas_area.x;
+    let canvas_w = app.layout.canvas_area.width;
+    let row_above: String = (canvas_x..canvas_x + canvas_w)
+        .map(|x| buf.cell((x, (composer_top - 1) as u16)).unwrap().symbol())
+        .collect();
+    assert!(
+        row_above.trim().is_empty(),
+        "expected blank row between last message and composer, got: {row_above:?}"
+    );
+
+    // Bottom hint line sits on plain canvas background with an empty row above it.
+    let hint_y = 39u16;
+    assert_eq!(
+        buf.cell((1, hint_y)).unwrap().bg,
+        palette.canvas.into(),
+        "bottom hint line should sit on plain canvas background"
+    );
+    let blank_above_hint: String = (0..120)
+        .map(|x| buf.cell((x, hint_y - 1)).unwrap().symbol())
+        .collect();
+    assert!(
+        blank_above_hint.trim().is_empty(),
+        "expected empty row above bottom hint line, got: {blank_above_hint:?}"
+    );
+
+    // Sender name ("Luca") in chat renders in palette.accent.
+    let mut found_accent_sender = false;
+    for y in 1..composer_top as u16 {
+        let row_str: String = (canvas_x..canvas_x + canvas_w)
+            .map(|x| buf.cell((x, y)).unwrap().symbol())
+            .collect();
+        if let Some(pos) = row_str.find("Luca") {
+            let fg = buf.cell((canvas_x + pos as u16, y)).unwrap().fg;
+            if fg == palette.accent.into() {
+                found_accent_sender = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        found_accent_sender,
+        "expected sender name Luca in chat to render in palette.accent"
+    );
+}
+
+#[test]
+fn two_pane_mutes_tree_when_canvas_has_focus_and_restores_when_tree_focused() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+
+    // Tree focused: selected row (`/`) uses palette.peak and active workflow rollup uses palette.warn.
+    app.focus = Focus::Tree;
+    let buf_tree = render(&mut app, &palette, 120, 40);
+    let tree_x = app.layout.tree_area.x;
+    let tree_y = app.layout.tree_area.y;
+    let sel_fg_active = buf_tree.cell((tree_x + 3, tree_y)).unwrap().fg;
+    assert_eq!(
+        sel_fg_active,
+        palette.peak.into(),
+        "active tree selection should use palette.peak"
+    );
+
+    // Canvas focused: tree mutes (selected row uses palette.soft, unselected rows use palette.dim).
+    app.focus = Focus::Canvas;
+    let buf_canvas = render(&mut app, &palette, 120, 40);
+    let sel_fg_muted = buf_canvas.cell((tree_x + 3, tree_y)).unwrap().fg;
+    let unsel_fg_muted = buf_canvas.cell((tree_x + 5, tree_y + 1)).unwrap().fg;
+    assert_eq!(
+        sel_fg_muted,
+        palette.soft.into(),
+        "muted tree selection should still be findable in palette.soft"
+    );
+    assert_eq!(
+        unsel_fg_muted,
+        palette.dim.into(),
+        "unselected tree rows should mute to palette.dim when canvas has focus"
     );
 }

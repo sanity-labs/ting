@@ -21,8 +21,17 @@ pub fn draw_canvas(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
         return;
     }
 
-    let has_workflow = app.active_workflow().is_some();
-    let header_h = if has_workflow { 2 } else { 1 };
+    let folder_wf_count = if app.canvas_target.kind == ResourceKind::Folder {
+        app.model
+            .folder_workflow_counts
+            .get(&app.canvas_target.path)
+            .copied()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let has_subline = app.active_workflow().is_some() || folder_wf_count > 0;
+    let header_h = if has_subline { 2 } else { 1 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -117,6 +126,27 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
             Span::styled(detail_shown, on(palette.soft, palette.canvas)),
         ]);
         frame.render_widget(Paragraph::new(line), row1);
+    } else if area.height >= 2 && app.canvas_target.kind == ResourceKind::Folder {
+        let count = app
+            .model
+            .folder_workflow_counts
+            .get(&app.canvas_target.path)
+            .copied()
+            .unwrap_or(0);
+        if count > 0 {
+            let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
+            let noun = if count == 1 { "workflow" } else { "workflows" };
+            let text = truncate(
+                &format!(" {count} active {noun} below"),
+                avail.saturating_sub(3),
+            );
+            let line = Line::from(vec![
+                Span::styled(" ", bg_fill(palette.canvas)),
+                Span::styled("◐", on(palette.warn, palette.canvas)),
+                Span::styled(text, on(palette.soft, palette.canvas)),
+            ]);
+            frame.render_widget(Paragraph::new(line), row1);
+        }
     }
 }
 
@@ -132,13 +162,46 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     } else {
         1
     };
+    let use_half_pad = area.height >= composer_rows + 4;
+    let panel_h = if use_half_pad {
+        composer_rows + 2
+    } else {
+        composer_rows
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(composer_rows)])
+        .constraints([Constraint::Min(1), Constraint::Length(panel_h)])
         .split(area);
 
     draw_message_stream(frame, chunks[0], app, palette);
-    draw_composer(frame, chunks[1], app, palette);
+    if use_half_pad {
+        let half_style = on(palette.panel, palette.canvas);
+        let top_row = Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1);
+        let inner = Rect::new(chunks[1].x, chunks[1].y + 1, chunks[1].width, composer_rows);
+        let bot_row = Rect::new(
+            chunks[1].x,
+            chunks[1].y + 1 + composer_rows,
+            chunks[1].width,
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "▄".repeat(top_row.width as usize),
+                half_style,
+            ))),
+            top_row,
+        );
+        draw_composer(frame, inner, app, palette);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "▀".repeat(bot_row.width as usize),
+                half_style,
+            ))),
+            bot_row,
+        );
+    } else {
+        draw_composer(frame, chunks[1], app, palette);
+    }
 }
 
 struct StreamLine {
@@ -167,14 +230,16 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 
     if !app.model.chat.loaded && app.model.chat.messages.is_empty() {
-        let msg = truncate(" Loading messages…", area.width as usize);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                msg,
-                on(palette.muted, palette.canvas),
-            ))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if app.show_chat_loading(std::time::Instant::now()) {
+            let msg = truncate(" Loading messages…", area.width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    msg,
+                    on(palette.muted, palette.canvas),
+                ))),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
         return;
     }
 
@@ -263,7 +328,7 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
             let sender = msg.display_sender(&app.model.actors);
             let mut hspans = vec![
                 Span::styled(" ", bg_fill(palette.canvas)),
-                Span::styled(sender.to_owned(), bold_on(palette.peak, palette.canvas)),
+                Span::styled(sender.to_owned(), bold_on(palette.accent, palette.canvas)),
                 Span::styled(format!("  {clock}"), on(palette.muted, palette.canvas)),
             ];
             if !msg.to.is_empty() {
@@ -346,6 +411,15 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
         prev_ms = msg.created_ms;
         prev_rel = rel_target;
         prev_to = Some(msg.to.as_slice());
+    }
+
+    // Leave one empty line between the last message and the composer when scrolled to the bottom.
+    if !app.model.chat.messages.is_empty() {
+        lines.push(StreamLine {
+            seq: None,
+            offset: 0,
+            line: Line::from(""),
+        });
     }
 
     // Resolve anchor-based scroll offset.

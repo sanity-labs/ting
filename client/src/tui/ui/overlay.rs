@@ -24,6 +24,26 @@ pub fn draw_overlay(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pale
     }
 }
 
+/// Keep the tail (end being typed) of `s` visible within `max_w` display columns.
+fn tail_window(s: &str, max_w: usize) -> String {
+    if max_w == 0 || width(s) <= max_w {
+        return s.to_owned();
+    }
+    let mut chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut w = 0usize;
+    while let Some(ch) = chars.pop() {
+        let mut buf = [0u8; 4];
+        let cw = width(ch.encode_utf8(&mut buf));
+        if w + cw > max_w {
+            break;
+        }
+        w += cw;
+        out.insert(0, ch);
+    }
+    out
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let rw = w.min(area.width.saturating_sub(2)).max(1);
     let rh = h.min(area.height.saturating_sub(2)).max(1);
@@ -104,7 +124,13 @@ fn draw_quick_open(
         );
         frame.set_cursor_position(Position::new(input_rect.x + 3, input_rect.y));
     } else {
-        let shown = truncate(&state.query, field_w);
+        let prefix: String = state.query.chars().take(state.cursor).collect();
+        let shown = if width(&state.query) > field_w {
+            tail_window(&prefix, field_w)
+        } else {
+            state.query.clone()
+        };
+        let cx = (width(&shown) as u16).min(field_w as u16);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(prompt, bold_on(palette.accent, palette.user_bg)),
@@ -112,8 +138,6 @@ fn draw_quick_open(
             ])),
             input_rect,
         );
-        let prefix: String = state.query.chars().take(state.cursor).collect();
-        let cx = (width(&prefix) as u16).min(field_w as u16);
         frame.set_cursor_position(Position::new(input_rect.x + 3 + cx, input_rect.y));
     }
 
@@ -134,6 +158,8 @@ fn draw_quick_open(
     // Group 1: Names.
     let names_header = if app.names_loading && app.names_index.is_empty() {
         " Names (loading…)"
+    } else if app.names_index.len() >= 10_000 {
+        " Names (first 10,000 paths)"
     } else {
         " Names"
     };
@@ -317,7 +343,7 @@ fn draw_register(
     form: &RegisterForm,
     palette: &Palette,
 ) {
-    let rect = centered(area, 60, 12);
+    let rect = centered(area, 60, 13);
     app.layout.overlay_area = Some(rect);
     app.layout.overlay_rows.clear();
     draw_panel_shell(
@@ -336,16 +362,19 @@ fn draw_register(
     let x = rect.x + 2;
     let w = rect.width - 4;
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate(
-                "No profile exists for this identity yet. Register to join and send.",
-                inner_w,
-            ),
-            on(palette.muted, bg),
-        ))),
-        Rect::new(x, rect.y + 2, w, 1),
+    let intro_lines = crate::tui::text::wrap(
+        "No profile exists for this identity yet. Register to join and send.",
+        inner_w.max(1),
     );
+    for (idx, line_text) in intro_lines.iter().take(2).enumerate() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                line_text.clone(),
+                on(palette.muted, bg),
+            ))),
+            Rect::new(x, rect.y + 2 + idx as u16, w, 1),
+        );
+    }
 
     // Name field (required).
     let name_focused = form.field == RegisterField::Name;
@@ -367,7 +396,7 @@ fn draw_register(
         palette.canvas
     };
     frame.render_widget(Block::default().style(on(palette.text, name_bg)), name_rect);
-    let name_shown = truncate(&form.name, inner_w.saturating_sub(2));
+    let name_shown = tail_window(&form.name, inner_w.saturating_sub(2));
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(" {name_shown}"),
@@ -396,7 +425,7 @@ fn draw_register(
         palette.canvas
     };
     frame.render_widget(Block::default().style(on(palette.text, desc_bg)), desc_rect);
-    let desc_shown = truncate(&form.description, inner_w.saturating_sub(2));
+    let desc_shown = tail_window(&form.description, inner_w.saturating_sub(2));
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(" {desc_shown}"),
@@ -570,25 +599,19 @@ fn draw_ting_picker(
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
-        ("Tab / Esc", "Switch tree & canvas · Esc closes overlay"),
-        ("↑ ↓ j k  ← → h l", "Tree: move & fold · File: scroll"),
-        (
-            "Enter / Ctrl+J",
-            "Open node or send · Ctrl+J / Shift+Enter newline",
-        ),
-        ("Shift+←→  or  [ ]", "Switch Chat / File view"),
-        ("Ctrl+P  or  /", "Quick open (Names and Search)"),
-        (
-            "PgUp/Dn  Ctrl+U/D",
-            "Scroll canvas · Ctrl+Home/End oldest/newest",
-        ),
-        ("Ctrl+T", "Switch ting"),
-        ("?  or  F1", "Toggle this help"),
-        ("q  /  Ctrl+C", "Quit (q in tree, Ctrl+C anywhere)"),
-        ("Mouse", "Click & wheel · Shift+drag selects text"),
+        ("Enter / Esc", "Open node · Esc to tree"),
+        ("Shift+Enter / c", "Open Chat from tree"),
+        ("Tab", "Switch Chat / File view"),
+        ("↑↓ jk  ←→ hl", "Tree move/fold · Scroll"),
+        ("Shift+↑↓", "Prev/next node anywhere"),
+        ("PgUp/Dn", "Page · Ctrl+Home/End"),
+        ("Ctrl+J", "Newline in composer"),
+        ("Ctrl+P  or  /", "Quick open (Names/Search)"),
+        ("Ctrl+T  (↑ at /)", "Switch ting"),
+        ("? / F1 · q", "Help · Quit (Ctrl+C any)"),
     ];
 
-    let rect = centered(area, 74, (ROWS.len() + 4) as u16);
+    let rect = centered(area, 64, (ROWS.len() + 4) as u16);
     app.layout.overlay_area = Some(rect);
     app.layout.overlay_rows.clear();
     draw_panel_shell(frame, rect, "Keys", "Esc / ? / F1 close", palette);
@@ -598,7 +621,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
 
     let bg = palette.panel;
     let inner_w = rect.width.saturating_sub(4) as usize;
-    let key_col = 22usize.min(inner_w / 2);
+    let key_col = 16usize.min(inner_w / 2);
     let desc_w = inner_w.saturating_sub(key_col + 2);
 
     for (i, (k, desc)) in ROWS.iter().enumerate() {

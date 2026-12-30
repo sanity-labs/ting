@@ -73,7 +73,13 @@ class VtScreen:
                             break
                         i += 1
                         continue
-                    self._handle_csi(m.group(1), m.group(2))
+                    params, cmd = m.group(1), m.group(2)
+                    if reply and cmd == "n" and params == "?996":
+                        reply(b"\x1b[?997;1n")
+                    elif reply and cmd == "c" and params in ("", "0"):
+                        reply(b"\x1b[?1;2c")
+                    else:
+                        self._handle_csi(params, cmd)
                     i = m.end()
                     continue
                 if nxt == "]":
@@ -341,10 +347,10 @@ class TuiE2E(unittest.TestCase):
         tui.send("\r")
         tui.wait_for("Check examples")
 
-        # Switch to Chat view with `[` and back to File view with `]`.
-        tui.send("[")
+        # Switch to Chat view with Tab and back to File view with Tab.
+        tui.send("\t")
         tui.wait_for("No messages yet.")
-        tui.send("]")
+        tui.send("\t")
         tui.wait_for("Check examples")
 
         # Open Help with `?` and close with Esc.

@@ -46,17 +46,21 @@ pub fn draw_file(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette
 
     let Some(res) = resource else {
         let msg = if app.model.file.loaded {
-            " File no longer exists."
+            Some(" File no longer exists.")
+        } else if app.show_file_loading(std::time::Instant::now()) {
+            Some(" Loading file…")
         } else {
-            " Loading file…"
+            None
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(msg, area.width as usize),
-                on(palette.muted, palette.canvas),
-            ))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if let Some(msg) = msg {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(msg, area.width as usize),
+                    on(palette.muted, palette.canvas),
+                ))),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
         app.file_scroll.max_scroll = 0;
         app.file_scroll.scroll = 0;
         return;
@@ -67,13 +71,15 @@ pub fn draw_file(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette
     let known_non_inline =
         res.format.as_deref() == Some("binary") || res.storage.as_deref() == Some("blob");
     if res.content.is_none() && !known_non_inline && !app.model.file.loaded {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate(" Loading file…", area.width as usize),
-                on(palette.muted, palette.canvas),
-            ))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if app.show_file_loading(std::time::Instant::now()) {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(" Loading file…", area.width as usize),
+                    on(palette.muted, palette.canvas),
+                ))),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
         app.file_scroll.max_scroll = 0;
         app.file_scroll.scroll = 0;
         return;

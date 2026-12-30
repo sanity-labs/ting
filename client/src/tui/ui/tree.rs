@@ -117,10 +117,13 @@ fn render_row(
             let mut right_spans: Vec<(String, Style)> = Vec::new();
             let mut right_w = 0usize;
 
+            let active_tree = tree_focused && !app.header_selected;
             if *messages > 0 {
                 let s = format!("✉ {messages}");
                 right_w += width(&s);
-                let st = if selected {
+                let st = if !active_tree {
+                    on(palette.dim, bg)
+                } else if selected {
                     on(palette.soft, bg)
                 } else {
                     on(palette.muted, bg)
@@ -135,7 +138,9 @@ fn render_row(
                 }
                 let s = wf.glyph().to_owned();
                 right_w += width(&s);
-                let col = if wf.is_in_progress() {
+                let col = if !active_tree {
+                    palette.dim
+                } else if wf.is_in_progress() {
                     palette.warn
                 } else {
                     palette.muted
@@ -149,9 +154,11 @@ fn render_row(
                 }
                 let has_active = folder_has_in_progress(app, path);
                 let wf_glyph = if has_active { "◐" } else { "○" };
-                let s = format!("{wf_glyph} {workflow_rollup}");
+                let s = format!("{wf_glyph} {workflow_rollup} wf");
                 right_w += width(&s);
-                let col = if has_active {
+                let col = if !active_tree {
+                    palette.dim
+                } else if has_active {
                     palette.warn
                 } else {
                     palette.muted
@@ -166,7 +173,13 @@ fn render_row(
             let shown_name = truncate(name, name_budget);
             let shown_name_w = width(&shown_name);
 
-            let name_style = if selected {
+            let name_style = if !active_tree {
+                if selected {
+                    on(palette.soft, bg)
+                } else {
+                    on(palette.dim, bg)
+                }
+            } else if selected {
                 bold_on(palette.peak, bg)
             } else if *kind == ResourceKind::Folder {
                 on(palette.text, bg)
@@ -174,10 +187,16 @@ fn render_row(
                 on(palette.soft, bg)
             };
 
+            let glyph_col = if active_tree {
+                palette.muted
+            } else {
+                palette.dim
+            };
+
             let mut spans = vec![
                 Span::styled(marker, marker_style),
                 Span::styled(indent, bg_fill(bg)),
-                Span::styled(glyph, on(palette.muted, bg)),
+                Span::styled(glyph, on(glyph_col, bg)),
                 Span::styled(shown_name, name_style),
             ];
 
