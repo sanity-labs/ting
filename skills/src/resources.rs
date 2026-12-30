@@ -1,4 +1,4 @@
-//! The host and the space builtin share the same domain grammar.
+//! The host and the ting builtin share the same domain grammar.
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,7 +45,7 @@ pub struct Search {
 pub struct Range {
     /// Absolute path or quoted glob, e.g. '/docs/**/*.md'
     pub glob: String,
-    /// Exclude changes through this space version (0 starts at creation)
+    /// Exclude changes through this ting version (0 starts at creation)
     #[arg(long)]
     pub since: i64,
     /// Include changes through this version (default: current)
@@ -57,20 +57,16 @@ pub struct Range {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum History {
     /// Print the latest committed tree version as an integer
-    Current {
-        /// Select a joined space instead of the default
-        #[arg(long)]
-        space: Option<String>,
-    },
+    Current {},
     /// List touched resources once, including moves, deletions and metadata
     Changed(Range),
     /// Compare versions with text hunks and blob summaries
     Diff(Range),
-    /// Read the file occupying a path or ID at a space version
+    /// Read the file occupying a path or ID at a ting version
     Show {
         /// Absolute path or stable resource ID
         target: String,
-        /// Space version, including changes at this version
+        /// Ting version, including changes at this version
         #[arg(long)]
         at: i64,
     },
@@ -81,7 +77,7 @@ pub enum History {
 pub enum Action {
     /// Inspect resource metadata or update custom fields
     Meta {
-        /// Absolute path or resource ID, optionally qualified with a space ID
+        /// Absolute path or resource ID, optionally qualified with a ting ID
         target: String,
         /// Set a custom text field, e.g. title=Guide. Repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
@@ -93,26 +89,28 @@ pub enum Action {
     },
     /// Find text and metadata with ranked excerpts
     Search(Box<Search>),
-    /// Coordinate work on files and folders. See nuum skill workflow
+    /// Coordinate work on files and folders. See ting skill workflow
     Workflow {
         #[command(subcommand)]
         query: crate::workflow::Workflow,
     },
-    /// Freeze a file or folder, or archive a space on the host
+    /// Freeze a file or folder, or archive a ting on the host
     Archive {
         /// Resource path, resource ID or catalog ID
         target: String,
     },
-    /// Review space changes or list a file's content versions
+    /// Review ting changes or list a file's content versions
     #[command(
         args_conflicts_with_subcommands = true,
+        subcommand_negates_reqs = true,
         arg_required_else_help = true,
-        after_help = "Use nuum history /file.md for file revisions. See nuum skill history for incremental reviews."
+        after_help = "Use ting history /file.md for file revisions. See ting skill history for incremental reviews."
     )]
     History {
         #[command(subcommand)]
         query: Option<History>,
         /// File path or stable ID
+        #[arg(required = true)]
         target: Option<String>,
         /// Return inline text or a blob download command for this revision
         #[arg(long, requires = "target")]
@@ -170,19 +168,23 @@ pub enum Subscription {
     },
     /// Stop future deliveries from one subscription
     Unsubscribe {
-        /// Qualified subscription ID or short sub-… in the default space
+        /// Qualified subscription ID or short sub-… in the default ting
         id: String,
     },
 }
 
+pub fn is_ting_id(s: &str) -> bool {
+    s.strip_prefix("t-").is_some_and(|suffix| {
+        suffix.len() == 5
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
 pub fn qualifier(s: &str) -> Option<&str> {
-    let (space, _) = s.split_once(':')?;
-    (space.starts_with("uu")
-        && space.len() == 7
-        && space
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
-    .then_some(space)
+    let (ting, _) = s.split_once(':')?;
+    is_ting_id(ting).then_some(ting)
 }
 
 fn workflow_line(r: &Value) -> String {

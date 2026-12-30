@@ -1,4 +1,4 @@
-"""Race the proposed Nuum session upsert with independent SQLite connections."""
+"""Race the proposed Ting session upsert with independent SQLite connections."""
 
 import sqlite3
 import tempfile
@@ -47,7 +47,7 @@ def resolve(i, workspace="w", principal="a", harness="codex", external="thread-X
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="nuum-db-") as root:
+    with tempfile.TemporaryDirectory(prefix="ting-db-") as root:
         path = Path(root) / "sessions.db"
         db = sqlite3.connect(path)
         db.execute("PRAGMA journal_mode=WAL")

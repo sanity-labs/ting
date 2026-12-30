@@ -3,11 +3,11 @@ use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
     LimitExceeded, ShellFeatures,
 };
-use nuum_skills::resources::render;
+use ting_skills::resources::render;
 use vfs::Fs;
 
 #[derive(Parser)]
-#[command(name = "nuum", about = "Work with resources in this space")]
+#[command(name = "ting", about = "Work with resources in this ting")]
 struct Inside {
     /// Emit JSON
     #[arg(long, global = true)]
@@ -19,7 +19,7 @@ struct Inside {
 enum Command {
     #[command(flatten)]
     Resource(Action),
-    /// Manage subscriptions in this space
+    /// Manage subscriptions in this ting
     #[command(subcommand)]
     Feed(Subscription),
     /// Post to actors and resources in this transaction
@@ -27,7 +27,7 @@ enum Command {
         /// Path, resource ID or IAM. Repeat for multiple recipients
         #[arg(long, required_unless_present = "reply", conflicts_with = "reply")]
         to: Vec<String>,
-        /// Qualified reference of a message in this space
+        /// Qualified reference of a message in this ting
         #[arg(long)]
         reply: Option<String>,
         /// Short summary
@@ -40,14 +40,14 @@ enum Command {
     /// Read a built-in guide
     Skill {
         #[command(subcommand)]
-        topic: Option<nuum_skills::Topic>,
+        topic: Option<ting_skills::Topic>,
     },
 }
 #[async_trait::async_trait]
 impl Builtin for Fs {
     async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
         let args = match Inside::try_parse_from(
-            std::iter::once("nuum").chain(ctx.args.iter().map(String::as_str)),
+            std::iter::once("ting").chain(ctx.args.iter().map(String::as_str)),
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -69,12 +69,12 @@ impl Builtin for Fs {
                 {
                     return Ok(ExecResult::ok(topic.markdown()));
                 }
-                Ok(topic.map_or_else(nuum_skills::index, nuum_skills::Topic::document))
+                Ok(topic.map_or_else(ting_skills::index, ting_skills::Topic::document))
             }
             Command::Feed(op) => t.change(op),
             Command::Resource(mut op) => {
                 if let Action::Workflow {
-                    query: nuum_skills::workflow::Workflow::Create { content, .. },
+                    query: ting_skills::workflow::Workflow::Create { content, .. },
                 } = &mut op
                 {
                     *content = ctx.stdin.map(|s| s.to_string()).unwrap_or_default();
@@ -98,10 +98,10 @@ impl Builtin for Fs {
                 if let Err(e) = messages::with_names(&t.app, &mut v) {
                     return Ok(ExecResult::err(e.2, 1));
                 }
-                nuum_skills::intelligible(&mut v);
+                ting_skills::intelligible(&mut v);
                 ExecResult::ok(render(&v))
             }
-            Err(e) => ExecResult::err(format!("nuum: {}\n", e.2), 1),
+            Err(e) => ExecResult::err(format!("ting: {}\n", e.2), 1),
         })
     }
 }
@@ -155,7 +155,7 @@ fn allowed(name: &str) -> bool {
             | "type"
             | "help"
             | "command"
-            | "nuum"
+            | "ting"
     )
 }
 pub(super) fn interpreter(fs: &Fs) -> Bash {
@@ -175,7 +175,7 @@ pub(super) fn interpreter(fs: &Fs) -> Bash {
         .limits(limits)
         .shell_features(ShellFeatures::none().file_redirects(true))
         .builtin_filter(allowed)
-        .builtin("nuum", Box::new(fs.clone()))
+        .builtin("ting", Box::new(fs.clone()))
         .build()
 }
 
@@ -193,15 +193,15 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
         .map_err(|e| match e {
             bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
                 ExecutionBudgetExceeded::InputBytes { .. },
-            )) => invalid("Shell input exceeds 32 MiB. Narrow the inputs or use nuum cp. No changes committed."),
+            )) => invalid("Shell input exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed."),
             bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
                 ExecutionBudgetExceeded::LiveBytes { .. },
-            )) => invalid("Shell working memory exceeds 32 MiB. Narrow the inputs or use nuum cp. No changes committed."),
+            )) => invalid("Shell working memory exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed."),
             _ => invalid(e.to_string()),
         })?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
-            "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use nuum cp. No changes committed.",
+            "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",
         ));
     }
     let mut stderr = r.stderr.to_string();

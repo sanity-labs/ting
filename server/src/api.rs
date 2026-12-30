@@ -134,7 +134,7 @@ pub async fn handle(
     Query(query): Query<BTreeMap<String, String>>,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
-    let names = headers.get("x-nuum-names").is_some_and(|v| v == "true");
+    let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let req = Arc::new(parse(&app, method, uri, headers, query, &bytes)?);
 
     let wait = if matches!(
@@ -167,7 +167,7 @@ pub async fn handle(
             let mut listener = None;
             let mut deadline = None;
             let mut result = dispatch(&a, &q, wait != 0, &mut listener, &mut deadline)?;
-            if names && (q.path.starts_with("feed") || q.path.starts_with("spaces/")) {
+            if names && (q.path.starts_with("feed") || q.path.starts_with("tings/")) {
                 messages::with_names(&a, &mut result)?;
             }
             Ok::<_, Error>((result, listener, deadline))
@@ -234,10 +234,10 @@ pub(crate) fn parse(
     let auth = restricted::Grant::parse(app, &token, path.starts_with("admin/"))?;
     for key in [
         "authorization",
-        "x-nuum-identity",
-        "x-nuum-session",
-        "x-nuum-harness",
-        "x-nuum-external",
+        "x-ting-identity",
+        "x-ting-session",
+        "x-ting-harness",
+        "x-ting-external",
     ] {
         if headers.get_all(key).iter().count() > 1
             || headers
@@ -247,10 +247,10 @@ pub(crate) fn parse(
             return Err(invalid("Invalid or duplicate selector header"));
         }
     }
-    let mut identity = header("x-nuum-identity");
-    let session = header("x-nuum-session");
-    let harness = header("x-nuum-harness");
-    let external = header("x-nuum-external");
+    let mut identity = header("x-ting-identity");
+    let session = header("x-ting-session");
+    let harness = header("x-ting-harness");
+    let external = header("x-ting-external");
     if !identity.is_empty() {
         policy::identity(&identity)?
     }
@@ -286,7 +286,7 @@ pub(crate) fn parse(
         path,
         token,
         session,
-        lease: header("x-nuum-lease"),
+        lease: header("x-ting-lease"),
         key: header("idempotency-key"),
         body,
         query,
@@ -300,14 +300,10 @@ fn dispatch(
     listener: &mut Option<Wait>,
     deadline: &mut Option<i64>,
 ) -> Result {
-    let mut path = req.path.split('/').collect::<Vec<_>>();
-    // Preserve the v1 transport spelling for existing deployments.
-    if path.first() == Some(&"nuums") {
-        path[0] = "spaces";
-    }
+    let path = req.path.split('/').collect::<Vec<_>>();
     match (req.method.as_str(), path.as_slice()) {
         ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
-        ("GET", ["spaces", uu, "messages"]) => return query::messages(app, req, uu),
+        ("GET", ["tings", ting_id, "messages"]) => return query::messages(app, req, ting_id),
         _ => {}
     }
     if let ["admin", rest @ ..] = path.as_slice() {
@@ -318,37 +314,37 @@ fn dispatch(
         let db = app.db()?;
         let parent = auth::user(&db, req)?;
         match op {
-            ("GET", ["skills"]) => return Ok(nuum_skills::index()),
+            ("GET", ["skills"]) => return Ok(ting_skills::index()),
             ("GET", ["skills", name]) => {
-                return nuum_skills::Topic::find(name)
-                    .map(nuum_skills::Topic::document)
+                return ting_skills::Topic::find(name)
+                    .map(ting_skills::Topic::document)
                     .ok_or_else(missing);
             }
             ("POST", ["tokens", "restrict"]) => return restricted::issue(app, req, &parent),
-            ("GET", ["spaces"]) => return catalog::list(&db, req),
-            ("GET", ["spaces", id]) => {
+            ("GET", ["tings"]) => return catalog::list(&db, req),
+            ("GET", ["tings", id]) => {
                 return catalog::read(&db, req, id);
             }
-            ("PATCH", ["spaces", id]) => {
+            ("PATCH", ["tings", id]) => {
                 let row = catalog::update(&db, req, id)?;
                 app.live.registry();
                 return Ok(row);
             }
-            ("GET", ["spaces", uu, "members" | "actors"]) => {
-                return sessions::actors(&db, req, Some(uu));
+            ("GET", ["tings", ting_id, "members" | "actors"]) => {
+                return sessions::actors(&db, req, Some(ting_id));
             }
-            ("GET", ["actors"]) => return sessions::actors(&db, req, req.param("space")),
-            ("POST", ["spaces"]) => {
+            ("GET", ["actors"]) => return sessions::actors(&db, req, req.param("ting")),
+            ("POST", ["tings"]) => {
                 drop(db);
                 return catalog::create(app, req);
             }
-            ("POST", ["spaces", id, "archive"]) => {
+            ("POST", ["tings", id, "archive"]) => {
                 drop(db);
                 return catalog::archive(app, req, id);
             }
             (_, ["connect" | "status" | "iam" | "me" | "connection"])
             | (_, ["connection", "renew"])
-            | (_, ["spaces", _, "join"]) => {
+            | (_, ["tings", _, "join"]) => {
                 drop(db);
                 return sessions::change(app, req, &path);
             }
@@ -362,19 +358,19 @@ fn dispatch(
         }
     };
     match op {
-        ("POST" | "DELETE", ["spaces", uu, "transfers", rest @ ..]) => {
-            tree::control(app, req, uu, &a, rest)
+        ("POST" | "DELETE", ["tings", ting_id, "transfers", rest @ ..]) => {
+            tree::control(app, req, ting_id, &a, rest)
         }
         (
             "POST",
             [
-                "spaces",
-                uu,
+                "tings",
+                ting_id,
                 kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages"),
             ],
-        ) => tree::request(app, req, uu, &a, kind),
-        ("GET", ["spaces", uu, "messages" | "events", mid]) => {
-            messages::read(app, req, uu, &a, mid)
+        ) => tree::request(app, req, ting_id, &a, kind),
+        ("GET", ["tings", ting_id, "messages" | "events", mid]) => {
+            messages::read(app, req, ting_id, &a, mid)
         }
         ("GET", ["feed"]) => router::feed(app, req, &a),
         ("GET", ["feed", "subscriptions"]) => tree::list(app, req, &a),

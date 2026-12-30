@@ -1,5 +1,5 @@
 use super::*;
-use nuum_skills::{actor, escape};
+use ting_skills::{actor, escape};
 
 // Intersect the last personal event for each workflow with its version
 // at that event. Later changes by a successor must not rewrite a handoff.
@@ -7,7 +7,7 @@ fn tasks(
     app: &App,
     req: &Call,
     a: &str,
-    uu: &str,
+    ting_id: &str,
     history: &str,
     full: bool,
     bounded: bool,
@@ -35,7 +35,7 @@ fn tasks(
         SELECT id,state,path,description,successor,total FROM ranked WHERE rank<=?4
         ORDER BY CASE state WHEN 'in-progress' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,seq DESC";
     let limit = if bounded { 256 } else { i64::MAX };
-    let mut rows=app.workers.run(uu,|db|{
+    let mut rows=app.workers.run(ting_id,|db|{
         let mut stmt=db.prepare_cached(TASKS)?;
         Ok(stmt.query_map(params![history,a,full,limit],|r|{
             let next:Option<String>=r.get(4)?;
@@ -48,9 +48,9 @@ fn tasks(
     let reg = app.db()?;
     policy::require(
         reg.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM joined_nuums WHERE agent_id=? AND nuum_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE agent_id=? AND ting_id=?)",
         )?
-        .query_row(params![a, uu], |r| r.get(0))?,
+        .query_row(params![a, ting_id], |r| r.get(0))?,
     )?;
     let names = messages::names(&reg, rows.iter().filter_map(|r| r["successor"].as_str()))?;
     for row in &mut rows {
@@ -65,9 +65,9 @@ fn tasks(
 }
 
 pub(crate) fn status(app: &App, req: &Call, a: &str, v: &mut Value) -> Result<()> {
-    for space in v["joined"].as_array_mut().ok_or_else(unavailable)? {
-        let uu = space["id"].as_str().ok_or_else(unavailable)?;
-        space["tasks"] = json!(tasks(app, req, a, uu, "[]", true, false).ok());
+    for ting in v["joined"].as_array_mut().ok_or_else(unavailable)? {
+        let ting_id = ting["id"].as_str().ok_or_else(unavailable)?;
+        ting["tasks"] = json!(tasks(app, req, a, ting_id, "[]", true, false).ok());
     }
     auth::user(&*app.db()?, req)?;
     Ok(())
@@ -94,7 +94,7 @@ fn list(rows: &[Value], available: usize, full: bool) -> String {
     }
     for row in rows {
         let state = row["state"].as_str().unwrap();
-        let mut line = nuum_skills::task_line(row);
+        let mut line = ting_skills::task_line(row);
         if let Some(id) = row["successor"].as_str() {
             line.push_str(&format!(" → {}", actor(id, row["successor_name"].as_str())));
         }
@@ -111,7 +111,7 @@ fn list(rows: &[Value], available: usize, full: bool) -> String {
         }
     }
     if more {
-        out.push_str("\nCurrent work  nuum status");
+        out.push_str("\nCurrent work  ting status");
     }
     out
 }
@@ -129,7 +129,7 @@ pub(super) fn orientation(
     let mut out = String::new();
     if first {
         let profile = actor(w.actor, v["name"].as_str());
-        out = format!("Nuum connected · {profile}");
+        out = format!("Ting connected · {profile}");
         if let Some(desc) = v["description"].as_str().filter(|s| !s.is_empty()) {
             let desc = escape(&json!(desc).to_string());
             if desc.len() < 1024 {
@@ -137,37 +137,37 @@ pub(super) fn orientation(
             }
         }
         if w.joined.is_empty() {
-            out.push_str("\nNo spaces joined · nuum list spaces");
+            out.push_str("\nNo tings joined · ting list");
         }
     } else if !new.is_empty() {
-        out.push_str("Nuum joined");
+        out.push_str("Ting joined");
     }
     let mut omitted = 0;
-    for space in v["joined"].as_array().ok_or_else(unavailable)? {
-        let uu = space["id"].as_str().ok_or_else(unavailable)?;
-        if !w.joined.contains_key(uu) {
+    for ting in v["joined"].as_array().ok_or_else(unavailable)? {
+        let ting_id = ting["id"].as_str().ok_or_else(unavailable)?;
+        if !w.joined.contains_key(ting_id) {
             continue;
         }
-        let full = first || new.iter().any(|id| id == uu);
+        let full = first || new.iter().any(|id| id == ting_id);
         const HISTORY:&str="SELECT json_group_array(seq) FROM (
-          SELECT max(source_seq) seq FROM feed WHERE space=?1 AND ordinal>?2 AND ordinal<=?3
+          SELECT max(source_seq) seq FROM feed WHERE ting=?1 AND ordinal>?2 AND ordinal<=?3
             AND envelope->>'type' GLOB 'workflow.*'
             AND EXISTS(SELECT 1 FROM json_each(subscription_ids) WHERE value=json_extract(envelope,'$.workflow.id'))
           GROUP BY json_extract(envelope,'$.workflow.id'))";
         let history: String =
             w.db.prepare_cached(HISTORY)?
-                .query_row(params![uu, w.after, w.through], |r| r.get(0))?;
+                .query_row(params![ting_id, w.after, w.through], |r| r.get(0))?;
         if !full && history == "[]" {
             continue;
         }
         let mut section = format!(
-            "\n{uu}  {}",
-            escape(space["title"].as_str().unwrap_or_default())
+            "\n{ting_id}  {}",
+            escape(ting["title"].as_str().unwrap_or_default())
         );
-        if full && space["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
+        if full && ting["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
             section.push_str(&format!(
                 "\nWelcome  {}",
-                escape(&space["welcome"].to_string())
+                escape(&ting["welcome"].to_string())
             ));
         }
         let available = budget.saturating_sub(out.len() + section.len() + 90);
@@ -175,7 +175,7 @@ pub(super) fn orientation(
             omitted += 1;
             continue;
         }
-        match tasks(w.app, w.req, w.actor, uu, &history, full, true) {
+        match tasks(w.app, w.req, w.actor, ting_id, &history, full, true) {
             Ok(rows) => section.push_str(&list(&rows, available, full)),
             Err(_) => section.push_str("\nTasks unavailable"),
         }
@@ -186,7 +186,7 @@ pub(super) fn orientation(
         }
     }
     if omitted > 0 {
-        out.push_str(&format!("\n+{omitted} spaces · nuum status"))
+        out.push_str(&format!("\n+{omitted} tings · ting status"))
     }
     Ok(out)
 }

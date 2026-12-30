@@ -1,7 +1,7 @@
 use super::*;
-use nuum_skills::resources::{History, Range};
+use ting_skills::resources::{History, Range};
 
-const UU: &str = "uu12345";
+const TING_ID: &str = "t-12345";
 const A: &str = "iam-abcde";
 fn setup() -> (tempfile::TempDir, App, Call) {
     let root = tempfile::tempdir().unwrap();
@@ -10,8 +10,8 @@ fn setup() -> (tempfile::TempDir, App, Call) {
     reg.execute_batch(
         "
         INSERT INTO agents VALUES ('s','iam-abcde','default','identity','test','Alice','','agent');
-        INSERT INTO nuums(id,title,description,state) VALUES ('uu12345','Space','','live');
-        INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
+        INSERT INTO tings(id,title,description,state) VALUES ('t-12345','Ting','','live');
+        INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
     ",
     )
     .unwrap();
@@ -31,7 +31,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
         transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
     };
-    app.workers.initialize(UU, Some(A)).unwrap();
+    app.workers.initialize(TING_ID, Some(A)).unwrap();
     let mut req = Call::test(&app);
     req.token = "key.test".into();
     req.identity = "test".into();
@@ -44,7 +44,7 @@ fn commit(t: &mut Tree, r: &Call) -> Result {
 #[test]
 fn snapshot_and_conflicting_message() {
     let (_dir, app, r) = setup();
-    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();
     let mut initial = open();
     initial.put("/a", b"before").unwrap();
     initial.put("/b", b"before").unwrap();
@@ -79,7 +79,7 @@ fn snapshot_and_conflicting_message() {
 #[test]
 fn independent_edits_and_phantoms() {
     let (_dir, app, r) = setup();
-    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();
     let (mut left, mut right, mut search, mut listing, mut race) =
         (open(), open(), open(), open(), open());
     assert!(race.get("/x").unwrap().is_none());
@@ -103,7 +103,7 @@ fn independent_edits_and_phantoms() {
 #[test]
 fn revoked_while_staged() {
     let (_dir, app, r) = setup();
-    let mut t = Tree::open(&app, &r, UU, A, false).unwrap();
+    let mut t = Tree::open(&app, &r, TING_ID, A, false).unwrap();
     t.put("/secret", b"x").unwrap();
     app.db()
         .unwrap()
@@ -117,7 +117,7 @@ fn revoked_while_staged() {
 fn expired_history_never_reuses_identity() {
     let (_dir, mut app, r) = setup();
     app.retention = 0;
-    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();
     let mut t = open();
     t.put("/a", b"old").unwrap();
     commit(&mut t, &r).unwrap();
@@ -153,7 +153,7 @@ fn expired_history_never_reuses_identity() {
 fn expiry_preserves_bounds_and_never_substitutes_newer_text() {
     let (_dir, mut app, r) = setup();
     app.retention = 0;
-    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();
     let mut t = open();
     t.put("/a", b"original").unwrap();
     commit(&mut t, &r).unwrap();
@@ -194,7 +194,7 @@ fn expiry_preserves_bounds_and_never_substitutes_newer_text() {
 #[test]
 fn concurrent_reviews_and_replacements() {
     let (_dir, app, r) = setup();
-    let open = || Tree::open(&app, &r, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();
     let mut seed = open();
     seed.put("/old", b"a").unwrap();
     seed.put("/new", b"b").unwrap();
@@ -259,14 +259,14 @@ fn concurrent_reviews_and_replacements() {
 fn blob_collection_waits_for_readers_and_last_retained_copy() {
     let (_dir, mut app, req) = setup();
     app.retention = 0;
-    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
-    let collect = || app.transfers.collect(&app.workers, UU).unwrap();
+    let open = || Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    let collect = || app.transfers.collect(&app.workers, TING_ID).unwrap();
     let raw = vec![b'a'; FILE + 1];
     let mut seed = open();
     seed.put("/a", &raw).unwrap();
     commit(&mut seed, &req).unwrap();
     drop(seed);
-    let path = app.workers.dir.join(UU).join("blobs");
+    let path = app.workers.dir.join(TING_ID).join("blobs");
     let count = || {
         fs::read_dir(&path)
             .unwrap()
@@ -323,7 +323,7 @@ fn classification_across_chunks_and_thresholds() {
 async fn segmented_reads_pin_versions_and_share_the_read_budget() {
     use bashkit::FileSystem;
     let (_dir, app, req) = setup();
-    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &req, TING_ID, A, false).unwrap();
     let mut seed = open();
     seed.put("/log", &vec![b'a'; FILE + 1]).unwrap();
     seed.put("/inline", b"abc").unwrap();
@@ -359,7 +359,7 @@ async fn segmented_reads_pin_versions_and_share_the_read_budget() {
 #[tokio::test]
 async fn shell_reads_only_requested_blocks_and_observes_the_source() {
     let (_dir, app, req) = setup();
-    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &req, TING_ID, A, false).unwrap();
     let mut seed = open();
     let mut data = b"first\n".to_vec();
     data.extend(b"line\n".repeat(40000));
@@ -391,7 +391,7 @@ async fn shell_reads_only_requested_blocks_and_observes_the_source() {
 async fn segmented_storage_failures_prevent_commit() {
     use bashkit::FileSystem;
     let (_dir, app, req) = setup();
-    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let open = || Tree::open(&app, &req, TING_ID, A, false).unwrap();
     let mut seed = open();
     seed.put("/log", &vec![b'a'; FILE + 1]).unwrap();
     commit(&mut seed, &req).unwrap();

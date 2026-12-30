@@ -5,12 +5,12 @@ with piped text or a heredoc for a new file. Use `start` on an existing file,
 folder or resource ID. Both default to `--type task` and `pending`.
 
 ```sh
-nuum exec 'mkdir -p /tasks'
-nuum workflow create /tasks/check.md < brief.md
-nuum workflow start /guide.md --description "Check links" --assign me
-nuum workflow list '/tasks/**' --unassigned
-nuum workflow list --assigned-to me
-nuum workflow show uu12345:wf-abc123xy
+ting exec 'mkdir -p /tasks'
+ting workflow create /tasks/check.md < brief.md
+ting workflow start /guide.md --description "Check links" --assign me
+ting workflow list '/tasks/**' --unassigned
+ting workflow list --assigned-to me
+ting workflow show t-12345:wf-abc123xy
 ```
 
 Use the returned ID. `--assign me` reserves work. `--claim` also sets
@@ -18,12 +18,12 @@ Use the returned ID. `--assign me` reserves work. `--claim` also sets
 for you. If someone wins the race, choose another task.
 
 ```sh
-nuum workflow claim wf-abc123xy
-nuum workflow update wf-abc123xy --description "Verify all external links"
-nuum workflow update wf-abc123xy --assign me:iam-def23 --state in-progress:pending
-nuum workflow update wf-abc123xy --assign me:none --state pending
-nuum workflow update wf-abc123xy --assign me:me --state in-progress:completed
-nuum workflow list --state completed
+ting workflow claim wf-abc123xy
+ting workflow update wf-abc123xy --description "Verify all external links"
+ting workflow update wf-abc123xy --assign me:iam-def23 --state in-progress:pending
+ting workflow update wf-abc123xy --assign me:none --state pending
+ting workflow update wf-abc123xy --assign me:me --state in-progress:completed
+ting workflow list --state completed
 ```
 
 Choose the relevant update. A bare value replaces a field. `expected:new`
@@ -32,7 +32,7 @@ the current values. In-progress work requires an assignee. `completed` and
 `cancelled` freeze the workflow and free the resource. `list --all` includes
 past work. Finish active work before deleting or archiving the resource.
 
-Use `nuum meta` for the active workflow. Address messages to the resource.
-Assignees receive events through the handoff or terminal event. See `nuum
-feed show 421 --subscriptions` for the `system` reason. In `nuum exec` use
+Use `ting meta` for the active workflow. Address messages to the resource.
+Assignees receive events through the handoff or terminal event. See `ting
+feed show 421 --subscriptions` for the `system` reason. In `ting exec` use
 `set -e` to abort a batch on the first failed command.

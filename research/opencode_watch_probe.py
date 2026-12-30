@@ -61,7 +61,7 @@ def run():
     Path("verified").touch()
     wait("ready")
     marker=Path("ready").read_text()
-    payload={"id":"msg_nuum_"+marker,"text":marker,"description":"Nuum notice","delivery":"queue","resume":True}
+    payload={"id":"msg_ting_"+marker,"text":marker,"description":"Ting notice","delivery":"queue","resume":True}
     # First notice uses the bundled CLI without --server, an explicit URL or credentials.
     result=subprocess.run(["opencode","api","POST",base+"/synthetic","--data",json.dumps(payload)],
         capture_output=True,timeout=8,check=True,stdin=subprocess.DEVNULL)
@@ -74,7 +74,7 @@ def run():
     Path("reconciled").touch()
     wait("next")
     second=Path("next").read_text()
-    payload.update(id="msg_nuum_"+second,text=second)
+    payload.update(id="msg_ting_"+second,text=second)
     other=request(base+"/synthetic",payload)["data"]
     assert other["id"]==payload["id"] and other["type"]=="synthetic"
     Path("posted").touch()
@@ -95,7 +95,7 @@ class Observe(Model):
         if req.get("tools"):
             context = json.dumps(req.get("messages", []))
             if self.server.marker in context:
-                self.server.welcomes.append(context.count("Nuum connected"))
+                self.server.welcomes.append(context.count("Ting connected"))
                 self.server.counts.append(
                     (context.count(self.server.marker), context.count(self.server.second))
                 )
@@ -167,7 +167,7 @@ def test(root, model, *, native=False):
         # A non-default port avoids collisions with any user's existing service.
         start("serve", "--service", "--hostname", "127.0.0.1", "--port", str(port))
         wait((root / "state/opencode/service.json").exists, "service registration")
-        start("run", "--format", "json", "-m", "probe/fake", "--title", "probe", "nuum-initial")
+        start("run", "--format", "json", "-m", "probe/fake", "--title", "probe", "ting-initial")
         wait(lambda: model.finished.is_set() and (root / "verified").exists(), "shell discovery")
         if not native:
             print("Service status, CLI session lookup, registration, PID and version verified by shell child")
@@ -209,7 +209,7 @@ def test(root, model, *, native=False):
 
 if __name__ == "__main__":
     with (
-        tempfile.TemporaryDirectory(prefix="nuum-shared-") as tmp,
+        tempfile.TemporaryDirectory(prefix="ting-shared-") as tmp,
         ProbeServer(("127.0.0.1", 0), Observe) as server,
     ):
         threading.Thread(target=server.serve_forever, daemon=True).start()

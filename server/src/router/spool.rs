@@ -1,7 +1,7 @@
 use super::*;
 
-fn message(db: &Connection, space: &str, seq: i64, id: &str) -> Result<messages::Event> {
-    let mut event = messages::envelope(db, space, id)?;
+fn message(db: &Connection, ting: &str, seq: i64, id: &str) -> Result<messages::Event> {
+    let mut event = messages::envelope(db, ting, id)?;
     let v = &mut event.value;
     v["seq"] = json!(seq);
     v["summary"] = v["tldr"].clone();
@@ -15,11 +15,11 @@ fn message(db: &Connection, space: &str, seq: i64, id: &str) -> Result<messages:
 fn append(db: &Connection, event: &messages::Event, ids: &str) -> Result<()> {
     let v = &event.value;
     db.prepare_cached(
-        "INSERT INTO feed(space,source_seq,envelope,routed_ms,body_id,subscription_ids)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(space,source_seq) DO NOTHING",
+        "INSERT INTO feed(ting,source_seq,envelope,routed_ms,body_id,subscription_ids)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(ting,source_seq) DO NOTHING",
     )?
     .execute(params![
-        v["space"].as_str(),
+        v["ting"].as_str(),
         v["seq"].as_i64(),
         v.to_string(),
         now(),
@@ -50,7 +50,7 @@ WITH interests AS (
     WHERE NOT i.glob AND t.path=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
     SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
-    WHERE i.glob AND t.seq>i.lo AND t.seq<i.hi AND nuum_match(i.target,t.path)
+    WHERE i.glob AND t.seq>i.lo AND t.seq<i.hi AND ting_match(i.target,t.path)
 )
 -- Drive primary key lookups from the short candidate list, even without ANALYZE.
 SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
@@ -69,34 +69,34 @@ pub(crate) fn route(
     app: &App,
     db: &mut Connection,
     who: &str,
-    space: &str,
+    ting: &str,
     req: &Call,
     trigger: Trigger,
 ) -> Result<()> {
     let policy = req.access(&*app.db()?, Some(who))?;
-    if !policy.spaces.allows(space) {
+    if !policy.tings.allows(ting) {
         return Ok(());
     }
     // A DM-only lease must not advance the resource checkpoint.
     let resources = policy.actions.allows("resource.read");
     let key = if resources {
-        space.to_owned()
+        ting.to_owned()
     } else {
-        format!("{space}:dm")
+        format!("{ting}:dm")
     };
     let mut after = db
-        .prepare_cached("SELECT seq FROM checkpoints WHERE space=?")?
+        .prepare_cached("SELECT seq FROM checkpoints WHERE ting=?")?
         .query_row([&key], |r| r.get::<_, i64>(0))
         .optional()?
         .unwrap_or(0);
     let mut high = None;
     let cutoff = now() - sessions::WEEK;
     loop {
-        if !can_route(app, req, who, space, trigger)? {
+        if !can_route(app, req, who, ting, trigger)? {
             return Ok(());
         }
         let mut posts = Vec::new();
-        let end = app.workers.run(space, |log| {
+        let end = app.workers.run(ting, |log| {
             let last = match high {
                 Some(n) => n,
                 None => log
@@ -108,7 +108,7 @@ pub(crate) fn route(
                 return Ok(after);
             }
             // Bound both the candidate range and the data copied out of the
-            // space. Release the space before writing the feed.
+            // ting. Release the ting before writing the feed.
             let mut end = last.min(after.saturating_add(4096));
             let mut q = log.prepare_cached(ROUTE)?;
             let mut rows = q.query(params![who, after, end, cutoff, resources])?;
@@ -116,7 +116,7 @@ pub(crate) fn route(
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
                 posts.push((
-                    message(log, space, seq, &row.get::<_, String>(1)?)?,
+                    message(log, ting, seq, &row.get::<_, String>(1)?)?,
                     row.get::<_, String>(2)?,
                 ));
                 scanned += 1;
@@ -129,7 +129,7 @@ pub(crate) fn route(
         if end == after {
             return Ok(());
         }
-        if req.auth.parent.is_some() && !can_route(app, req, who, space, trigger)? {
+        if req.auth.parent.is_some() && !can_route(app, req, who, ting, trigger)? {
             return Ok(());
         }
         if !posts.is_empty() {
@@ -154,28 +154,28 @@ pub(crate) fn route(
     }
 }
 
-fn can_route(app: &App, req: &Call, who: &str, space: &str, trigger: Trigger) -> Result<bool> {
+fn can_route(app: &App, req: &Call, who: &str, ting: &str, trigger: Trigger) -> Result<bool> {
     let reg = app.db()?;
     if req.auth.parent.is_some() {
         auth::user(&reg, req)?;
         let current = req.access(&reg, Some(who))?;
-        if !current.spaces.allows(space) {
+        if !current.tings.allows(ting) {
             return Ok(false);
         }
     }
     if matches!(trigger, Trigger::ManualPoll) {
         return Ok(reg.query_row(
-            "SELECT EXISTS(SELECT 1 FROM joined_nuums WHERE agent_id=? AND nuum_id=?)",
-            params![who, space],
+            "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE agent_id=? AND ting_id=?)",
+            params![who, ting],
             |r| r.get(0),
         )?);
     }
     Ok(reg
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM joined_nuums JOIN leases USING(agent_id)
-            WHERE agent_id=? AND nuum_id=? AND expires>? AND credential IS ?)",
+            "SELECT EXISTS(SELECT 1 FROM joined_tings JOIN leases USING(agent_id)
+            WHERE agent_id=? AND ting_id=? AND expires>? AND credential IS ?)",
         )?
-        .query_row(params![who, space, now(), req.auth.fingerprint], |r| {
+        .query_row(params![who, ting, now(), req.auth.fingerprint], |r| {
             r.get(0)
         })?)
 }

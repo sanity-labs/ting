@@ -1,4 +1,4 @@
-//! One grammar for the host CLI, the space builtin and the resource API.
+//! One grammar for the host CLI, the ting builtin and the resource API.
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +47,7 @@ pub enum Workflow {
     },
     /// Change active work atomically. All expected values must match
     #[command(
-        after_help = "Example: nuum workflow update wf-abc123xy --assign me:me --state in-progress:completed"
+        after_help = "Example: ting workflow update wf-abc123xy --assign me:me --state in-progress:completed"
     )]
     Update {
         /// Workflow ID

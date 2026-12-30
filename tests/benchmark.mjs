@@ -1,4 +1,4 @@
-// Single-space push reference from 65d9506. See research/load-optimized.md.
+// Single-ting push reference from 65d9506. See research/load-optimized.md.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
@@ -19,7 +19,7 @@ const args = [
   ...(workflows ? ["--workflows"] : []),
   "--json",
   "--push",
-  "--spaces",
+  "--tings",
   "1",
   "--agents",
   "1000",
@@ -34,7 +34,7 @@ const args = [
 function measure() {
   const result = JSON.parse(
     execFileSync(process.execPath, args, {
-      env: { ...process.env, NUUM_BIN: "target/release" },
+      env: { ...process.env, TING_BIN: "target/release" },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "inherit"],
     }),
@@ -53,8 +53,8 @@ function measure() {
     read: 5000,
     subscribe: 5000,
     unsubscribe: 5000,
-    "leave-space": 5000,
-    "join-space": 5000,
+    "leave-ting": 5000,
+    "join-ting": 5000,
   };
   for (const [op, count] of Object.entries(expected))
     assert.equal(
@@ -94,7 +94,7 @@ function compare(runs) {
 assert.equal(process.argv.length, workflows ? 3 : 2, "Use tests/load.mjs for custom options");
 execFileSync(
   "cargo",
-  ["build", "--locked", "--release", "-p", "nuumd", "--target-dir", "target"],
+  ["build", "--locked", "--release", "-p", "tingd", "--target-dir", "target"],
   { stdio: "inherit" },
 );
 const revision = execFileSync("git", ["describe", "--always", "--dirty"], {
@@ -106,8 +106,8 @@ const host = {
   cpu: cpus()[0].model,
   node: process.version,
 };
-if (workflows) console.log("Workflows, single-space push", revision, host.cpu);
-else console.log("File subscriptions, single-space push", revision, host.cpu, "vs Apple M4 reference (65d9506)");
+if (workflows) console.log("Workflows, single-ting push", revision, host.cpu);
+else console.log("File subscriptions, single-ting push", revision, host.cpu, "vs Apple M4 reference (65d9506)");
 const runs = [];
 for (let i = 1; i <= 3; i++) {
   const run = measure();

@@ -60,12 +60,12 @@ impl Tree {
         }
         policy::require(self.policy.users.allows(a))?;
         if !reg.query_row(
-            "SELECT EXISTS(SELECT 1 FROM joined_nuums WHERE nuum_id=? AND agent_id=?)",
-            params![self.space, a],
+            "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+            params![self.ting, a],
             |r| r.get::<_, bool>(0),
-        )? && !sessions::active(reg, &self.space, a)?
+        )? && !sessions::active(reg, &self.ting, a)?
         {
-            return Err(invalid("Actor is not a space member"));
+            return Err(invalid("Actor is not a ting member"));
         }
         Ok(())
     }
@@ -86,7 +86,7 @@ impl Tree {
         let mut current = Map::new();
         let mut q = self.db.prepare_cached(
             "SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=0 AND target IN (?1,?2)
-             UNION ALL SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=1 AND nuum_match(target,?2)",
+             UNION ALL SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=1 AND ting_match(target,?2)",
         )?;
         let mut rows = q.query(params![id, p])?;
         while let Some(r) = rows.next()? {
@@ -146,7 +146,7 @@ impl Tree {
         }
         v["id"] = json!(n.id);
         v["path"] = json!(p);
-        v["reference"] = json!(format!("{}:{p}", self.space));
+        v["reference"] = json!(format!("{}:{p}", self.ting));
         v["revision"] = json!((!self.staged.contains_key(p)).then_some(n.rev));
         v["kind"] = json!(if n.dir() { "folder" } else { "file" });
         if let Some(f) = &n.file {
@@ -172,7 +172,7 @@ impl Tree {
     }
     pub(super) fn version_value(&self, id: &str, rev: i64) -> Result {
         let f = self.version(id, rev)?;
-        let mut v = json!({"id":id,"revision":rev,"space":self.space});
+        let mut v = json!({"id":id,"revision":rev,"ting":self.ting});
         f.describe(&mut v);
         if let Some(text) = f.inline() {
             v["content"] = json!(text)
@@ -183,8 +183,8 @@ impl Tree {
                 |r| r.get(0),
             )?;
             v["download"] = json!(format!(
-                "nuum cp --at {rev} '{}:{}' ./download",
-                self.space,
+                "ting cp --at {rev} '{}:{}' ./download",
+                self.ting,
                 path.replace('\'', "'\\''")
             ));
         }
@@ -322,7 +322,7 @@ impl Tree {
             }
             Action::Archive { .. } => {
                 if p == "/" {
-                    return Err(invalid("Archive a space by its space ID"));
+                    return Err(invalid("Archive a ting by its ting ID"));
                 }
                 n.meta["archived"] = json!(true);
             }
@@ -469,7 +469,7 @@ impl Tree {
             {
                 continue;
             }
-            let v = json!({"path":p,"id":n.id,"reference":format!("{}:{p}",self.space),"kind":kind,"revision":(!self.staged.contains_key(&p)).then_some(n.rev),"excerpt":excerpt});
+            let v = json!({"path":p,"id":n.id,"reference":format!("{}:{p}",self.ting),"kind":kind,"revision":(!self.staged.contains_key(&p)).then_some(n.rev),"excerpt":excerpt});
             items.push((score, p, v));
         }
         items.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));

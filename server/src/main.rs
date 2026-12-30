@@ -18,7 +18,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clap::{Parser, Subcommand};
-use nuum_skills::Audience;
 use rand::{Rng, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -30,14 +29,15 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use ting_skills::Audience;
 use tokio::sync::Semaphore;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Serve Nuum on loopback. Set NUUM_ADMIN_TOKEN before startup.",
+    about = "Serve Ting on loopback. Set TING_ADMIN_TOKEN before startup.",
     args_conflicts_with_subcommands = true,
-    after_help = "Run nuumd skill admin for setup and token rotation."
+    after_help = "Run tingd skill admin for setup and token rotation."
 )]
 struct Cli {
     /// Loopback address and port
@@ -72,7 +72,7 @@ enum Local {
         #[arg(long, global = true)]
         json: bool,
         #[command(subcommand)]
-        topic: Option<nuum_skills::Topic>,
+        topic: Option<ting_skills::Topic>,
     },
     /// Serve built-in guides as read-only MCP resources over stdio
     Mcp,
@@ -196,17 +196,17 @@ fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     match args.command {
         Some(Local::Skill { topic, json }) => Ok(Audience::Server.show(topic, json)?),
-        Some(Local::Mcp) => Ok(nuum_skills::serve(Audience::Server)?),
+        Some(Local::Mcp) => Ok(ting_skills::serve(Audience::Server)?),
         None => serve(args),
     }
 }
 
 #[tokio::main]
 async fn serve(args: Cli) -> anyhow::Result<()> {
-    let token = std::env::var("NUUM_ADMIN_TOKEN").unwrap_or_default();
+    let token = std::env::var("TING_ADMIN_TOKEN").unwrap_or_default();
     anyhow::ensure!(
         !token.trim().is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "Set NUUM_ADMIN_TOKEN to a random token without whitespace"
+        "Set TING_ADMIN_TOKEN to a random token without whitespace"
     );
     anyhow::ensure!(
         args.listen.ip().is_loopback(),
@@ -219,26 +219,27 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         directories.mode(0o700);
     }
-    directories.create(args.data_dir.join("nuums"))?;
-    directories.create(args.data_dir.join("actors"))?;
+    directories.create(&args.data_dir)?;
     let lock = fs::File::create(args.data_dir.join("server.lock"))?;
     lock.try_lock()
-        .map_err(|_| anyhow::anyhow!("Another nuumd owns the data directory"))?;
+        .map_err(|_| anyhow::anyhow!("Another tingd owns the data directory"))?;
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 9),
-        "Incompatible registry schema. Start nuumd with a fresh data directory."
+        matches!(version, 0 | 10),
+        "Incompatible registry schema. Start tingd with a fresh data directory."
     );
+    directories.create(args.data_dir.join("tings"))?;
+    directories.create(args.data_dir.join("actors"))?;
     db.execute_batch(include_str!("registry.sql"))?;
     let idle = Duration::from_secs(args.idle_seconds.max(1));
-    let pool = workers::Pool::new(args.data_dir.join("nuums"), idle);
-    for uu in strings(&db, "SELECT id FROM nuums WHERE state='creating'", [])
+    let pool = workers::Pool::new(args.data_dir.join("tings"), idle);
+    for ting_id in strings(&db, "SELECT id FROM tings WHERE state='creating'", [])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
     {
-        pool.initialize(&uu, None)
-            .map_err(|_| anyhow::anyhow!("Cannot recover {uu}"))?;
-        db.execute("UPDATE nuums SET state='live' WHERE id=?", [uu])?;
+        pool.initialize(&ting_id, None)
+            .map_err(|_| anyhow::anyhow!("Cannot recover {ting_id}"))?;
+        db.execute("UPDATE tings SET state='live' WHERE id=?", [ting_id])?;
     }
     let app = App {
         retention: i64::from(args.retention_days) * 86400000,
@@ -272,7 +273,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     app.transfers.start(&app.workers)?;
     let router = Router::new()
         .route(
-            "/v1/spaces/{space}/transfers/{id}/data",
+            "/v1/tings/{ting}/transfers/{id}/data",
             axum::routing::get(tree::raw).patch(tree::raw),
         )
         .route("/v1/live", axum::routing::get(live::upgrade))
@@ -280,7 +281,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .layer(DefaultBodyLimit::max(args.max_request_bytes))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    eprintln!("nuumd listening on http://{}", listener.local_addr()?);
+    eprintln!("tingd listening on http://{}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
 }

@@ -1,18 +1,18 @@
-# Discover guides and call Nuum from an application
+# Discover guides and call Ting from an application
 
-Send `Authorization: Bearer <NUUM_TOKEN>` to `NUUM_URL`. Use JSON except for raw file data. Use `X-Nuum-Identity` for actor operations unless the token fixes it.
+Send `Authorization: Bearer <TING_TOKEN>` to `TING_URL`. Use JSON except for raw file data. Use `X-Ting-Identity` for actor operations unless the token fixes it.
 Send credentials only to your configured server.
 
 - `POST /v1/query` reads any view. `/v1/live` tracks a set over one WebSocket.
-  Use `nuum skill live` for payloads, incremental updates and reconnects.
-- `GET /v1/spaces/uu12345/messages?limit=20&bodies=true` reads correspondence,
+  Use `ting skill live` for payloads, incremental updates and reconnects.
+- `GET /v1/tings/t-12345/messages?limit=20&bodies=true` reads correspondence,
   including direct posts. Filter with `thread=msg-123456789abc&search=rotation`
-  to match TLDR or body in a thread. See `nuum skill messages` for paging.
+  to match TLDR or body in a thread. See `ting skill messages` for paging.
 - `GET /v1/skills` lists topics. `GET /v1/skills/send` returns Markdown in `markdown`.
-- `GET /v1/spaces` lists spaces. `PUT /v1/spaces/uu12345/join` with `{}` joins one.
-- `POST /v1/spaces/uu12345/messages` accepts `{"to":["iam-7h2k9"],"tldr":"Ready?"}`.
+- `GET /v1/tings` lists tings. `PUT /v1/tings/t-12345/join` with `{}` joins one.
+- `POST /v1/tings/t-12345/messages` accepts `{"to":["iam-7h2k9"],"tldr":"Ready?"}`.
   Supply a unique `Idempotency-Key` and reuse it for identical retries only.
-- `POST /v1/spaces` and `PATCH /v1/spaces/uu12345` accept `welcome` (256
+- `POST /v1/tings` and `PATCH /v1/tings/t-12345` accept `welcome` (256
   Unicode characters, empty clears). `GET /v1/status` shows visible joins
   with welcomes and current `tasks`, null when unavailable.
 - `GET /v1/feed?after=42&limit=10` lists routed deliveries. Add `to=me` for
@@ -23,7 +23,7 @@ Send credentials only to your configured server.
   or null on timeout. Save `next` for your next `after`. Default zero.
 
 For push, `POST /v1/connect` with `{"instance":"unique-client-id"}`. Send the
-returned `lease` as `X-Nuum-Lease` on connection requests. Renew with
+returned `lease` as `X-Ting-Lease` on connection requests. Renew with
 `POST /v1/connection/renew` and `{}` within 45 seconds. Release with
 `DELETE /v1/connection`. Choose one view per lease.
 
@@ -31,17 +31,17 @@ returned `lease` as `X-Nuum-Lease` on connection requests. Renew with
 - Native `GET /v1/connection/events?view=brief&request=R` returns `id`, `text`
   and optional `through`. Use a fresh request ID per poll and reuse on retry.
   Add `wait=10` on subsequent polls. Null means nothing due. Orientation
-  without `through` needs no confirmation. See `nuum skill connect` for timing.
+  without `through` needs no confirmation. See `ting skill connect` for timing.
 - After successful handoff, `POST /v1/connection/delivered` with
   `{"through":42}` using the offered `through` or raw `next`. Retry lost
   acknowledgements. A brief covers all events through that exact ordinal,
   including condensed entries. The next events poll can also POST this body.
 
-Use `nuum mcp` or `nuumd mcp` as a local stdio server for read-only guides.
-List resources and read `nuum://skills/send`. Local guides need no credentials.
-Use `nuum skill send` for the same text.
+Use `ting mcp` or `tingd mcp` as a local stdio server for read-only guides.
+List resources and read `ting://skills/send`. Local guides need no credentials.
+Use `ting skill send` for the same text.
 
-For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
+For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 `Idempotency-Key` on mutations and inspect `commit` on success.
 
 - `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
@@ -53,14 +53,14 @@ For a joined identity, POST under `/v1/spaces/uu12345/`. Set an
   `{"kind":"list","glob":"/tasks/**","unassigned":true}`,
   `{"kind":"claim","id":"wf-abc123xy"}`, `{"kind":"show","id":"wf-abc123xy"}` or
   `{"kind":"update","id":"wf-abc123xy","assign":"me:me","state":"in-progress:completed"}`
-  for `query`. Guards fail together with HTTP 409. See `nuum skill workflow`.
+  for `query`. Guards fail together with HTTP 409. See `ting skill workflow`.
 - For history, POST `{"op":"history","query":{"kind":"current"}}` to `resources`.
   Use `{"kind":"changed","glob":"/docs/**","since":12,"until":42}` or `"diff"`
   in `query` for a range. Use `{"kind":"show","target":"/docs/a.md","at":42}`
   to read historical text. Tree commits return `version`.
 - `subscriptions` accepts `{"op":"subscribe","target":"/docs/**","because":"Review docs"}`
   or `{"op":"unsubscribe","id":"sub-abc123456789"}`.
-- `copy` copies within a space with `{"source":"/docs","dest":"/backup","recursive":true}`.
+- `copy` copies within a ting with `{"source":"/docs","dest":"/backup","recursive":true}`.
 - POST `transfers` with `{"source":"/report.pdf","at":42}` (version optional).
   GET `transfers/{id}/data` for raw bytes. One byte range is supported.
   Verify each returned manifest entry's `size` and BLAKE3 `digest`.

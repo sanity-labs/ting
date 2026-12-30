@@ -293,9 +293,9 @@ impl Tree {
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
                         if resources.is_empty() {
-                            if !sessions::active(reg, &self.space, actor)? {
+                            if !sessions::active(reg, &self.ting, actor)? {
                                 return Err(invalid(format!(
-                                    "{actor} is not an active space member"
+                                    "{actor} is not an active ting member"
                                 )));
                             }
                         } else {
@@ -376,7 +376,7 @@ impl Tree {
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
         if self.actions.is_empty() && self.staged.is_empty() && !req.path.ends_with("/commit") {
-            access(&*self.app.db()?, req, &self.space, &self.actor)?;
+            access(&*self.app.db()?, req, &self.ting, &self.actor)?;
             return Ok(out);
         }
         if self.readonly {
@@ -398,7 +398,7 @@ impl Tree {
                 .actions
                 .iter()
                 .any(|e| matches!(e, Effect::Workflow(_)));
-        self.app.workers.run(&self.space, |db| {
+        self.app.workers.run(&self.ting, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(saved) = self.receipt(&tx, req)? {
                 return Ok(saved);
@@ -447,7 +447,7 @@ impl Tree {
             }
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;
-            access(&reg, req, &self.space, &self.actor)?;
+            access(&reg, req, &self.ting, &self.actor)?;
             for actor in &self.addressed {
                 self.check_actor(&reg, actor)?;
             }
@@ -472,7 +472,7 @@ impl Tree {
             if notify {
                 messages::published(
                     &self.app,
-                    &self.space,
+                    &self.ting,
                     is_send.then_some(self.actor.as_str()),
                     at,
                 )?;
@@ -480,7 +480,7 @@ impl Tree {
                     self.app.waits.wake(&actor);
                 }
             }
-            self.app.live.space(&self.space);
+            self.app.live.ting(&self.ting);
             Ok(out)
         })
     }
@@ -499,7 +499,7 @@ fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
             WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=0 AND s.target IN (t.resource,t.path)
          UNION ALL SELECT actor FROM event_targets t CROSS JOIN subscriptions s
-            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND nuum_match(s.target,t.path))",
+            WHERE t.seq>?1 AND s.end_seq IS NULL AND s.glob=1 AND ting_match(s.target,t.path))",
         [after],
     )
 }

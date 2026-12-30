@@ -28,7 +28,7 @@ impl Selector {
     fn validate(&self, field: &str, prefix: &str) -> Result<()> {
         let ok = match self {
             Self::All => true,
-            Self::Subscribed => field == "spaces",
+            Self::Subscribed => field == "tings",
             Self::Ids(ids) => ids.iter().all(|id| {
                 if field == "actions" {
                     matches!(
@@ -49,7 +49,7 @@ impl Selector {
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Manage {
-    pub spaces: bool,
+    pub tings: bool,
     pub subscriptions: bool,
 }
 
@@ -59,7 +59,7 @@ pub struct Policy {
     pub identity: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub spaces: Selector,
+    pub tings: Selector,
     pub users: Selector,
     pub actions: Selector,
     pub manage: Manage,
@@ -92,11 +92,11 @@ impl Policy {
             identity: Some("*".into()),
             name: Some("*".into()),
             description: Some("*".into()),
-            spaces: Selector::All,
+            tings: Selector::All,
             users: Selector::All,
             actions: Selector::All,
             manage: Manage {
-                spaces: true,
+                tings: true,
                 subscriptions: true,
             },
             expires: None,
@@ -112,7 +112,7 @@ impl Policy {
         if self.description.as_ref().is_some_and(|s| s.len() > 4096) {
             return Err(invalid("Description exceeds 4096 bytes"));
         }
-        self.spaces.validate("spaces", "uu")?;
+        self.tings.validate("tings", "t-")?;
         self.users.validate("users", "iam-")?;
         self.actions.validate("actions", "")?;
         self.expires
@@ -126,11 +126,11 @@ impl Policy {
             })
             .transpose()
     }
-    pub fn space(&self, space: &str) -> Result<()> {
-        require(self.spaces.allows(space))
+    pub fn ting(&self, ting: &str) -> Result<()> {
+        require(self.tings.allows(ting))
     }
-    pub fn catalog(&self, space: &str) -> bool {
-        self.manage.spaces || self.spaces.allows(space)
+    pub fn catalog(&self, ting: &str) -> bool {
+        self.manage.tings || self.tings.allows(ting)
     }
 }
 
@@ -143,7 +143,7 @@ impl api::Call {
     ) -> Result<std::borrow::Cow<'a, Policy>> {
         use std::borrow::Cow;
         let policy = &self.auth.policy;
-        if policy.spaces != Selector::Subscribed {
+        if policy.tings != Selector::Subscribed {
             return Ok(Cow::Borrowed(policy));
         }
         let resolved;
@@ -154,7 +154,7 @@ impl api::Call {
             &resolved
         };
         let mut p = policy.clone();
-        p.spaces = Selector::Ids(sessions::joined(db, a)?.into_iter().collect());
+        p.tings = Selector::Ids(sessions::joined(db, a)?.into_iter().collect());
         Ok(Cow::Owned(p))
     }
 }

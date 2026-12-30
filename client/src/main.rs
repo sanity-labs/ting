@@ -6,13 +6,15 @@ mod resources;
 mod restricted;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
 use cli::*;
 use http::Client;
-use nuum_skills::{Audience, resources::Action};
 use rand::{Rng, rngs::OsRng};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read};
+use ting_skills::{
+    Audience,
+    resources::{Action, qualifier},
+};
 
 impl Profile {
     fn body(self) -> Value {
@@ -48,9 +50,8 @@ impl Visibility {
 impl List {
     fn path(self) -> Result<String> {
         Ok(match self {
-            Self::Spaces(v) => format!("spaces?filter={}", v.filter()),
             Self::Actors {
-                space,
+                ting,
                 connected,
                 inactive,
                 all,
@@ -59,14 +60,14 @@ impl List {
                     "connected"
                 } else if inactive {
                     "inactive"
-                } else if all || space.is_none() {
+                } else if all || ting.is_none() {
                     "all"
                 } else {
                     "active"
                 };
                 let mut path = format!("actors?filter={filter}");
-                if let Some(id) = space {
-                    path += &format!("&space={}", part(&id)?)
+                if let Some(id) = ting {
+                    path += &format!("&ting={}", checked_ting(&id)?)
                 }
                 path
             }
@@ -87,17 +88,20 @@ fn part(s: &str) -> Result<&str> {
     Ok(s)
 }
 fn qualified(s: &str) -> Result<(&str, &str)> {
-    let (uu, msg) = s
+    let (ting_id, msg) = s
         .split_once('.')
-        .context("Expected uu12345.msg-123456789abc")?;
-    Ok((part(uu)?, part(msg)?))
+        .context("Expected t-12345.msg-123456789abc")?;
+    Ok((part(ting_id)?, part(msg)?))
 }
-fn space_path(s: &str) -> Result<String> {
+fn checked_ting(s: &str) -> Result<&str> {
     ensure!(
-        s.starts_with("uu") && s.len() == 7,
-        "Expected a space ID (uu12345)"
+        ting_skills::resources::is_ting_id(s),
+        "Expected a ting ID (t-12345)"
     );
-    Ok(format!("spaces/{}", part(s)?))
+    Ok(s)
+}
+fn ting_path(s: &str) -> Result<String> {
+    Ok(format!("tings/{}", checked_ting(s)?))
 }
 fn body_input(body: Option<String>) -> Result<Option<String>> {
     if body.is_some() || io::stdin().is_terminal() {
@@ -113,10 +117,10 @@ fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 fn safe(v: &Value) -> String {
-    nuum_skills::escape(text(v))
+    ting_skills::escape(text(v))
 }
 fn attribution(v: &Value) -> String {
-    nuum_skills::actor(text(&v["actor_id"]), v["name"].as_str())
+    ting_skills::actor(text(&v["actor_id"]), v["name"].as_str())
 }
 fn status(v: &Value) -> String {
     let state = if v["connected"] == true {
@@ -140,7 +144,7 @@ fn status(v: &Value) -> String {
             if item["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
                 s += &format!(
                     "\nWelcome      {}",
-                    nuum_skills::escape(&item["welcome"].to_string())
+                    ting_skills::escape(&item["welcome"].to_string())
                 )
             }
             if let Some(value) = item.get("tasks") {
@@ -150,14 +154,14 @@ fn status(v: &Value) -> String {
                     Some(rows) => {
                         s += "\nTasks";
                         for row in rows {
-                            s += &nuum_skills::task_line(row);
+                            s += &ting_skills::task_line(row);
                         }
                     }
                 }
             }
         }
     } else {
-        s += "\nNo spaces joined · nuum list spaces"
+        s += "\nNo tings joined · ting list"
     }
     s
 }
@@ -234,7 +238,7 @@ fn display(v: &Value) {
         println!(
             "{}{}  {}  {}  {}",
             text(&v["id"]),
-            v["space"]
+            v["ting"]
                 .as_str()
                 .map(|s| format!("  {s}"))
                 .unwrap_or_default(),
@@ -245,7 +249,7 @@ fn display(v: &Value) {
         if v["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
             println!(
                 "Welcome  {}",
-                nuum_skills::escape(&v["welcome"].to_string())
+                ting_skills::escape(&v["welcome"].to_string())
             )
         }
     } else if v["actor_id"].is_string() {
@@ -275,10 +279,10 @@ fn display(v: &Value) {
     }
 }
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let (cli, host_ting) = Cli::parse_host();
     match cli.cmd {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
-        Cmd::Mcp { queries: false } => return Ok(nuum_skills::serve(Audience::Client)?),
+        Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
         _ => {}
     }
     let admin = matches!(cli.cmd, Cmd::Token(_));
@@ -312,35 +316,50 @@ fn main() -> Result<()> {
     let identity = matches!(cli.cmd, Cmd::Iam(_));
     let mut out = match cli.cmd {
         Cmd::Exec {
-            space,
+            ting,
             script,
             read_only,
             message,
             request_id,
         } => {
             return resources::exec(
-                &client, space, script, read_only, message, request_id, cli.json,
+                &client, ting, script, read_only, message, request_id, cli.json,
             );
         }
         Cmd::Cp {
+            ting,
             source,
             dest,
             recursive,
             at,
         } => {
-            let result = copy::run(&client, &source, &dest, recursive, at, cli.json)?;
+            let result = copy::run(
+                &client,
+                ting.as_deref(),
+                &source,
+                &dest,
+                recursive,
+                at,
+                cli.json,
+            )?;
             if dest == "-" {
                 return Ok(());
             }
             Ok(result)
         }
         Cmd::Resource(Action::Archive { target }) if !needs_identity => {
-            post(&format!("{}/archive", space_path(&target)?), json!({}))
+            ensure!(
+                host_ting.is_none(),
+                "Use --in only when archiving a resource"
+            );
+            post(&format!("{}/archive", ting_path(&target)?), json!({}))
         }
-        Cmd::Resource(action) => return resources::action(&client, action, cli.json),
+        Cmd::Resource(action) => {
+            return resources::action(&client, host_ting.as_deref(), action, cli.json);
+        }
         Cmd::Skill { .. } => unreachable!(),
         Cmd::Mcp { queries: true } => {
-            return Ok(nuum_skills::serve_queries(
+            return Ok(ting_skills::serve_queries(
                 Audience::Client,
                 Some(&|q| post("query", q).map_err(|e| format!("{e:#}"))),
             )?);
@@ -362,10 +381,13 @@ fn main() -> Result<()> {
             Token::Revoke { id } => delete(&format!("admin/tokens/{}", part(&id)?)),
             Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
         },
-        Cmd::Create(Create::Space(details)) => post("spaces", details.body()),
-        Cmd::List { kind, .. } => get(&kind
-            .unwrap_or_else(|| List::Spaces(Visibility::default()))
-            .path()?),
+        Cmd::Create(details) => post("tings", details.body()),
+        Cmd::List {
+            kind, visibility, ..
+        } => match kind {
+            Some(kind) => get(&kind.path()?),
+            None => get(&format!("tings?filter={}", visibility.filter())),
+        },
         Cmd::Update {
             id,
             title,
@@ -382,17 +404,17 @@ fn main() -> Result<()> {
             if let Some(w) = welcome {
                 body["welcome"] = json!(w)
             }
-            client.call("PATCH", &space_path(&id)?, body)
+            client.call("PATCH", &ting_path(&id)?, body)
         }
         Cmd::Connect {
-            spaces,
+            tings,
             profile,
             deliver,
-        } => return delivery::connect(client, spaces, profile.body(), deliver, cli.json),
+        } => return delivery::connect(client, tings, profile.body(), deliver, cli.json),
         Cmd::Join { id, profile } => {
-            client.call("PUT", &format!("{}/join", space_path(&id)?), profile.body())
+            client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())
         }
-        Cmd::Leave { id } => delete(&format!("{}/join", space_path(&id)?)),
+        Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
         Cmd::Status => get("status"),
         Cmd::Iam(p) => {
             let body = p.body();
@@ -404,7 +426,7 @@ fn main() -> Result<()> {
         }
         Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
         Cmd::Send {
-            space: n,
+            ting,
             to,
             reply,
             tldr,
@@ -422,16 +444,14 @@ fn main() -> Result<()> {
             let mut b = json!({"tldr":tldr});
             let target = if let Some(r) = reply {
                 let r = resolve(r)?;
-                let (uu, _) = qualified(&r)?;
+                let (ting_id, _) = qualified(&r)?;
                 b["reply_to"] = json!(r);
-                space_path(uu)?
+                ting_path(ting_id)?
             } else {
-                let named = to.iter().find_map(|s| nuum_skills::resources::qualifier(s));
+                let refs = to.iter().filter_map(|s| qualifier(s));
+                let id = resources::select(&client, ting.as_deref().into_iter().chain(refs))?;
                 b["to"] = json!(to);
-                match n {
-                    Some(uu) => space_path(&uu)?,
-                    None => space_path(&resources::space(&client, named)?)?,
-                }
+                ting_path(&id)?
             };
             if let Some(body) = body_input(body)? {
                 b["body"] = json!(body)
@@ -445,7 +465,7 @@ fn main() -> Result<()> {
                 })
         }
         Cmd::Messages {
-            space,
+            ting,
             from,
             to,
             thread,
@@ -457,8 +477,8 @@ fn main() -> Result<()> {
             limit,
             bodies,
         } => {
-            let named = to.as_deref().and_then(nuum_skills::resources::qualifier);
-            let uu = resources::space(&client, space.as_deref().or(named))?;
+            let named = to.as_deref().and_then(qualifier);
+            let ting_id = resources::select(&client, ting.as_deref().into_iter().chain(named))?;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
                 ("from", from),
@@ -476,7 +496,7 @@ fn main() -> Result<()> {
             }
             q.append_pair("limit", &limit.to_string())
                 .append_pair("bodies", &bodies.to_string());
-            let page = get(&format!("{}/messages?{}", space_path(&uu)?, q.finish()))?;
+            let page = get(&format!("{}/messages?{}", ting_path(&ting_id)?, q.finish()))?;
             if !cli.json && page["more"] == true {
                 if after.is_some() {
                     eprintln!("More with --after {}", page["through"]);
@@ -501,7 +521,7 @@ fn main() -> Result<()> {
                 get(&format!("feed/{ordinal}{view}"))
             }
             FeedAction::Poll {
-                space,
+                ting,
                 after,
                 limit,
                 wait,
@@ -511,18 +531,16 @@ fn main() -> Result<()> {
                     .append_pair("after", &after.to_string())
                     .append_pair("limit", &limit.to_string())
                     .append_pair("wait", &wait.to_string());
-                if let Some(space) = space {
-                    query.append_pair("space", &space);
+                if let Some(ting) = ting {
+                    query.append_pair("ting", &ting);
                 }
                 get(&format!("feed/poll?{}", query.finish()))
             }
-            FeedAction::Change(op) => resources::subscribe(&client, op),
-            FeedAction::Subscriptions {
-                space, matching, ..
-            } => {
+            FeedAction::Change(op) => resources::subscribe(&client, host_ting.as_deref(), op),
+            FeedAction::Subscriptions { ting, matching, .. } => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
-                if let Some(space) = space {
-                    query.append_pair("space", &space);
+                if let Some(ting) = ting {
+                    query.append_pair("ting", &ting);
                 }
                 if let Some(target) = matching {
                     query.append_pair("matching", &target);
@@ -533,7 +551,7 @@ fn main() -> Result<()> {
         Cmd::Feed {
             action: None,
             page: _,
-            space,
+            ting,
             from,
             to,
             thread,
@@ -544,7 +562,7 @@ fn main() -> Result<()> {
         } => {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
-                ("space", space),
+                ("ting", ting),
                 ("from", from),
                 ("to", to),
                 ("thread", thread),
@@ -562,13 +580,13 @@ fn main() -> Result<()> {
         Cmd::Read { reference } => {
             ensure!(
                 reference.parse::<u64>().is_err(),
-                "For a feed ordinal use nuum feed show {reference}"
+                "For a feed ordinal use ting feed show {reference}"
             );
             if !reference.contains('.') {
-                get(&space_path(&reference)?)
+                get(&ting_path(&reference)?)
             } else {
-                let (uu, mid) = qualified(&reference)?;
-                get(&format!("{}/events/{mid}", space_path(uu)?))
+                let (ting_id, mid) = qualified(&reference)?;
+                get(&format!("{}/events/{mid}", ting_path(ting_id)?))
             }
         }
     }?;
@@ -582,7 +600,7 @@ fn main() -> Result<()> {
         println!("{out}")
     } else {
         if let Some(identity) = out["identity"].as_str() {
-            eprintln!("NUUM_IDENTITY={identity}")
+            eprintln!("TING_IDENTITY={identity}")
         }
         if identity {
             println!(

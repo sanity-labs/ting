@@ -19,15 +19,15 @@ fn direct_targets(db: &Connection, mid: &str) -> Result<Vec<String>> {
         [mid],
     )
 }
-fn reference(uu: &str, mid: &str) -> String {
-    format!("{uu}.{mid}")
+fn reference(ting_id: &str, mid: &str) -> String {
+    format!("{ting_id}.{mid}")
 }
-pub(crate) fn parent(uu: &str, s: &str) -> Result<String> {
-    let (nuum, msg) = s
+pub(crate) fn parent(ting_id: &str, s: &str) -> Result<String> {
+    let (ting, msg) = s
         .split_once('.')
         .ok_or_else(|| invalid("Expected a qualified reference"))?;
-    if nuum != uu || !valid(msg, "msg-", 12) {
-        return Err(invalid("Invalid reply reference for this space"));
+    if ting != ting_id || !valid(msg, "msg-", 12) {
+        return Err(invalid("Invalid reply reference for this ting"));
     }
     Ok(msg.into())
 }
@@ -45,7 +45,7 @@ fn participant(db: &Connection, mid: &str, actor: &str) -> Result<(String, Strin
               WHERE t.seq=m.seq AND w.actor=?2 AND m.seq BETWEEN w.first_seq AND w.last_seq)
             OR EXISTS(SELECT 1 FROM event_targets t JOIN subscriptions s ON s.actor=?2
               AND s.start_seq<m.seq AND (s.end_seq IS NULL OR s.end_seq>m.seq)
-              WHERE t.seq=m.seq AND (s.target=t.resource OR nuum_match(s.target,t.path))))";
+              WHERE t.seq=m.seq AND (s.target=t.resource OR ting_match(s.target,t.path))))";
     Ok(db.query_row(sql, params![mid, actor], |row| {
         Ok((row.get(0)?, row.get(1)?))
     })?)
@@ -74,20 +74,20 @@ pub(crate) fn reply_address(
     Ok(Address { thread, direct })
 }
 
-pub(crate) fn published(state: &App, space: &str, sender: Option<&str>, ts: i64) -> Result<()> {
+pub(crate) fn published(state: &App, ting: &str, sender: Option<&str>, ts: i64) -> Result<()> {
     let db = state.db()?;
     if let Some(sender) = sender {
         db.execute(
-            "INSERT INTO participation(nuum_id,agent_id,last_activity_ms) VALUES(?,?,?)
-         ON CONFLICT(nuum_id,agent_id) DO UPDATE SET last_activity_ms=excluded.last_activity_ms
+            "INSERT INTO participation(ting_id,agent_id,last_activity_ms) VALUES(?,?,?)
+         ON CONFLICT(ting_id,agent_id) DO UPDATE SET last_activity_ms=excluded.last_activity_ms
          WHERE last_activity_ms < excluded.last_activity_ms",
-            params![space, sender, ts],
+            params![ting, sender, ts],
         )?;
     }
     db.execute(
         "INSERT INTO activity VALUES(?,1)
-         ON CONFLICT(nuum_id) DO UPDATE SET revision=revision+1",
-        [space],
+         ON CONFLICT(ting_id) DO UPDATE SET revision=revision+1",
+        [ting],
     )?;
 
     Ok(())
@@ -99,7 +99,7 @@ pub struct Event {
     pub body_id: Option<String>,
 }
 
-pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
+pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
     let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,seq
       FROM events LEFT JOIN event_bodies ON event_seq=seq WHERE id=?";
@@ -107,9 +107,9 @@ pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
         let parent: Option<String> = r.get(3)?;
         let body_id: Option<String> = r.get(5)?;
         let mut value = json!({
-            "id":mid,"type":r.get::<_,String>(6)?,"space":uu,"reference":reference(uu,mid),"to":to,
+            "id":mid,"type":r.get::<_,String>(6)?,"ting":ting_id,"reference":reference(ting_id,mid),"to":to,
             "sender":r.get::<_,String>(0)?,"created_ms":r.get::<_,i64>(1)?,
-            "thread_id":r.get::<_,Option<String>>(2)?,"reply_to":parent.map(|p|reference(uu,&p)),
+            "thread_id":r.get::<_,Option<String>>(2)?,"reply_to":parent.map(|p|reference(ting_id,&p)),
             "tldr":r.get::<_,Option<String>>(4)?,"has_body":body_id.is_some()
         });
         if r.get_ref(7)?.as_str().is_ok() && value["tldr"].is_string(){
@@ -117,7 +117,7 @@ pub fn envelope(db: &Connection, uu: &str, mid: &str) -> Result<Event> {
             // A move records its destination before its source. Preserve that
             // order for stable subscriptions while sorting posts by resource.
             let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
-            .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{uu}:{}",t.get::<_,String>(1)?)})))?
+            .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{ting_id}:{}",t.get::<_,String>(1)?)})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
@@ -149,9 +149,9 @@ pub fn recipients(req: &Call, a: &str, rows: &mut [Value]) {
     }
 }
 
-fn source(reg: &Connection, req: &Call, a: &str, uu: &str, v: &Value) -> Result<()> {
+fn source(reg: &Connection, req: &Call, a: &str, ting_id: &str, v: &Value) -> Result<()> {
     let access = req.access(reg, Some(a))?;
-    access.space(uu)?;
+    access.ting(ting_id)?;
     if v["resources"].is_array() {
         policy::require(access.actions.allows("resource.read"))?;
     }
@@ -159,19 +159,21 @@ fn source(reg: &Connection, req: &Call, a: &str, uu: &str, v: &Value) -> Result<
     policy::require(sender == a || access.users.allows(sender))
 }
 
-pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
-    sessions::target(&*app.db()?, uu, false)?;
-    let copy = router::copy(app, a, uu, mid)?;
+pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result {
+    sessions::target(&*app.db()?, ting_id, false)?;
+    let copy = router::copy(app, a, ting_id, mid)?;
     let from_feed = copy.is_some();
     let mut ledger_access = false;
-    let mut msg = app.workers.run(uu, |db| {
+    let mut msg = app.workers.run(ting_id, |db| {
         let mut event = match copy {
             Some(copy) => copy,
             None => {
-                let mut event = envelope(db, uu, mid)?;
+                let mut event = envelope(db, ting_id, mid)?;
                 if event.value["type"] == "message" {
                     ledger_access = req.auth.policy.actions.allows("resource.read")
-                        && sessions::joined(&*app.db()?, a)?.iter().any(|s| s == uu);
+                        && sessions::joined(&*app.db()?, a)?
+                            .iter()
+                            .any(|s| s == ting_id);
                     if !ledger_access {
                         participant(db, mid, a)?;
                     }
@@ -180,7 +182,7 @@ pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
                 }
                 let reg = app.db()?;
                 auth::user(&reg, req)?;
-                source(&reg, req, a, uu, &event.value)?;
+                source(&reg, req, a, ting_id, &event.value)?;
                 attribute(&reg, &mut event.value)?;
                 event
             }
@@ -192,10 +194,10 @@ pub fn read(app: &App, req: &Call, uu: &str, a: &str, mid: &str) -> Result {
         let reg = app.db()?;
         auth::user(&reg, req)?;
         if ledger_access {
-            policy::require(sessions::joined(&reg, a)?.iter().any(|s| s == uu))?;
+            policy::require(sessions::joined(&reg, a)?.iter().any(|s| s == ting_id))?;
         }
         if !from_feed {
-            source(&reg, req, a, uu, &msg)?
+            source(&reg, req, a, ting_id, &msg)?
         }
     }
     recipients(req, a, std::slice::from_mut(&mut msg));
@@ -231,7 +233,7 @@ pub(crate) fn names<'a>(
 // serialization. Normal JSON and raw connector pages need no enrichment.
 pub fn with_names(app: &App, v: &mut Value) -> Result<()> {
     let mut ids = BTreeSet::new();
-    nuum_skills::attributions(v, &mut |value| {
+    ting_skills::attributions(v, &mut |value| {
         if let Some(id) = value.as_str().filter(|s| valid(s, "iam-", 5)) {
             ids.insert(id.to_owned());
         }

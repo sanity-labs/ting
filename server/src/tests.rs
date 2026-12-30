@@ -4,11 +4,11 @@ use std::thread;
 
 #[test]
 fn generated_ids_and_references() {
-    for (prefix, n) in [("uu", 5), ("iam-", 5), ("msg-", 12)] {
+    for (prefix, n) in [("t-", 5), ("iam-", 5), ("msg-", 12)] {
         assert!(valid(&id(prefix, n), prefix, n));
     }
-    for bad in ["uu../../tmp", "uu1234.", "uu1234A", "uu1234", "uu123456"] {
-        assert!(!valid(bad, "uu", 5));
+    for bad in ["t-../../tmp", "t-1234.", "t-1234A", "t-1234", "t-123456"] {
+        assert!(!valid(bad, "t-", 5));
     }
     assert!(check_text(&"🌱".repeat(1024), 1024, "TLDR").is_ok());
     assert!(check_text(&"é".repeat(1025), 1024, "TLDR").is_err());
@@ -19,8 +19,8 @@ fn generated_ids_and_references() {
 fn concurrent_cold_start_and_idle_retirement() {
     let root = tempfile::tempdir().unwrap();
     let pool = workers::Pool::new(root.path().into(), Duration::from_millis(25));
-    let uu = "uu12345";
-    pool.initialize(uu, None).unwrap();
+    let ting_id = "t-12345";
+    pool.initialize(ting_id, None).unwrap();
     let gate = Arc::new(Barrier::new(9));
     let jobs: Vec<_> = (0..8)
         .map(|_| {
@@ -28,7 +28,7 @@ fn concurrent_cold_start_and_idle_retirement() {
             let gate = gate.clone();
             thread::spawn(move || {
                 gate.wait();
-                pool.run(uu, |db| {
+                pool.run(ting_id, |db| {
                     db.execute_batch(
                         "CREATE TABLE IF NOT EXISTS seen (n INTEGER); INSERT INTO seen VALUES(1);",
                     )?;
@@ -44,9 +44,9 @@ fn concurrent_cold_start_and_idle_retirement() {
     }
     thread::sleep(Duration::from_millis(40));
     pool.retire();
-    assert!(!root.path().join("uu12345.sqlite-wal").exists());
+    assert!(!root.path().join("t-12345.sqlite-wal").exists());
     let count = pool
-        .run(uu, |db| {
+        .run(ting_id, |db| {
             let n: i64 = db.query_row("SELECT count(*) FROM seen", [], |r| r.get(0))?;
             Ok(n)
         })
@@ -58,34 +58,34 @@ fn concurrent_cold_start_and_idle_retirement() {
 fn missing_or_mismatched_database_is_never_silently_created() {
     let root = tempfile::tempdir().unwrap();
     let pool = workers::Pool::new(root.path().into(), Duration::from_millis(25));
-    assert!(pool.run("uu12345", |_| Ok(())).is_err());
-    assert!(!root.path().join("uu12345.sqlite").exists());
-    pool.initialize("uuabc12", None).unwrap();
+    assert!(pool.run("t-12345", |_| Ok(())).is_err());
+    assert!(!root.path().join("t-12345.sqlite").exists());
+    pool.initialize("t-abc12", None).unwrap();
     fs::rename(
-        root.path().join("uuabc12.sqlite"),
-        root.path().join("uu12345.sqlite"),
+        root.path().join("t-abc12.sqlite"),
+        root.path().join("t-12345.sqlite"),
     )
     .unwrap();
-    assert!(pool.run("uu12345", |_| Ok(())).is_err());
+    assert!(pool.run("t-12345", |_| Ok(())).is_err());
 }
 
 #[test]
-fn roster_clock_is_per_nuum() {
+fn roster_clock_is_per_ting() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("registry.sql")).unwrap();
     db.execute_batch(
         "INSERT INTO agents VALUES ('handle','iam-abcde','default','manual','ext','Alice','','agent');
-        INSERT INTO nuums(id,title,description,state) VALUES ('uu12345','One','','live'),('uuabc12','Two','','live');",
+        INSERT INTO tings(id,title,description,state) VALUES ('t-12345','One','','live'),('t-abc12','Two','','live');",
     )
     .unwrap();
     let t = now();
     db.execute(
-        "INSERT INTO participation VALUES ('uu12345','iam-abcde',?1,?1),('uuabc12','iam-abcde',?2,?2)",
+        "INSERT INTO participation VALUES ('t-12345','iam-abcde',?1,?1),('t-abc12','iam-abcde',?2,?2)",
         params![t - sessions::WEEK, t],
     )
     .unwrap();
-    assert!(!sessions::active(&db, "uu12345", "iam-abcde").unwrap());
-    assert!(sessions::active(&db, "uuabc12", "iam-abcde").unwrap());
+    assert!(!sessions::active(&db, "t-12345", "iam-abcde").unwrap());
+    assert!(sessions::active(&db, "t-abc12", "iam-abcde").unwrap());
 }
 
 #[test]
@@ -94,8 +94,8 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
     let reg = Connection::open_in_memory().unwrap();
     reg.execute_batch(include_str!("registry.sql")).unwrap();
     reg.execute_batch("INSERT INTO agents VALUES ('s','iam-abcde','default','manual','x','a','','agent');
-        INSERT INTO nuums(id,title,description,state) VALUES ('uu12345','Space','','live');
-        INSERT INTO joined_nuums VALUES ('iam-abcde','uu12345','join');
+        INSERT INTO tings(id,title,description,state) VALUES ('t-12345','Ting','','live');
+        INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
         INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL,NULL);").unwrap();
     let app = App {
         retention: 86400000,
@@ -108,7 +108,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         transfers: Default::default(),
         dispatch: Arc::new(Semaphore::new(1)),
     };
-    let space = "uu12345";
+    let ting = "t-12345";
     let who = "iam-abcde";
     app.db()
         .unwrap()
@@ -118,9 +118,9 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         )
         .unwrap();
     let req = api::Call::test(&app);
-    app.workers.initialize(space, None).unwrap();
+    app.workers.initialize(ting, None).unwrap();
     app.workers
-        .run(space, |log| {
+        .run(ting, |log| {
             log.execute_batch(
                 "
             INSERT INTO events(seq,id,type,actor_id,resource_id,created_ms) VALUES
@@ -149,7 +149,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
                     &app,
                     actor,
                     who,
-                    space,
+                    ting,
                     &req,
                     router::spool::Trigger::Connector,
                 )?;

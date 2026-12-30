@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS tokens(
  id TEXT PRIMARY KEY, verifier BLOB NOT NULL, label TEXT NOT NULL,
  generation INTEGER NOT NULL, created_ms INTEGER NOT NULL, revoked_ms INTEGER
 ) STRICT;
-CREATE TABLE IF NOT EXISTS nuums(
+CREATE TABLE IF NOT EXISTS tings(
  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('creating','live','archived')), welcome TEXT NOT NULL DEFAULT ''
 ) STRICT;
@@ -20,14 +20,14 @@ CREATE TABLE IF NOT EXISTS agents(
  kind TEXT NOT NULL DEFAULT 'agent' CHECK(kind IN ('agent','human','system')), UNIQUE(scope_id,harness,external_id)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS by_identity ON agents(scope_id,identity);
-CREATE TABLE IF NOT EXISTS joined_nuums(
- agent_id TEXT REFERENCES agents(agent_id), nuum_id TEXT REFERENCES nuums(id),
- epoch TEXT NOT NULL, PRIMARY KEY(agent_id,nuum_id)
+CREATE TABLE IF NOT EXISTS joined_tings(
+ agent_id TEXT REFERENCES agents(agent_id), ting_id TEXT REFERENCES tings(id),
+ epoch TEXT NOT NULL, PRIMARY KEY(agent_id,ting_id)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS by_nuum ON joined_nuums(nuum_id);
+CREATE INDEX IF NOT EXISTS by_ting ON joined_tings(ting_id);
 CREATE TABLE IF NOT EXISTS participation(
- nuum_id TEXT REFERENCES nuums(id), agent_id TEXT REFERENCES agents(agent_id),
- last_connected_ms INTEGER, last_activity_ms INTEGER NOT NULL, PRIMARY KEY(nuum_id,agent_id)
+ ting_id TEXT REFERENCES tings(id), agent_id TEXT REFERENCES agents(agent_id),
+ last_connected_ms INTEGER, last_activity_ms INTEGER NOT NULL, PRIMARY KEY(ting_id,agent_id)
 ) STRICT;
 -- Leases and the cache of source revisions expire at restart.
 CREATE TEMP TABLE leases(
@@ -35,10 +35,10 @@ CREATE TEMP TABLE leases(
  instance TEXT NOT NULL, expires INTEGER NOT NULL, route TEXT NOT NULL,
  offered INTEGER NOT NULL DEFAULT 0, credential BLOB, brief TEXT
 ) STRICT;
-CREATE TEMP TABLE activity(nuum_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
+CREATE TEMP TABLE activity(ting_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
 CREATE TEMP TABLE scanned(
- agent_id TEXT NOT NULL, nuum_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
- PRIMARY KEY(agent_id,nuum_id)
+ agent_id TEXT NOT NULL, ting_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
+ PRIMARY KEY(agent_id,ting_id)
 ) STRICT;
-PRAGMA user_version=9;
+PRAGMA user_version=10;
 COMMIT;

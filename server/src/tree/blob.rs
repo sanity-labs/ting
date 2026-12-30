@@ -1,4 +1,4 @@
-//! Payloads are immutable. Only the space database publishes a reference.
+//! Payloads are immutable. Only the ting database publishes a reference.
 use super::*;
 use std::io::{Read, Write};
 use tempfile::NamedTempFile;
@@ -216,7 +216,7 @@ fn reserve(dir: &Path, n: usize) -> Result<()> {
         return Err(Error(
             507,
             "storage",
-            "Insufficient space. Leave 64 MiB free for the database.".into(),
+            "Insufficient ting. Leave 64 MiB free for the database.".into(),
         ));
     }
     Ok(())

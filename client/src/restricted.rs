@@ -4,7 +4,7 @@ use clap::Args;
 use std::{ffi::OsString, process::Command, time::SystemTime};
 
 pub fn identity_hint(token: &str) -> Option<String> {
-    let bytes = B64.decode(token.strip_prefix("nuum_")?).ok()?;
+    let bytes = B64.decode(token.strip_prefix("ting_")?).ok()?;
     let envelope: Value = serde_json::from_slice(&bytes).ok()?;
     let manifest: Value = serde_json::from_str(envelope["c"][0]["i"].as_str()?).ok()?;
     Some(text(&manifest["identity"]).to_owned())
@@ -14,8 +14,8 @@ pub fn identity_hint(token: &str) -> Option<String> {
 pub struct Options {
     /// JSON object or - for stdin. With no grant flags read JSON from stdin
     #[arg(long, value_name = "JSON", conflicts_with_all = [
-        "identity", "name", "description", "space", "users", "action",
-        "manage_spaces", "manage_subscriptions", "expires"
+        "identity", "name", "description", "ting", "users", "action",
+        "manage_tings", "manage_subscriptions", "expires"
     ])]
     manifest: Option<String>,
     /// Fixed display name or * for free choice
@@ -24,19 +24,19 @@ pub struct Options {
     /// Fixed description or * for free choice
     #[arg(long)]
     description: Option<String>,
-    /// Space ID (repeatable), * or subscribed
-    #[arg(long, alias = "spaces")]
-    space: Vec<String>,
+    /// Ting ID (repeatable), * or subscribed
+    #[arg(long)]
+    ting: Vec<String>,
     /// Addressable IAM (repeatable) or *
     #[arg(long)]
     users: Vec<String>,
     /// Allowed action, resource.read, resource.write, message.send or *
     #[arg(long, alias = "actions")]
     action: Vec<String>,
-    /// List, create, edit and archive space metadata
+    /// List, create, edit and archive ting metadata
     #[arg(long)]
-    manage_spaces: bool,
-    /// Manage space joins and resource subscriptions
+    manage_tings: bool,
+    /// Manage ting joins and resource subscriptions
     #[arg(long)]
     manage_subscriptions: bool,
     /// UTC timestamp or duration such as 30m, 24h or 7d
@@ -89,7 +89,7 @@ impl Options {
             }
         }
         for (field, items) in [
-            ("spaces", self.space),
+            ("tings", self.ting),
             ("users", self.users),
             ("actions", self.action),
         ] {
@@ -104,7 +104,7 @@ impl Options {
             };
         }
         for (field, enabled) in [
-            ("spaces", self.manage_spaces),
+            ("tings", self.manage_tings),
             ("subscriptions", self.manage_subscriptions),
         ] {
             if enabled {
@@ -145,12 +145,12 @@ impl Options {
         let mut command = Command::new(program);
         command
             .args(args)
-            .env("NUUM_TOKEN", token)
-            .env_remove("NUUM_ADMIN_TOKEN")
-            .env_remove("NUUM_SESSION_ID")
-            .env_remove("NUUM_IDENTITY");
+            .env("TING_TOKEN", token)
+            .env_remove("TING_ADMIN_TOKEN")
+            .env_remove("TING_SESSION_ID")
+            .env_remove("TING_IDENTITY");
         if let Some(s) = manifest["identity"].as_str().filter(|s| *s != "*") {
-            command.env("NUUM_IDENTITY", s);
+            command.env("TING_IDENTITY", s);
         }
         #[cfg(unix)]
         {

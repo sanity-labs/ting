@@ -1,7 +1,7 @@
 //! Workflow changes and messages share the ordered effect list of an execution.
 use super::*;
 use commit::Effect;
-use nuum_skills::workflow::{StartOptions, Workflow};
+use ting_skills::workflow::{StartOptions, Workflow};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Record {
@@ -51,7 +51,7 @@ impl Record {
     }
 
     pub fn value(&self, t: &Tree, path: &str) -> Value {
-        json!({"space":t.space,"id":self.id,"reference":format!("{}:{}",t.space,self.id),
+        json!({"ting":t.ting,"id":self.id,"reference":format!("{}:{}",t.ting,self.id),
             "type":"task","resource":self.resource,"path":path,"description":self.description,
             "state":self.state,"assignee":self.assignee.as_ref().filter(|a|t.visible(a)),
             "creator":t.visible(&self.creator).then_some(&self.creator),

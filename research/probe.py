@@ -1,7 +1,7 @@
 """Test session identity using installed CLIs, a mock model and a local HTTP MCP server.
 
 Run with Python 3.10+ on macOS or Linux. Only test fixtures live here.
-No Nuum server, provider credentials or third-party Python dependencies needed.
+No Ting server, provider credentials or third-party Python dependencies needed.
 """
 
 import argparse
@@ -455,7 +455,7 @@ def main():
         if app not in SHELL_IDS:
             parser.error(f"unknown harness {app}")
         with (
-            tempfile.TemporaryDirectory(prefix="nuum-probe-") as root,
+            tempfile.TemporaryDirectory(prefix="ting-probe-") as root,
             ProbeServer(("127.0.0.1", 0), Fixture) as server,
         ):
             threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -26,7 +26,7 @@ fn welcome(req: &Call) -> Result<Option<&str>> {
     let text = raw
         .as_str()
         .ok_or_else(|| invalid("Expected welcome text"))?;
-    nuum_skills::welcome(text).map_err(invalid)?;
+    ting_skills::welcome(text).map_err(invalid)?;
     Ok(Some(text))
 }
 fn object(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -45,13 +45,13 @@ pub fn list(db: &Connection, req: &Call) -> Result {
     }
     let mut items: Vec<Value> = db
         .prepare(
-            "SELECT id,title,description,state,welcome FROM nuums WHERE state!='creating'
+            "SELECT id,title,description,state,welcome FROM tings WHERE state!='creating'
                   AND (?1='all' OR state=?1) ORDER BY id",
         )?
         .query_map([filter], object)?
         .collect::<rusqlite::Result<_>>()?;
     items.retain(|v| access.catalog(v["id"].as_str().unwrap_or_default()));
-    req.page("spaces", items)
+    req.page("tings", items)
 }
 pub fn read(db: &Connection, req: &Call, id: &str) -> Result {
     require(req.access(db, None)?.catalog(id))?;
@@ -60,13 +60,13 @@ pub fn read(db: &Connection, req: &Call, id: &str) -> Result {
 }
 fn metadata(db: &Connection, id: &str) -> Result {
     Ok(db.query_row(
-        "SELECT id,title,description,state,welcome FROM nuums WHERE id=?",
+        "SELECT id,title,description,state,welcome FROM tings WHERE id=?",
         [id],
         object,
     )?)
 }
 pub fn update(db: &Connection, req: &Call, id: &str) -> Result {
-    require(req.auth.policy.manage.spaces)?;
+    require(req.auth.policy.manage.tings)?;
     sessions::target(db, id, true)?;
     let (title, description) = fields(req)?;
     let welcome = welcome(req)?;
@@ -74,18 +74,18 @@ pub fn update(db: &Connection, req: &Call, id: &str) -> Result {
         return Err(invalid("Supply a title, description or welcome"));
     }
     db.execute(
-        "UPDATE nuums SET title=coalesce(?,title),description=coalesce(?,description),welcome=coalesce(?,welcome) WHERE id=?",
+        "UPDATE tings SET title=coalesce(?,title),description=coalesce(?,description),welcome=coalesce(?,welcome) WHERE id=?",
         params![title, description, welcome,id],
     )?;
     metadata(db, id)
 }
 pub fn create(app: &App, req: &Call) -> Result {
     let grant = &req.auth.policy;
-    require(grant.manage.spaces)?;
+    require(grant.manage.tings)?;
     let auto = grant.manage.subscriptions
         && grant.identity.is_some()
         && (!req.identity.is_empty() || !req.session.is_empty())
-        && grant.spaces == Selector::Subscribed;
+        && grant.tings == Selector::Subscribed;
     let (title, desc) = fields(req)?;
     let title = title.ok_or_else(|| invalid("Title is required"))?;
     let desc = desc.unwrap_or_default();
@@ -96,26 +96,26 @@ pub fn create(app: &App, req: &Call) -> Result {
     let creator = auto
         .then(|| sessions::resolve(&db, req, true).map(|v| v.0))
         .transpose()?;
-    let uu = loop {
-        let uu = id("uu", 5);
+    let ting_id = loop {
+        let ting_id = id("t-", 5);
         if db.execute(
-            "INSERT OR IGNORE INTO nuums VALUES(?,?,?,'creating',?)",
-            params![uu, title, desc, welcome],
+            "INSERT OR IGNORE INTO tings VALUES(?,?,?,'creating',?)",
+            params![ting_id, title, desc, welcome],
         )? == 1
         {
-            break uu;
+            break ting_id;
         }
     };
     db.commit()?;
     drop(guard);
-    app.workers.initialize(&uu, creator.as_deref())?;
+    app.workers.initialize(&ting_id, creator.as_deref())?;
     let mut guard = app.db()?;
     let db = guard.transaction()?;
-    db.execute("UPDATE nuums SET state='live' WHERE id=?", [&uu])?;
+    db.execute("UPDATE tings SET state='live' WHERE id=?", [&ting_id])?;
     if let Some(a) = &creator {
-        sessions::add(&db, a, &uu)?
+        sessions::add(&db, a, &ting_id)?
     }
-    let result = metadata(&db, &uu)?;
+    let result = metadata(&db, &ting_id)?;
     db.commit()?;
     app.live.registry();
     if let Some(a) = creator {
@@ -125,15 +125,15 @@ pub fn create(app: &App, req: &Call) -> Result {
 }
 
 pub fn archive(app: &App, req: &Call, id: &str) -> Result {
-    require(req.auth.policy.manage.spaces)?;
+    require(req.auth.policy.manage.tings)?;
     sessions::target(&*app.db()?, id, false)?;
-    // Serialize the fence after already admitted writes in this space.
+    // Serialize the fence after already admitted writes in this ting.
     app.workers.run(id, |_| {
         let mut guard = app.db()?;
         let tx = guard.transaction()?;
         auth::user(&tx, req)?;
-        tx.execute("UPDATE nuums SET state='archived' WHERE id=?", [id])?;
-        tx.execute("DELETE FROM joined_nuums WHERE nuum_id=?", [id])?;
+        tx.execute("UPDATE tings SET state='archived' WHERE id=?", [id])?;
+        tx.execute("DELETE FROM joined_tings WHERE ting_id=?", [id])?;
         tx.commit()?;
         drop(guard);
         app.wake();

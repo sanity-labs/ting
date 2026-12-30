@@ -1,7 +1,7 @@
 """Check Claude Code plugin monitor delivery before and after /clear on macOS.
 
 Uses a synthetic conversation in a fresh temporary home and the local model stub
-from probe.py. No Nuum daemon, API credentials or external model needed.
+from probe.py. No Ting daemon, API credentials or external model needed.
 """
 
 import fcntl
@@ -60,7 +60,7 @@ class Model(Fixture):
         super().do_POST()
         if "messages" not in self.path or "count_tokens" in self.path:
             return
-        if "nuum-initial" in messages:
+        if "ting-initial" in messages:
             self.server.initial.set()
         for marker, ack in self.server.arrivals.items():
             if f"<event>{marker}</event>" in messages and "<task-notification>" in messages:
@@ -95,8 +95,8 @@ def exercise(root, server):
     plugin = root / "plugin"
     (plugin / ".claude-plugin").mkdir(parents=True)
     command = 'python3 "${CLAUDE_PLUGIN_ROOT}/watch.py"'
-    monitor = {"name": "nuum-watch", "command": command, "description": "Local watch test"}
-    manifest = {"name": "nuum-probe", "version": "0.1.0", "experimental": {"monitors": [monitor]}}
+    monitor = {"name": "ting-watch", "command": command, "description": "Local watch test"}
+    manifest = {"name": "ting-probe", "version": "0.1.0", "experimental": {"monitors": [monitor]}}
     (plugin / ".claude-plugin/plugin.json").write_text(json.dumps(manifest))
     (plugin / "watch.py").write_text(WATCH)
     (root / "hook.py").write_text(HOOK)
@@ -129,7 +129,7 @@ def exercise(root, server):
     )
     server.observation = {"started": True}  # The model always answers "done" without using tools.
     server.initial = threading.Event()
-    server.arrivals = {"nuum-event-" + uuid.uuid4().hex: threading.Event() for _ in range(2)}
+    server.arrivals = {"ting-event-" + uuid.uuid4().hex: threading.Event() for _ in range(2)}
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 120, 0, 0))
     args = [
@@ -144,7 +144,7 @@ def exercise(root, server):
         "--plugin-dir",
         str(plugin),
         "--",
-        "nuum-initial",
+        "ting-initial",
     ]
     process = subprocess.Popen(
         args, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True
@@ -205,7 +205,7 @@ def exercise(root, server):
 
 if __name__ == "__main__":
     with (
-        tempfile.TemporaryDirectory(prefix="nuum-watch-") as tmp,
+        tempfile.TemporaryDirectory(prefix="ting-watch-") as tmp,
         ThreadingHTTPServer(("127.0.0.1", 0), Model) as server,
     ):
         threading.Thread(target=server.serve_forever, daemon=True).start()

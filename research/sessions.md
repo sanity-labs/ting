@@ -1,8 +1,8 @@
-# Binding a Nuum session to an agent conversation
+# Binding a Ting session to an agent conversation
 
 Research on 27 December 2026 · macOS · proposal for the Rust server and CLI
 
-**Start with the CLI.** All three harnesses gave a shell command the conversation ID on every invocation. Let the server resolve that ID to a durable Nuum session. The agent can run `nuum join channel:design` once, then `nuum events` from a fresh shell or after a restart. It never needs to remember or copy an ID. HTTP MCP can call the same Rust service when it can identify the conversation.
+**Start with the CLI.** All three harnesses gave a shell command the conversation ID on every invocation. Let the server resolve that ID to a durable Ting session. The agent can run `ting join channel:design` once, then `ting events` from a fresh shell or after a restart. It never needs to remember or copy an ID. HTTP MCP can call the same Rust service when it can identify the conversation.
 
 ## What the installed clients sent
 
@@ -24,9 +24,9 @@ Use the thread as the unit of work. In an exploratory `codex exec fork` run, bot
 
 Neither the legacy nor modern HTTP request carried the conversation ID in metadata or headers. In this launch mode, config interpolation of `CLAUDE_CODE_SESSION_ID` used its fallback and a `headersHelper` subprocess did not see the variable either.
 
-For automatic HTTP attribution, install a synchronous [PreToolUse hook](https://code.claude.com/docs/en/hooks) scoped to Nuum tools. In all six Claude turns, the hook had already recorded `session_id` and `tool_use_id` when the request arrived. The latter matched `_meta["claudecode/toolUseId"]`. A production hook could register that pair with Nuum under the authenticated principal and workspace, with a short expiry. Reject conflicting or missing mappings and handle retries idempotently. The probe verifies the correlation locally. A remote registration service would add a round trip and another failure mode.
+For automatic HTTP attribution, install a synchronous [PreToolUse hook](https://code.claude.com/docs/en/hooks) scoped to Ting tools. In all six Claude turns, the hook had already recorded `session_id` and `tool_use_id` when the request arrived. The latter matched `_meta["claudecode/toolUseId"]`. A production hook could register that pair with Ting under the authenticated principal and workspace, with a short expiry. Reject conflicting or missing mappings and handle retries idempotently. The probe verifies the correlation locally. A remote registration service would add a round trip and another failure mode.
 
-A local stdio adapter is another option. [Claude's environment reference](https://code.claude.com/docs/en/env-vars) says a stdio MCP process keeps its spawn-time ID while Bash and hooks follow `/clear`. Rebind on session changes or use the hook for per-call routing. For an HTTP-only deployment without a hook, return an explicit Nuum handle from a session-opening tool and require it on later calls. A fork could copy that handle from history, so this mode cannot guarantee automatic fork isolation.
+A local stdio adapter is another option. [Claude's environment reference](https://code.claude.com/docs/en/env-vars) says a stdio MCP process keeps its spawn-time ID while Bash and hooks follow `/clear`. Rebind on session changes or use the hook for per-call routing. For an HTTP-only deployment without a hook, return an explicit Ting handle from a session-opening tool and require it on later calls. A fork could copy that handle from history, so this mode cannot guarantee automatic fork isolation.
 
 ### OpenCode
 
@@ -38,13 +38,13 @@ The [2.6.3 shell implementation](https://github.com/anomalyco/opencode/blob/v2.6
 2. On the CLI, honor an explicit `--session` first. Otherwise detect exactly one harness variable from the table. If multiple are present, require `--harness` or an explicit session. Nested harnesses can inherit their parent's environment. Avoid a workspace-wide current-session file or guessing from the latest transcript.
 3. On HTTP MCP, read per-call metadata, resolve a Claude hook mapping if available, or use the explicit handle. Fail on contradictory inputs. If an existing handle disagrees with the current harness binding, require an explicit switch. This guards against a copied parent handle in a fork.
 4. Resolve or create the session atomically on the first join. Make resource membership unique on `(session_id, resource_kind, resource_id)`. Repeating a join preserves subscriptions and cursors. Leaving removes that resource's membership and subscriptions. A new fork starts empty by default.
-5. Outside a harness, let `nuum join` create and print a server-minted ID. Later invocations can use `--session` or a deliberately exported `NUUM_SESSION_ID` when no harness is detected. A child command cannot export a variable into its parent. An optional `nuum session exec -- …` wrapper could set it for child commands. Keep `nuum status` diagnostic and free of side effects.
+5. Outside a harness, let `ting join` create and print a server-minted ID. Later invocations can use `--session` or a deliberately exported `TING_SESSION_ID` when no harness is detected. A child command cannot export a variable into its parent. An optional `ting session exec -- …` wrapper could set it for child commands. Keep `ting status` diagnostic and free of side effects.
 
 **In v1, one conversation would own one session.** Two processes resuming the same conversation therefore share memberships and read progress. Independent workers need separate sessions or distinct consumer IDs. Claude hooks can also carry `agent_id` for subagents. A plain shell session ID alone does not establish a distinct worker. Subagents, interactive session switches, simultaneous live resumes, IDE clients and automatic wake-ups were outside this test.
 
 ### SQLite lookup
 
-Use one unique constraint and one upsert. Supply a fresh random Nuum ID as the candidate and use the returned ID for the membership write in the same transaction. The [SQLite experiment](sqlite_probe.py) contains the executable schema and query. With SQLite 3.55.0 in WAL mode, 16 simultaneous connections returned one ID. A later call with an older timestamp preserved the latest timestamp. Changing the workspace, principal, harness or conversation independently produced four other IDs.
+Use one unique constraint and one upsert. Supply a fresh random session ID as the candidate and use the returned ID for the membership write in the same transaction. The [SQLite experiment](sqlite_probe.py) contains the executable schema and query. With SQLite 3.55.0 in WAL mode, 16 simultaneous connections returned one ID. A later call with an older timestamp preserved the latest timestamp. Changing the workspace, principal, harness or conversation independently produced four other IDs.
 
 ```sql
 CREATE TABLE sessions (
@@ -70,11 +70,11 @@ For explicit handles, look up the existing session by ID within the authenticate
 
 ### Subscriptions and presence
 
-The [2026-07-28 MCP revision](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removed protocol sessions and stream replay. Even the [older HTTP protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) allowed servers to expire the transport session. A reconnect must leave Nuum state intact.
+The [2026-07-28 MCP revision](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removed protocol sessions and stream replay. Even the [older HTTP protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) allowed servers to expire the transport session. A reconnect must leave Ting state intact.
 
 - Persist channel, core and board subscriptions in SQLite. Append an ordered event in the same transaction as each resource change. Start a new subscription at the current high-water mark unless the caller asks for history.
-- Offer `nuum events --wait 30` and an equivalent MCP tool. Read after the subscription's acknowledged sequence. Advance only on explicit acknowledgement of a contiguous delivered batch. A crash before acknowledgement may replay events, so return stable event IDs. Signal a retention gap and require resync if history has expired.
-- Track presence separately with an expiring lease refreshed by activity or an active watcher. Expiry marks a participant offline while preserving its memberships and cursors. A short-lived CLI cannot wake an idle model. Use [nuum watch](watch.md) for live delivery and bounded waits as a fallback.
+- Offer `ting events --wait 30` and an equivalent MCP tool. Read after the subscription's acknowledged sequence. Advance only on explicit acknowledgement of a contiguous delivered batch. A crash before acknowledgement may replay events, so return stable event IDs. Signal a retention gap and require resync if history has expired.
+- Track presence separately with an expiring lease refreshed by activity or an active watcher. Expiry marks a participant offline while preserving its memberships and cursors. A short-lived CLI cannot wake an idle model. Use [ting watch](watch.md) for live delivery and bounded waits as a fallback.
 
 ## Reproduce
 

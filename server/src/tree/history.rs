@@ -1,8 +1,8 @@
 //! Historical queries use committed transitions in the reader's snapshot.
 //! Looking up today's occupant would lose deletions, swaps and reused paths.
 use super::*;
-use nuum_skills::resources::{History, Range};
 use std::time::Instant;
+use ting_skills::resources::{History, Range};
 
 struct Change {
     id: String,
@@ -39,12 +39,9 @@ impl Change {
 impl Tree {
     pub(super) fn review(&mut self, query: History) -> Result {
         match query {
-            History::Current { space } => {
-                if space.is_some_and(|s| s != self.space) {
-                    return Err(invalid("Expected the current space"));
-                }
+            History::Current {} => {
                 self.scopes.insert("/".into());
-                Ok(json!({"space":self.space,"current":self.base}))
+                Ok(json!({"ting":self.ting,"current":self.base}))
             }
             History::Show { target, at } => self.show_at(&target, at),
             History::Changed(range) => self.range(range, false),
@@ -54,7 +51,7 @@ impl Tree {
     pub(super) fn check_version(&self, at: i64) -> Result<()> {
         if !(0..=self.base).contains(&at) {
             return Err(invalid(format!(
-                "Expected a space version from 0 through {}",
+                "Expected a ting version from 0 through {}",
                 self.base
             )));
         }
@@ -120,7 +117,7 @@ impl Tree {
             self.scopes.insert(scope.into());
         }
         let changes = self.changes(&matcher, since, until)?;
-        let mut result = json!({"space":self.space,"since":since,"until":until});
+        let mut result = json!({"ting":self.ting,"since":since,"until":until});
         if diff {
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut output = String::new();
@@ -165,7 +162,7 @@ impl Tree {
                             .unwrap_or_else(|| "absent".into())
                     };
                     output.push_str(&format!(
-                        "diff --nuum {} {}\nBlob changed: {} → {}\n",
+                        "diff --ting {} {}\nBlob changed: {} → {}\n",
                         before.unwrap_or("/dev/null"),
                         after.unwrap_or("/dev/null"),
                         label(left.as_ref()),

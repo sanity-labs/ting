@@ -102,7 +102,7 @@ class Model(Fixture):
         tools = [t.get("function", t).get("name") for t in req.get("tools", [])]
         body = json.dumps(req.get("messages", req.get("input", [])))
         calls = []
-        if tools and not self.server.started and "nuum-initial" in body:
+        if tools and not self.server.started and "ting-initial" in body:
             cmd = "python3 watch.py"
             if "Bash" in tools:
                 calls = [
@@ -127,7 +127,7 @@ class Model(Fixture):
             self.server.started = bool(calls)
         elif (
             self.server.started
-            and "nuum-initial" in body
+            and "ting-initial" in body
             and tools
             and (
                 "tool_result" in body or "function_call_output" in body or '"role": "tool"' in body
@@ -145,7 +145,7 @@ def exercise(app, root, server, *, codex_config=''):
     once = app == "opencode-once"
     if once:
         app = "opencode"
-    server.marker = "nuum-notice-" + uuid.uuid4().hex
+    server.marker = "ting-notice-" + uuid.uuid4().hex
     server.started = False
     server.delivered = threading.Event()
     server.finished = threading.Event()
@@ -189,7 +189,7 @@ def exercise(app, root, server, *, codex_config=''):
             "--allowedTools",
             "Bash(python3 watch.py)",
             "--",
-            "nuum-initial",
+            "ting-initial",
         ]
     elif app == "opencode":
         env.update(OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1")
@@ -220,7 +220,7 @@ def exercise(app, root, server, *, codex_config=''):
                 "probe/fake",
                 "--title",
                 "probe",
-                "nuum-initial",
+                "ting-initial",
             ]
         else:
             with socket.socket() as sock:
@@ -270,7 +270,7 @@ def exercise(app, root, server, *, codex_config=''):
                 "probe/fake",
                 "--title",
                 "probe",
-                "nuum-initial",
+                "ting-initial",
             ]
     else:
         env.update(CODEX_HOME=str(root))
@@ -287,7 +287,7 @@ enabled=false
 [projects."{root}"]
 trust_level="trusted"
 ''')
-        args = [app, "--no-alt-screen", "nuum-initial"]
+        args = [app, "--no-alt-screen", "ting-initial"]
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 120, 0, 0))
     p = subprocess.Popen(
@@ -349,7 +349,7 @@ if __name__ == "__main__":
         if app not in {"claude", "opencode", "opencode-once", "codex"}:
             raise SystemExit("Unknown harness")
         with (
-            tempfile.TemporaryDirectory(prefix="nuum-notify-") as tmp,
+            tempfile.TemporaryDirectory(prefix="ting-notify-") as tmp,
             ProbeServer(("127.0.0.1", 0), Model) as server,
         ):
             threading.Thread(target=server.serve_forever, daemon=True).start()

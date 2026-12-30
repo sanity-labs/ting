@@ -1,19 +1,19 @@
-//! One manifest and a bounded byte stream for host and inter-space copies.
+//! One manifest and a bounded byte stream for host and inter-ting copies.
 use super::*;
-use nuum_skills::resources::Entry;
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
+use ting_skills::resources::Entry;
 
 struct Transfer<'a> {
     client: &'a Client,
     url: String,
 }
 impl<'a> Transfer<'a> {
-    fn start(client: &'a Client, uu: &str, body: Value) -> Result<(Self, Value)> {
-        let url = format!("spaces/{uu}/transfers");
+    fn start(client: &'a Client, ting_id: &str, body: Value) -> Result<(Self, Value)> {
+        let url = format!("tings/{ting_id}/transfers");
         let v = client.call("POST", &url, body)?;
         let id = part(v["id"].as_str().context("Missing transfer ID")?)?;
         Ok((
@@ -278,7 +278,7 @@ fn download(dst: &str, name: &str, entries: &[Entry], input: &mut Remote<'_>) ->
             fs::create_dir_all(&p)?;
             continue;
         }
-        let temp = p.with_file_name(format!(".nuum-{}", key()));
+        let temp = p.with_file_name(format!(".ting-{}", key()));
         let mut out: Box<dyn Write> = if stdout {
             Box::new(io::stdout().lock())
         } else {
@@ -316,24 +316,47 @@ fn download(dst: &str, name: &str, entries: &[Entry], input: &mut Remote<'_>) ->
     Ok(json!({"destination":dst}))
 }
 
+fn endpoint(s: &str, default: Option<&str>) -> Result<Option<(String, String)>> {
+    if let Some(rest) = s.strip_prefix(":/") {
+        let ting = default.context("Missing default ting")?;
+        return Ok(Some((ting.into(), format!("/{rest}"))));
+    }
+    if let Some(id) = qualifier(s) {
+        let path = &s[id.len() + 1..];
+        ensure!(path.starts_with('/'), "Use {id}:/path");
+        return Ok(Some((id.into(), path.into())));
+    }
+    ensure!(
+        !s.split('/').next().unwrap_or_default().contains(':'),
+        "Invalid ting. Prefix local names with ./"
+    );
+    Ok(None)
+}
+
 pub fn run(
     c: &Client,
+    scope: Option<&str>,
     source: &str,
     dest: &str,
     recursive: bool,
     at: Option<i64>,
     json: bool,
 ) -> Result<Value> {
-    let src = resources::endpoint(c, source)?;
-    let dst = resources::endpoint(c, dest)?;
+    // Resolve both :/ endpoints once. A qualified endpoint can name a
+    // different ting for a cross-ting copy.
+    let default = if source.starts_with(":/") || dest.starts_with(":/") {
+        Some(resources::select(c, scope)?)
+    } else {
+        ensure!(scope.is_none(), "Use --in with a :/ path");
+        None
+    };
+    let src = endpoint(source, default.as_deref())?;
+    let dst = endpoint(dest, default.as_deref())?;
     ensure!(
         src.is_some() || dst.is_some(),
-        "Mark a Nuum path with :/ or uu12345:/"
+        "Mark a Ting path with :/ or t-12345:/"
     );
-    ensure!(
-        src.is_some() || at.is_none(),
-        "--at requires a space source"
-    );
+    ensure!(src.is_some() || at.is_none(), "--at requires a ting source");
     ensure!(
         !recursive || (source != "-" && dest != "-"),
         "Pipes require a single file"
@@ -343,18 +366,21 @@ pub fn run(
     let mut remote = None;
     let entries: Vec<Entry>;
     let name: String;
-    if let Some((uu, p)) = src {
+    if let Some((ting_id, p)) = src {
         if let Some((to, d)) = &dst
-            && *to == uu
+            && *to == ting_id
         {
             return c.send(
-                &format!("spaces/{uu}/copy"),
+                &format!("tings/{ting_id}/copy"),
                 json!({"source":p,"dest":d,"recursive":recursive,"at":at}),
                 &key(),
             );
         }
-        let (transfer, v) =
-            Transfer::start(c, &uu, json!({"source":p,"recursive":recursive,"at":at}))?;
+        let (transfer, v) = Transfer::start(
+            c,
+            &ting_id,
+            json!({"source":p,"recursive":recursive,"at":at}),
+        )?;
         name = v["name"].as_str().context("Missing name")?.into();
         entries = serde_json::from_value(v["entries"].clone())?;
         let mut input = Remote {
@@ -388,8 +414,9 @@ pub fn run(
         gather(root, root, recursive, &mut list, &mut files)?;
         entries = list;
     }
-    let (uu, p) = dst.context("Missing destination")?;
-    let (upload, _) = Transfer::start(c, &uu, json!({"name":name,"dest":p,"entries":entries}))?;
+    let (ting_id, p) = dst.context("Missing destination")?;
+    let (upload, _) =
+        Transfer::start(c, &ting_id, json!({"name":name,"dest":p,"entries":entries}))?;
     let mut offset = 0;
     let mut attempts = 0;
     loop {

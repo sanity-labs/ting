@@ -10,27 +10,27 @@ fn limit() -> usize {
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Query {
-    Spaces {
+    Tings {
         filter: Option<String>,
         #[serde(default = "limit")]
         limit: usize,
     },
     Actors {
         id: Option<String>,
-        space: Option<String>,
+        ting: Option<String>,
         filter: Option<String>,
         #[serde(default = "limit")]
         limit: usize,
     },
     Resource {
-        space: String,
+        ting: String,
         id: Option<String>,
         path: Option<String>,
         #[serde(default)]
         include: Vec<Include>,
     },
     Resources {
-        space: String,
+        ting: String,
         path: String,
         #[serde(default)]
         include: Vec<Include>,
@@ -43,7 +43,7 @@ pub enum Query {
         state: Option<String>,
     },
     Workflows {
-        space: String,
+        ting: String,
         path: Option<String>,
         state: Option<String>,
         assigned_to: Option<String>,
@@ -55,7 +55,7 @@ pub enum Query {
         limit: usize,
     },
     Search {
-        space: String,
+        ting: String,
         text: String,
         path: Option<String>,
         #[serde(default = "limit")]
@@ -80,7 +80,7 @@ pub enum Include {
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Stream {
-    pub space: Option<String>,
+    pub ting: Option<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub from: Option<String>,
@@ -113,14 +113,14 @@ impl Query {
     }
     pub fn group(&self) -> &str {
         match self {
-            Self::Spaces { .. } | Self::Actors { .. } => "registry",
+            Self::Tings { .. } | Self::Actors { .. } => "registry",
             Self::Feed(_) => "feed",
-            Self::Resource { space, .. }
-            | Self::Resources { space, .. }
-            | Self::Search { space, .. }
-            | Self::Workflows { space, .. } => space,
+            Self::Resource { ting, .. }
+            | Self::Resources { ting, .. }
+            | Self::Search { ting, .. }
+            | Self::Workflows { ting, .. } => ting,
             Self::Messages(s) | Self::Events(s) | Self::History(s) => {
-                s.space.as_deref().unwrap_or_default()
+                s.ting.as_deref().unwrap_or_default()
             }
         }
     }
@@ -128,7 +128,7 @@ impl Query {
         match self {
             Self::Resource { .. } => 1,
             Self::Actors { limit, .. }
-            | Self::Spaces { limit, .. }
+            | Self::Tings { limit, .. }
             | Self::Resources { limit, .. }
             | Self::Search { limit, .. }
             | Self::Workflows { limit, .. } => *limit,
@@ -144,10 +144,10 @@ pub fn parse(v: Value) -> Result<Query> {
     }
     if !matches!(
         q,
-        Query::Actors { .. } | Query::Spaces { .. } | Query::Feed(_)
-    ) && !valid(q.group(), "uu", 5)
+        Query::Actors { .. } | Query::Tings { .. } | Query::Feed(_)
+    ) && !valid(q.group(), "t-", 5)
     {
-        return Err(invalid("Expected space ID"));
+        return Err(invalid("Expected ting ID"));
     }
     if let Some(s) = q.stream() {
         if s.before.is_some_and(|n| n <= 0)
@@ -156,8 +156,8 @@ pub fn parse(v: Value) -> Result<Query> {
         {
             return Err(invalid("Use before (>0) or after (>=0), exclusively"));
         }
-        if s.space.as_ref().is_some_and(|u| !valid(u, "uu", 5)) {
-            return Err(invalid("Expected space ID"));
+        if s.ting.as_ref().is_some_and(|u| !valid(u, "t-", 5)) {
+            return Err(invalid("Expected ting ID"));
         }
         if s.from.as_ref().is_some_and(|a| !valid(a, "iam-", 5))
             || s.thread.as_ref().is_some_and(|t| !valid(t, "msg-", 12))
@@ -174,7 +174,7 @@ pub fn parse(v: Value) -> Result<Query> {
                 || s.from.is_some())
         {
             return Err(invalid(
-                "Feed and history windows accept space, before, after and limit",
+                "Feed and history windows accept ting, before, after and limit",
             ));
         }
     }
@@ -184,17 +184,17 @@ pub fn parse(v: Value) -> Result<Query> {
         return Err(invalid("Select a resource by id or path"));
     }
     match &mut q {
-        Query::Spaces { filter, .. } => {
+        Query::Tings { filter, .. } => {
             filter.get_or_insert_with(|| "live".into());
         }
         Query::Actors {
-            filter, space, id, ..
+            filter, ting, id, ..
         } => {
             if id.as_ref().is_some_and(|a| !valid(a, "iam-", 5)) {
                 return Err(invalid("Expected actor ID"));
             }
             filter.get_or_insert_with(|| {
-                if space.is_some() {
+                if ting.is_some() {
                     "active".into()
                 } else {
                     "all".into()
@@ -231,11 +231,11 @@ pub fn parse(v: Value) -> Result<Query> {
     Ok(q)
 }
 
-pub fn messages(app: &App, req: &Call, space: &str) -> Result {
-    let mut v = json!({"type":"messages","space":space});
+pub fn messages(app: &App, req: &Call, ting: &str) -> Result {
+    let mut v = json!({"type":"messages","ting":ting});
     for (key, value) in &req.query {
         v[key] = match key.as_str() {
-            "type" | "space" => return Err(invalid("Unexpected query parameter")),
+            "type" | "ting" => return Err(invalid("Unexpected query parameter")),
             "bodies" => json!(
                 value
                     .parse::<bool>()
@@ -332,22 +332,22 @@ fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
     let mut call = req.clone();
     call.query.clear();
     call.query.insert("limit".into(), q.limit().to_string());
-    let (filter, space) = match q {
+    let (filter, ting) = match q {
         Query::Actors {
-            space, filter, id, ..
+            ting, filter, id, ..
         } => {
             if let Some(id) = id {
                 call.query.insert("id".into(), id.clone());
             }
-            (filter, space.as_deref())
+            (filter, ting.as_deref())
         }
-        Query::Spaces { filter, .. } => (filter, None),
+        Query::Tings { filter, .. } => (filter, None),
         _ => return Err(invalid("Expected registry query")),
     };
     if let Some(f) = filter {
         call.query.insert("filter".into(), f.clone());
     }
-    let mut result = if matches!(q, Query::Spaces { .. }) {
+    let mut result = if matches!(q, Query::Tings { .. }) {
         let mut v = catalog::list(db, &call)?;
         if let Some(a) = sessions::optional(db, &call)? {
             let joined = sessions::joined(db, &a)?;
@@ -357,7 +357,7 @@ fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
         }
         v
     } else {
-        sessions::actors(db, &call, space)?
+        sessions::actors(db, &call, ting)?
     };
     Ok(Page {
         items: std::mem::take(result["items"].as_array_mut().unwrap()),

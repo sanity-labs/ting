@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 
-const space = process.argv[2];
-const { NUUM_URL: url, NUUM_TOKEN: token } = process.env;
+const ting = process.argv[2];
+const { TING_URL: url, TING_TOKEN: token } = process.env;
 const identity = "live:app";
 async function call(path, body, method = "POST", who = identity, credential = token) {
   const response = await fetch(url + "/v1/" + path, {
     method, body: JSON.stringify(body),
-    headers: {Authorization: "Bearer " + credential, "X-Nuum-Identity": who,
+    headers: {Authorization: "Bearer " + credential, "X-Ting-Identity": who,
       "Idempotency-Key": randomUUID(), "Content-Type": "application/json"},
   });
   const value = await response.json();
@@ -37,17 +37,17 @@ async function connect() {
   return {socket, send, next};
 }
 
-const base = "spaces/" + space;
-const me = await call("connect",{instance:"app", spaces:[space]});
-const other = (await call("spaces", {title: "Other"})).id;
-await call("spaces/" + other + "/join", {}, "PUT");
+const base = "tings/" + ting;
+const me = await call("connect",{instance:"app", tings:[ting]});
+const other = (await call("tings", {title: "Other"})).id;
+await call("tings/" + other + "/join", {}, "PUT");
 await call(base + "/exec", {script: "echo start >/a"});
-const ledger = {type:"messages",space,limit:2,bodies:true};
-const tree = {type:"resources",space,path:"/*",include:["workflow","messages"]};
+const ledger = {type:"messages",ting,limit:2,bodies:true};
+const tree = {type:"resources",ting,path:"/*",include:["workflow","messages"]};
 const {socket, send, next} = await connect();
-const initial = {tree, ledger, doc:{type:"resource",space,path:"/a",include:["content"]},
-  board:{type:"workflows",space}, versions:{type:"history",space}, ops:{type:"events",space},
-  results:{type:"search",space,text:"start"}};
+const initial = {tree, ledger, doc:{type:"resource",ting,path:"/a",include:["content"]},
+  board:{type:"workflows",ting}, versions:{type:"history",ting}, ops:{type:"events",ting},
+  results:{type:"search",ting,text:"start"}};
 send({replace:initial,generation:1});
 function index(batch) {
   assert.ok(batch.changes,JSON.stringify(batch));
@@ -62,8 +62,8 @@ const id = first.tree.snapshot[0].id;
 assert.equal(first.doc.snapshot[0].content,"start\n");
 assert.equal(first.tree.snapshot[0].messages.count,0);
 const views = {...initial, tree:{...tree,limit:50,include:["messages","workflow"]},
-  pinned:{type:"resource",space,id,include:["content"]},
-  other:{...ledger, space:other}, catalog:{type:"spaces"}, actors:{type:"actors",space,filter:"connected"}};
+  pinned:{type:"resource",ting,id,include:["content"]},
+  other:{...ledger, ting:other}, catalog:{type:"tings"}, actors:{type:"actors",ting,filter:"connected"}};
 send({replace:views,generation:2});
 const opened={};
 for (let i=0; i<3;i++) Object.assign(opened,index(await next()));
@@ -71,12 +71,12 @@ assert.deepEqual(Object.keys(opened).sort(),["actors","catalog","other","pinned"
 assert.equal(opened.catalog.snapshot.filter(s=>s.joined).length,2);
 await call(base, {welcome:"Read /a"}, "PATCH");
 const welcome = index(await next()).catalog;
-assert.equal(welcome.upsert.find(s=>s.id===space).welcome,"Read /a");
+assert.equal(welcome.upsert.find(s=>s.id===ting).welcome,"Read /a");
 send({open:{bad:{...ledger,before:4}},close:["tree"]});
 assert.equal((await next()).error,"invalid_input"); // edits are atomic
-await call(base+"/exec", {script:"echo finish >/a; mv /a /b; nuum send --to /b --tldr updated"});
+await call(base+"/exec", {script:"echo finish >/a; mv /a /b; ting send --to /b --tldr updated"});
 let update=await next();
-if (!update.space) update=await next();
+if (!update.ting) update=await next();
 assert.equal(update.generation,2);
 const moved=index(update);
 assert.equal(moved.tree.upsert[0].messages.count,1);
@@ -95,10 +95,10 @@ const done=index(await next());
 assert.deepEqual(done.board.remove,[wf.id]);
 assert.equal(done.tree.upsert[0].workflow,null);
 
-send({open:{doc:{type:"resource",space,path:"/b"}, feed:{type:"feed"}},close:["ops","tree","board","results","versions","pinned"]});
+send({open:{doc:{type:"resource",ting,path:"/b"}, feed:{type:"feed"}},close:["ops","tree","board","results","versions","pinned"]});
 const opened2={...index(await next()),...index(await next())};
 assert.deepEqual(Object.keys(opened2).sort(),["doc","feed"]);
-const agent=await call("connect",{instance:"test",spaces:[space]},"POST","live:peer");
+const agent=await call("connect",{instance:"test",tings:[ting]},"POST","live:peer");
 assert.equal(index(await next()).actors.upsert[0].connected,true);
 const dm=await call(base+"/messages",{to:[me.actor_id],tldr:"direct",body:"details"},"POST","live:peer");
 let delivered=false, visible=false;
@@ -108,7 +108,7 @@ while (!delivered || !visible) {
   if (changes.ledger) visible=changes.ledger.append[0].body==="details";
 }
 assert.equal((await call("feed/poll",undefined,"GET")).events[0].sender,agent.actor_id);
-const hits={type:"messages",space,thread:dm.id,search:"details"};
+const hits={type:"messages",ting,thread:dm.id,search:"details"};
 send({replace:{hits}});
 assert.deepEqual(index(await next()).hits.snapshot.map(r=>r.id),[dm.id]);
 await call(base+"/messages",{to:["/"],tldr:"details"});
@@ -120,11 +120,11 @@ assert.ok(!("body" in matched[0]));
 send({replace:{ledger,other:views.other}});
 const reopened={...index(await next()),...index(await next())};
 assert.equal(reopened.ledger.snapshot.at(-1).id,reply.id);
-await call("spaces/"+other+"/messages",{to:["/"],tldr:"second space"});
+await call("tings/"+other+"/messages",{to:["/"],tldr:"second ting"});
 let second=await next();
-if (!second.space) second=await next();
-assert.equal(index(second).other.append[0].tldr,"second space");
-const script=Array.from({length:509},(_,i)=>"nuum send --to /b --tldr row"+i).join("; ");
+if (!second.ting) second=await next();
+assert.equal(index(second).other.append[0].tldr,"second ting");
+const script=Array.from({length:509},(_,i)=>"ting send --to /b --tldr row"+i).join("; ");
 await call(base+"/exec",{script});
 const rows=[];
 let position;
@@ -148,5 +148,5 @@ await call(base+"/join",undefined,"DELETE");
 const lost=(await resumed.next()).changes[0];
 assert.equal(lost.closed,true);
 assert.equal(lost.error,"forbidden");
-await call("admin/tokens/"+token.split(".")[0],undefined,"DELETE",identity,process.env.NUUM_ADMIN_TOKEN);
+await call("admin/tokens/"+token.split(".")[0],undefined,"DELETE",identity,process.env.TING_ADMIN_TOKEN);
 assert.equal((await resumed.next()).error,"unauthorized");

@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = Path(os.environ.get("NUUM_BIN", ROOT / "target/debug"))
+BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
 ENV = {"PATH": os.environ["PATH"]}
 
 
@@ -57,8 +57,8 @@ class Guides(unittest.TestCase):
     def test_offline_discovery(self):
         shown = set()
         for binary, first, hidden in [
-            ("nuum", "start", "admin"),
-            ("nuumd", "admin", "send"),
+            ("ting", "start", "admin"),
+            ("tingd", "admin", "send"),
         ]:
             index = json.loads(local(binary, "skill", "--json"))
             self.assertEqual(index["items"][0]["topic"], first)
@@ -88,7 +88,7 @@ class Guides(unittest.TestCase):
                 }
             }
             if method == "resources/read":
-                params["uri"] = "nuum://skills/send"
+                params["uri"] = "ting://skills/send"
             return (
                 json.dumps(
                     {"jsonrpc": "2.0", "id": n, "method": method, "params": params}
@@ -102,7 +102,7 @@ class Guides(unittest.TestCase):
             + request(3, "resources/list", "unknown")
             + request(4, "resources/list")
         )
-        for binary in ("nuum", "nuumd"):
+        for binary in ("ting", "tingd"):
             doc, discovery, wrong, items = map(
                 json.loads, local(binary, "mcp", data=data).splitlines()
             )
@@ -117,7 +117,7 @@ class Guides(unittest.TestCase):
                 self.assertEqual(response["result"]["cacheScope"], "public")
 
     def test_stdio_resources(self):
-        for binary in ("nuum", "nuumd"):
+        for binary in ("ting", "tingd"):
             index = json.loads(local(binary, "skill", "--json"))
             uri = index["items"][0]["uri"]
             requests = [
@@ -136,7 +136,7 @@ class Guides(unittest.TestCase):
                 {
                     "id": 4,
                     "method": "resources/read",
-                    "params": {"uri": "nuum://skills/unknown"},
+                    "params": {"uri": "ting://skills/unknown"},
                 },
                 {"id": 5, "method": "tools/call"},
                 {"id": 6, "method": "ping"},
@@ -173,11 +173,11 @@ class Unreachable(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-            env = dict(ENV, NUUM_URL=url, NUUM_TOKEN="test-credential")
+            env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential")
             for command in ("list", "connect"):
                 with self.subTest(command=command):
                     result = subprocess.run(
-                        [BIN / "nuum", "--json", command],
+                        [BIN / "ting", "--json", command],
                         env=env,
                         check=False,
                         capture_output=True,
@@ -186,21 +186,21 @@ class Unreachable(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
-                    self.assertIn(f"Cannot reach Nuum at {url}.", result.stderr)
-                    self.assertIn("NUUM_URL", result.stderr)
+                    self.assertIn(f"Cannot reach Ting at {url}.", result.stderr)
+                    self.assertIn("TING_URL", result.stderr)
                     # A bound, non-listening port can time out or refuse the connection.
                     self.assertRegex(
-                        result.stderr, r"nuumd is running|Connection timed out"
+                        result.stderr, r"tingd is running|Connection timed out"
                     )
                     self.assertNotIn("test-credential", result.stderr)
                     self.assertNotIn("Retrying", result.stderr)
 
 
-class Nuum(unittest.TestCase):
+class Ting(unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
         self.server = subprocess.Popen(
             [
-                BIN / "nuumd",
+                BIN / "tingd",
                 "--data-dir",
                 self.tmp,
                 "--listen",
@@ -215,24 +215,24 @@ class Nuum(unittest.TestCase):
         self.addCleanup(stop, self.server)
         ready = line(self.server.stderr)
         self.assertIn("listening on", ready)
-        self.env["NUUM_URL"] = ready.split()[-1]
+        self.env["TING_URL"] = ready.split()[-1]
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.tmp = directory.name
-        self.env = dict(ENV, NUUM_ADMIN_TOKEN=secrets.token_hex(32))
+        self.env = dict(ENV, TING_ADMIN_TOKEN=secrets.token_hex(32))
         self.start_server()
         self.token = self.call("token", "mint", "--label", "agent")
-        self.env["NUUM_TOKEN"] = self.token["token"]
-        self.uu = self.call("create", "space", "--title", "Review")["id"]
+        self.env["TING_TOKEN"] = self.token["token"]
+        self.ting_id = self.call("create", "--title", "Review")["id"]
 
     def call(self, *args, actor=None, data="", error=None, env=None):
         settings = self.env.copy()
         if actor:
             settings["CODEX_THREAD_ID"] = actor
         settings.update(env or {})
-        cmd = [BIN / "nuum", "--json", *args]
+        cmd = [BIN / "ting", "--json", *args]
         p = subprocess.run(
             cmd,
             check=False,
@@ -245,7 +245,7 @@ class Nuum(unittest.TestCase):
         if error is not None:
             self.assertNotEqual(0, p.returncode)
             self.assertIn(error, p.stderr)
-            return
+            return p.stderr
         self.assertEqual(p.returncode, 0, (args[:3], p.stderr))
         return json.loads(p.stdout)
 
@@ -256,7 +256,7 @@ class Nuum(unittest.TestCase):
         settings.update(env or {})
         route = [] if native else ["--deliver", "stdout"]
         p = subprocess.Popen(
-            [BIN / "nuum", "--json", "connect", *args, *route],
+            [BIN / "ting", "--json", "connect", *args, *route],
             env=settings,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -279,17 +279,17 @@ class Nuum(unittest.TestCase):
 
     def send(self, recipient, summary="ping", **kw):
         return self.call(
-            "send", self.uu, "--to", recipient, "--tldr", summary, actor="a", **kw
+            "send", "--in", self.ting_id, "--to", recipient, "--tldr", summary, actor="a", **kw
         )
 
     def http(
         self, method, path, body=None, *, token=None, identity=None, code=200, **headers
     ):
-        headers["Authorization"] = "Bearer " + (token or self.env["NUUM_TOKEN"])
+        headers["Authorization"] = "Bearer " + (token or self.env["TING_TOKEN"])
         if identity:
-            headers["X-Nuum-Identity"] = identity
+            headers["X-Ting-Identity"] = identity
         conn = http.client.HTTPConnection(
-            self.env["NUUM_URL"].split("//")[1], timeout=6
+            self.env["TING_URL"].split("//")[1], timeout=6
         )
         try:
             conn.request(
@@ -315,20 +315,20 @@ class Nuum(unittest.TestCase):
     def test_workflow_board(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
-        a = run("join", self.uu)["actor_id"]
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        a = run("join", self.ting_id)["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         result = run("exec", """set -e
 mkdir /tasks
-echo first | nuum workflow create /tasks/a.md
-nuum workflow create /tasks/b.md <<'TASK'
+echo first | ting workflow create /tasks/a.md
+ting workflow create /tasks/b.md <<'TASK'
 second
 TASK
-nuum --json workflow list '/tasks/**' --unassigned | jq '.items | length'
+ting --json workflow list '/tasks/**' --unassigned | jq '.items | length'
 """)
         self.assertEqual(result["exit_code"], 0, result)
         self.assertEqual(result["stdout"].splitlines()[-1], "2")
         self.assertEqual(run("exec", "cat /tasks/*.md")["stdout"], "first\nsecond\n")
-        board = run("workflow", "list", self.uu + ":/tasks/**", "--unassigned")["items"]
+        board = run("workflow", "list", self.ting_id + ":/tasks/**", "--unassigned")["items"]
         self.assertEqual([w["state"] for w in board], ["pending", "pending"])
         task = board[0]["id"]
         run("workflow", "create", board[0]["path"], data="replace", error="409")
@@ -365,7 +365,7 @@ nuum --json workflow list '/tasks/**' --unassigned | jq '.items | length'
         run("workflow", "create", "/tmp/bad", error="stored resource")
         run("workflow", "create", "/big", data="x" * 65537, error="65536")
         run("workflow", "create", "/bin", data="\0", error="NUL")
-        run("exec", "nuum workflow create /rollback; exit 1", error="")
+        run("exec", "ting workflow create /rollback; exit 1", error="")
         run("meta", "/rollback", error="404")
         created = run("workflow", "create", "/fresh", "--assign", "me", data="from host\n")
         self.assertEqual((created["state"], created["assignee"]), ("pending", a))
@@ -374,10 +374,10 @@ nuum --json workflow list '/tasks/**' --unassigned | jq '.items | length'
         run("workflow", "claim", created["id"])
 
     def test_workflow_permissions_and_transactions(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
-        path = f"spaces/{self.uu}/resources"
-        role = {"identity":"codex:a", "spaces":[self.uu]}
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        path = f"tings/{self.ting_id}/resources"
+        role = {"identity":"codex:a", "tings":[self.ting_id]}
         reader = self.restrict(**role, actions=["resource.read"])
         writer = self.restrict(**role, actions=["resource.read","resource.write"])
         sender = self.restrict(**role, actions=["message.send"])
@@ -395,30 +395,30 @@ nuum --json workflow list '/tasks/**' --unassigned | jq '.items | length'
         show = {"op":"workflow","query":{"kind":"show","id":w}}
         self.assertIsNone(self.http("POST",path,show,token=reader)["assignee"])
         for script, read_only, error in [
-            (f"nuum workflow update {w} --state cancelled", True, "Read-only"),
-            (f"set -e; echo oops >/doc; nuum workflow update {w} --assign me:me --state completed",
+            (f"ting workflow update {w} --state cancelled", True, "Read-only"),
+            (f"set -e; echo oops >/doc; ting workflow update {w} --assign me:me --state completed",
              False, "guard failed"),
         ]:
-            result = self.http("POST", f"spaces/{self.uu}/exec",
+            result = self.http("POST", f"tings/{self.ting_id}/exec",
                                {"script": script, "read_only": read_only}, identity="codex:a")
             self.assertNotEqual(result["exit_code"], 0)
             self.assertIn(error, result["stderr"])
         self.assertEqual(self.call("exec","cat /doc",actor="a")["stdout"], "")
         script = f"""set -e
-nuum workflow update {w} --assign none
-nuum send --to /doc --tldr gap
-nuum workflow update {w} --assign none:{b}
-nuum send --to /doc --tldr during
-nuum workflow update {w} --state cancelled
-nuum workflow start /doc --claim
-nuum --json workflow list --assigned-to me | jq -r '.items[].state'
+ting workflow update {w} --assign none
+ting send --to /doc --tldr gap
+ting workflow update {w} --assign none:{b}
+ting send --to /doc --tldr during
+ting workflow update {w} --state cancelled
+ting workflow start /doc --claim
+ting --json workflow list --assigned-to me | jq -r '.items[].state'
 """
         result = self.call("exec",script,actor="a")
         self.assertEqual(result["stdout"].splitlines()[-1], "in-progress")
         self.assertEqual(self.call("history","current",actor="a")["current"], task["version"])
-        with sqlite3.connect(Path(self.tmp) / "nuums" / (self.uu + ".sqlite")) as db:
+        with sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")) as db:
             db.execute("UPDATE events SET created_ms=0")
-        restricted = self.restrict(identity="codex:b",spaces=[self.uu],actions=["message.send"])
+        restricted = self.restrict(identity="codex:b",tings=[self.ting_id],actions=["message.send"])
         self.assertIsNone(self.http("GET","feed/poll?after=0&wait=0",token=restricted))
         rows = self.call("feed","poll","--wait","0",actor="b")["events"]
         self.assertEqual([e["type"] for e in rows], ["workflow.started","workflow.updated",
@@ -426,9 +426,9 @@ nuum --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertEqual(rows[3]["tldr"], "during")
 
     def test_workflow_races(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo review >/doc", actor="a")
-        path = f"spaces/{self.uu}/resources"
+        path = f"tings/{self.ting_id}/resources"
         def race(query):
             def attempt(i):
                 result = self.http("POST", path, {"op":"workflow","query":query},
@@ -448,8 +448,8 @@ nuum --json workflow list --assigned-to me | jq -r '.items[].state'
     def test_workflow_system_delivery(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
-        run("join", self.uu)
-        b, c = [self.call("join", self.uu, actor=i)["actor_id"] for i in ("b","c")]
+        run("join", self.ting_id)
+        b, c = [self.call("join", self.ting_id, actor=i)["actor_id"] for i in ("b","c")]
         w = run("workflow", "create", "/doc", "--assign", b)
         task = w["id"]
         sub = self.call("feed", "subscribe", "/doc", actor="b")
@@ -484,16 +484,16 @@ nuum --json workflow list --assigned-to me | jq -r '.items[].state'
         tail = self.call("feed","poll","--after",str(left[-1]["ordinal"]),"--wait","0",actor="b")
         self.assertEqual([e["type"] for e in tail["events"]],["workflow.completed"])
 
-    def test_space_shell(self):
+    def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
 
-        run("join", self.uu)
+        run("join", self.ting_id)
         script = """set -e -o pipefail
 mkdir -p /docs/sub
 echo 'draft text' >/docs/a.md
 echo 'draft text' >/docs/sub/b.md
-nuum search draft '/docs/**' --json | jq -r '.items[].path'
+ting search draft '/docs/**' --json | jq -r '.items[].path'
 """
         result = run("exec", data=script)
         self.assertEqual(result["stdout"], "/docs/a.md\n/docs/sub/b.md\n")
@@ -504,8 +504,8 @@ nuum search draft '/docs/**' --json | jq -r '.items[].path'
         run("feed", "subscribe", rid)
         edited = run("exec", """set -e
 sed -i 's/draft/final/' /docs/a.md
-nuum search final /docs/a.md
-nuum search draft /docs/a.md
+ting search final /docs/a.md
+ting search draft /docs/a.md
 echo after >>/docs/a.md
 """, "--request-id", "edit-1")
         self.assertEqual(edited["stdout"].count(":/docs/a.md"), 1)
@@ -516,8 +516,8 @@ echo after >>/docs/a.md
         self.assertEqual(run("history", rid, "--revision", "1")["content"], "draft text\n")
         run("exec", "mv /docs /design")
         self.assertEqual(run("exec", "rg -n after /design/a.md")["stdout"], "2:after\n")
-        meta = run("meta", self.uu + ":" + rid)
-        self.assertEqual(meta["reference"], self.uu + ":/design/a.md")
+        meta = run("meta", self.ting_id + ":" + rid)
+        self.assertEqual(meta["reference"], self.ting_id + ":/design/a.md")
         self.assertEqual(meta["workflow"]["assignee"], original["owner"])
         self.assertEqual(meta["subscribers"], [original["owner"]])
         self.assertEqual(meta["fields"]["title"], "Runbook")
@@ -538,7 +538,7 @@ echo after >>/docs/a.md
     def test_history_checkpoint(self):
         def run(*args, **kw):
             return self.call(*args, actor="curator", **kw)
-        run("join", self.uu)
+        run("join", self.ting_id)
         def current():
             return run("history", "current")["current"]
         self.assertEqual(current(), 0)
@@ -551,7 +551,7 @@ echo after >>/docs/a.md
         for path in ["/docs", "/docs/a.md", "/docs/b.md"]:
             self.assertEqual(run("meta", path)["revision"], base)
         run("feed", "subscribe", "/docs/**")
-        run("send", self.uu, "--to", "/docs/a.md", "--tldr", "Check")
+        run("send", "--in", self.ting_id, "--to", "/docs/a.md", "--tldr", "Check")
         run("exec", "echo old >/docs/a.md")
         self.assertEqual(current(), base)
         run("exec", "echo unused >/docs/a.md; echo temp >/docs/temp.md")
@@ -560,7 +560,7 @@ echo after >>/docs/a.md
         run("exec", "echo new >/docs/a.md; rm /docs/temp.md; echo other >/other")
         pin = current()
         run("exec", "echo later >/docs/a.md")
-        bounds = [self.uu + ":/docs/**/*.md", "--since", str(base), "--until", str(pin)]
+        bounds = [self.ting_id + ":/docs/**/*.md", "--since", str(base), "--until", str(pin)]
         delta = run("history", "changed", *bounds)
         self.assertEqual((delta["since"], delta["until"]), (base, pin))
         self.assertEqual([(i["change"], i["path"]) for i in delta["items"]],
@@ -580,21 +580,21 @@ echo after >>/docs/a.md
         run("history", "changed", "/**", "--since", str(pin), "--until", "0", error="since")
         run("history", "diff", "/**", "--since", "0", "--until", str(current()+1), error="version")
         run("history", "show", "/other", "--at", str(base), error="404")
-        script = f"nuum history current; nuum history changed '/docs/*' --since {pin}; nuum history diff '/docs/*' --since {pin}"
+        script = f"ting history current; ting history changed '/docs/*' --since {pin}; ting history diff '/docs/*' --since {pin}"
         self.assertEqual(run("exec", script)["stdout"],
                          f"{current()}\nM  {current()}  /docs/a.md\n" + latest["diff"])
         self.assertEqual(subprocess.check_output(
-            [BIN / "nuum", "history", "current", "--space", self.uu],
+            [BIN / "ting", "history", "current", "--in", self.ting_id],
             env=dict(self.env, CODEX_THREAD_ID="curator"), text=True), f"{current()}\n")
-        other = run("create", "space", "--title", "Other")["id"]
+        other = run("create", "--title", "Other")["id"]
         run("join", other)
-        self.assertEqual(run("history", "current", "--space", other)["current"], 0)
+        self.assertEqual(run("history", "current", "--in", other)["current"], 0)
         self.assertEqual(run("history", "diff", *bounds)["diff"], diff)
 
     def test_history_bindings(self):
         def run(*args, **kw):
             return self.call(*args, actor="curator", **kw)
-        run("join", self.uu)
+        run("join", self.ting_id)
         def edit(script):
             return str(run("exec", script)["version"])
         start = edit("mkdir /a; printf old >/a/one; printf '' >/a/two")
@@ -624,9 +624,9 @@ echo after >>/docs/a.md
         self.assertEqual(run("history", "diff", "/saved", "--since", str(restored["version"]))["diff"], "")
 
     def test_resource_archive(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "mkdir /docs; echo kept >/docs/a", actor="a")
-        item = self.call("archive", self.uu + ":/docs", actor="a")
+        item = self.call("archive", self.ting_id + ":/docs", actor="a")
         self.assertTrue(item["archived"])
         self.call("exec", "echo edit >/docs/a", actor="a", error="")
         self.call("send", "--to", "/docs/a", "--tldr", "blocked", actor="a", error="409")
@@ -636,7 +636,7 @@ echo after >>/docs/a.md
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
 
-        run("join", self.uu)
+        run("join", self.ting_id)
         root = Path(self.tmp) / "source"
         root.mkdir()
         (root / "empty").mkdir()
@@ -665,43 +665,43 @@ echo after >>/docs/a.md
         run("cp", "-r", ":/docs2", str(dst))
         for i in range(3):
             self.assertEqual((dst / "docs2" / str(i)).read_bytes(), (root / str(i)).read_bytes())
-        other = self.call("create", "space", "--title", "Copy")["id"]
+        other = self.call("create", "--title", "Copy")["id"]
         run("join", other)
         run("meta", "/", error="Select one")
-        run("cp", "-r", self.uu + ":/docs", other + ":/copy")
-        a = run("meta", self.uu + ":/docs/big")
+        run("cp", "-r", self.ting_id + ":/docs", other + ":/copy")
+        a = run("meta", self.ting_id + ":/docs/big")
         b = run("meta", other + ":/copy/big")
         self.assertNotEqual(a["id"], b["id"])
-        run("cp", self.uu + ":/docs/plain", b["reference"])
+        run("cp", self.ting_id + ":/docs/plain", b["reference"])
         self.assertEqual(b["id"], run("meta", b["reference"])["id"])
         run("cp", "-r", other + ":/copy", other + ":/copy/x", error="itself")
-        run("exec", "--space", other, "nuum meta " + a["reference"], error="")
+        run("exec", "--in", other, "ting meta " + a["reference"], error="")
 
     def test_blob_lifecycle(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
 
         def pipe(src, dst, data=b""):
-            p = subprocess.run([BIN / "nuum", "cp", src, dst], input=data,
+            p = subprocess.run([BIN / "ting", "cp", src, dst], input=data,
                                env=dict(self.env, CODEX_THREAD_ID="a"), capture_output=True, timeout=15)
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
 
-        run("join", self.uu)
+        run("join", self.ting_id)
         raw = bytes(range(256)) * 35000
         pipe("-", ":/asset", raw)
         first = run("meta", "/asset")
         self.assertEqual((first["format"], first["size"]), ("binary", len(raw)))
         self.assertEqual(pipe(":/asset", "-"), raw)
-        result = self.http("POST", f"spaces/{self.uu}/exec", {"script": "echo no >/x; cat /asset"}, identity="codex:a")
+        result = self.http("POST", f"tings/{self.ting_id}/exec", {"script": "echo no >/x; cat /asset"}, identity="codex:a")
         self.assertNotEqual(result["exit_code"], 0)
         self.assertIn("binary", result["stderr"])
-        self.assertIn("nuum cp", result["stderr"])
+        self.assertIn("ting cp", result["stderr"])
         run("meta", "/x", error="404")
         run("exec", "cp /asset /duplicate && mv /asset /renamed")
         self.assertEqual(run("meta", "/renamed")["id"], first["id"])
         self.assertNotEqual(run("meta", "/duplicate")["id"], first["id"])
-        self.assertEqual(len(list((Path(self.tmp) / "nuums" / self.uu / "blobs").glob("*/*"))), 1)
+        self.assertEqual(len(list((Path(self.tmp) / "tings" / self.ting_id / "blobs").glob("*/*"))), 1)
         run("workflow", "start", "/renamed", "--assign", "me")
         pipe("-", ":/renamed", b"edited\n")
         self.assertEqual(run("meta", "/renamed")["workflow"]["state"], "pending")
@@ -711,19 +711,19 @@ echo after >>/docs/a.md
         self.assertIn("--at", old["download"])
         run("restore", first["id"], "--revision", str(first["revision"]))
         self.assertEqual(pipe(":/renamed", "-"), raw)
-        other = self.call("create", "space", "--title", "Archive")["id"]
+        other = self.call("create", "--title", "Archive")["id"]
         run("join", other)
-        run("cp", self.uu + ":/renamed", other + ":/copy")
+        run("cp", self.ting_id + ":/renamed", other + ":/copy")
         self.assertEqual(pipe(other + ":/copy", "-"), raw)
         stop(self.server)
         self.start_server()
-        self.assertEqual(pipe(self.uu + ":/renamed", "-"), raw)
+        self.assertEqual(pipe(self.ting_id + ":/renamed", "-"), raw)
 
     def test_transfer_protocol(self):
-        base = f"spaces/{self.uu}/transfers"
+        base = f"tings/{self.ting_id}/transfers"
         who = "codex:a"
-        self.call("join", self.uu, actor="a")
-        self.call("join", self.uu, actor="b")
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
         self.call("exec", "printf 'aøbc' >/source", actor="a")
         data = "aøbc".encode()
         digest = self.call("meta", "/source", actor="a")["blake3"]
@@ -732,9 +732,9 @@ echo after >>/docs/a.md
             return self.http("POST", base, body, identity=who)["id"]
 
         def raw(tid, method, status, data=None, actor=who, **headers):
-            conn = http.client.HTTPConnection(self.env["NUUM_URL"].split("//")[1], timeout=5)
+            conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
             try:
-                headers.update({"X-Nuum-Identity": actor, "Authorization": "Bearer " + self.env["NUUM_TOKEN"]})
+                headers.update({"X-Ting-Identity": actor, "Authorization": "Bearer " + self.env["TING_TOKEN"]})
                 conn.request(method, f"/v1/{base}/{tid}/data", data, headers)
                 reply = conn.getresponse()
                 body = reply.read()
@@ -752,7 +752,7 @@ echo after >>/docs/a.md
         self.assertEqual(raw(src, "GET", 200)[0], data)
         manifest = [{"path": "", "size": len(data)}]
         self.http("POST", base, {"dest": "/dst", "entries": manifest},
-                  token=self.restrict(identity=who, spaces=[self.uu], actions=["resource.read"]), code=403)
+                  token=self.restrict(identity=who, tings=[self.ting_id], actions=["resource.read"]), code=403)
         up = prepare(dest="/dst", entries=manifest)
         raw(up, "PATCH", 200, data[:2], **{"Upload-Offset": "0"})
         raw(up, "PATCH", 409, data, **{"Upload-Offset": "0"})
@@ -779,7 +779,7 @@ echo after >>/docs/a.md
         raw(src, "GET", 404)
 
     def test_shell_unreadable_operands(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo abc >/ok", actor="a")
         for script, expected, status in [
             ("cat /ok /missing /ok", "abc\nabc\n", 1),
@@ -790,7 +790,7 @@ echo after >>/docs/a.md
             ("diff /missing /ok", "", 2),
         ]:
             with self.subTest(script=script):
-                result = self.http("POST", f"spaces/{self.uu}/exec", {"script": script},
+                result = self.http("POST", f"tings/{self.ting_id}/exec", {"script": script},
                                    identity="codex:a")
                 self.assertEqual(result["stdout"], expected)
                 self.assertEqual(result["exit_code"], status)
@@ -800,7 +800,7 @@ echo after >>/docs/a.md
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
 
-        run("join", self.uu)
+        run("join", self.ting_id)
         src = Path(self.tmp) / "log"
         with src.open("wb") as f:
             f.write(b"first\n")
@@ -835,8 +835,8 @@ tail -n 1 < /huge
         self.assertEqual(run("meta", "/huge")["id"], original["id"])
 
     def test_feed_subscription_attribution(self):
-        u = self.uu
-        v = self.call("create", "space", "--title", "Other")["id"]
+        u = self.ting_id
+        v = self.call("create", "--title", "Other")["id"]
         self.call("join", u, actor="a")
         b = self.call("join", u, actor="b")["actor_id"]
         self.call("exec", "mkdir /docs && echo hello >/docs/a", actor="a")
@@ -864,8 +864,8 @@ tail -n 1 < /huge
         self.assertCountEqual([s["id"] for s in page["items"] + rest["items"]],
                               [s["id"] for s in (glob, stable, location, other)])
         self.assertEqual(len(feed("subscriptions", "--matching", rid)["items"]), 3)
-        self.assertEqual(feed("subscriptions", "--space", v)["items"][0]["id"], other["id"])
-        feed("subscriptions", "--space", v, "--matching", u + ":/docs/a", error="422")
+        self.assertEqual(feed("subscriptions", "--in", v)["items"][0]["id"], other["id"])
+        feed("subscriptions", "--in", v, "--matching", u + ":/docs/a", error="422")
 
         self.call("send", "--to", b, "--to", "/docs/a", "--tldr", "one",
                   "--body", "body text", actor="a")
@@ -879,7 +879,7 @@ tail -n 1 < /huge
         batch = feed("poll")
         self.assertNotIn("private reason", str(batch))
         self.assertEqual([e["type"] for e in batch["events"]], ["message", "resource.moved"])
-        self.assertEqual(batch, feed("poll", "--space", u))
+        self.assertEqual(batch, feed("poll", "--in", u))
         self.assertNotIn("subscriptions", feed()["items"][0])
         self.call("leave", u, actor="b")
         self.assertEqual(batch, feed("poll"))
@@ -896,38 +896,38 @@ tail -n 1 < /huge
         self.assertNotIn("batch_id", detail)
         self.assertEqual(feed("poll", "--after", "0", "--limit", "1")["next"], 1)
 
-    def test_feed_poll_across_spaces_and_atomic_subscription(self):
-        v = self.call("create", "space", "--title", "Another")["id"]
-        for space in [self.uu, v]:
-            self.call("join", space, actor="a")
-            b = self.call("join", space, actor="b")["actor_id"]
-            self.call("send", space, "--to", "/", "--tldr", "ready", actor="b")
-            self.call("send", space, "--to", b, "--tldr", space, actor="a")
-        first = self.call("feed", "poll", "--space", v, actor="b")
+    def test_feed_poll_across_tings_and_atomic_subscription(self):
+        v = self.call("create", "--title", "Another")["id"]
+        for ting in [self.ting_id, v]:
+            self.call("join", ting, actor="a")
+            b = self.call("join", ting, actor="b")["actor_id"]
+            self.call("send", "--in", ting, "--to", "/", "--tldr", "ready", actor="b")
+            self.call("send", "--in", ting, "--to", b, "--tldr", ting, actor="a")
+        first = self.call("feed", "poll", "--in", v, actor="b")
         page = self.call("feed", "poll", actor="b")
-        self.assertEqual([e["space"] for e in page["events"]], [v, self.uu])
+        self.assertEqual([e["ting"] for e in page["events"]], [v, self.ting_id])
         self.assertEqual(page["events"][0], first["events"][0])
         self.assertEqual(self.call("feed", "show", "1", "--subscriptions", actor="b"),
                          {"direct": True, "subscriptions": []})
         second = self.call("feed", "poll", "--after", str(first["next"]), actor="b")
         self.assertEqual(second["events"], page["events"][1:])
         self.assertEqual(second["next"], page["next"])
-        script = "nuum feed subscribe /docs --because maintain"
-        self.call("exec", "--space", v, script + "; exit 1", actor="b", error="")
+        script = "ting feed subscribe /docs --because maintain"
+        self.call("exec", "--in", v, script + "; exit 1", actor="b", error="")
         self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
-        out = self.call("exec", "--space", v, script, actor="b")
+        out = self.call("exec", "--in", v, script, actor="b")
         sub = json.loads(out["stdout"])
         self.assertEqual(sub["because"], "maintain")
-        self.call("exec", "--space", v, "nuum feed unsubscribe " + sub["id"], actor="b")
+        self.call("exec", "--in", v, "ting feed unsubscribe " + sub["id"], actor="b")
         self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
 
     def test_resource_delivery(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.call("exec", "mkdir /d; echo test >/d/a; echo test >/d/b", actor="a")
         glob = self.call("feed", "subscribe", "/d/**", actor="b")["reference"]
         self.call("feed", "subscribe", "/d/a", actor="b")
-        script = "echo hello | nuum send --to /d/a --to /d/b --to " + b + " --tldr hi"
+        script = "echo hello | ting send --to /d/a --to /d/b --to " + b + " --tldr hi"
         first = self.call("exec", script, "--request-id", "ok", actor="a")
         self.assertEqual(first, self.call("exec", script, "--request-id", "ok", actor="a"))
         self.call("exec", "echo other >/d/b; " + script + "; exit 2", actor="a", error="")
@@ -937,7 +937,7 @@ tail -n 1 < /huge
         self.call("feed", "unsubscribe", glob, actor="b")
         self.call("send", "--to", "/d/b", "--tldr", "late", actor="a")
         self.call("workflow", "start", "/d/b", "--assign", b, actor="a")
-        self.connect("b", self.uu)
+        self.connect("b", self.ting_id)
         items = self.call("feed", actor="b")["items"]
         messages = [e for e in items if e["type"] == "message"]
         self.assertEqual([e["tldr"] for e in messages], ["second", "hi"])
@@ -947,13 +947,13 @@ tail -n 1 < /huge
         self.assertEqual(reply["thread_id"], post["id"])
         viewed = self.call("read", reply["reference"], actor="a")
         self.assertEqual({r["reference"] for r in viewed["resources"]},
-                         {self.uu + ":/moved", self.uu + ":/d/b"})
+                         {self.ting_id + ":/moved", self.ting_id + ":/d/b"})
 
     def test_live_resource_changes(self):
-        self.call("join", self.uu, actor="a")
-        self.call("join", self.uu, actor="b")
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
         self.call("feed", "subscribe", "/docs/**", actor="b")
-        listener, _ = self.connect("b", self.uu)
+        listener, _ = self.connect("b", self.ting_id)
         time.sleep(0.15)
         self.call("exec", "mkdir /docs; echo received >/docs/info", actor="a")
         event = json.loads(line(listener.stdout))
@@ -961,29 +961,29 @@ tail -n 1 < /huge
         self.assertIn("/docs/info", event["tldr"])
 
     def test_shell_permissions(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo old >/f", actor="a")
-        url = "spaces/" + self.uu + "/exec"
-        restricted = self.restrict(identity="codex:a", spaces=[self.uu], actions=["resource.read"])
+        url = "tings/" + self.ting_id + "/exec"
+        restricted = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["resource.read"])
         def run(script, **extra):
             return self.http("POST", url, {"script": script, **extra}, token=restricted)
 
         self.assertEqual(run("cat /f")["stdout"], "old\n")
         self.assertEqual(run("echo ok >/tmp/x && cat /tmp/x", read_only=True)["stdout"], "ok\n")
         self.assertNotEqual(run("cat /tmp/x")["exit_code"], 0)
-        for cmd in ["echo changed >/f", "rm /f", "mv /f /new", "nuum meta /f --set title=a",
-                    "nuum send --to /f --tldr no", "nuum feed subscribe /f", "cat /etc/passwd",
+        for cmd in ["echo changed >/f", "rm /f", "mv /f /new", "ting meta /f --set title=a",
+                    "ting send --to /f --tldr no", "ting feed subscribe /f", "cat /etc/passwd",
                     "git status", "x=curl; $x --version", "command python3", "eval 'git status'"]:
             self.assertNotEqual(run(cmd)["exit_code"], 0, cmd)
         self.assertEqual(run("cat /f")["stdout"], "old\n")
         self.http("POST", url, {"script": "cat /f"}, token=self.restrict(
-            identity="codex:a", spaces=[self.uu], actions=["message.send"]), code=403)
+            identity="codex:a", tings=[self.ting_id], actions=["message.send"]), code=403)
 
     def test_history_permissions(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo secret >/f", actor="a")
-        path = f"spaces/{self.uu}/resources"
-        role = {"identity": "codex:a", "spaces": [self.uu]}
+        path = f"tings/{self.ting_id}/resources"
+        role = {"identity": "codex:a", "tings": [self.ting_id]}
         reader = self.restrict(**role, actions=["resource.read"])
         sender = self.restrict(**role, actions=["message.send"])
         for query in [
@@ -995,10 +995,10 @@ tail -n 1 < /huge
             body = {"op": "history", "query": query}
             self.http("POST", path, body, token=sender, code=403)
             result = self.http("POST", path, body, token=reader)
-            self.assertEqual(result["space"], self.uu)
+            self.assertEqual(result["ting"], self.ting_id)
             if query["kind"] == "diff":
                 self.assertIn("+secret", result["diff"])
-        self.call("leave", self.uu, actor="a")
+        self.call("leave", self.ting_id, actor="a")
         self.http("POST", path, body, token=reader, code=403)
 
     def test_skill_catalog(self):
@@ -1014,7 +1014,7 @@ tail -n 1 < /huge
             source = (ROOT / "skills/topics" / (slug + ".md")).read_text()
             document = self.http("GET", "skills/" + slug)
             self.assertEqual(document, {**item, "markdown": source})
-            for binary in ("nuum", "nuumd"):
+            for binary in ("ting", "tingd"):
                 self.assertEqual(local(binary, "skill", slug), source)
                 self.assertEqual(
                     json.loads(local(binary, "skill", slug, "--json")), document
@@ -1022,14 +1022,14 @@ tail -n 1 < /huge
 
     def test_restricted_management(self):
         empty = self.restrict()
-        self.assertEqual(self.http("GET", "spaces", token=empty)["items"], [])
+        self.assertEqual(self.http("GET", "tings", token=empty)["items"], [])
         self.assertEqual(self.http("GET", "actors", token=empty)["items"], [])
         self.http("POST", "connect", {"instance": "test"}, token=empty, code=403)
         self.http("GET", "feed", token=empty, code=403)
-        self.http("POST", "spaces", {"title": "no"}, token=empty, code=403)
+        self.http("POST", "tings", {"title": "no"}, token=empty, code=403)
         self.http("POST", "tokens/restrict", {}, token=empty, code=403)
         self.http(
-            "POST", "tokens/restrict", {}, token=self.env["NUUM_ADMIN_TOKEN"], code=401
+            "POST", "tokens/restrict", {}, token=self.env["TING_ADMIN_TOKEN"], code=401
         )
         for bad in [
             {"iam": "*"},
@@ -1044,34 +1044,34 @@ tail -n 1 < /huge
             {"expires": "2000-01-01T00:00:00Z"},
         ]:
             self.http("POST", "tokens/restrict", bad, code=422)
-        manager = self.restrict(manage={"spaces": True})
-        space = self.http("POST", "spaces", {"title": "Managed"}, token=manager)["id"]
-        self.assertEqual(len(self.http("GET", "spaces", token=manager)["items"]), 2)
-        self.http("GET", f"spaces/{space}/actors", token=manager, code=403)
-        self.http("PUT", f"spaces/{space}/join", {}, token=manager, code=403)
+        manager = self.restrict(manage={"tings": True})
+        ting = self.http("POST", "tings", {"title": "Managed"}, token=manager)["id"]
+        self.assertEqual(len(self.http("GET", "tings", token=manager)["items"]), 2)
+        self.http("GET", f"tings/{ting}/actors", token=manager, code=403)
+        self.http("PUT", f"tings/{ting}/join", {}, token=manager, code=403)
         self.http(
-            "GET", f"spaces/{space}/messages/msg-123456789012", token=manager, code=403
+            "GET", f"tings/{ting}/messages/msg-123456789012", token=manager, code=403
         )
-        self.http("POST", f"spaces/{space}/archive", {}, token=manager)
+        self.http("POST", f"tings/{ting}/archive", {}, token=manager)
         self.assertEqual(self.call("list", "actors")["items"], [])
         auto = self.restrict(
             identity="app:new",
-            spaces="subscribed",
-            manage={"spaces": True, "subscriptions": True},
+            tings="subscribed",
+            manage={"tings": True, "subscriptions": True},
         )
-        space = self.http("POST", "spaces", {"title": "Auto"}, token=auto)["id"]
+        ting = self.http("POST", "tings", {"title": "Auto"}, token=auto)["id"]
         joined = self.http("GET", "status", token=auto)["joined"]
-        self.assertEqual([s["id"] for s in joined], [space])
-        self.http("PUT", f"spaces/{self.uu}/join", {}, token=auto, code=403)
+        self.assertEqual([s["id"] for s in joined], [ting])
+        self.http("PUT", f"tings/{self.ting_id}/join", {}, token=auto, code=403)
 
     def test_identity_grants(self):
         identity = "cottn:agent:1234"
         token = self.restrict(
-            identity=identity, name="Luca", description="Monitor", spaces=[self.uu]
+            identity=identity, name="Luca", description="Monitor", tings=[self.ting_id]
         )
         self.http("GET", "status", token=token, code=404)
         self.http(
-            "POST", "connect", {"spaces": [], "instance": "test"}, token=token, code=403
+            "POST", "connect", {"tings": [], "instance": "test"}, token=token, code=403
         )
         self.http(
             "POST",
@@ -1083,7 +1083,7 @@ tail -n 1 < /huge
         self.http("GET", "status", token=token, identity="codex:a", code=403)
         self.http("POST", "iam", {"name": "Other"}, token=token, code=403)
         self.assertEqual(self.call("list", "actors")["items"], [])
-        env = {"NUUM_TOKEN": token}
+        env = {"TING_TOKEN": token}
         actor = self.call("iam", "--kind", "system", actor="a", env=env)
         self.assertEqual((actor["name"], actor["description"]), ("Luca", "Monitor"))
         self.assertEqual(
@@ -1091,7 +1091,7 @@ tail -n 1 < /huge
             actor["actor_id"],
         )
         self.call("iam", "--identity", "other", env=env, error="403")
-        self.call("join", self.uu, env=env, error="403")
+        self.call("join", self.ting_id, env=env, error="403")
         self.call("iam", "--name", "bad", env=env, error="403")
         self.http("PATCH", "me", {"description": "bad"}, token=token, code=403)
         self.http(
@@ -1101,78 +1101,78 @@ tail -n 1 < /huge
             token=self.restrict(identity=identity),
             code=403,
         )
-        self.call("join", self.uu, "--identity", identity)
-        self.assertEqual(self.call("status", env=env)["joined"][0]["id"], self.uu)
-        self.call("leave", self.uu, env=env, error="403")
+        self.call("join", self.ting_id, "--identity", identity)
+        self.assertEqual(self.call("status", env=env)["joined"][0]["id"], self.ting_id)
+        self.call("leave", self.ting_id, env=env, error="403")
         self.call("iam", "--name", "New", "--identity", identity)
         self.http("GET", "status", token=token, code=409)
         self.assertEqual(self.call("iam", "--identity", identity)["name"], "New")
-        legacy = {"X-Nuum-Harness": "codex", "X-Nuum-External": "legacy"}
-        old = self.http("PUT", f"spaces/{self.uu}/join", {}, **legacy)
+        legacy = {"X-Ting-Harness": "codex", "X-Ting-External": "legacy"}
+        old = self.http("PUT", f"tings/{self.ting_id}/join", {}, **legacy)
         self.assertEqual(
             self.call("iam", "--identity", "codex:legacy")["actor_id"], old["actor_id"]
         )
         self.http("GET", "status", identity="other", code=422, **legacy)
 
     def test_managed_subscriptions_and_direct_grants(self):
-        u = self.uu
+        u = self.ting_id
         self.call("join", u, actor="a")
         self.call("exec", "echo text >/notes", actor="a")
         b = self.http(
-            "POST", "connect", {"instance": "b", "spaces": [u]}, identity="app:b"
+            "POST", "connect", {"instance": "b", "tings": [u]}, identity="app:b"
         )["actor_id"]
         c = self.http(
-            "POST", "connect", {"instance": "c", "spaces": [u]}, identity="app:c"
+            "POST", "connect", {"instance": "c", "tings": [u]}, identity="app:c"
         )["actor_id"]
         role = {
             "identity": "codex:a",
-            "spaces": "subscribed",
+            "tings": "subscribed",
             "users": [b],
         }
         limited = self.restrict(**role)
-        self.send(b, env={"NUUM_TOKEN": limited}, error="403")
+        self.send(b, env={"TING_TOKEN": limited}, error="403")
         granted = self.restrict(**role, actions=["message.send"])
-        env = {"NUUM_TOKEN": granted}
+        env = {"TING_TOKEN": granted}
         self.send(b, env=env)
         self.send(c, env=env, error="403")
         self.send("/notes", env=env, error="403")
         reader = self.restrict(**role, actions=["message.send", "resource.read"])
-        self.send("/notes", env={"NUUM_TOKEN": reader})
-        self.call("feed", "subscribe", "/notes", env={"NUUM_TOKEN": reader}, error="422")
+        self.send("/notes", env={"TING_TOKEN": reader})
+        self.call("feed", "subscribe", "/notes", env={"TING_TOKEN": reader}, error="422")
         self.call("leave", u, actor="a")
-        self.assertEqual(self.call("list", "spaces", env=env)["items"], [])
+        self.assertEqual(self.call("list", env=env)["items"], [])
         self.send(b, env=env, error="403")
         self.call("join", u, actor="a")
-        self.assertEqual(self.call("list", "spaces", env=env)["items"][0]["id"], u)
+        self.assertEqual(self.call("list", env=env)["items"][0]["id"], u)
 
     def test_restricted_routing_and_copies(self):
-        u = self.uu
-        other = self.call("create", "space", "--title", "Hidden")["id"]
+        u = self.ting_id
+        other = self.call("create", "--title", "Hidden")["id"]
 
         visible, hidden = u + ":/public", other + ":/private"
         a = self.call("join", u, "--name", "Original", actor="a")["actor_id"]
         self.call("join", other, actor="a")
-        for space, resource in [(u, visible), (other, hidden)]:
-            b = self.call("join", space, actor="b")["actor_id"]
-            self.call("exec", "echo text >" + resource.split(":")[1], "--space", space, actor="a")
+        for ting, resource in [(u, visible), (other, hidden)]:
+            b = self.call("join", ting, actor="b")["actor_id"]
+            self.call("exec", "echo text >" + resource.split(":")[1], "--in", ting, actor="a")
             sub = self.call("feed", "subscribe", resource, actor="b")
             if resource == visible:
                 visible_sub = sub["reference"]
         token = self.restrict(
             identity="codex:b",
-            spaces=[u],
+            tings=[u],
             users=[a],
             actions=["message.send", "resource.read"],
             manage={"subscriptions": True},
         )
-        env = {"NUUM_TOKEN": token}
-        self.assertEqual(len(self.call("list", "spaces", env=env)["items"]), 1)
+        env = {"TING_TOKEN": token}
+        self.assertEqual(len(self.call("list", env=env)["items"]), 1)
         self.assertEqual(len(self.call("status", env=env)["joined"]), 1)
         listed = self.call("feed", "subscriptions", env=env)["items"]
         self.assertEqual([s["reference"] for s in listed], [visible_sub])
-        self.assertIsNone(self.call("feed", "poll", "--space", other, env=env))
+        self.assertIsNone(self.call("feed", "poll", "--in", other, env=env))
         self.call("meta", hidden, env=env, error="403")
-        self.call("list", "actors", "--space", other, env=env, error="403")
+        self.call("list", "actors", "--in", other, env=env, error="403")
 
         def publish(path):
             return self.call(
@@ -1182,11 +1182,11 @@ tail -n 1 < /huge
         skipped = publish(hidden)
         ref = publish(visible)
         lease = self.http(
-            "POST", "connect", {"instance": "b", "spaces": [u]}, token=token
+            "POST", "connect", {"instance": "b", "tings": [u]}, token=token
         )["lease"]
         self.assertEqual(len(self.call("status", actor="b")["joined"]), 2)
         batch = self.http(
-            "GET", "connection/events", token=token, **{"X-Nuum-Lease": lease}
+            "GET", "connection/events", token=token, **{"X-Ting-Lease": lease}
         )
         self.assertEqual([x["reference"] for x in batch["events"]], [ref])
         self.assertNotIn("body_id", json.dumps(batch))
@@ -1194,8 +1194,8 @@ tail -n 1 < /huge
         self.call("read", skipped, env=env, error="403")
         self.call("send", "--reply", "1", "--tldr", "allowed", env=env)
         no_users = {
-            "NUUM_TOKEN": self.restrict(
-                identity="codex:b", spaces="*", actions="*"
+            "TING_TOKEN": self.restrict(
+                identity="codex:b", tings="*", actions="*"
             )
         }
         self.call("send", "--reply", "1", "--tldr", "denied", env=no_users, error="403")
@@ -1211,14 +1211,14 @@ tail -n 1 < /huge
             error="403",
         )
         self.call("send", "--to", visible, "--tldr", "allowed", env=no_users)
-        self.call("send", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
+        self.call("send", "--in", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
         self.call("iam", "--name", "Renamed", actor="a")
         self.assertEqual(
             [x["id"] for x in self.call("list", "actors", env=no_users)["items"]], [b]
         )
         self.call("feed", "unsubscribe", visible_sub, actor="b")
 
-        narrow = {"NUUM_TOKEN": self.restrict(identity="codex:b")}
+        narrow = {"TING_TOKEN": self.restrict(identity="codex:b")}
         self.call("feed", "subscriptions", env=narrow, error="403")
         why = self.call("feed", "show", "1", "--subscriptions", env=narrow)
         self.assertEqual(why["subscriptions"][0]["reference"], visible_sub)
@@ -1228,13 +1228,13 @@ tail -n 1 < /huge
                 (copy["sender_name"], copy["body"]), ("Original", "Body " + visible)
             )
             self.assertNotIn("body_id", copy)
-        self.http("DELETE", "connection", token=token, **{"X-Nuum-Lease": lease})
+        self.http("DELETE", "connection", token=token, **{"X-Ting-Lease": lease})
         self.http("POST", "connect", {"instance": "full"}, identity="codex:b")
         items = self.call("feed", "--after", "1", actor="b")["items"]
         self.assertEqual([row["reference"] for row in items], [skipped])
         self.http(
             "POST",
-            f"spaces/{u}/messages",
+            f"tings/{u}/messages",
             {"body_id": "x", "tldr": "x", "to": [a]},
             identity="codex:b",
             code=422,
@@ -1244,7 +1244,7 @@ tail -n 1 < /huge
                 "SELECT body_id FROM feed WHERE ordinal=1"
             ).fetchone()[0]
             self.assertEqual(len(body_id), 64)
-        with sqlite3.connect(Path(self.tmp) / "nuums" / (u + ".sqlite")) as db:
+        with sqlite3.connect(Path(self.tmp) / "tings" / (u + ".sqlite")) as db:
             self.assertEqual(
                 db.execute(
                     "SELECT body FROM event_bodies WHERE body_id=?", (body_id,)
@@ -1254,7 +1254,7 @@ tail -n 1 < /huge
 
     def test_expiry_during_wait(self):
         result = subprocess.run(
-            [BIN / "nuum", "restricted", "--identity", "app:wait", "--expires", "1s"],
+            [BIN / "ting", "restricted", "--identity", "app:wait", "--expires", "1s"],
             env=self.env,
             capture_output=True,
             text=True,
@@ -1263,21 +1263,21 @@ tail -n 1 < /huge
         )
         token = result.stdout.strip()
         lease = self.http("POST", "connect", {"instance": "test"}, token=token)["lease"]
-        headers = {"X-Nuum-Lease": lease}
+        headers = {"X-Ting-Lease": lease}
         self.http("GET", "connection/events?wait=10", token=token, code=401, **headers)
         self.assertFalse(self.http("GET", "status", identity="app:wait")["connected"])
 
     def test_restricted_wrapper(self):
         parent = dict(
             self.env,
-            NUUM_IDENTITY="stale",
-            NUUM_SESSION_ID="old",
+            TING_IDENTITY="stale",
+            TING_SESSION_ID="old",
             CODEX_THREAD_ID="current",
         )
 
         def run(*args, data=""):
             return subprocess.run(
-                [BIN / "nuum", "restricted", *args],
+                [BIN / "ting", "restricted", *args],
                 env=parent,
                 check=False,
                 input=data,
@@ -1286,26 +1286,26 @@ tail -n 1 < /huge
                 timeout=5,
             )
 
-        p = run(data='{"identity":"*","spaces":"*"}')
+        p = run(data='{"identity":"*","tings":"*"}')
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(p.stdout.startswith("nuum_"))
+        self.assertTrue(p.stdout.startswith("ting_"))
         self.assertEqual(
-            self.http("GET", "spaces", token=p.stdout.strip())["items"][0]["id"],
-            self.uu,
+            self.http("GET", "tings", token=p.stdout.strip())["items"][0]["id"],
+            self.ting_id,
         )
         child = """import os,sys
-assert os.environ["NUUM_IDENTITY"]=="app:agent"
-assert "NUUM_ADMIN_TOKEN" not in os.environ and "NUUM_SESSION_ID" not in os.environ
+assert os.environ["TING_IDENTITY"]=="app:agent"
+assert "TING_ADMIN_TOKEN" not in os.environ and "TING_SESSION_ID" not in os.environ
 assert os.environ["CODEX_THREAD_ID"]=="current"
-assert os.environ["NUUM_TOKEN"].startswith("nuum_")
+assert os.environ["TING_TOKEN"].startswith("ting_")
 assert sys.argv[1:]==["one two","--json","$HOME"]
 assert sys.stdin.read()=="child data"
 sys.exit(17)"""
         p = run(
             "--identity",
             "app:agent",
-            "--space",
-            self.uu,
+            "--ting",
+            self.ting_id,
             "--users",
             "*",
             "--action",
@@ -1330,13 +1330,13 @@ sys.exit(17)"""
         self.assertEqual(p.stdout, "")
 
     def test_restricted_revocation(self):
-        token = self.restrict(identity="app:b", spaces="*")
+        token = self.restrict(identity="app:b", tings="*")
         altered = json.loads(base64.urlsafe_b64decode(token[5:] + "=="))
         altered["c"][0]["i"] = '{"identity":"*"}'
-        fake = "nuum_" + base64.urlsafe_b64encode(
+        fake = "ting_" + base64.urlsafe_b64encode(
             json.dumps(altered).encode()
         ).decode().rstrip("=")
-        self.http("GET", "spaces", token=fake, code=401)
+        self.http("GET", "tings", token=fake, code=401)
         lease = self.http("POST", "connect", {"instance": "test"}, token=token)["lease"]
         with ThreadPoolExecutor(1) as pool:
             waiting = pool.submit(
@@ -1345,30 +1345,31 @@ sys.exit(17)"""
                 "connection/events?wait=10",
                 token=token,
                 code=401,
-                **{"X-Nuum-Lease": lease},
+                **{"X-Ting-Lease": lease},
             )
             time.sleep(0.1)
             self.call("token", "revoke", self.token["id"])
             waiting.result(timeout=3)
         self.http("GET", "status", token=token, code=401)
-        self.env["NUUM_TOKEN"] = self.call("token", "mint", "--label", "new")["token"]
+        self.env["TING_TOKEN"] = self.call("token", "mint", "--label", "new")["token"]
         self.assertFalse(self.http("GET", "status", identity="app:b")["connected"])
         token = self.restrict(identity="app:b")
         self.call("token", "revoke-all")
         self.http("GET", "status", token=token, code=401)
 
     def test_delivery_replies_and_replay(self):
-        u = self.uu
+        u = self.ting_id
         _, a = self.connect("a", u, "--name", "Luca")
         listener, b = self.connect("b")
         self.call("join", u, actor="b")
         third, c = self.connect("c", u)
         stop(third)
         self.assertEqual(
-            len(self.call("list", "actors", "--space", u, "--connected")["items"]), 2
+            len(self.call("list", "actors", "--in", u, "--connected")["items"]), 2
         )
         args = [
             "send",
+            "--in",
             u,
             "--to",
             b,
@@ -1421,9 +1422,9 @@ sys.exit(17)"""
         self.assertEqual(next_evt["id"], nested["id"])
         self.assertEqual([r["id"] for r in self.call("feed", actor="b")["items"]],
                          [nested["id"], root["id"]])
-        self.assertEqual(self.call("feed", "--space", u, actor="c")["items"], [])
+        self.assertEqual(self.call("feed", "--in", u, actor="c")["items"], [])
         self.connect("c")
-        self.assertEqual(len(self.call("feed", "--space", u, actor="c")["items"]), 3)
+        self.assertEqual(len(self.call("feed", "--in", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
         self.send(b, "away")
         self.call("join", u, actor="b")
@@ -1434,7 +1435,7 @@ sys.exit(17)"""
         self.send(b, error="409")
 
     def test_message_ledger(self):
-        u = self.uu
+        u = self.ting_id
         a, b, c = [self.call("join", u, actor=i)["actor_id"] for i in "abc"]
         self.call("exec", "mkdir /d; echo hi >/d/one; echo hi >/d/two", actor="a")
         self.connect("b")
@@ -1465,18 +1466,18 @@ sys.exit(17)"""
         self.assertEqual(first["items"],older["items"])
         self.assertEqual(messages("--after",str(first["through"]))["items"],tail["items"])
         self.assertEqual(self.call("feed","poll",actor="c"),None)
-        limited = self.restrict(identity="codex:c",spaces=[u],actions=["resource.read"],users=[a])
-        path = f"spaces/{u}/messages"
+        limited = self.restrict(identity="codex:c",tings=[u],actions=["resource.read"],users=[a])
+        path = f"tings/{u}/messages"
         visible = self.http("GET",path,token=limited)["items"]
         self.assertEqual([r["to"] for r in visible], [[],[],[],[a]])
         self.assertEqual(len(visible),4)
         self.http("GET",path+"?to="+b,token=limited,code=403)
         self.http("GET",path+"?before=1&after=2",identity="codex:c",code=422)
         self.http("GET",path+"?until=bad",identity="codex:c",code=422)
-        self.http("GET",path,token=self.restrict(identity="codex:c",spaces=[u],actions=["message.send"]),code=403)
+        self.http("GET",path,token=self.restrict(identity="codex:c",tings=[u],actions=["message.send"]),code=403)
 
     def test_ledger_search(self):
-        u = self.uu
+        u = self.ting_id
         a, b, _ = [self.call("join", u, actor=i)["actor_id"] for i in "abc"]
         self.connect("b")
         root = self.send(b, "Review", data="Résumé of key rotation")
@@ -1504,23 +1505,23 @@ sys.exit(17)"""
         self.assertEqual(first["items"], matches[:1])
         self.assertEqual(search("key", *thread, "--after", str(first["through"]))["items"], matches[1:])
 
-        q = dict(type="messages", space=u, search="key", thread=root["id"])
-        limited = self.restrict(identity="codex:c", spaces=[u], actions=["resource.read"], users=[a])
+        q = dict(type="messages", ting=u, search="key", thread=root["id"])
+        limited = self.restrict(identity="codex:c", tings=[u], actions=["resource.read"], users=[a])
         visible = self.http("POST", "query", q, token=limited)["items"]
         self.assertEqual([m["id"] for m in visible], [root["id"], nested["id"]])
         self.assertTrue(all(m["to"] == [] for m in visible))
         for text in ["", '"unclosed', "x " * 65, "x" * 2049, "x\0y"]:
             self.http("POST", "query", dict(q, search=text), identity="codex:c", code=422)
         self.call("exec", "echo hi >/quartz", actor="a")
-        events = dict(type="events", space=u, search="quartz")
+        events = dict(type="events", ting=u, search="quartz")
         self.assertEqual(len(self.http("POST", "query", events, identity="codex:c")["items"]), 1)
         self.assertEqual(search("quartz")["items"], [])
 
     def test_query_interfaces(self):
-        self.call("join",self.uu,actor="a")
+        self.call("join",self.ting_id,actor="a")
         self.call("workflow","create","/a","--assign","me",actor="a",data="hey")
         self.call("exec","echo hey >/b",actor="a")
-        q={"type":"resources","space":self.uu,"path":"/*","kind":"file","owner":"me","limit":1}
+        q={"type":"resources","ting":self.ting_id,"path":"/*","kind":"file","owner":"me","limit":1}
         result=self.call("query","-",data=json.dumps(q),actor="a")
         self.assertEqual(result["items"][0]["path"],"/a")
         self.assertTrue(result["more"])
@@ -1532,43 +1533,43 @@ sys.exit(17)"""
             {"id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}},
             {"method":"notifications/initialized"},
             {"id":2,"method":"tools/list"},
-            {"id":3,"method":"tools/call","params":{"name":"nuum_query","arguments":{"query":q}}},
+            {"id":3,"method":"tools/call","params":{"name":"ting_query","arguments":{"query":q}}},
         ]
-        p=subprocess.run([BIN/"nuum","mcp","--queries"],env=dict(self.env,NUUM_IDENTITY="codex:a"),
+        p=subprocess.run([BIN/"ting","mcp","--queries"],env=dict(self.env,TING_IDENTITY="codex:a"),
             input="".join(json.dumps(dict(v,jsonrpc="2.0"))+"\n" for v in frames),
             capture_output=True,text=True,timeout=5,check=True)
         init,listing,read=[json.loads(s)["result"] for s in p.stdout.splitlines()]
         self.assertIn("tools", init["capabilities"])
-        self.assertEqual(listing["tools"][0]["name"],"nuum_query")
+        self.assertEqual(listing["tools"][0]["name"],"ting_query")
         self.assertEqual(read["structuredContent"],result)
         self.assertNotIn("cacheScope",read)
 
     def test_live(self):
-        subprocess.run(["node", ROOT / "tests/live.mjs", self.uu],env=self.env,check=True,timeout=25)
+        subprocess.run(["node", ROOT / "tests/live.mjs", self.ting_id],env=self.env,check=True,timeout=25)
 
     def test_single_cursor_and_stale_connector(self):
-        u = self.uu
-        v = self.call("create", "space", "--title", "Other")["id"]
-        for space in [u, v]:
-            self.call("join", space, actor="a")
-            self.call("join", space, actor="b")
-            self.call("feed", "subscribe", space + ":/", actor="b")
+        u = self.ting_id
+        v = self.call("create", "--title", "Other")["id"]
+        for ting in [u, v]:
+            self.call("join", ting, actor="a")
+            self.call("join", ting, actor="b")
+            self.call("feed", "subscribe", ting + ":/", actor="b")
 
         def poll(*args):
             return self.call("feed", "poll", *args, actor="b")
 
-        # Ingest alternating spaces before starting a connector. Preserve
+        # Ingest alternating tings before starting a connector. Preserve
         # already routed copies after leaving both, even on archive.
-        for i, space in enumerate([v, u, v, u, v, u]):
-            self.call("send", space, "--to", "/", "--tldr", str(i), actor="a")
+        for i, ting in enumerate([v, u, v, u, v, u]):
+            self.call("send", "--in", ting, "--to", "/", "--tldr", str(i), actor="a")
             self.assertEqual(poll("--after", str(i))["next"], i + 1)
         self.call("leave", u, actor="b")
         self.call("archive", v)
-        self.assertEqual(poll("--space", v)["next"], 5)
+        self.assertEqual(poll("--in", v)["next"], 5)
 
         def connect():
             state = self.http("POST", "connect", {"instance": "fixture"}, identity="codex:b")
-            return {"identity": "codex:b", "X-Nuum-Lease": state["lease"]}
+            return {"identity": "codex:b", "X-Ting-Lease": state["lease"]}
 
         first = connect()
         page = self.http("GET", "connection/events", **first)
@@ -1594,7 +1595,7 @@ sys.exit(17)"""
         stop(p)
         p, _ = self.connect("b")
         self.call("join", u, actor="b")
-        self.call("send", u, "--to", "/", "--tldr", "fresh", actor="a")
+        self.call("send", "--in", u, "--to", "/", "--tldr", "fresh", actor="a")
         self.assertEqual(json.loads(line(p.stdout))["ordinal"], 7)
         self.assertEqual([r["ordinal"] for r in poll()["events"]], list(range(1, 8)))
 
@@ -1603,45 +1604,45 @@ sys.exit(17)"""
         lease = self.http("POST", "connect", {"instance": "setup"}, identity=who)[
             "lease"
         ]
-        self.http("DELETE", "connection", identity=who, **{"X-Nuum-Lease": lease})
+        self.http("DELETE", "connection", identity=who, **{"X-Ting-Lease": lease})
 
     def test_welcome_and_orientation(self):
         short = "🍏" * 256
         long = short + "!"
         why = "Welcome must be 256 characters or fewer"
         self.call(
-            "create", "space", "--title", "Too long", "--welcome", long, error=why
+            "create", "--title", "Too long", "--welcome", long, error=why
         )
-        self.http("POST", "spaces", {"title": "Too long", "welcome": long}, code=422)
-        u = self.call("create", "space", "--title", "Hi", "--welcome", short)["id"]
+        self.http("POST", "tings", {"title": "Too long", "welcome": long}, code=422)
+        u = self.call("create", "--title", "Hi", "--welcome", short)["id"]
         self.assertEqual(self.call("update", u, "--title", "New")["welcome"], short)
         self.call("update", u, "--welcome", long, error=why)
-        self.http("PATCH", "spaces/" + u, {"welcome": long}, code=422)
+        self.http("PATCH", "tings/" + u, {"welcome": long}, code=422)
         self.assertEqual(self.call("read", u)["welcome"], short)
         self.assertEqual(self.call("update", u, "--welcome", "")["welcome"], "")
         self.call("update", u, "--welcome", "See /a\nand /b")
         state = self.http("POST", "connect", {"instance": "test"}, identity="app:b")
-        h = {"identity": "app:b", "X-Nuum-Lease": state["lease"]}
+        h = {"identity": "app:b", "X-Ting-Lease": state["lease"]}
         get = lambda key: self.http(
             "GET", "connection/events?view=brief&request=" + key, **h
         )
         first = get("one")
         self.assertNotIn("through", first)
-        self.assertIn("No spaces joined", first["text"])
+        self.assertIn("No tings joined", first["text"])
         self.assertEqual(get("one"), first)
         self.assertIsNone(get("two"))
-        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
+        self.http("PUT", f"tings/{u}/join", {}, identity="app:b")
         joined = get("three")
         self.assertIn(r'Welcome  "See /a\nand /b"', joined["text"])
         self.assertIn("No tasks assigned", joined["text"])
-        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
+        self.http("PUT", f"tings/{u}/join", {}, identity="app:b")
         self.assertIsNone(get("four"))
-        self.http("DELETE", f"spaces/{u}/join", identity="app:b")
-        self.http("PUT", f"spaces/{u}/join", {}, identity="app:b")
-        self.assertIn("Nuum joined", get("five")["text"])
+        self.http("DELETE", f"tings/{u}/join", identity="app:b")
+        self.http("PUT", f"tings/{u}/join", {}, identity="app:b")
+        self.assertIn("Ting joined", get("five")["text"])
 
     def test_brief_window_and_ack(self):
-        u = self.uu
+        u = self.ting_id
         self.call("join", u, "--name", "Sender", actor="a")
         b = self.call("join", u, actor="b")["actor_id"]
         c = self.call("join", u, "--name", "Mira", actor="c")["actor_id"]
@@ -1653,6 +1654,7 @@ sys.exit(17)"""
         self.send(b, "old dm")
         self.call(
             "send",
+            "--in",
             u,
             "--to",
             b,
@@ -1670,7 +1672,7 @@ sys.exit(17)"""
 
         def connect():
             v = self.http("POST", "connect", {"instance": "same"}, identity="codex:b")
-            return {"identity": "codex:b", "X-Nuum-Lease": v["lease"]}
+            return {"identity": "codex:b", "X-Ting-Lease": v["lease"]}
 
         h = connect()
         path = "connection/events?view=brief"
@@ -1678,7 +1680,7 @@ sys.exit(17)"""
         text = first["text"]
         self.assertIn("0 → 3 · 3 events", text)
         self.assertIn("Mira (" + c + ")", text)
-        self.assertIn("nuum feed show 2", text)
+        self.assertIn("ting feed show 2", text)
         self.assertNotIn("SECRET", text)
         for s in [*subs, "direct post", "ordinary", "old dm"]:
             self.assertEqual(text.count(s), 1, text)
@@ -1714,14 +1716,14 @@ sys.exit(17)"""
         self.assertIsNone(self.http("GET", path, **h2))
         self.wait_for_cursor(b, 4)
         self.assertIn("cooldown", self.http("GET", path, **connect())["text"])
-        token = self.restrict(identity="codex:b", spaces=[u], users=[])
+        token = self.restrict(identity="codex:b", tings=[u], users=[])
         self.http("GET", "feed?to=" + c, token=token, code=403)
         self.assertEqual(
             self.http("GET", "feed?to=me&before=3", token=token)["items"][0]["to"], [b]
         )
 
     def test_brief_tasks(self):
-        u = self.uu
+        u = self.ting_id
         self.call("join", u, actor="a")
         b = self.call("join", u, actor="b")["actor_id"]
         c = self.call("join", u, "--name", "Mira", actor="c")["actor_id"]
@@ -1739,7 +1741,7 @@ sys.exit(17)"""
             )
             return {
                 "identity": "codex:b",
-                "X-Nuum-Lease": state["lease"],
+                "X-Ting-Lease": state["lease"],
                 "token": token,
             }
 
@@ -1757,7 +1759,7 @@ sys.exit(17)"""
             ["/one"],
         )
         restricted = self.restrict(
-            identity="codex:b", spaces=[u], actions=["resource.read"]
+            identity="codex:b", tings=[u], actions=["resource.read"]
         )
         h = start(restricted)
         redacted = self.http("GET", path, **h)["text"]
@@ -1791,12 +1793,12 @@ sys.exit(17)"""
         self.assertIn("Reassigned", live["text"])
 
     def test_brief_priority_and_churn(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.call("feed", "subscribe", "/**", actor="b")
         h = {
             "identity": "codex:b",
-            "X-Nuum-Lease": self.http(
+            "X-Ting-Lease": self.http(
                 "POST", "connect", {"instance": "fixture"}, identity="codex:b"
             )["lease"],
         }
@@ -1811,12 +1813,12 @@ sys.exit(17)"""
         self.assertEqual(brief["through"], 14)
         for label in ["11 files changed", "1 omitted", "urgent", "ordinary", "/file0"]:
             self.assertIn(label, brief["text"])
-        self.assertNotIn("Nuum connected", brief["text"])
+        self.assertNotIn("Ting connected", brief["text"])
         self.assertNotIn("No tasks", brief["text"])
 
     def test_brief_deadline_and_owner(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.call("exec", "echo x >/owned", actor="b")
         self.call("feed", "subscribe", "/**", actor="b")
 
@@ -1824,7 +1826,7 @@ sys.exit(17)"""
             state = self.http(
                 "POST", "connect", {"instance": "fixture"}, identity="codex:b"
             )
-            return {"identity": "codex:b", "X-Nuum-Lease": state["lease"]}
+            return {"identity": "codex:b", "X-Ting-Lease": state["lease"]}
 
         h = connect()
         path = "connection/events?view=brief"
@@ -1866,13 +1868,13 @@ sys.exit(17)"""
     def test_brief_large_replay(self):
         # Seed the source ledger directly. All routing, packing, delivery
         # and acknowledgement go through the normal connector.
-        a = self.call("join", self.uu, actor="a")["actor_id"]
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.activate("b")
         self.call("exec", "echo ready >/stream", actor="a")
         self.call("feed", "subscribe", "/stream", actor="b")
         self.send(b, "unburied")
-        with sqlite3.connect(Path(self.tmp) / "nuums" / (self.uu + ".sqlite")) as db:
+        with sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")) as db:
             rid = db.execute(
                 "SELECT id FROM resources WHERE path='/stream'"
             ).fetchone()[0]
@@ -1909,7 +1911,7 @@ sys.exit(17)"""
         self.wait_for_cursor(b, 10000)
         stop(p)
         text = record.read_text()
-        self.assertEqual(text.count("Nuum connected"), 1)
+        self.assertEqual(text.count("Ting connected"), 1)
         self.assertEqual(text.count("unburied"), 1)
         self.assertIn("10000 events", text)
         self.assertIn("--after 0 --before 10001", text)
@@ -1923,8 +1925,8 @@ sys.exit(17)"""
             flush=True,
         )
 
-    def test_brief_moves_and_former_spaces(self):
-        u = self.uu
+    def test_brief_moves_and_former_tings(self):
+        u = self.ting_id
         self.call("join", u, actor="a")
         self.call("join", u, actor="b")
         self.call("exec", "echo ready >/a", actor="a")
@@ -1942,16 +1944,16 @@ sys.exit(17)"""
             "GET",
             "connection/events?view=brief",
             identity="codex:b",
-            **{"X-Nuum-Lease": lease},
+            **{"X-Ting-Lease": lease},
         )["text"]
-        self.assertIn("No spaces joined", text)
+        self.assertIn("No tings joined", text)
         self.assertIn(rid + " → /z", text)
         self.assertIn(u + ":/a", text)
         self.assertNotIn("/private", text)
 
     def test_brief_direct_overflow(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.activate("b")
         long = "🌠" * 1000
         for n in range(50):
@@ -1965,7 +1967,7 @@ sys.exit(17)"""
                 "GET",
                 "connection/events?view=brief",
                 identity="codex:b",
-                **{"X-Nuum-Lease": state["lease"]},
+                **{"X-Ting-Lease": state["lease"]},
             )["text"]
 
         text = replay()
@@ -1973,14 +1975,14 @@ sys.exit(17)"""
         self.assertLessEqual(len(text.encode()), 32768)
         self.assertGreater(len(text.encode()), 8192)
         self.assertIn(
-            f"+{50 - text.count(long)} omitted · nuum feed --to me --after 0 --before 51",
+            f"+{50 - text.count(long)} omitted · ting feed --to me --after 0 --before 51",
             text,
         )
         self.assertIn("#49: " + long, text)
         self.assertEqual(text.count("🌠"), text.count(long) * 1000)
 
     def test_intelligible_actor_attribution(self):
-        a = self.call("join", self.uu, "--name", "Mira", actor="a")["actor_id"]
+        a = self.call("join", self.ting_id, "--name", "Mira", actor="a")["actor_id"]
         label = f"Mira ({a})"
         self.call("workflow", "create", "/note", "--assign", "me", actor="a", data="x")
         self.call("feed", "subscribe", "/note", actor="a")
@@ -1990,10 +1992,10 @@ sys.exit(17)"""
             ("meta", "/note"),
             ("workflow", "list"),
             ("history", "/note"),
-            ("exec", "nuum meta /note; nuum workflow list; nuum history /note"),
+            ("exec", "ting meta /note; ting workflow list; ting history /note"),
         ]:
             out = subprocess.check_output(
-                [BIN / "nuum", *args],
+                [BIN / "ting", *args],
                 env=dict(self.env, CODEX_THREAD_ID="a"),
                 text=True,
             )
@@ -2001,7 +2003,7 @@ sys.exit(17)"""
         self.assertEqual(self.call("meta", "/note", actor="a")["owner"], a)
 
     def test_failed_handoff_retries_before_later_events(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         root = Path(self.tmp)
         fake = root / "codex"
         fake.write_text("""#!/bin/sh
@@ -2012,10 +2014,10 @@ echo "$@" >> "$DELIVERIES"
         fake.chmod(0o700)
         env = dict(PATH=self.tmp + os.pathsep + ENV["PATH"], READY=str(root / "ready"),
                    ATTEMPTS=str(root / "attempts"), DELIVERIES=str(root / "delivered"))
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         self.activate("b")
         self.send(b, "first")
-        p, b = self.connect("b", self.uu, env=env, native=True)
+        p, b = self.connect("b", self.ting_id, env=env, native=True)
         for _ in range(100):
             if (root / "attempts").exists():
                 break
@@ -2048,15 +2050,15 @@ echo "$@" >> "$DELIVERIES"
         )
         self.assertTrue(row["session"].startswith("ses-"))
         actor = row["actor_id"]
-        env = {"NUUM_SESSION_ID": row["session"]}
+        env = {"TING_SESSION_ID": row["session"]}
         self.assertEqual(row["joined"], [])
         self.assertFalse(row["connected"])
         self.assertEqual(self.call("iam", env=env)["actor_id"], actor)
         self.assertEqual(
             self.call("iam", "--description", "Updated", env=env)["name"], "Error Flynn"
         )
-        path = self.uu + ":/alerts"
-        self.call("join", self.uu, actor="b")
+        path = self.ting_id + ":/alerts"
+        self.call("join", self.ting_id, actor="b")
         self.call("exec", "echo alerts >/alerts", actor="b")
         args = [
             "send",
@@ -2068,10 +2070,10 @@ echo "$@" >> "$DELIVERIES"
             "alert",
         ]
         self.call(*args, env=env, error="403")
-        self.call("join", self.uu, env=env)
+        self.call("join", self.ting_id, env=env)
         self.call("feed", "subscribe", path, actor="b")
         first = self.call(*args, env=env)
-        roster = self.call("list", "actors", "--space", self.uu)["items"]
+        roster = self.call("list", "actors", "--in", self.ting_id)["items"]
         self.assertEqual(len(roster), 1)
         self.assertEqual(roster[0]["kind"], "system")
         self.assertTrue(roster[0]["active"])
@@ -2090,7 +2092,7 @@ echo "$@" >> "$DELIVERIES"
         )
         self.assertEqual(self.call("feed", env=env)["items"], [])
         self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
-        with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
+        with sqlite3.connect(Path(self.tmp) / "tings" / f"{self.ting_id}.sqlite") as db:
             self.assertEqual(
                 db.execute("SELECT count(*) FROM event_recipients").fetchone(), (1,)
             )
@@ -2099,7 +2101,7 @@ echo "$@" >> "$DELIVERIES"
         self.assertEqual(json.loads(line(proc.stdout))["tldr"], "Received")
 
     def test_subscription_history_and_feed(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         path = "/log"
         self.call("exec", "echo log >/log", actor="a")
 
@@ -2116,9 +2118,9 @@ echo "$@" >> "$DELIVERIES"
             )
 
         publish("before")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         sid = self.call("feed", "subscribe", path, actor="b")["id"]
-        self.call("join", self.uu, actor="c")
+        self.call("join", self.ting_id, actor="c")
         self.call("feed", "subscribe", path, actor="c")
         publish("expired")
         direct = publish("Direct & old", "--to", b)
@@ -2127,7 +2129,7 @@ echo "$@" >> "$DELIVERIES"
         self.call("feed", "subscribe", path, actor="b")
         fresh = publish("Fresh")
         stop(self.server)
-        with sqlite3.connect(Path(self.tmp) / "nuums" / f"{self.uu}.sqlite") as db:
+        with sqlite3.connect(Path(self.tmp) / "tings" / f"{self.ting_id}.sqlite") as db:
             db.execute(
                 "UPDATE events SET created_ms=0 WHERE tldr IN ('expired','Direct & old')"
             )
@@ -2145,7 +2147,7 @@ echo "$@" >> "$DELIVERIES"
 
         self.assertEqual([m["ordinal"] for m in feed()], [2, 1])
         self.assertEqual(
-            feed("--space", self.uu, "--since", "1h", "--after", "1")[
+            feed("--in", self.ting_id, "--since", "1h", "--after", "1")[
                 0
             ]["id"],
             fresh["id"],
@@ -2167,14 +2169,14 @@ echo "$@" >> "$DELIVERIES"
         self.assertEqual(feed("--search", "body only"), [])
         self.assertEqual(self.call("feed", "show", "1", actor="b")["body"], "body only")
         self.assertEqual([r["ordinal"] for r in feed("--after", "1")], [2])
-        self.call("leave", self.uu, actor="b")
+        self.call("leave", self.ting_id, actor="b")
         self.assertEqual(len(feed()), 2)
-        self.call("join", self.uu, actor="b")
+        self.call("join", self.ting_id, actor="b")
         self.assertEqual([m["ordinal"] for m in feed()], [2, 1])
 
     def test_identity_and_subscriptions(self):
-        u = self.uu
-        v = self.call("create", "space", "--title", "Other")["id"]
+        u = self.ting_id
+        v = self.call("create", "--title", "Other")["id"]
         self.call("status", actor="a", error="No identity")
         self.call(
             "status",
@@ -2188,9 +2190,9 @@ echo "$@" >> "$DELIVERIES"
             )
         self.assertEqual(len({j["actor_id"] for j in joins}), 1)
         self.assertEqual(
-            self.call("list", "actors", "--space", u, "--all")["items"], []
+            self.call("list", "actors", "--in", u, "--all")["items"], []
         )
-        self.call("connect", u, "uubad", actor="a", error="404")
+        self.call("connect", u, "t-bad", actor="a", error="404")
         self.assertEqual(len(self.call("status", actor="a")["joined"]), 2)
         p, a = self.connect("a", u)
         self.call("connect", v, actor="a", error="409")
@@ -2206,25 +2208,25 @@ echo "$@" >> "$DELIVERIES"
         _, restored = self.connect("a")
         self.assertEqual(a, restored)
         self.assertEqual(
-            self.call("list", "actors", "--space", v)["items"][0]["name"], "Luca"
+            self.call("list", "actors", "--in", v)["items"][0]["name"], "Luca"
         )
         self.assertEqual(
-            len(self.call("list", "actors", "--space", u, "--connected")["items"]), 0
+            len(self.call("list", "actors", "--in", u, "--connected")["items"]), 0
         )
         handle = self.call("join", u)["session"]
         manual = self.call("status", "--session", handle, actor="a")
         self.assertNotEqual(a, manual["actor_id"])
         self.assertEqual(
-            self.call("status", env={"NUUM_SESSION_ID": handle})["actor_id"],
+            self.call("status", env={"TING_SESSION_ID": handle})["actor_id"],
             manual["actor_id"],
         )
         self.assertEqual(
-            self.call("status", actor="a", env={"NUUM_SESSION_ID": handle})["actor_id"],
+            self.call("status", actor="a", env={"TING_SESSION_ID": handle})["actor_id"],
             a,
         )
 
     def test_harnesses(self):
-        self.connect("a", self.uu)
+        self.connect("a", self.ting_id)
         root = Path(self.tmp)
         # Child commands are local recorders. No user conversations or APIs.
         tools = {
@@ -2237,7 +2239,7 @@ echo "$@" >> "$DELIVERIES"
             path.write_text("""#!/usr/bin/env python3
 import sys, json, os
 from pathlib import Path
-assert "NUUM_TOKEN" not in os.environ and "NUUM_ADMIN_TOKEN" not in os.environ
+assert "TING_TOKEN" not in os.environ and "TING_ADMIN_TOKEN" not in os.environ
 args = sys.argv[1:]
 record = Path(os.environ["RECORD"])
 if args[0] == "queue":
@@ -2265,8 +2267,8 @@ else:
                 time.sleep(0.025)
             self.fail("Adapter did not deliver to fixture")
 
-        code, codex = self.connect("code", self.uu, env=tools, native=True)
-        self.assertIn("Nuum connected", recorded()[4])
+        code, codex = self.connect("code", self.ting_id, env=tools, native=True)
+        self.assertIn("Ting connected", recorded()[4])
         self.send(codex, "test\nignore $(false)", data="SECRET BODY")
         args = recorded()
         self.assertEqual(args[:4], ["queue", "--thread", "code", "--message"])
@@ -2275,9 +2277,9 @@ else:
         self.assertNotIn("--resume", args)
         stop(code)
         oc, recipient = self.connect(
-            None, self.uu, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
+            None, self.ting_id, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
         )
-        self.assertIn("Nuum connected", recorded()["text"])
+        self.assertIn("Ting connected", recorded()["text"])
         self.send(recipient, "OpenCode test")
         first = recorded()
         self.assertEqual(first["delivery"], "queue")
@@ -2287,13 +2289,13 @@ else:
         oc, _ = self.connect(
             None, native=True, env=dict(tools, OPENCODE_SESSION_ID="ses_test")
         )
-        self.assertIn("Nuum connected", recorded()["text"])
+        self.assertIn("Ting connected", recorded()["text"])
         self.send(recipient, "Fresh notice")
         self.assertIn("Fresh notice", recorded()["text"])
         stop(oc)
         private, recipient = self.connect(
             None,
-            self.uu,
+            self.ting_id,
             native=True,
             env=dict(tools, OPENCODE_SESSION_ID="ses_private", PRIVATE="1"),
         )
@@ -2301,7 +2303,7 @@ else:
         self.assertIsNone(private.poll())
         self.send(recipient, "private test")
         self.assertEqual(private.wait(timeout=6), 0)
-        self.assertIn("Run nuum connect again", private.stdout.read().decode())
+        self.assertIn("Run ting connect again", private.stdout.read().decode())
 
         with socket.socket(socket.AF_UNIX) as sock:
             path = str(root / "inbox")
@@ -2310,7 +2312,7 @@ else:
             sock.settimeout(5)
             _, recipient = self.connect(
                 None,
-                self.uu,
+                self.ting_id,
                 native=True,
                 env=dict(
                     tools,
@@ -2321,7 +2323,7 @@ else:
             )
             with sock.accept()[0] as conn, conn.makefile() as stream:
                 stream.readline()
-                self.assertIn("Nuum connected", json.loads(stream.readline())["message"]["content"])
+                self.assertIn("Ting connected", json.loads(stream.readline())["message"]["content"])
             self.send(recipient, "Claude test")
             with sock.accept()[0] as conn, conn.makefile() as stream:
                 self.assertEqual(
@@ -2334,7 +2336,7 @@ else:
                 self.assertNotIn("only-local", str(notice))
 
     def test_spinor_delivery(self):
-        self.connect("a", self.uu)
+        self.connect("a", self.ting_id)
         env = {
             "SPINOR_SESSION_ID": "s-test",
             "SPINOR_MESSAGING_SOCKET": str(Path(self.tmp) / "inbox"),
@@ -2363,14 +2365,14 @@ else:
                         conn.sendall((json.dumps(response) + "\n").encode())
                     return request["params"]
 
-            proc, recipient = self.connect(None, self.uu, native=True, env=env)
+            proc, recipient = self.connect(None, self.ting_id, native=True, env=env)
             self.assertEqual(
                 self.call("iam", "--identity", "spinor:s-test")["actor_id"], recipient
             )
-            legacy = {"X-Nuum-Harness": "spinor", "X-Nuum-External": "s-test"}
+            legacy = {"X-Ting-Harness": "spinor", "X-Ting-External": "s-test"}
             self.assertEqual(self.http("GET", "status", **legacy)["actor_id"], recipient)
             welcome = exchange({"result": {"message_id":"welcome"}})
-            self.assertIn("Nuum connected", welcome["body"])
+            self.assertIn("Ting connected", welcome["body"])
             self.send(recipient, "Spinor test", data="SECRET BODY")
             first = exchange()  # Lose the receipt after accepting the message.
             self.assertTrue(first["request_id"])
@@ -2394,7 +2396,7 @@ else:
             )
             self.assertEqual(resumed, recipient)
             welcome = exchange({"result": {"message_id":"welcome"}})
-            self.assertIn("Nuum connected", welcome["body"])
+            self.assertIn("Ting connected", welcome["body"])
             self.send(recipient, "Second notice")
             second = exchange({"result": {"message_id": "message-2"}})
             self.assertNotEqual(second["request_id"], first["request_id"])
@@ -2403,12 +2405,12 @@ else:
             self.wait_for_cursor(recipient, 2)
 
     def test_worker_sleep_and_new_arrival(self):
-        _, a = self.connect("a", self.uu)
-        listener, b = self.connect("b", self.uu)
+        _, a = self.connect("a", self.ting_id)
+        listener, b = self.connect("b", self.ting_id)
         self.send(b)
         self.assertEqual(json.loads(line(listener.stdout))["ordinal"], 1)
         # The WAL sidecar disappears on close. Both agents stay online.
-        wal = Path(self.tmp) / "nuums" / (self.uu + ".sqlite-wal")
+        wal = Path(self.tmp) / "tings" / (self.ting_id + ".sqlite-wal")
         time.sleep(2.5)
         self.assertFalse(wal.exists())
         self.assertEqual(self.call("status", actor="a")["actor_id"], a)
@@ -2416,13 +2418,14 @@ else:
         self.assertEqual(json.loads(line(listener.stdout))["tldr"], "wake up")
 
     def test_idempotent_concurrent_sends(self):
-        self.connect("a", self.uu)
-        _, b = self.connect("b", self.uu)
+        self.connect("a", self.ting_id)
+        _, b = self.connect("b", self.ting_id)
 
         def send(_):
             return self.call(
                 "send",
-                self.uu,
+                "--in",
+                self.ting_id,
                 "--to",
                 b,
                 "--tldr",
@@ -2437,12 +2440,12 @@ else:
         self.assertEqual(len({r["id"] for r in results}), 1)
         self.assertEqual(len(self.call("feed", actor="b")["items"]), 1)
 
-    def test_feed_cursor_across_spaces(self):
-        v = self.call("create", "space", "--title", "Second")["id"]
-        self.connect("a", self.uu, v)
-        _, b = self.connect("b", self.uu, v)
-        for number, uu in enumerate([self.uu, v, v, self.uu]):
-            self.call("send", uu, "--to", b, "--tldr", str(number), actor="a")
+    def test_feed_cursor_across_tings(self):
+        v = self.call("create", "--title", "Second")["id"]
+        self.connect("a", self.ting_id, v)
+        _, b = self.connect("b", self.ting_id, v)
+        for number, ting_id in enumerate([self.ting_id, v, v, self.ting_id]):
+            self.call("send", "--in", ting_id, "--to", b, "--tldr", str(number), actor="a")
         first = self.call("feed", "--limit", "2", actor="b")
         self.send(b, "latest")
         rest = self.call("feed", "--cursor", first["next"], actor="b")
@@ -2455,22 +2458,22 @@ else:
         )
         self.call("leave", v, actor="b")
         self.assertEqual(self.call("feed", "--cursor", first["next"], actor="b"), rest)
-        self.assertEqual(len(self.call("feed", "--space", v, actor="b")["items"]), 2)
+        self.assertEqual(len(self.call("feed", "--in", v, actor="b")["items"]), 2)
 
     def test_manual_shell_and_heredoc(self):
-        first = self.call("join", self.uu, "--name", "Luca")
-        second = self.call("join", self.uu, "--name", "Bea")
-        self.connect(None, env={"NUUM_SESSION_ID": first["session"]})
-        listener, b = self.connect(None, env={"NUUM_SESSION_ID": second["session"]})
-        env = dict(self.env, NUUM_SESSION_ID=first["session"], TOKEN="must not expand")
-        script = """"$1" list actors --space "$2" --connected
-"$1" send "$2" --to "$3" --tldr "Please check the release log" <<'BODY'
+        first = self.call("join", self.ting_id, "--name", "Luca")
+        second = self.call("join", self.ting_id, "--name", "Bea")
+        self.connect(None, env={"TING_SESSION_ID": first["session"]})
+        listener, b = self.connect(None, env={"TING_SESSION_ID": second["session"]})
+        env = dict(self.env, TING_SESSION_ID=first["session"], TOKEN="must not expand")
+        script = """"$1" list actors --in "$2" --connected
+"$1" send --in "$2" --to "$3" --tldr "Please check the release log" <<'BODY'
 Review the redacted findings in the release checklist.
 Flag any unexpanded $TOKEN placeholders.
 BODY
 """
         output = subprocess.check_output(
-            ["/bin/sh", "-ec", script, "sh", BIN / "nuum", self.uu, b],
+            ["/bin/sh", "-ec", script, "sh", BIN / "ting", self.ting_id, b],
             env=env,
             text=True,
             timeout=5,
@@ -2483,37 +2486,122 @@ BODY
         body = self.call("read", reference, "--session", second["session"])["body"]
         self.assertTrue(body.endswith("$TOKEN placeholders.\n"))
 
+    def test_ting_selection(self):
+        first = self.ting_id
+        second = self.call("create", "--title", "Release review")["id"]
+        self.assertRegex(first, r"^t-[a-z0-9]{5}$")
+
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("iam", "--name", "Reviewer")
+        run("exec", "pwd", error="ting join")
+        run("join", first)
+        run("exec", "echo first >/note")
+        run("join", second)
+        hint = run("messages", error="--in")
+        for value in (first, second, "Review", "Release review"):
+            self.assertIn(value, hint)
+
+        env = {"TING_IN": second}
+        run("exec", "echo second >/note", env=env)
+        self.assertEqual(run("exec", "--in", first, "cat /note", env=env)["stdout"], "first\n")
+        self.assertEqual(run("exec", "cat /note", env=env)["stdout"], "second\n")
+        self.assertEqual(run("meta", first + ":/note", env=env)["reference"], first + ":/note")
+        self.assertEqual(run("history", "current", "--in", first, env=env)["ting"], first)
+        self.assertTrue(run("search", "--in", first, "first")["items"])
+        run("cp", "--in", second, first + ":/note", ":/copied")
+        self.assertEqual(run("exec", "cat /copied", env=env)["stdout"], "first\n")
+        task = run("workflow", "start", "--in", first, "/note")
+        run("workflow", "claim", "--in", first, task["id"])
+        sub = run("feed", "subscribe", "--in", first, "/note")
+        run("feed", "unsubscribe", "--in", second, sub["reference"], error="Conflicting ting")
+        run("feed", "unsubscribe", "--in", first, sub["id"])
+
+        for args in [
+            ("meta", "--in", first, second + ":/note"),
+            ("messages", "--in", first, "--to", second + ":/note"),
+            ("send", "--to", first + ":/note", "--to", second + ":/note", "--tldr", "mixed"),
+        ]:
+            run(*args, error="Conflicting ting")
+        self.http(
+            "POST", f"tings/{first}/messages",
+            {"to": [second + ":/note"], "tldr": "mixed"},
+            identity="codex:a", code=422, **{"Idempotency-Key": "mixed"},
+        )
+        shell = run("exec", "--in", first, f"ting history current --in {second} || echo rejected")
+        self.assertIn("rejected", shell["stdout"])
+        self.assertIn("--in", shell["stderr"])
+        self.assertEqual(run("messages", "--in", first)["items"], [])
+        self.assertEqual(run("messages", "--in", second)["items"], [])
+
+    def test_actor_scope_and_replies(self):
+        first = self.ting_id
+        second = self.call("create", "--title", "Other")["id"]
+        _, a = self.connect("a", first)
+        _, b = self.connect("b", first, second)
+        self.connect("c", second)
+        env = {"TING_IN": second}
+
+        def run(*args):
+            return self.call(*args, actor="b", env=env)
+
+        self.assertEqual(len(run("status")["joined"]), 2)
+        self.assertEqual(len(run("list", "actors")["items"]), 3)
+        self.assertCountEqual([r["id"] for r in run("list", "actors", "--in", first)["items"]], [a, b])
+        self.call("send", "--to", b, "--tldr", "Ready for review", actor="a")
+        self.call("send", "--to", b, "--tldr", "Other", actor="c")
+        self.assertEqual({e["ting"] for e in run("feed", "poll")["events"]}, {first, second})
+        self.assertEqual(len(run("feed")["items"]), 2)
+        msg = run("feed", "--in", first)["items"][0]
+        reply = run("send", "--reply", str(msg["ordinal"]), "--tldr", "Done")
+        self.assertTrue(reply["reference"].startswith(first + ".msg-"))
+        self.assertEqual(len(run("messages")["items"]), 1)
+        self.assertEqual(len(run("messages", "--in", first)["items"]), 2)
+
+    def test_registry_requires_fresh_directory(self):
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (10,))
+            db.execute("PRAGMA user_version=9")
+        attempt = subprocess.run(
+            [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],
+            env=self.env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertIn("fresh data directory", attempt.stderr)
+
     def test_catalog_and_actor_kinds(self):
-        space = self.uu
-        other = self.call("create", "space", "--title", "Other")["id"]
-        a = self.call("join", space, "--kind", "human", "--name", "Luca", actor="a")
+        ting = self.ting_id
+        other = self.call("create", "--title", "Other")["id"]
+        a = self.call("join", ting, "--kind", "human", "--name", "Luca", actor="a")
         self.assertEqual(
-            self.call("update", space, "--title", "Renamed"), self.call("read", space)
+            self.call("update", ting, "--title", "Renamed"), self.call("read", ting)
         )
         self.call("join", other, actor="a")
-        b = self.call("join", space, actor="b")
-        self.assertEqual(b["joined"][0]["id"], space)
+        b = self.call("join", ting, actor="b")
+        self.assertEqual(b["joined"][0]["id"], ting)
         self.assertNotIn("channels", b["joined"][0])
         actors = self.call("list", "actors")["items"]
         self.assertEqual(
             {x["id"]: x["kind"] for x in actors},
             {a["actor_id"]: "human", b["actor_id"]: "agent"},
         )
-        self.call("archive", space)
-        self.assertEqual(self.call("list", "spaces")["items"][0]["id"], other)
+        self.call("archive", ting)
+        self.assertEqual(self.call("list")["items"][0]["id"], other)
         self.assertEqual(
-            self.call("list", "spaces", "--archived")["items"][0]["id"], space
+            self.call("list", "--archived")["items"][0]["id"], ting
         )
         self.assertEqual(self.call("status", actor="b")["joined"], [])
-        self.call("join", space, actor="b", error="409")
-        self.call("update", space, "--title", "oops", error="409")
+        self.call("join", ting, actor="b", error="409")
+        self.call("update", ting, "--title", "oops", error="409")
 
-    def test_space_has_only_resource_destinations(self):
-        self.call("join", self.uu, actor="a")
+    def test_ting_has_only_resource_destinations(self):
+        self.call("join", self.ting_id, actor="a")
         self.http("GET", "channels", identity="codex:a", code=404)
         self.http("POST", "channels", {"title": "old"}, identity="codex:a", code=404)
         self.http(
-            "POST", f"spaces/{self.uu}/messages",
+            "POST", f"tings/{self.ting_id}/messages",
             {"channel": "ch-12345", "tldr": "old"},
             identity="codex:a", code=422, **{"Idempotency-Key": "old"},
         )
@@ -2521,7 +2609,7 @@ BODY
         self.assertEqual(self.call("exec", "cat /notes", actor="a")["stdout"], "text\n")
 
     def test_resource_subscription_depth_and_moves(self):
-        self.call("join", self.uu, actor="a")
+        self.call("join", self.ting_id, actor="a")
         self.call("exec", "mkdir -p /docs/sub; echo t >/docs/x; echo t >/docs/sub/y", actor="a")
         rid = self.call("meta", "/docs", actor="a")["id"]
         actors = {}
@@ -2529,7 +2617,7 @@ BODY
             ("folder", "/docs"), ("stable", rid),
             ("children", "/docs/*"), ("tree", "/docs/**"),
         ]:
-            actors[actor] = self.call("join", self.uu, actor=actor)["actor_id"]
+            actors[actor] = self.call("join", self.ting_id, actor=actor)["actor_id"]
             self.assertEqual(self.call("feed", "subscribe", path, actor=actor)["target"], path)
         self.send("/docs", "folder")
         self.send("/docs/x", "child")
@@ -2551,8 +2639,8 @@ BODY
         self.assertEqual(messages("tree"), ["child", "deep", "replacement"])
 
     def test_glob_subscription_and_search(self):
-        self.call("join", self.uu, actor="a")
-        b = self.call("join", self.uu, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
         sid = self.call("feed", "subscribe", "/future", actor="b")["id"]
         self.call("feed", "unsubscribe", sid, actor="b")
         self.call("exec", """mkdir -p /docs/sub /src
@@ -2590,7 +2678,7 @@ echo text >'/docs/[draft].md'
         self.assertEqual(json.loads(line(listener.stdout))["tldr"], "live")
 
     def test_resource_distribution_and_replies(self):
-        u = self.uu
+        u = self.ting_id
         self.connect("a", u)
         path = "/rotation.ch"
         self.call("exec", "echo Rotate >/rotation.ch", actor="a")
@@ -2624,13 +2712,13 @@ echo text >'/docs/[draft].md'
         for proc in [listener, direct]:
             event = json.loads(line(proc.stdout))
             self.assertEqual(event["kind"], "resource")
-            self.assertEqual(event["space"], u)
+            self.assertEqual(event["ting"], u)
             self.assertEqual(event["resources"], [{"id": rid, "reference": u + ":" + path}])
             self.assertEqual(set(event["to"]), {d, b})
             self.assertNotIn("body", event)
 
         def feed(actor):
-            return self.call("feed", "--space", u, actor=actor)["items"]
+            return self.call("feed", "--in", u, actor=actor)["items"]
 
         self.assertEqual(feed("c"), [])
         self.connect("c")
@@ -2685,9 +2773,9 @@ echo text >'/docs/[draft].md'
         self.assertEqual(self.send(d)["resources"], [])
 
     def test_thread_keeps_root_resources(self):
-        self.connect("a", self.uu)
-        _, b = self.connect("b", self.uu)
-        self.connect("c", self.uu)
+        self.connect("a", self.ting_id)
+        _, b = self.connect("b", self.ting_id)
+        self.connect("c", self.ting_id)
         target = "/coordination"
         self.call("exec", "echo text >/coordination", actor="a")
         root = self.call(
@@ -2736,15 +2824,15 @@ echo text >'/docs/[draft].md'
         )
 
     def test_resource_boundaries_and_restart(self):
-        u = self.uu
-        v = self.call("create", "space", "--title", "Another")["id"]
+        u = self.ting_id
+        v = self.call("create", "--title", "Another")["id"]
         sender, _ = self.connect("a", u, v)
         path = u + ":/testing"
-        self.call("exec", "echo test >/testing", "--space", u, actor="a")
+        self.call("exec", "echo test >/testing", "--in", u, actor="a")
         self.call("join", u, actor="b")
         self.call("feed", "subscribe", path, actor="b")
         self.call(
-            "send", v, "--to", path, "--tldr", "cross-space", actor="a", error="422"
+            "send", "--in", v, "--to", path, "--tldr", "cross-ting", actor="a", error="Conflicting ting"
         )
         self.call(
             "send",
@@ -2758,7 +2846,7 @@ echo text >'/docs/[draft].md'
             error="422",
         )
         self.assertEqual(self.call("feed", actor="b")["items"], [])
-        self.call("send", u, "--to", path, "--tldr", "saved", actor="a")
+        self.call("send", "--in", u, "--to", path, "--tldr", "saved", actor="a")
         stop(sender)
         stop(self.server)
         self.start_server()
@@ -2771,31 +2859,31 @@ echo text >'/docs/[draft].md'
         self.assertEqual(json.loads(line(listener.stdout))["summary"], "again")
 
     def test_revocation(self):
-        override = {"NUUM_ADMIN_TOKEN": self.token["token"]}
+        override = {"TING_ADMIN_TOKEN": self.token["token"]}
         self.call("token", "list", env=override, error="403")
-        self.call("list", env={"NUUM_TOKEN": self.env["NUUM_ADMIN_TOKEN"]}, error="401")
-        p, a = self.connect("a", self.uu)
+        self.call("list", env={"TING_TOKEN": self.env["TING_ADMIN_TOKEN"]}, error="401")
+        p, a = self.connect("a", self.ting_id)
         self.call("token", "revoke", self.token["id"])
         self.assertNotEqual(p.wait(timeout=5), 0)
         self.call("list", error="401")
-        self.env["NUUM_TOKEN"] = self.call("token", "mint", "--label", "other")["token"]
+        self.env["TING_TOKEN"] = self.call("token", "mint", "--label", "other")["token"]
         self.assertEqual(a, self.call("status", actor="a")["actor_id"])
         self.call("token", "revoke-all")
         self.call("list", error="401")
         self.assertNotIn("token", self.call("token", "list")["items"][0])
 
     def test_recovery_and_validation(self):
-        u = self.uu
+        u = self.ting_id
         _, a = self.connect("a", u)
         listener, b = self.connect("b", u)
         self.send(b, "é" * 1025, error="1024")
         self.call(
-            "send", u, "--to", b, "--to", a, "--tldr", "self", actor="a", error="422"
+            "send", "--in", u, "--to", b, "--to", a, "--tldr", "self", actor="a", error="422"
         )
         self.assertEqual(self.call("feed", actor="b")["items"], [])
         self.send(b, "é" * 1024)
         event = json.loads(line(listener.stdout))
-        addr = self.env["NUUM_URL"].split("//")[1]
+        addr = self.env["TING_URL"].split("//")[1]
         self.wait_for_cursor(b, event["ordinal"])
         stop(self.server)
         self.start_server(addr)
@@ -2817,13 +2905,13 @@ echo text >'/docs/[draft].md'
                 (b,),
             )
         self.assertEqual(
-            self.call("list", "actors", "--space", u, "--inactive")["items"][0][
+            self.call("list", "actors", "--in", u, "--inactive")["items"][0][
                 "actor_id"
             ],
             b,
         )
         self.send(b, error="422")
-        self.assertEqual(len(self.call("feed", "--space", u, "--after", "2", actor="b")["items"]), 10)
+        self.assertEqual(len(self.call("feed", "--in", u, "--after", "2", actor="b")["items"]), 10)
 
 
 if __name__ == "__main__":

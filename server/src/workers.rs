@@ -10,7 +10,7 @@ struct Slot {
     last_use: Option<Instant>,
 }
 struct Reader {
-    space: String,
+    ting: String,
     db: Connection,
     last_use: Instant,
 }
@@ -42,25 +42,25 @@ impl Pool {
     pub fn exists(&self, id: &str) -> Result<bool> {
         self.path(id)?.try_exists().map_err(|_| unavailable())
     }
-    pub(crate) fn path(&self, uu: &str) -> Result<PathBuf> {
-        if !valid(uu, if self.actors { "iam-" } else { "uu" }, 5) {
+    pub(crate) fn path(&self, id: &str) -> Result<PathBuf> {
+        if !valid(id, if self.actors { "iam-" } else { "t-" }, 5) {
             return Err(missing());
         }
-        Ok(self.dir.join(format!("{uu}.sqlite")))
+        Ok(self.dir.join(format!("{id}.sqlite")))
     }
-    pub fn initialize(&self, uu: &str, creator: Option<&str>) -> Result<()> {
-        let db = Connection::open(self.path(uu)?)?;
+    pub fn initialize(&self, id: &str, creator: Option<&str>) -> Result<()> {
+        let db = Connection::open(self.path(id)?)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
-            db.execute_batch(include_str!("nuum.sql"))?;
+            db.execute_batch(include_str!("ting.sql"))?;
             db.execute_batch(include_str!("tree/schema.sql"))?;
             tree::initialize(&db, creator)?;
-            db.execute("INSERT INTO identity(id) VALUES(?)", [uu])?;
+            db.execute("INSERT INTO identity(id) VALUES(?)", [id])?;
             db.execute_batch("COMMIT")?;
         }
-        verify(&db, uu)
+        verify(&db, id)
     }
-    // Lock order during service is actor -> space -> registry. No caller
+    // Lock order during service is actor -> ting -> registry. No caller
     // holding the registry lock may enter either pool.
     pub fn run<T>(&self, id: &str, job: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let path = self.path(id)?;
@@ -86,26 +86,26 @@ impl Pool {
     }
 
     // Cache handles, never snapshots. Readers need no writer lock.
-    pub fn reader(&self, space: &str) -> Result<Connection> {
+    pub fn reader(&self, ting: &str) -> Result<Connection> {
         {
             let mut idle = self.readers.lock().map_err(|_| unavailable())?;
-            if let Some(i) = idle.iter().rposition(|r| r.space == space) {
+            if let Some(i) = idle.iter().rposition(|r| r.ting == ting) {
                 return Ok(idle.swap_remove(i).db);
             }
         }
-        let db = Connection::open_with_flags(self.path(space)?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        verify(&db, space)?;
+        let db = Connection::open_with_flags(self.path(ting)?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        verify(&db, ting)?;
         db.execute_batch("PRAGMA temp_store=MEMORY")?;
         Ok(db)
     }
 
-    pub fn recycle(&self, space: String, db: Connection) {
+    pub fn recycle(&self, ting: String, db: Connection) {
         if db.is_autocommit()
             && let Ok(mut idle) = self.readers.lock()
             && idle.len() < 32
         {
             idle.push(Reader {
-                space,
+                ting,
                 db,
                 last_use: Instant::now(),
             });
@@ -137,26 +137,26 @@ impl Pool {
         drop(old);
     }
 }
-fn verify(db: &Connection, uu: &str) -> Result<()> {
+fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version != 11
-        || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+        || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());
     }
     tree::register(db)?;
     Ok(())
 }
-fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
-    if uu.starts_with("iam-") {
+fn open(path: &PathBuf, id: &str) -> Result<Connection> {
+    if id.starts_with("iam-") {
         let db = Connection::open(path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             db.execute_batch(include_str!("actor.sql"))?;
-            db.execute("INSERT INTO identity(id) VALUES(?)", [uu])?;
+            db.execute("INSERT INTO identity(id) VALUES(?)", [id])?;
             db.execute_batch("COMMIT")?;
         } else if version != 4
-            || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != uu
+            || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
         {
             return Err(unavailable());
         }
@@ -164,7 +164,7 @@ fn open(path: &PathBuf, uu: &str) -> Result<Connection> {
         return Ok(db);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    verify(&db, uu)?;
+    verify(&db, id)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
     Ok(db)
 }

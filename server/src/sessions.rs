@@ -99,10 +99,10 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
         return Err(Error(
             404,
             "no_identity",
-            "No identity. Run nuum iam --name NAME, nuum join or nuum connect first.".into(),
+            "No identity. Use ting list and ting join <ID>, or run ting iam --name NAME or ting connect first.".into(),
         ));
     }
-    let (name, desc) = if matches!(req.path.as_str(), "spaces" | "nuums") {
+    let (name, desc) = if req.path == "tings" {
         (None, None)
     } else {
         profile(req)?
@@ -142,26 +142,26 @@ pub fn optional(db: &Connection, req: &Call) -> Result<Option<String>> {
     }
 }
 
-pub fn target(db: &Connection, uu: &str, write: bool) -> Result<()> {
-    if !valid(uu, "uu", 5) {
+pub fn target(db: &Connection, ting_id: &str, write: bool) -> Result<()> {
+    if !valid(ting_id, "t-", 5) {
         return Err(missing());
     }
     let state: String = db
-        .prepare_cached("SELECT state FROM nuums WHERE id=? AND state!='creating'")?
-        .query_row([uu], |r| r.get(0))?;
+        .prepare_cached("SELECT state FROM tings WHERE id=? AND state!='creating'")?
+        .query_row([ting_id], |r| r.get(0))?;
     if write && state != "live" {
-        return Err(conflict("Space is archived"));
+        return Err(conflict("Ting is archived"));
     }
     Ok(())
 }
 pub fn joined(db: &Connection, a: &str) -> Result<Vec<String>> {
     strings(
         db,
-        "SELECT nuum_id FROM joined_nuums WHERE agent_id=? ORDER BY nuum_id",
+        "SELECT ting_id FROM joined_tings WHERE agent_id=? ORDER BY ting_id",
         [a],
     )
 }
-pub fn feed_spaces(
+pub fn feed_tings(
     app: &App,
     req: &Call,
     actor: &str,
@@ -169,25 +169,25 @@ pub fn feed_spaces(
 ) -> Result<Vec<String>> {
     let reg = app.db()?;
     let policy = req.access(&reg, Some(actor))?;
-    let mut spaces = joined(&reg, actor)?;
-    if let Some(space) = req.param("space").or(qualified) {
-        if qualified.is_some_and(|s| s != space) {
-            return Err(invalid("Conflicting space selectors"));
+    let mut tings = joined(&reg, actor)?;
+    if let Some(ting) = req.param("ting").or(qualified) {
+        if qualified.is_some_and(|s| s != ting) {
+            return Err(invalid("Conflicting ting selectors"));
         }
-        policy.space(space)?;
-        target(&reg, space, true)?;
-        policy::require(spaces.iter().any(|s| s == space))?;
-        return Ok(vec![space.to_owned()]);
+        policy.ting(ting)?;
+        target(&reg, ting, true)?;
+        policy::require(tings.iter().any(|s| s == ting))?;
+        return Ok(vec![ting.to_owned()]);
     }
-    spaces.retain(|s| policy.spaces.allows(s));
-    Ok(spaces)
+    tings.retain(|s| policy.tings.allows(s));
+    Ok(tings)
 }
-pub fn active(db: &Connection, uu: &str, a: &str) -> Result<bool> {
+pub fn active(db: &Connection, ting_id: &str, a: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM participation
-               WHERE nuum_id=? AND agent_id=? AND last_activity_ms>?)";
+               WHERE ting_id=? AND agent_id=? AND last_activity_ms>?)";
     Ok(db
         .prepare_cached(sql)?
-        .query_row(params![uu, a, now() - WEEK], |r| r.get(0))?)
+        .query_row(params![ting_id, a, now() - WEEK], |r| r.get(0))?)
 }
 pub fn connected(db: &Connection, a: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -224,29 +224,29 @@ pub fn lease(db: &Connection, a: &str, tid: &str, req: &Call) -> Result<Lease> {
         })
 }
 fn touch(db: &Connection, a: &str, only: Option<&str>, policy: &Policy) -> Result<()> {
-    if only.is_none() && policy.spaces != policy::Selector::All {
+    if only.is_none() && policy.tings != policy::Selector::All {
         for s in joined(db, a)? {
-            if policy.spaces.allows(&s) {
+            if policy.tings.allows(&s) {
                 touch(db, a, Some(&s), policy)?;
             }
         }
         return Ok(());
     }
     db.execute(
-        "INSERT INTO participation SELECT nuum_id,agent_id,?1,?1 FROM joined_nuums
-        WHERE agent_id=? AND (?3 IS NULL OR nuum_id=?3)
-        ON CONFLICT(nuum_id,agent_id) DO UPDATE SET
+        "INSERT INTO participation SELECT ting_id,agent_id,?1,?1 FROM joined_tings
+        WHERE agent_id=? AND (?3 IS NULL OR ting_id=?3)
+        ON CONFLICT(ting_id,agent_id) DO UPDATE SET
         last_connected_ms=max(coalesce(last_connected_ms,0),excluded.last_connected_ms),
         last_activity_ms=max(last_activity_ms,excluded.last_activity_ms)",
         params![now(), a, only],
     )?;
     Ok(())
 }
-pub fn add(db: &Connection, a: &str, uu: &str) -> Result<()> {
-    target(db, uu, true)?;
+pub fn add(db: &Connection, a: &str, ting_id: &str) -> Result<()> {
+    target(db, ting_id, true)?;
     db.execute(
-        "INSERT OR IGNORE INTO joined_nuums VALUES(?,?,?)",
-        params![a, uu, id("", 20)],
+        "INSERT OR IGNORE INTO joined_tings VALUES(?,?,?)",
+        params![a, ting_id, id("", 20)],
     )?;
     Ok(())
 }
@@ -264,9 +264,9 @@ pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     })?;
     result["connected"] = json!(!result["route"].is_null());
     let sql =
-        "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome FROM joined_nuums j
-             JOIN nuums n ON n.id=j.nuum_id
-             LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.nuum_id=j.nuum_id
+        "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome FROM joined_tings j
+             JOIN tings n ON n.id=j.ting_id
+             LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.ting_id=j.ting_id
              WHERE j.agent_id=? ORDER BY n.id";
     let mut joined: Vec<Value> = db
         .prepare(sql)?
@@ -280,7 +280,7 @@ pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    joined.retain(|v| policy.spaces.allows(v["id"].as_str().unwrap_or_default()));
+    joined.retain(|v| policy.tings.allows(v["id"].as_str().unwrap_or_default()));
     result["joined"] = Value::Array(joined);
     Ok(result)
 }
@@ -290,7 +290,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let db = guard.transaction()?;
     let tid = auth::user(&db, req)?;
     let op = (req.method.as_str(), path);
-    let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["spaces", _, "join"]));
+    let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["tings", _, "join"]));
     let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let (name, desc) = profile(req)?;
     let grant = &req.auth.policy;
@@ -298,11 +298,11 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     locked(desc, grant.description.as_deref())?;
     let policy = req.access(&db, Some(&a))?;
     let kind = kind(req)?;
-    let replacement = req.body.get("spaces").or_else(|| req.body.get("nuums"));
+    let replacement = req.body.get("tings");
     match op {
-        (_, ["spaces", s, "join"]) => {
+        (_, ["tings", s, "join"]) => {
             require(grant.manage.subscriptions)?;
-            policy.space(s)?;
+            policy.ting(s)?;
         }
         ("POST", ["connect"]) if replacement.is_some() => require(grant.manage.subscriptions)?,
         _ => {}
@@ -313,7 +313,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             AND description=coalesce(?,description) AND kind=coalesce(?,kind) FROM agents WHERE agent_id=?";
         let same: bool = db.query_row(check, params![name, desc, kind, a], |r| r.get(0))?;
         if !same {
-            return Err(conflict("Profile already set. Use nuum iam."));
+            return Err(conflict("Profile already set. Use ting iam."));
         }
     }
     let mut generation = None;
@@ -336,20 +336,20 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                        description=coalesce(?,description),kind=coalesce(?,kind) WHERE agent_id=?";
             db.execute(sql, params![name, desc, kind, a])?;
         }
-        ("PUT", ["spaces", uu, "join"]) => {
-            add(&db, &a, uu)?;
+        ("PUT", ["tings", ting_id, "join"]) => {
+            add(&db, &a, ting_id)?;
             if connected(&db, &a)? {
-                touch(&db, &a, Some(uu), &policy)?
+                touch(&db, &a, Some(ting_id), &policy)?
             }
         }
-        ("DELETE", ["spaces", uu, "join"]) => {
-            target(&db, uu, false)?;
+        ("DELETE", ["tings", ting_id, "join"]) => {
+            target(&db, ting_id, false)?;
             if connected(&db, &a)? {
-                touch(&db, &a, Some(uu), &policy)?
+                touch(&db, &a, Some(ting_id), &policy)?
             }
             db.execute(
-                "DELETE FROM joined_nuums WHERE agent_id=? AND nuum_id=?",
-                params![a, uu],
+                "DELETE FROM joined_tings WHERE agent_id=? AND ting_id=?",
+                params![a, ting_id],
             )?;
         }
         ("POST", ["connect"]) => {
@@ -367,26 +367,23 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                     |r| r.get(0),
                 )?;
                 if !same {
-                    return Err(conflict("Already connected. Use nuum join or nuum leave."));
+                    return Err(conflict("Already connected. Use ting join or ting leave."));
                 }
-            }
-            if req.body.get("spaces").is_some() && req.body.get("nuums").is_some() {
-                return Err(invalid("Supply only spaces"));
             }
             if !live && let Some(list) = replacement {
                 let targets: Vec<String> = serde_json::from_value(list.clone())
-                    .map_err(|_| invalid("Expected space ID array"))?;
+                    .map_err(|_| invalid("Expected ting ID array"))?;
                 for saved in joined(&db, &a)? {
-                    if policy.spaces.allows(&saved) {
+                    if policy.tings.allows(&saved) {
                         db.execute(
-                            "DELETE FROM joined_nuums WHERE agent_id=? AND nuum_id=?",
+                            "DELETE FROM joined_tings WHERE agent_id=? AND ting_id=?",
                             params![a, saved],
                         )?;
                     }
                 }
-                for uu in targets {
-                    policy.space(&uu)?;
-                    add(&db, &a, &uu)?
+                for ting_id in targets {
+                    policy.ting(&ting_id)?;
+                    add(&db, &a, &ting_id)?
                 }
             }
             let g = secret();
@@ -431,28 +428,28 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     Ok(out)
 }
 
-pub fn actors(db: &Connection, req: &Call, space: Option<&str>) -> Result {
+pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
     let me = optional(db, req)?;
     let policy = req.access(db, me.as_deref())?;
-    if let Some(uu) = space {
-        target(db, uu, false)?;
-        policy.space(uu)?;
+    if let Some(ting_id) = ting {
+        target(db, ting_id, false)?;
+        policy.ting(ting_id)?;
     }
     let t = now();
     let filter = req
         .param("filter")
-        .unwrap_or(if space.is_some() { "active" } else { "all" });
+        .unwrap_or(if ting.is_some() { "active" } else { "all" });
     if !matches!(filter, "active" | "all" | "inactive" | "connected") {
         return Err(invalid("Invalid actor filter"));
     }
     let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),max(p.last_activity_ms),
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
-          (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_nuums j WHERE j.agent_id=a.agent_id AND j.nuum_id=?2)))
-        FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.nuum_id=?2)
+          (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2)))
+        FROM agents a LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
         WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
     let mut q = db.prepare(sql)?;
-    let mut r = q.query(params![t, space, req.param("id")])?;
+    let mut r = q.query(params![t, ting, req.param("id")])?;
     let mut rows = vec![];
     while let Some(row) = r.next()? {
         let last: Option<i64> = row.get(4)?;

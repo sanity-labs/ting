@@ -26,7 +26,7 @@ fn header(s: &str) -> Result<()> {
     Ok(())
 }
 fn endpoint(raw: &str) -> Result<String> {
-    let url = Url::parse(raw).context("Invalid NUUM_URL")?;
+    let url = Url::parse(raw).context("Invalid TING_URL")?;
     let local = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -35,7 +35,7 @@ fn endpoint(raw: &str) -> Result<String> {
     };
     ensure!(
         url.scheme() == "https" || (local && url.scheme() == "http"),
-        "NUUM_URL requires HTTPS outside loopback"
+        "TING_URL requires HTTPS outside loopback"
     );
     ensure!(
         url.username().is_empty()
@@ -50,14 +50,14 @@ fn endpoint(raw: &str) -> Result<String> {
 impl Client {
     pub fn new(cli: &Cli, admin: bool, identity: bool) -> Result<Self> {
         let token_key = if admin {
-            "NUUM_ADMIN_TOKEN"
+            "TING_ADMIN_TOKEN"
         } else {
-            "NUUM_TOKEN"
+            "TING_TOKEN"
         };
         let token = env_value(token_key).with_context(|| format!("Set {token_key}"))?;
         header(&token)?;
         let base =
-            endpoint(&env_value("NUUM_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
+            endpoint(&env_value("TING_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
         let mut page = vec![];
         if let Cmd::List { page: options, .. }
         | Cmd::Feed {
@@ -109,7 +109,7 @@ impl Client {
         if !identity && grant.is_none() && cli.identity.is_none() {
             return Ok(client);
         }
-        let explicit = cli.identity.clone().or_else(|| env_value("NUUM_IDENTITY"));
+        let explicit = cli.identity.clone().or_else(|| env_value("TING_IDENTITY"));
         if cli.session.is_some() && explicit.is_some() {
             bail!("Conflicting identity selectors")
         }
@@ -142,9 +142,9 @@ impl Client {
             }
             if client.harness.is_empty() {
                 ensure!(cli.harness.is_none(), "Selected harness has no session ID");
-                if auto && let Some(s) = env_value("NUUM_SESSION_ID") {
+                if auto && let Some(s) = env_value("TING_SESSION_ID") {
                     client.session = s;
-                    client.source = "NUUM_SESSION_ID".into()
+                    client.source = "TING_SESSION_ID".into()
                 }
             }
         }
@@ -154,11 +154,11 @@ impl Client {
             client.source = if cli.identity.is_some() {
                 "--identity"
             } else {
-                "NUUM_IDENTITY"
+                "TING_IDENTITY"
             }
             .into();
         } else if !auto {
-            client.source = "NUUM_TOKEN".into();
+            client.source = "TING_TOKEN".into();
         } else if !client.harness.is_empty() {
             client.identity = format!("{}:{}", client.harness, client.external);
         }
@@ -186,7 +186,7 @@ impl Client {
     ) -> Result<Value> {
         let mut req = self.raw(method, path, key).timeout(Duration::from_secs(40));
         if self.names {
-            req = req.set("X-Nuum-Names", "true");
+            req = req.set("X-Ting-Names", "true");
         }
         let result = match body {
             Some(json) => req
@@ -196,7 +196,7 @@ impl Client {
         };
         let mut result = serde_json::from_reader(self.response(result)?.into_reader())?;
         if self.names {
-            nuum_skills::intelligible(&mut result);
+            ting_skills::intelligible(&mut result);
         }
         Ok(result)
     }
@@ -206,9 +206,9 @@ impl Client {
             .request(method, &format!("{}/v1/{path}", self.base))
             .set("Authorization", &format!("Bearer {}", self.token));
         for (name, value) in [
-            ("X-Nuum-Session", &self.session),
-            ("X-Nuum-Identity", &self.identity),
-            ("X-Nuum-Lease", &self.lease),
+            ("X-Ting-Session", &self.session),
+            ("X-Ting-Identity", &self.identity),
+            ("X-Ting-Lease", &self.lease),
         ] {
             if !value.is_empty() {
                 req = req.set(name, value)
@@ -257,14 +257,14 @@ impl Client {
                         "Network access denied. Check your sandbox or firewall permissions."
                     }
                     Some(io::ErrorKind::TimedOut) => {
-                        "Connection timed out. Check NUUM_URL and network access."
+                        "Connection timed out. Check TING_URL and network access."
                     }
                     _ if error.kind() == ureq::ErrorKind::Dns => {
-                        "Host lookup failed. Check the hostname in NUUM_URL."
+                        "Host lookup failed. Check the hostname in TING_URL."
                     }
-                    _ => "Check NUUM_URL and make sure nuumd is running.",
+                    _ => "Check TING_URL and make sure tingd is running.",
                 };
-                bail!("Cannot reach Nuum at {}. {hint}", self.base)
+                bail!("Cannot reach Ting at {}. {hint}", self.base)
             }
         }
     }
@@ -291,7 +291,7 @@ mod tests {
         assert!(endpoint("http://example.com").is_err());
         assert!(endpoint("http://localhost.example.com").is_err());
         assert!(endpoint("http://127.0.0.1:7744").is_ok());
-        assert!(endpoint("https://nuum.example.com").is_ok());
+        assert!(endpoint("https://ting.example.com").is_ok());
         assert!(endpoint("https://u:p@example.com").is_err());
     }
 }

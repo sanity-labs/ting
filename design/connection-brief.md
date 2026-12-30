@@ -17,8 +17,8 @@ and [native smoke tests](../tests/native.py) for actual harness handoffs.
 A quiet reconnect includes the following information.
 
 ```text
-Nuum connected · Luca (iam-def23)
-uu12345  Release checks
+Ting connected · Luca (iam-def23)
+t-12345  Release checks
 Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
 No tasks assigned
 Feed caught up
@@ -29,8 +29,8 @@ working on and what happened to their other tasks while they were away.
 Here 1,240 file events reduce to two changed paths.
 
 ```text
-Nuum connected · Luca (iam-def23)
-uu12345  Release checks
+Ting connected · Luca (iam-def23)
+t-12345  Release checks
 Welcome  "Read /README.md first. Follow /runbooks/release.md before publishing."
 
 Tasks
@@ -42,49 +42,49 @@ Tasks
 Catch-up · 420 → 1665 · 1245 events
 
 Addressed to you
-    #421  Mira (iam-7h2k9) → uu12345 DM · uu12345.msg-123456789abc · body available · nuum feed show 421
+    #421  Mira (iam-7h2k9) → t-12345 DM · t-12345.msg-123456789abc · body available · ting feed show 421
         "Can you confirm the rollback steps before I publish?"
-    #425  Jo (iam-abc12) → uu12345:/release.md · uu12345.msg-567890abcdef
+    #425  Jo (iam-abc12) → t-12345:/release.md · t-12345.msg-567890abcdef
         "The new staging command is in the runbook."
 
 Subscriptions
-  uu12345.sub-abc123456789  /build/** · 2 files changed
+  t-12345.sub-abc123456789  /build/** · 2 files changed
     /build/index.html
     /build/status.json
-  uu12345.system  Assigned resources · 2 messages · 1 shown elsewhere
-    #434  Mira (iam-7h2k9) → uu12345:/release.md · uu12345.msg-678901abcdef
+  t-12345.system  Assigned resources · 2 messages · 1 shown elsewhere
+    #434  Mira (iam-7h2k9) → t-12345:/release.md · t-12345.msg-678901abcdef
           "Holding the release until you confirm."
 
-All events  nuum feed --after 420 --before 1666 --limit 50
+All events  ting feed --after 420 --before 1666 --limit 50
 ```
 
-In a multi-space brief, group tasks under each space and qualify feed
-destinations, including DMs. A saved delivery from a space since left
+In a multi-ting brief, group tasks under each ting and qualify feed
+destinations, including DMs. A saved delivery from a ting since left
 still identifies its source.
 
 ## Welcome
 
-Each space has an optional `welcome` string. Aim for two or three
+Each ting has an optional `welcome` string. Aim for two or three
 sentences pointing at durable files. **Limit it to 256 Unicode characters**
 (counted as Rust `char` values). Validate on create and update in both the
 CLI and server. Reject oversized input with `Welcome must be 256 characters
-or fewer` and leave the space unchanged. Never silently truncate it.
+or fewer` and leave the ting unchanged. Never silently truncate it.
 
 ```sh
-nuum create space --title "Release checks" --welcome "Start with /README.md."
-nuum update uu12345 --welcome "Read /README.md first. Follow /runbooks/release.md before publishing."
-nuum read uu12345
-nuum update uu12345 --welcome ""
+ting create --title "Release checks" --welcome "Start with /README.md."
+ting update t-12345 --welcome "Read /README.md first. Follow /runbooks/release.md before publishing."
+ting read t-12345
+ting update t-12345 --welcome ""
 ```
 
 Omitting the field on update preserves it. An empty string clears it. Skip
 the welcome line when unset. Apply the same management, visibility and live
-update rules as the space description. Editing it alone sends no message.
-Quote it as space-supplied text. Never execute it or expand linked files.
+update rules as the ting description. Editing it alone sends no message.
+Quote it as ting-supplied text. Never execute it or expand linked files.
 
 ## Tasks
 
-Render one **Tasks** list per visible joined space. Each row carries its
+Render one **Tasks** list per visible joined ting. Each row carries its
 state, workflow ID and path. Include a short description when useful.
 The state label tells the agent what happened. No extra headings or dates.
 
@@ -110,10 +110,10 @@ first, summarize omitted rows by state and point to the feed window for
 transitions. Current assignments are available independently.
 
 ```sh
-NUUM_SPACE=uu12345 nuum workflow list --assigned-to me
+TING_IN=t-12345 ting workflow list --assigned-to me
 ```
 
-With zero joins, say `No spaces joined` and suggest `nuum list spaces`.
+With zero joins, say `No tings joined` and suggest `ting list`.
 Saved feed copies can still be pending.
 
 ## Packing a feed window
@@ -126,12 +126,12 @@ orientation, task rows and byte budgets. The [dispatch clocks](message-delivery.
 decide when to call it. Priority never changes the packing algorithm.
 
 **Aggregate before selecting content.** Use historical matches and paths at
-publication. Group by space and subscription ID, showing the selector even
+publication. Group by ting and subscription ID, showing the selector even
 for a subscription since cancelled. For a stable resource selector show
 its ID and last known path. Group assignment matches under `system`.
 
 - A message is addressed to me if my IAM is an explicit recipient, even
-  when it also targets resources. The `nuum feed --to me` filter
+  when it also targets resources. The `ting feed --to me` filter
   resolves `me` to that IAM. A subscription or assignment alone never qualifies.
 - Count a message once in each matching subscription. Render its TLDR once
   across the notice. Explicit addressing wins, then use a deterministic
@@ -148,8 +148,8 @@ A surge of explicitly addressed messages can expand it to 32 KiB. Count headers,
 escaping, whitespace and commands. There is no message-count limit.
 
 1. Reserve the connection details, welcome, tasks, overall totals and
-   recovery hints. If space headings overflow, show the omitted count and
-   make the full orientation available through foreground `nuum status`.
+   recovery hints. If ting headings overflow, show the omitted count and
+   make the full orientation available through foreground `ting status`.
 2. Include complete directly addressed TLDRs first. If even 32 KiB is
    insufficient, keep the newest ones, give the exact omitted count and a
    `--to me` query. Never trigger follow-up turns to drain overflow.
@@ -171,9 +171,9 @@ The direct lookup uses the same range and can include messages already
 shown. Follow `next` with `--cursor` and the same filters.
 
 ```sh
-nuum feed --after 420 --before 1666 --limit 50
-nuum feed --to me --after 420 --before 1666 --limit 50
-nuum feed show 421
+ting feed --after 420 --before 1666 --limit 50
+ting feed --to me --after 420 --before 1666 --limit 50
+ting feed show 421
 ```
 
 ## Delivery and recovery
@@ -192,7 +192,7 @@ same view and wait for the daemon's dispatch deadline.
 
 Aggregate in SQLite, bound candidate data by the byte budget and never
 fetch bodies. Apply normal visibility and recipient redaction. Read current
-workflow state per space. There is no global snapshot across spaces.
+workflow state per ting. There is no global snapshot across tings.
 
 The daemon returns the finished text. The client only wraps it for the
 selected harness, retries the same offer when necessary and acknowledges
@@ -200,7 +200,7 @@ its frozen end after handoff. Use a distinct non-secret notice ID even
 for a welcome with no pending rows. Such a welcome requires no feed
 acknowledgement and starts no cooldown.
 
-On a live join, compare join epochs to identify newly joined spaces for
+On a live join, compare join epochs to identify newly joined tings for
 orientation. Preserve the live schedule for pending rows. A repeated join
 is silent. Heartbeats and poll retries never generate another welcome.
 
@@ -219,7 +219,7 @@ Two paths need different treatment.
 - **Private OpenCode without a session API** can wake the agent only by
   finishing the background command. Exiting just to say “caught up” would
   create an endless rearm loop. When quiet, keep waiting and make orientation
-  available through foreground `nuum status`. Include it when the first batch
+  available through foreground `ting status`. Include it when the first batch
   returns, then exit with the existing rearm hint. Immediate native confirmation
   requires a persistent delivery route.
 
@@ -227,7 +227,7 @@ Two paths need different treatment.
 
 - Accept 256 characters and reject 257, including multibyte input, on
   CLI and HTTP create and update. Verify omission and explicit clearing.
-- Empty feed, zero joins, several spaces and restricted visibility. Check
+- Empty feed, zero joins, several tings and restricted visibility. Check
   handoff and return, terminal events exactly at each cursor boundary and
   a second quiet reconnect with active tasks and no repeated history.
 - Backlogs of 1, 50 and 10,000 messages. Mix in file churn, an old DM,
@@ -237,6 +237,6 @@ Two paths need different treatment.
   post, repeated edits to one file and eleven distinct paths.
 - Append while delivery is blocked. Fail the adapter, retry, then confirm.
   Only the frozen range advances. Check stale leases, crash recovery, live
-  rejoin, saved copies from former spaces and a quiet OpenCode rearm.
+  rejoin, saved copies from former tings and a quiet OpenCode rearm.
 - Exercise real harness adapters. Measure time to first notification and
   peak memory for a large replay alongside the standard routing benchmark.

@@ -44,7 +44,7 @@ fn manifest(value: &Value) -> Result<(Policy, Option<i64>)> {
 
 fn signing_key(admin: &[u8; 32], identifier: &str) -> hmac::Key {
     let key = |bytes: &[u8]| hmac::Key::new(hmac::HMAC_SHA256, bytes);
-    let root = hmac::sign(&key(admin), b"nuum/restricted/v1");
+    let root = hmac::sign(&key(admin), b"ting/restricted/v1");
     let derived = hmac::sign(&key(b"macaroons-key-generator"), root.as_ref());
     key(hmac::sign(&key(derived.as_ref()), identifier.as_bytes()).as_ref())
 }
@@ -55,7 +55,7 @@ pub fn issue(app: &App, req: &api::Call, parent: &str) -> Result {
     if expires.is_some_and(|t| t <= now()) {
         return Err(invalid("Expiry must be in the future"));
     }
-    let i = format!("nuum:v1:{parent}:{}", id("", 24));
+    let i = format!("ting:v1:{parent}:{}", id("", 24));
     let caveat = Caveat {
         i: req.body.to_string(),
     };
@@ -66,7 +66,7 @@ pub fn issue(app: &App, req: &api::Call, parent: &str) -> Result {
         s64: B64.encode(sig.as_ref()),
     };
     let token = format!(
-        "nuum_{}",
+        "ting_{}",
         B64.encode(serde_json::to_vec(&m).map_err(|_| unavailable())?)
     );
     if token.len() > 16384 {
@@ -77,7 +77,7 @@ pub fn issue(app: &App, req: &api::Call, parent: &str) -> Result {
 
 impl Grant {
     pub fn parse(app: &App, token: &str, admin: bool) -> Result<Self> {
-        let Some(raw) = token.strip_prefix("nuum_").filter(|_| !admin) else {
+        let Some(raw) = token.strip_prefix("ting_").filter(|_| !admin) else {
             return Ok(Self {
                 policy: Policy::regular(),
                 expires: None,
@@ -94,7 +94,7 @@ impl Grant {
             if serde_json::to_vec(&m).ok()? != bytes {
                 return None;
             }
-            let (parent, nonce) = m.i.strip_prefix("nuum:v1:")?.split_once(':')?;
+            let (parent, nonce) = m.i.strip_prefix("ting:v1:")?.split_once(':')?;
             if !valid(parent, "tok-", 16) || !valid(nonce, "", 24) {
                 return None;
             }

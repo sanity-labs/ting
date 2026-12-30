@@ -1,6 +1,6 @@
 //! Manifest construction and tree operations shared by local and HTTP copies.
 use super::*;
-use nuum_skills::resources::Entry;
+use ting_skills::resources::Entry;
 
 #[derive(Default)]
 pub(super) struct Snapshot {
@@ -194,6 +194,6 @@ impl Tree {
             name(&src),
         )?;
         self.copy_at(&src, &dst, v["recursive"] == true, version(v)?)?;
-        Ok(json!({"reference":format!("{}:{dst}",self.space)}))
+        Ok(json!({"reference":format!("{}:{dst}",self.ting)}))
     }
 }

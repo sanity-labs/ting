@@ -1,17 +1,17 @@
-//! Read a group of application views at one committed space position.
+//! Read a group of application views at one committed ting position.
 use super::*;
-use nuum_skills::workflow::Workflow;
 use query::{Include, Page, Query, Read, Stream};
+use ting_skills::workflow::Workflow;
 
 pub(crate) fn read(
     app: &App,
     req: &Call,
-    space: &str,
+    ting: &str,
     a: &str,
     queries: &[Read<'_>],
 ) -> Result<Vec<Result<Page>>> {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
-    let mut tree = Tree::open(app, req, space, a, true)?;
+    let mut tree = Tree::open(app, req, ting, a, true)?;
     let head = tree
         .db
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
@@ -33,8 +33,8 @@ pub(crate) fn read(
         })
         .collect();
     tree.db.execute_batch("ROLLBACK")?;
-    app.workers.recycle(tree.space, tree.db);
-    access(&*app.db()?, req, space, a)?;
+    app.workers.recycle(tree.ting, tree.db);
+    access(&*app.db()?, req, ting, a)?;
     Ok(pages)
 }
 
@@ -106,7 +106,7 @@ impl Tree {
                 let predicate = if direct {
                     "r.parent=?1"
                 } else {
-                    "r.path>=?1 AND substr(r.path,1,length(?1))=?1 AND nuum_match(?2,r.path)"
+                    "r.path>=?1 AND substr(r.path,1,length(?1))=?1 AND ting_match(?2,r.path)"
                 };
                 let paths=strings(&self.db,&format!(
                     "SELECT r.path FROM resources r WHERE {predicate} AND r.path>?3
@@ -154,7 +154,7 @@ impl Tree {
                 unassigned: *unassigned,
                 all: *all,
             })?,
-            _ => return Err(invalid("Expected space query")),
+            _ => return Err(invalid("Expected ting query")),
         };
         Ok(Page::state(
             std::mem::take(results["items"].as_array_mut().ok_or_else(unavailable)?),
@@ -298,7 +298,7 @@ impl Tree {
                 let p = clean(to)?;
                 if p.contains(ops::META) {
                     ops::pattern(&p)?;
-                    sql.push_str(" AND EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND nuum_match(?,t.path))");
+                    sql.push_str(" AND EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND ting_match(?,t.path))");
                 } else {
                     sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)");
                 }
@@ -325,7 +325,7 @@ impl Tree {
             }
             let event = messages::envelope(
                 &self.db,
-                &self.space,
+                &self.ting,
                 row.get_ref(1)?.as_str().map_err(|_| unavailable())?,
             )?;
             let mut v = event.value;

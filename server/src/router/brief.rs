@@ -126,7 +126,7 @@ impl Window<'_> {
     // workflow updates distinguish changes of responsibility from edits.
     fn urgent(&self, start: i64) -> Result<bool> {
         let mut q = self.db.prepare_cached(
-            "SELECT space,source_seq,envelope->>'type',
+            "SELECT ting,source_seq,envelope->>'type',
             EXISTS(SELECT 1 FROM json_each(envelope,'$.to') WHERE value=?2),
             EXISTS(SELECT 1 FROM json_each(subscription_ids) WHERE value GLOB 'wf-*')
             FROM feed WHERE ordinal>?1 AND envelope->>'type' IN
@@ -142,27 +142,28 @@ impl Window<'_> {
             if !message && !system {
                 continue;
             }
-            let uu: String = row.get(0)?;
-            if self.joined.contains_key(&uu) && self.req.auth.policy.actions.allows("resource.read")
+            let ting_id: String = row.get(0)?;
+            if self.joined.contains_key(&ting_id)
+                && self.req.auth.policy.actions.allows("resource.read")
             {
-                let batch = check.entry(uu.clone()).or_default();
+                let batch = check.entry(ting_id.clone()).or_default();
                 batch.push(row.get(1)?);
                 if batch.len() == 256 {
-                    if self.check_priority(&uu, batch)? {
+                    if self.check_priority(&ting_id, batch)? {
                         return Ok(true);
                     }
                     batch.clear();
                 }
             }
         }
-        for (uu, batch) in check {
-            if !batch.is_empty() && self.check_priority(&uu, &batch)? {
+        for (ting_id, batch) in check {
+            if !batch.is_empty() && self.check_priority(&ting_id, &batch)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
-    fn check_priority(&self, uu: &str, seq: &[i64]) -> Result<bool> {
+    fn check_priority(&self, ting_id: &str, seq: &[i64]) -> Result<bool> {
         const PRIORITY:&str="SELECT EXISTS(
                 SELECT 1 FROM json_each(?1) j JOIN events e ON e.seq=j.value
                 JOIN event_targets t ON t.seq=e.seq JOIN resources r ON r.id=t.resource
@@ -172,7 +173,7 @@ impl Window<'_> {
                 WHERE w.terminal OR w.assignee IS NOT ?2 OR NOT EXISTS(
                   SELECT 1 FROM workflow_versions p WHERE p.assignee=?2 AND p.id=w.id AND p.next_seq=w.seq)
             )";
-        self.app.workers.run(uu, |db| {
+        self.app.workers.run(ting_id, |db| {
             Ok(db
                 .prepare_cached(PRIORITY)?
                 .query_row(params![json!(seq).to_string(), self.actor], |r| r.get(0))?)
@@ -206,13 +207,13 @@ pub(super) fn poll(
         };
         let access = req.access(&reg, Some(a))?;
         let mut q =
-            reg.prepare_cached("SELECT nuum_id,epoch FROM joined_nuums WHERE agent_id=?")?;
+            reg.prepare_cached("SELECT ting_id,epoch FROM joined_tings WHERE agent_id=?")?;
         let mut joined = q
             .query_map([a], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Epochs>>()?;
-        joined.retain(|uu, _| access.spaces.allows(uu));
+        joined.retain(|ting_id, _| access.tings.allows(ting_id));
         (s, joined)
     };
     if let Some(offer) = s.offer.take()
@@ -255,7 +256,7 @@ pub(super) fn poll(
     }
     if due || (!once && (first || !new.is_empty())) {
         let text = pack::render(&window, first, &new)?;
-        let mut v = json!({"id":id("msg_nuum_",24),"text":text});
+        let mut v = json!({"id":id("msg_ting_",24),"text":text});
         if due {
             v["through"] = json!(through);
         }

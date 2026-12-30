@@ -53,15 +53,15 @@ fn events(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-pub fn copy(app: &App, a: &str, space: &str, id: &str) -> Result<Option<messages::Event>> {
+pub fn copy(app: &App, a: &str, ting: &str, id: &str) -> Result<Option<messages::Event>> {
     if !app.routers.exists(a)? {
         return Ok(None);
     }
     app.routers.run(a, |db| {
         let mut q = db.prepare_cached(
-            "SELECT envelope,body_id FROM feed WHERE space=? AND envelope->>'id'=?",
+            "SELECT envelope,body_id FROM feed WHERE ting=? AND envelope->>'id'=?",
         )?;
-        let mut rows = q.query(params![space, id])?;
+        let mut rows = q.query(params![ting, id])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
@@ -90,7 +90,7 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
     }
     actor(app, req, a, |db| {
         let mut q = db.prepare_cached(&format!(
-            "SELECT {COLS},space,body_id,subscription_ids FROM feed WHERE ordinal=?"
+            "SELECT {COLS},ting,body_id,subscription_ids FROM feed WHERE ordinal=?"
         ))?;
         let mut rows = q.query([ord])?;
         let row = rows.next()?.ok_or_else(missing)?;
@@ -98,7 +98,7 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
         if view == Some("reference") {
             return Ok(json!({"reference":v["reference"]}));
         }
-        let space: String = row.get(3)?;
+        let ting: String = row.get(3)?;
         let ids: String = row.get(5)?;
         let direct = v["to"]
             .as_array()
@@ -114,9 +114,9 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
         v["direct"] = json!(direct);
         v["subscriptions"] = json!([]);
         if ids != "[]" || body.is_some() {
-            app.workers.run(&space, |source| {
+            app.workers.run(&ting, |source| {
                 if ids != "[]" {
-                    v["subscriptions"] = tree::explanation(source, a, &space, &ids)?;
+                    v["subscriptions"] = tree::explanation(source, a, &ting, &ids)?;
                 }
                 if body.is_some() {
                     v["body"] = messages::body(source, body)?;
@@ -128,8 +128,8 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
     })
 }
 pub fn feed(app: &App, req: &Call, a: &str) -> Result {
-    let space = req.param("space");
-    let live = ingest_spaces(app, req, a, false)?;
+    let ting = req.param("ting");
+    let live = ingest_tings(app, req, a, false)?;
     let from = req.param("from");
     let to = req.param("to").map(|s| if s == "me" { a } else { s });
     if let Some(id) = to {
@@ -148,7 +148,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
         .map(ordinal)
         .transpose()?
         .unwrap_or(i64::MAX);
-    let filters = json!([a, space, from, to, thread, search, since, after, before]);
+    let filters = json!([a, ting, from, to, thread, search, since, after, before]);
     let tag = |n: i64| hex(&hash(&json!([filters, n]).to_string())[..12]);
     if let Some(cursor) = req.param("cursor") {
         let (n, sig) = cursor
@@ -168,7 +168,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
         }
         let sql = format!(
             "SELECT {COLS} FROM feed WHERE ordinal>?1 AND ordinal<?2
-            AND (?3 IS NULL OR space=?3)
+            AND (?3 IS NULL OR ting=?3)
             AND (?4 IS NULL OR envelope->>'sender'=?4)
             AND (?5 IS NULL OR envelope->>'thread_id'=?5)
             AND (?6 IS NULL OR instr(lower(envelope->>'summary'),lower(?6))>0)
@@ -180,7 +180,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
         events(q.query(params![
             after,
             before,
-            space,
+            ting,
             from,
             thread,
             search,
@@ -211,30 +211,30 @@ fn after(req: &Call) -> Result<i64> {
         .ok_or_else(|| invalid("Expected a non-negative feed ordinal"))
 }
 
-// Space selection limits new ingestion. Saved copies belong to the actor,
-// including copies from spaces since left or archived.
-fn ingest_spaces(app: &App, req: &Call, a: &str, manual: bool) -> Result<Vec<String>> {
+// Ting selection limits new ingestion. Saved copies belong to the actor,
+// including copies from tings since left or archived.
+fn ingest_tings(app: &App, req: &Call, a: &str, manual: bool) -> Result<Vec<String>> {
     let reg = app.db()?;
-    let filter = req.param("space");
-    if let Some(space) = filter {
-        sessions::target(&reg, space, false)?;
+    let filter = req.param("ting");
+    if let Some(ting) = filter {
+        sessions::target(&reg, ting, false)?;
     }
     if !manual && !sessions::connected(&reg, a)? {
         return Ok(vec![]);
     }
     let policy = req.access(&reg, Some(a))?;
-    let mut spaces = sessions::joined(&reg, a)?;
-    spaces.retain(|space| filter.is_none_or(|s| s == space) && policy.spaces.allows(space));
-    Ok(spaces)
+    let mut tings = sessions::joined(&reg, a)?;
+    tings.retain(|ting| filter.is_none_or(|s| s == ting) && policy.tings.allows(ting));
+    Ok(tings)
 }
 
-fn forward(db: &Connection, after: i64, space: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+fn forward(db: &Connection, after: i64, ting: Option<&str>, limit: usize) -> Result<Vec<Value>> {
     let sql = format!(
-        "SELECT {COLS} FROM feed WHERE ordinal>?1 AND (?2 IS NULL OR space=?2)
+        "SELECT {COLS} FROM feed WHERE ordinal>?1 AND (?2 IS NULL OR ting=?2)
         ORDER BY ordinal LIMIT ?3"
     );
     let mut q = db.prepare_cached(&sql)?;
-    events(q.query(params![after, space, limit])?)
+    events(q.query(params![after, ting, limit])?)
 }
 fn page(req: &Call, a: &str, mut rows: Vec<Value>) -> Result {
     let Some(last) = rows.last() else {
@@ -247,15 +247,15 @@ fn page(req: &Call, a: &str, mut rows: Vec<Value>) -> Result {
 pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
     let after = after(req)?;
     let limit = req.limit()?;
-    let spaces = ingest_spaces(app, req, a, true)?;
-    if spaces.is_empty() && !app.routers.exists(a)? {
+    let tings = ingest_tings(app, req, a, true)?;
+    if tings.is_empty() && !app.routers.exists(a)? {
         return Ok(Value::Null);
     }
     let rows = actor(app, req, a, |db| {
-        for space in spaces {
-            spool::route(app, db, a, &space, req, spool::Trigger::ManualPoll)?;
+        for ting in tings {
+            spool::route(app, db, a, &ting, req, spool::Trigger::ManualPoll)?;
         }
-        forward(db, after, req.param("space"), limit)
+        forward(db, after, req.param("ting"), limit)
     })?;
     page(req, a, rows)
 }
@@ -270,22 +270,22 @@ pub(crate) fn window(
 ) -> Result<query::Page> {
     let mut call = req.clone();
     call.query.clear();
-    if let Some(u) = &s.space {
-        call.query.insert("space".into(), u.clone());
+    if let Some(u) = &s.ting {
+        call.query.insert("ting".into(), u.clone());
     }
-    let spaces = ingest_spaces(app, &call, a, true)?;
+    let tings = ingest_tings(app, &call, a, true)?;
     actor(app, &call, a, |db| {
-        for u in spaces {
+        for u in tings {
             spool::route(app, db, a, &u, &call, spool::Trigger::ManualPoll)?;
         }
         let head = db.query_row("SELECT coalesce(max(ordinal),0) FROM feed", [], |r| {
             r.get(0)
         })?;
         let mut rows = if let Some(n) = after {
-            forward(db, n, s.space.as_deref(), s.limit + 1)?
+            forward(db, n, s.ting.as_deref(), s.limit + 1)?
         } else {
-            let mut stmt=db.prepare_cached(&format!("SELECT {COLS} FROM feed WHERE ordinal<?1 AND (?2 IS NULL OR space=?2) ORDER BY ordinal DESC LIMIT ?3"))?;
-            events(stmt.query(params![s.before.unwrap_or(i64::MAX), s.space, s.limit + 1])?)?
+            let mut stmt=db.prepare_cached(&format!("SELECT {COLS} FROM feed WHERE ordinal<?1 AND (?2 IS NULL OR ting=?2) ORDER BY ordinal DESC LIMIT ?3"))?;
+            events(stmt.query(params![s.before.unwrap_or(i64::MAX), s.ting, s.limit + 1])?)?
         };
         let more = rows.len() > s.limit;
         rows.truncate(s.limit);
@@ -315,11 +315,11 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
         }
         let policy = req.access(&reg, Some(a))?;
         let mut q = reg.prepare_cached(
-            "SELECT j.nuum_id,j.epoch,coalesce(v.revision,0) FROM joined_nuums j
-             LEFT JOIN scanned s USING(agent_id,nuum_id,epoch)
-             LEFT JOIN activity v USING(nuum_id)
+            "SELECT j.ting_id,j.epoch,coalesce(v.revision,0) FROM joined_tings j
+             LEFT JOIN scanned s USING(agent_id,ting_id,epoch)
+             LEFT JOIN activity v USING(ting_id)
              WHERE j.agent_id=? AND s.revision IS NOT coalesce(v.revision,0)
-             ORDER BY j.nuum_id",
+             ORDER BY j.ting_id",
         )?;
         let mut targets = q
             .query_map([a], |r| {
@@ -330,7 +330,7 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        targets.retain(|(space, ..)| policy.spaces.allows(space));
+        targets.retain(|(ting, ..)| policy.tings.allows(ting));
         targets
     };
     if !native && req.method == "GET" && targets.is_empty() && !app.routers.exists(a)? {
@@ -340,17 +340,17 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
         // Persist a completed handoff before waiting for new work. Long
         // poll wakeups may repeat the same confirmation, which is harmless.
         let cursor = cursor(app, db, req, a)?;
-        for (space, _, _) in &targets {
-            spool::route(app, db, a, space, req, spool::Trigger::Connector)?;
+        for (ting, _, _) in &targets {
+            spool::route(app, db, a, ting, req, spool::Trigger::Connector)?;
         }
         let rows = (!native)
             .then(|| forward(db, cursor, None, 4))
             .transpose()?;
         let reg = app.db()?;
         check_lease(&reg, req, a)?;
-        for (space, epoch, revision) in targets {
+        for (ting, epoch, revision) in targets {
             reg.prepare_cached("INSERT OR REPLACE INTO scanned VALUES(?,?,?,?)")?
-                .execute(params![a, space, epoch, revision])?;
+                .execute(params![a, ting, epoch, revision])?;
         }
         let Some(rows) = rows else {
             drop(reg);

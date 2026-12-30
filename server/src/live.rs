@@ -26,7 +26,7 @@ impl Signals {
     pub fn registry(&self) {
         let _ = self.0.send(None);
     }
-    pub fn space(&self, id: &str) {
+    pub fn ting(&self, id: &str) {
         if self.0.receiver_count() > 0 {
             let _ = self.0.send(Some(id.into()));
         }
@@ -232,8 +232,8 @@ impl Views {
             }
             if !changes.is_empty() {
                 let mut packet = json!({"changes":changes,"generation":self.generation});
-                if group.starts_with("uu") {
-                    packet["space"] = json!(group);
+                if group.starts_with("t-") {
+                    packet["ting"] = json!(group);
                 }
                 size += packet.to_string().len();
                 if size > 64 * 1024 * 1024 {
@@ -298,8 +298,8 @@ struct Dirty {
 }
 impl Dirty {
     fn mark(&mut self, event: Option<String>) {
-        if let Some(space) = event {
-            self.groups.insert(space);
+        if let Some(ting) = event {
+            self.groups.insert(ting);
             self.groups.insert("feed".into());
             self.groups.insert("registry".into());
         } else {
@@ -334,7 +334,7 @@ async fn run(
                 .map_err(|_| auth::denied())?,
         );
         if let Some(id) = login.identity {
-            headers.append("x-nuum-identity", id.parse().map_err(|_| auth::denied())?);
+            headers.append("x-ting-identity", id.parse().map_err(|_| auth::denied())?);
         }
         let req = api::parse(app, Method::GET, uri, headers, Map::new(), &[])?;
         auth::user(&*app.db()?, &req)?;

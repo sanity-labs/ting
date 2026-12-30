@@ -13,7 +13,7 @@ use wait_timeout::ChildExt;
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub fn summary(v: &Value) -> String {
-    let uu = text(&v["space"]);
+    let ting_id = text(&v["ting"]);
     let reference = text(&v["reference"]);
     let label = if let Some(destinations) = v["resources"].as_array() {
         destinations
@@ -25,9 +25,9 @@ pub fn summary(v: &Value) -> String {
         "DM".into()
     };
     let mut s = format!(
-        "Nuum {label} · {} · from {}\nMessage  {}",
-        safe(&v["space"]),
-        nuum_skills::actor(text(&v["sender"]), v["sender_name"].as_str()),
+        "Ting {label} · {} · from {}\nMessage  {}",
+        safe(&v["ting"]),
+        ting_skills::actor(text(&v["sender"]), v["sender_name"].as_str()),
         safe(&v["reference"])
     );
     if let Some(n) = v["ordinal"].as_i64() {
@@ -45,7 +45,7 @@ pub fn summary(v: &Value) -> String {
         )
     }
     if let Some(parent) = v["reply_to"].as_str() {
-        let root = format!("{uu}.{}", text(&v["thread_id"]));
+        let root = format!("{ting_id}.{}", text(&v["thread_id"]));
         s += &format!("\nReply to {}", safe(&v["reply_to"]));
         if root != parent {
             s += &format!("\nThread   {}", safe(&json!(root)))
@@ -54,9 +54,9 @@ pub fn summary(v: &Value) -> String {
     s += &format!("\nTLDR     {}", v["tldr"]);
     if v["has_body"] == true && v.get("body").is_none() && qualified(reference).is_ok() {
         if let Some(n) = v["ordinal"].as_i64() {
-            s += &format!("\nRead more  nuum feed show {n}")
+            s += &format!("\nRead more  ting feed show {n}")
         } else {
-            s += &format!("\nRead more  nuum read {reference}")
+            s += &format!("\nRead more  ting read {reference}")
         }
     }
     s
@@ -81,13 +81,13 @@ fn stream(page: &Value) -> Result<()> {
 }
 
 // Read concurrently so verbose harnesses cannot block on a full pipe. Avoid
-// inheriting Nuum credentials or echoing potentially sensitive stderr.
+// inheriting Ting credentials or echoing potentially sensitive stderr.
 fn run(program: &str, args: &[&str]) -> Result<String> {
     let mut child = Command::new(program)
         .args(args)
-        .env_remove("NUUM_TOKEN")
-        .env_remove("NUUM_ADMIN_TOKEN")
-        .env_remove("NUUM_SESSION_ID")
+        .env_remove("TING_TOKEN")
+        .env_remove("TING_ADMIN_TOKEN")
+        .env_remove("TING_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -111,7 +111,7 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
 
 fn batch_id(page: &Value) -> Result<&str> {
     let id = part(text(&page["id"]))?;
-    ensure!(id.starts_with("msg_nuum_"), "Invalid notice ID");
+    ensure!(id.starts_with("msg_ting_"), "Invalid notice ID");
     Ok(id)
 }
 
@@ -172,7 +172,7 @@ fn private_opencode(sid: &str) -> Result<bool> {
     });
     let Ok(reply) = found else {
         eprintln!(
-            "Private OpenCode. Waiting for activity before exiting. Use nuum status for orientation."
+            "Private OpenCode. Waiting for activity before exiting. Use ting status for orientation."
         );
         return Ok(true);
     };
@@ -184,7 +184,7 @@ fn private_opencode(sid: &str) -> Result<bool> {
 fn opencode(sid: &str, page: &Value, notice: &str) -> Result<()> {
     let base = format!("/api/session/{sid}");
     let msg = batch_id(page)?;
-    let payload = json!({"id":msg,"text":notice,"description":"Nuum updates","delivery":"queue","resume":true});
+    let payload = json!({"id":msg,"text":notice,"description":"Ting updates","delivery":"queue","resume":true});
     let result = run(
         "opencode",
         &[
@@ -224,7 +224,7 @@ fn deliver(client: &Client, route: &str, page: &Value, once: bool) -> Result<()>
         }
         "opencode" if once => {
             let mut out = io::stdout().lock();
-            writeln!(out, "{notice}\nRun nuum connect again to resume delivery.")?;
+            writeln!(out, "{notice}\nRun ting connect again to resume delivery.")?;
             out.flush()?;
         }
         "opencode" => opencode(&client.external, page, notice)?,
@@ -348,7 +348,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
 }
 pub fn connect(
     mut client: Client,
-    spaces: Vec<String>,
+    tings: Vec<String>,
     mut body: Value,
     deliver: String,
     structured: bool,
@@ -365,8 +365,8 @@ pub fn connect(
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     body["instance"] = json!(key());
     body["route"] = json!(route);
-    if !spaces.is_empty() {
-        body["spaces"] = json!(spaces)
+    if !tings.is_empty() {
+        body["tings"] = json!(tings)
     }
     let mut delay = 1;
     let mut started = false;
@@ -390,7 +390,7 @@ pub fn connect(
                 if let Some(identity) = state.as_object_mut().and_then(|m| m.remove("identity")) {
                     state.as_object_mut().unwrap().remove("session");
                     client.identity = text(&identity).to_owned();
-                    eprintln!("NUUM_IDENTITY={}", client.identity);
+                    eprintln!("TING_IDENTITY={}", client.identity);
                 }
                 if structured {
                     eprintln!("{state}")

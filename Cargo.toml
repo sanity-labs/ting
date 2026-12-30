@@ -9,7 +9,7 @@ rust-version="1.89"
 publish=false
 
 [workspace.dependencies]
-nuum-skills={path="skills"}
+ting-skills={path="skills"}
 anyhow="1"
 clap={version="4",features=["derive"]}
 serde={version="1",features=["derive"]}

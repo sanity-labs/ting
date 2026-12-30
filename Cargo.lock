@@ -1255,64 +1255,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuum"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "chrono",
- "clap",
- "ctrlc",
- "nuum-skills",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "shlex",
- "ureq",
- "url",
- "wait-timeout",
-]
-
-[[package]]
-name = "nuum-skills"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "nuumd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bashkit",
- "blake3",
- "chrono",
- "clap",
- "fs2",
- "globset",
- "nuum-skills",
- "rand 0.8.8",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "shlex",
- "similar",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1915,6 +1857,64 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "unicode-ident",
+]
+
+[[package]]
+name = "ting"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "clap",
+ "ctrlc",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "shlex",
+ "ting-skills",
+ "ureq",
+ "url",
+ "wait-timeout",
+]
+
+[[package]]
+name = "ting-skills"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tingd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bashkit",
+ "blake3",
+ "chrono",
+ "clap",
+ "fs2",
+ "globset",
+ "rand 0.8.8",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex",
+ "similar",
+ "subtle",
+ "tempfile",
+ "ting-skills",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

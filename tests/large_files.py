@@ -1,4 +1,4 @@
-"""Opt-in multi-GiB transfer check. NUUM_BIN=target/release python3 -B tests/large_files.py"""
+"""Opt-in multi-GiB transfer check. TING_BIN=target/release python3 -B tests/large_files.py"""
 import http.client
 import json
 import os
@@ -12,10 +12,10 @@ import unittest
 import e2e
 
 
-class Large(e2e.Nuum):
+class Large(e2e.Ting):
     # Load only the opt-in scenario when run as a script.
     def round_trip(self):
-        size = int(os.getenv("NUUM_FILE_BYTES", 2**32 + 7919))
+        size = int(os.getenv("TING_FILE_BYTES", 2**32 + 7919))
         self.assertGreater(shutil.disk_usage(self.tmp).free, 4 * size + 2**30)
         source = Path(self.tmp) / "generated"
         dest = Path(self.tmp) / "verified"
@@ -26,17 +26,17 @@ class Large(e2e.Nuum):
             while f.tell() < size - 4:
                 f.write(block[:size - 4 - f.tell()])
             f.write(b"\nend")
-        self.call("join", self.uu, actor="copy")
-        second = self.call("create", "space", "--title", "Relay")["id"]
+        self.call("join", self.ting_id, actor="copy")
+        second = self.call("create", "--title", "Relay")["id"]
         self.call("join", second, actor="copy")
-        a = self.uu + ":/large"
+        a = self.ting_id + ":/large"
         b = second + ":/large"
         samples = {}
 
         def cp(op, src, dst):
             start = time.monotonic()
             env = dict(self.env, CODEX_THREAD_ID="copy")
-            cmd = [e2e.BIN / "nuum", "cp", src, dst]
+            cmd = [e2e.BIN / "ting", "cp", src, dst]
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE) as proc:
                 peak = [0, 0]
                 while proc.poll() is None:
@@ -57,17 +57,17 @@ class Large(e2e.Nuum):
 
         cp("upload", source, a)
         def shell(script):
-            return self.call("exec", "--space", self.uu, script, actor="copy")["stdout"]
+            return self.call("exec", "--in", self.ting_id, script, actor="copy")["stdout"]
 
         preview = shell("rg -q begin /large && head -n 1 /large && tail -n 1 < /large && tail -c 1 /large")
         self.assertEqual(preview, "begin\nendd")
-        transfer = f"spaces/{self.uu}/transfers"
+        transfer = f"tings/{self.ting_id}/transfers"
         ident = "codex:copy"
         ticket = self.http("POST", transfer, {"source": "/large"}, identity=ident)
         url = transfer + "/" + ticket["id"]
-        conn = http.client.HTTPConnection(self.env["NUUM_URL"].split("//")[1], timeout=10)
-        headers = {"Authorization": "Bearer " + self.env["NUUM_TOKEN"],
-                   "X-Nuum-Identity": ident, "Range": f"bytes={size - 4}-"}
+        conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=10)
+        headers = {"Authorization": "Bearer " + self.env["TING_TOKEN"],
+                   "X-Ting-Identity": ident, "Range": f"bytes={size - 4}-"}
         try:
             conn.request("GET", "/v1/" + url + "/data", headers=headers)
             res = conn.getresponse()
@@ -91,7 +91,7 @@ class Large(e2e.Nuum):
         shell("cp /large /clone && mv /clone /moved")
         self.assertEqual(shell("echo new >/large && cat /large && tail -c 3 /moved"), "new\nend")
         self.assertEqual(self.call("meta", a, actor="copy")["id"], meta["id"])
-        self.assertEqual(len(list((Path(self.tmp) / "nuums" / self.uu / "blobs").glob("*/*"))), 1)
+        self.assertEqual(len(list((Path(self.tmp) / "tings" / self.ting_id / "blobs").glob("*/*"))), 1)
         print(json.dumps({"bytes": size, **samples}))
 
 
@@ -102,10 +102,10 @@ class Large(e2e.Nuum):
         }, identity=ident)
         url = transfer + "/" + ticket["id"]
         endpoint = "/v1/" + url + "/data"
-        headers = {"Authorization": "Bearer " + self.env["NUUM_TOKEN"], "X-Nuum-Identity": ident}
+        headers = {"Authorization": "Bearer " + self.env["TING_TOKEN"], "X-Ting-Identity": ident}
 
         def connection():
-            return http.client.HTTPConnection(self.env["NUUM_URL"].split("//")[1], timeout=30)
+            return http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=30)
 
         start = 0
         with source.open("rb") as f:

@@ -40,11 +40,14 @@ fn help_at_every_level() {
 }
 
 #[test]
-fn skill_examples_parse() {
+fn documented_examples_parse() {
     let binary = env!("CARGO_PKG_NAME");
-    for topic in nuum_skills::TOPICS {
+    let guides = ting_skills::TOPICS
+        .iter()
+        .map(|topic| (topic.name(), topic.markdown()));
+    for (name, markdown) in guides.chain([("design/ting.md", include_str!("../design/ting.md"))]) {
         let mut shell = false;
-        for line in topic.markdown().lines() {
+        for line in markdown.lines() {
             if line.starts_with("```") {
                 shell = line == "```sh";
             } else if shell && line.split_whitespace().next() == Some(binary) {
@@ -53,10 +56,10 @@ fn skill_examples_parse() {
                     argv.truncate(i);
                 }
                 if let Err(error) = Cli::try_parse_from(argv) {
-                    panic!("{} example {line}\n{error}", topic.name());
+                    panic!("{name} example {line}\n{error}");
                 }
             }
         }
-        assert!(!shell, "Unclosed shell block in {}", topic.name());
+        assert!(!shell, "Unclosed shell block in {name}");
     }
 }

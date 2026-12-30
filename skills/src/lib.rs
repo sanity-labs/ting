@@ -44,7 +44,7 @@ topics! {
     Send => "send",
     Feed => "feed",
     Connect => "connect",
-    Spaces => "spaces",
+    Tings => "tings",
     Identity => "identity",
     Restricted => "restricted",
     Messages => "messages",
@@ -62,8 +62,8 @@ pub enum Audience {
 impl Audience {
     pub fn intro(self) -> &'static str {
         match self {
-            Self::Client => include_str!("../root/nuum.md"),
-            Self::Server => include_str!("../root/nuumd.md"),
+            Self::Client => include_str!("../root/ting.md"),
+            Self::Server => include_str!("../root/tingd.md"),
         }
     }
 
@@ -71,7 +71,7 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, Workflow, History, Send, Messages, Feed, Connect, Spaces,
+                Start, Resources, Workflow, History, Send, Messages, Feed, Connect, Tings,
                 Identity, Restricted, Api, Live,
             ],
             Self::Server => &[Admin, Api, Live, Messages, Restricted],
@@ -136,7 +136,7 @@ impl Topic {
         heading(self.markdown())
     }
     fn uri(self) -> String {
-        format!("nuum://skills/{}", self.name())
+        format!("ting://skills/{}", self.name())
     }
     fn summary(self) -> Value {
         json!({"topic":self.name(), "title":self.title(), "uri":self.uri()})

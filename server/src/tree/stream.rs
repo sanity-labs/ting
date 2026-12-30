@@ -5,8 +5,8 @@ use axum::{
     extract::{Path as Route, State},
     http::{HeaderMap, Method, Uri},
 };
-use nuum_skills::resources::Entry;
 use std::{io::SeekFrom, time::Instant};
+use ting_skills::resources::Entry;
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use transfer::Snapshot;
@@ -22,7 +22,7 @@ pub(crate) struct Transfers {
     pins: Arc<Mutex<Map<String, Arc<()>>>>,
 }
 struct Session {
-    space: String,
+    ting: String,
     actor: String,
     token: [u8; 32],
     used: Instant,
@@ -117,16 +117,16 @@ impl Upload {
         t.paths.extend(self.observed.keys().cloned());
         t.validate(&t.db)?;
         t.import(&self.dest, &self.entries, Some(&self.files))?;
-        t.finish(req, json!({"reference":format!("{}:{}",t.space,self.dest)}))
+        t.finish(req, json!({"reference":format!("{}:{}",t.ting,self.dest)}))
     }
 }
 impl Transfers {
-    pub(super) fn pin(&self, space: &str) -> Result<Arc<()>> {
+    pub(super) fn pin(&self, ting: &str) -> Result<Arc<()>> {
         Ok(self
             .pins
             .lock()
             .map_err(|_| unavailable())?
-            .entry(space.into())
+            .entry(ting.into())
             .or_default()
             .clone())
     }
@@ -146,8 +146,8 @@ impl Transfers {
         let pool = pool.clone();
         let transfers = self.clone();
         // Exclusive data-directory lock is already held. Live uploads never survive startup.
-        for space in spaces(&pool)? {
-            let root = pool.dir.join(space);
+        for ting in tings(&pool)? {
+            let root = pool.dir.join(ting);
             let trash = root.join("reclaim");
             if trash.exists() {
                 fs::remove_file(trash)?;
@@ -166,11 +166,11 @@ impl Transfers {
                         map.retain(|_, s| s.try_lock().map_or(true, |s| s.used.elapsed() < IDLE));
                     }
                     if cycle % 30 == 0
-                        && let Ok(names) = spaces(&pool)
+                        && let Ok(names) = tings(&pool)
                     {
-                        for space in names {
-                            if let Err(e) = transfers.collect(&pool, &space) {
-                                eprintln!("Failed to reclaim {space}: {e:?}");
+                        for ting in names {
+                            if let Err(e) = transfers.collect(&pool, &ting) {
+                                eprintln!("Failed to reclaim {ting}: {e:?}");
                             }
                         }
                     }
@@ -180,16 +180,16 @@ impl Transfers {
             })?;
         Ok(())
     }
-    pub(super) fn collect(&self, pool: &workers::Pool, space: &str) -> Result<()> {
-        pool.run(space,|db|{
+    pub(super) fn collect(&self, pool: &workers::Pool, ting: &str) -> Result<()> {
+        pool.run(ting,|db|{
             db.execute("UPDATE versions SET content=NULL,retained=0 WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND retained=1 LIMIT 256)",[now()])?;
             Ok(())
         })?;
-        let root = pool.dir.join(space).join("blobs");
+        let root = pool.dir.join(ting).join("blobs");
         if !root.is_dir() {
             return Ok(());
         }
-        let db = pool.reader(space)?;
+        let db = pool.reader(ting)?;
         let mut query=db.prepare("SELECT EXISTS(SELECT 1 FROM versions WHERE digest=? AND retained=1 AND content IS NULL)")?;
         for bucket in fs::read_dir(root).map_err(blob::storage)? {
             for item in
@@ -203,11 +203,11 @@ impl Transfers {
                 // No tree can acquire a snapshot or publish a digest between
                 // the final reference check and detaching this candidate.
                 let pins = self.pins.lock().map_err(|_| unavailable())?;
-                if pins.get(space).is_some_and(|p| Arc::strong_count(p) > 1) {
+                if pins.get(ting).is_some_and(|p| Arc::strong_count(p) > 1) {
                     continue;
                 }
                 if !query.query_row([&digest], |r| r.get::<_, bool>(0))? {
-                    let trash = pool.dir.join(space).join("reclaim");
+                    let trash = pool.dir.join(ting).join("reclaim");
                     fs::rename(item.path(), &trash).map_err(blob::storage)?;
                     drop(pins);
                     fs::remove_file(trash).map_err(blob::storage)?;
@@ -217,7 +217,7 @@ impl Transfers {
         Ok(())
     }
 }
-fn spaces(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
+fn tings(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
     let mut result = vec![];
     for e in fs::read_dir(&pool.dir)? {
         let path = e?.path();
@@ -225,7 +225,7 @@ fn spaces(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_suffix(".sqlite"))
-            && valid(name, "uu", 5)
+            && valid(name, "t-", 5)
         {
             result.push(name.into())
         }
@@ -234,8 +234,8 @@ fn spaces(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
 }
 
 impl Session {
-    fn check(&mut self, req: &Call, uu: &str, actor: &str) -> Result<()> {
-        if self.space != uu
+    fn check(&mut self, req: &Call, ting_id: &str, actor: &str) -> Result<()> {
+        if self.ting != ting_id
             || self.actor != actor
             || self.token != hash(&req.token)
             || self.used.elapsed() >= IDLE
@@ -250,9 +250,9 @@ fn busy() -> Error {
     Error(429, "busy", "Transfer busy. Retry shortly.".into())
 }
 
-pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str]) -> Result {
+pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &[&str]) -> Result {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
-    let mut tree = Tree::open(app, req, uu, actor, false)?;
+    let mut tree = Tree::open(app, req, ting_id, actor, false)?;
     match (req.method.as_str(), rest) {
         ("POST", []) => {
             let v = &req.body;
@@ -300,7 +300,7 @@ pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str
                 Data::Send(Arc::new(snap))
             };
             let session = Session {
-                space: uu.into(),
+                ting: ting_id.into(),
                 actor: actor.into(),
                 token: hash(&req.token),
                 used: Instant::now(),
@@ -322,7 +322,7 @@ pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str
             }
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            s.check(req, uu, actor)?;
+            s.check(req, ting_id, actor)?;
             let Data::Receive(upload) = &mut s.data else {
                 return Err(missing());
             };
@@ -333,7 +333,7 @@ pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str
         ("DELETE", [id]) => {
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            s.check(req, uu, actor)?;
+            s.check(req, ting_id, actor)?;
             app.transfers.remove(id)?;
             Ok(json!({}))
         }
@@ -341,13 +341,13 @@ pub(crate) fn control(app: &App, req: &Call, uu: &str, actor: &str, rest: &[&str
     }
 }
 
-fn authorize(app: &App, req: &Call, uu: &str, upload: bool) -> Result<String> {
+fn authorize(app: &App, req: &Call, ting_id: &str, upload: bool) -> Result<String> {
     let actor = {
         let db = app.db()?;
         auth::user(&db, req)?;
         sessions::resolve(&db, req, false)?.0
     };
-    let p = access(&*app.db()?, req, uu, &actor)?;
+    let p = access(&*app.db()?, req, ting_id, &actor)?;
     policy::require(
         p.actions.allows("resource.read") && (!upload || p.actions.allows("resource.write")),
     )?;
@@ -356,7 +356,7 @@ fn authorize(app: &App, req: &Call, uu: &str, upload: bool) -> Result<String> {
 
 pub(crate) async fn raw(
     State(app): State<App>,
-    Route((uu, id)): Route<(String, String)>,
+    Route((ting_id, id)): Route<(String, String)>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -367,10 +367,10 @@ pub(crate) async fn raw(
     tokio::task::spawn_blocking(move || {
         let mut respond = Some(tx);
         let run = || -> Result<Response> {
-            let actor = authorize(&app, &req, &uu, method == Method::PATCH)?;
+            let actor = authorize(&app, &req, &ting_id, method == Method::PATCH)?;
             let handle = app.transfers.session(&id)?;
             let mut session = handle.try_lock().map_err(|_| busy())?;
-            session.check(&req, &uu, &actor)?;
+            session.check(&req, &ting_id, &actor)?;
             // Even a multi-hour stream gets the full idle window after disconnect.
             struct Active<'a>(&'a mut Session);
             impl Drop for Active<'_> {
@@ -379,12 +379,12 @@ pub(crate) async fn raw(
                 }
             }
             let active = Active(&mut session);
-            let dir = app.workers.dir.join(&uu);
+            let dir = app.workers.dir.join(&ting_id);
             let rt = tokio::runtime::Handle::current();
             let mut checked = Instant::now();
             let mut recheck = || -> Result<()> {
                 if checked.elapsed() >= Duration::from_secs(1) {
-                    if authorize(&app, &req, &uu, method == Method::PATCH)? != actor {
+                    if authorize(&app, &req, &ting_id, method == Method::PATCH)? != actor {
                         return Err(missing());
                     }
                     checked = Instant::now();

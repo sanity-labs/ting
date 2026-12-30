@@ -16,8 +16,8 @@ impl Record {
             because: r.get(2)?,
         })
     }
-    fn value(&self, space: &str) -> Value {
-        json!({"space":space,"reference":format!("{space}.{}",self.id),
+    fn value(&self, ting: &str) -> Value {
+        json!({"ting":ting,"reference":format!("{ting}.{}",self.id),
             "id":self.id,"target":self.target,"because":self.because})
     }
     pub(super) fn apply(&self, tx: &Connection, actor: &str, at: i64, start: bool) -> Result<()> {
@@ -34,7 +34,7 @@ impl Record {
         let changed = if start {
             tx.execute(
                 "INSERT INTO subscriptions(id,actor,target,glob,because,start_seq)
-                VALUES(?1,?2,?3,nuum_is_glob(?3),?4,?5)
+                VALUES(?1,?2,?3,ting_is_glob(?3),?4,?5)
                 ON CONFLICT(actor,target) WHERE end_seq IS NULL DO NOTHING",
                 params![self.id, actor, self.target, self.because, seq],
             )?
@@ -112,7 +112,7 @@ impl Tree {
                     local.to_owned()
                 };
                 if let Some(r) = self.active_subscription(Selector::Target(&target))? {
-                    return Ok(r.value(&self.space));
+                    return Ok(r.value(&self.ting));
                 }
                 (
                     Record {
@@ -124,9 +124,9 @@ impl Tree {
                 )
             }
             Subscription::Unsubscribe { id } => {
-                let short = if let Some((space, short)) = id.split_once('.') {
-                    if space != self.space {
-                        return Err(invalid("Subscription belongs to another space"));
+                let short = if let Some((ting, short)) = id.split_once('.') {
+                    if ting != self.ting {
+                        return Err(invalid("Subscription belongs to another ting"));
                     }
                     short
                 } else {
@@ -134,7 +134,7 @@ impl Tree {
                 };
                 if !valid(short, "sub-", 12) {
                     return Err(invalid(
-                        "Expected a subscription ID from nuum feed subscriptions",
+                        "Expected a subscription ID from ting feed subscriptions",
                     ));
                 }
                 (
@@ -144,7 +144,7 @@ impl Tree {
                 )
             }
         };
-        let mut out = record.value(&self.space);
+        let mut out = record.value(&self.ting);
         if !start {
             out["unsubscribed"] = json!(true);
         }
@@ -154,7 +154,7 @@ impl Tree {
 }
 
 // Historical lookup only uses the IDs copied into this actor's feed.
-pub fn explanation(db: &Connection, actor: &str, space: &str, ids: &str) -> Result {
+pub fn explanation(db: &Connection, actor: &str, ting: &str, ids: &str) -> Result {
     let mut q = db.prepare_cached(
         "SELECT id,target,because FROM subscriptions
         WHERE actor=? AND id IN (SELECT value FROM json_each(?)) ORDER BY start_seq",
@@ -162,7 +162,7 @@ pub fn explanation(db: &Connection, actor: &str, space: &str, ids: &str) -> Resu
     let rows = q.query_map(params![actor, ids], Record::row)?;
     let mut result = vec![];
     for row in rows {
-        result.push(row?.value(space));
+        result.push(row?.value(ting));
     }
     let workflows = strings(
         db,
@@ -178,10 +178,10 @@ pub fn explanation(db: &Connection, actor: &str, space: &str, ids: &str) -> Resu
 pub fn list(app: &App, req: &Call, actor: &str) -> Result {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
     let matching = req.param("matching");
-    let spaces = sessions::feed_spaces(app, req, actor, matching.and_then(qualifier))?;
+    let tings = sessions::feed_tings(app, req, actor, matching.and_then(qualifier))?;
     let mut items = vec![];
-    for space in spaces {
-        let tree = Tree::open(app, req, &space, actor, true)?;
+    for ting in tings {
+        let tree = Tree::open(app, req, &ting, actor, true)?;
         let target = matching
             .map(|s| {
                 let local = tree.local(s)?;
@@ -202,20 +202,20 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
                 LEFT JOIN resources current ON current.id=?2
                 WHERE s.actor=?1 AND s.end_seq IS NULL
                 AND (?2 IS NULL OR r.path=coalesce(current.path,?2)
-                    OR (s.target LIKE '/%' AND nuum_match(s.target,coalesce(current.path,?2))))
+                    OR (s.target LIKE '/%' AND ting_match(s.target,coalesce(current.path,?2))))
                 ORDER BY s.target",
             )?;
             let mut rows = q.query(params![actor, target])?;
             while let Some(row) = rows.next()? {
-                let mut v = Record::row(row)?.value(&space);
+                let mut v = Record::row(row)?.value(&ting);
                 v["path"] = json!(row.get::<_, Option<String>>(3)?);
                 v["created_ms"] = json!(row.get::<_, i64>(4)?);
                 items.push(v);
             }
         }
         tree.db.execute_batch("ROLLBACK")?;
-        app.workers.recycle(space.clone(), tree.db);
-        access(&*app.db()?, req, &space, actor)?;
+        app.workers.recycle(ting.clone(), tree.db);
+        access(&*app.db()?, req, &ting, actor)?;
     }
     req.page(actor, items)
 }

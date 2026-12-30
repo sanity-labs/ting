@@ -1,19 +1,20 @@
 //! Command grammar and short help. Longer workflows live in skills/topics.
 use crate::restricted;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use ting_skills::resources::{Action, Subscription};
 
 #[derive(Parser)]
 #[command(
     version,
     mut_subcommands = scope_help,
     about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Set NUUM_TOKEN and optionally NUUM_URL (default http://127.0.0.1:7744).\nRun nuum skill start for a first exchange or nuum <COMMAND> --help for syntax."
+    after_help = "Set TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
-    /// Override NUUM_IDENTITY or set a restricted grant
+    /// Override TING_IDENTITY or set a restricted grant
     #[arg(
         long,
         global = true,
@@ -65,7 +66,7 @@ pub enum Token {
     List(Page),
     /// Disable a user token, its restricted tokens and live leases
     Revoke {
-        /// Public tok- ID from nuum token list
+        /// Public tok- ID from ting token list
         id: String,
     },
     /// Disable all current user and restricted tokens and end their leases
@@ -90,38 +91,30 @@ pub struct Details {
     pub welcome: String,
 }
 
-#[derive(Subcommand)]
-pub enum Create {
-    /// Create a project space and return its ID
-    Space(Details),
-}
-
-#[derive(Args, Default)]
+#[derive(Args)]
 pub struct Visibility {
-    /// Only archived resources
+    /// Only archived tings
     #[arg(long, conflicts_with = "all")]
     pub archived: bool,
-    /// Both live and archived resources
+    /// Both live and archived tings
     #[arg(long)]
     pub all: bool,
 }
 
 #[derive(Subcommand)]
 pub enum List {
-    /// Find spaces, live by default
-    Spaces(Visibility),
     /// Find actor IDs for direct messages
     Actors {
-        /// Space roster, active in the last seven days by default
-        #[arg(long)]
-        space: Option<String>,
+        /// Ting roster, active in the last seven days by default
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Only actors with a live connector
         #[arg(long, conflicts_with_all = ["inactive", "all"])]
         connected: bool,
         /// Only actors with no activity in the last seven days
         #[arg(long, conflicts_with = "all")]
         inactive: bool,
-        /// Include inactive space members
+        /// Include inactive ting members
         #[arg(long)]
         all: bool,
     },
@@ -143,9 +136,9 @@ pub enum FeedAction {
         after_help = "Use --json and pass next to --after on the following poll. This never moves the connector cursor."
     )]
     Poll {
-        /// Filter by space
-        #[arg(long)]
-        space: Option<String>,
+        /// Filter by ting
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Last ordinal already processed. Start at zero for the full feed
         #[arg(long,default_value_t=0,value_parser=clap::value_parser!(i64).range(0..))]
         after: i64,
@@ -157,12 +150,12 @@ pub enum FeedAction {
         wait: u64,
     },
     #[command(flatten)]
-    Change(nuum_skills::resources::Subscription),
-    /// List your active subscriptions across joined spaces
+    Change(ting_skills::resources::Subscription),
+    /// List your active subscriptions across joined tings
     Subscriptions {
-        /// Only this joined space
-        #[arg(long)]
-        space: Option<String>,
+        /// Only this joined ting
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Select subscriptions covering a path or resource ID now
         #[arg(long, value_name = "RESOURCE")]
         matching: Option<String>,
@@ -171,9 +164,44 @@ pub enum FeedAction {
     },
 }
 
+// Add the selector only on the host. Shared resource and subscription
+// commands also run inside a shell where the enclosing ting is fixed.
+fn scoped(cmd: clap::Command) -> clap::Command {
+    let cmd = cmd.mut_subcommands(scoped);
+    if cmd.is_subcommand_required_set() {
+        return cmd;
+    }
+    cmd.arg(
+        clap::Arg::new("host_ting")
+            .long("in")
+            .value_name("TING")
+            .help("Override TING_IN or the sole joined ting"),
+    )
+}
+
+impl Cli {
+    pub fn parse_host() -> (Self, Option<String>) {
+        let matches = Self::command().get_matches();
+        let mut leaf = &matches;
+        while let Some((_, child)) = leaf.subcommand() {
+            leaf = child;
+        }
+        let ting = leaf
+            .try_get_one::<String>("host_ting")
+            .ok()
+            .flatten()
+            .cloned();
+        let cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        (cli, ting)
+    }
+}
+
 // Clap propagates globals to every child. Customize help after propagation
 // so offline and admin commands only advertise options they use.
 fn scope_help(cmd: clap::Command) -> clap::Command {
+    if Action::has_subcommand(cmd.get_name()) {
+        return scoped(cmd);
+    }
     cmd.defer(|cmd| {
         let hidden: &[&str] = match cmd.get_name() {
             "skill" | "token" => &["identity", "harness"],
@@ -193,16 +221,16 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 pub enum Cmd {
-    /// Execute a virtual shell script atomically in a space
+    /// Execute a virtual shell script atomically in a ting
     #[command(
-        after_help = "Use a quoted heredoc or nuum exec 'ls -la /'. See nuum skill resources."
+        after_help = "Use a quoted heredoc or ting exec 'ls -la /'. See ting skill resources."
     )]
     Exec {
         /// Script text. Omit to read stdin
         script: Option<String>,
-        /// Override NUUM_SPACE or the sole joined space
-        #[arg(long)]
-        space: Option<String>,
+        /// Override TING_IN or the sole joined ting
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Forbid persistent writes and sends
         #[arg(long)]
         read_only: bool,
@@ -213,15 +241,18 @@ pub enum Cmd {
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Copy between local paths, :/paths and uu12345:/paths
+    /// Copy between local paths, :/paths and t-12345:/paths
     #[command(
-        after_help = "Examples\n  nuum cp -r ./assets :/assets\n  nuum cp --at 42 :/clip.mp4 ./clip.mp4\n  nuum cp :/report.pdf - | pdftotext - -\n\nCopies preserve bytes. Overwriting a space file keeps its ID. Use - for one file only."
+        after_help = "Examples\n  ting cp -r ./assets :/assets\n  ting cp --at 42 :/clip.mp4 ./clip.mp4\n  ting cp :/report.pdf - | pdftotext - -\n\nCopies preserve bytes. Overwriting a ting file keeps its ID. Use - for one file only."
     )]
     Cp {
+        /// Select the ting for :/ paths
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Copy directories recursively
         #[arg(short = 'r', long)]
         recursive: bool,
-        /// Read the space source at this historical version
+        /// Read the ting source at this historical version
         #[arg(long)]
         at: Option<i64>,
         /// Source path or - for stdin
@@ -230,78 +261,79 @@ pub enum Cmd {
         dest: String,
     },
     #[command(flatten)]
-    Resource(nuum_skills::resources::Action),
+    Resource(ting_skills::resources::Action),
 
     /// List or read built-in guides offline
     #[command(
-        mut_subcommands = |cmd| nuum_skills::Audience::Client.help(cmd),
+        mut_subcommands = |cmd| ting_skills::Audience::Client.help(cmd),
         subcommand_value_name = "TOPIC",
         subcommand_help_heading = "Topics"
     )]
     Skill {
         #[command(subcommand)]
-        topic: Option<nuum_skills::Topic>,
+        topic: Option<ting_skills::Topic>,
     },
     /// Serve built-in guides as read-only MCP resources over stdio
     Mcp {
-        /// Also expose the authenticated nuum_query read tool
+        /// Also expose the authenticated ting_query read tool
         #[arg(long)]
         queries: bool,
     },
-    /// Run a one-off application query. See nuum skill live
+    /// Run a one-off application query. See ting skill live
     Query {
         /// JSON query object, or - for stdin
         query: String,
     },
     /// Inspect or edit your actor profile without connecting
-    #[command(after_help = "See nuum skill identity for stable identities and harness selection.")]
+    #[command(after_help = "See ting skill identity for stable identities and harness selection.")]
     Iam(Profile),
     #[command(subcommand, hide = true)]
     Profile(Edit),
     /// Show the current actor, connection, welcomes and active assignments
     Status,
-    /// Resume delivery or replace saved spaces with an explicit list
+    /// Resume delivery or replace saved tings with an explicit list
     #[command(
-        after_help = "Native delivery starts with one brief, then batches live events for up to a minute. See nuum skill connect."
+        after_help = "Native delivery starts with one brief, then batches live events for up to a minute. See ting skill connect."
     )]
     Connect {
-        /// Space IDs to replace visible joins. Omit to resume
-        #[arg(value_name = "SPACE")]
-        spaces: Vec<String>,
+        /// Ting IDs to replace visible joins. Omit to resume
+        #[arg(value_name = "TING")]
+        tings: Vec<String>,
         #[command(flatten)]
         profile: Profile,
         /// Route notifications to a harness or stream JSON lines
         #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode","spinor"])]
         deliver: String,
     },
-    /// Add a space to saved joins without restarting
+    /// Add a ting to saved joins without restarting
     Join {
-        /// Space ID (uu12345). Use nuum feed subscribe for files and folders
+        /// Ting ID (t-12345). Use ting feed subscribe for files and folders
         id: String,
         #[command(flatten)]
         profile: Profile,
     },
-    /// Pause new arrivals from a space. Copies already in the feed stay eligible
+    /// Pause new arrivals from a ting. Copies already in the feed stay eligible
     Leave {
-        /// Space (uu12345). Delivered copies survive
+        /// Ting (t-12345). Delivered copies survive
         id: String,
     },
-    /// List spaces (default) or actors
-    #[command(after_help = "See nuum skill spaces for membership and visibility.",
+    /// List tings (default) or actors
+    #[command(args_conflicts_with_subcommands = true, after_help = "See ting skill tings for membership and visibility.",
         mut_arg("cursor", |arg|arg.global(true)),mut_arg("limit",|arg|arg.global(true)))]
     List {
+        #[command(flatten)]
+        visibility: Visibility,
         #[command(flatten)]
         page: Page,
         #[command(subcommand)]
         kind: Option<List>,
     },
-    /// Create a space
-    #[command(subcommand)]
-    Create(Create),
-    /// Change space details or connection instructions
+    /// Create a ting
+    Create(Details),
+    /// Change ting details or connection instructions
     #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["title","description","welcome"]))]
     Update {
-        /// Space (uu12345)
+        /// Ting (t-12345)
         id: String,
         /// New display title
         #[arg(long)]
@@ -313,11 +345,11 @@ pub enum Cmd {
         #[arg(long,value_parser=parse_welcome)]
         welcome: Option<String>,
     },
-    /// Browse space correspondence including direct messages (nuum skill messages)
+    /// Browse ting correspondence including direct messages (ting skill messages)
     Messages {
-        /// Space ID (or NUUM_SPACE, or the only joined space)
-        #[arg(long)]
-        space: Option<String>,
+        /// Ting ID (or TING_IN, or the only joined ting)
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Sender IAM
         #[arg(long)]
         from: Option<String>,
@@ -336,7 +368,7 @@ pub enum Cmd {
         /// Exclusive end time in the same format
         #[arg(long)]
         until: Option<String>,
-        /// Older than this space sequence
+        /// Older than this ting sequence
         #[arg(long,value_parser=clap::value_parser!(i64).range(1..),conflicts_with="after")]
         before: Option<i64>,
         /// Scan forward from this exclusive sequence
@@ -351,12 +383,12 @@ pub enum Cmd {
     },
     /// Send a DM, post to a resource or reply in a thread
     #[command(
-        after_help = "nuum send uu12345 --to iam-7h2k9 --tldr 'Ready?'\nnuum send --to /reports --tldr 'Results' < report.md\nnuum send --reply 42 --tldr 'Done'\nSee nuum skill send for routing and retries."
+        after_help = "ting send --in t-12345 --to iam-7h2k9 --tldr 'Ready?'\nting send --to /reports --tldr 'Results' < report.md\nting send --reply 42 --tldr 'Done'\nSee ting skill send for routing and retries."
     )]
     Send {
-        /// Space ID. Defaults to target space, NUUM_SPACE or sole join
-        #[arg(conflicts_with = "reply")]
-        space: Option<String>,
+        /// Ting ID. Defaults to target ting, TING_IN or sole join
+        #[arg(long = "in", conflicts_with = "reply")]
+        ting: Option<String>,
         /// Actor, file, folder or stable resource ID. Repeat for multiple targets
         #[arg(long, value_name = "TARGET", required_unless_present = "reply")]
         to: Vec<String>,
@@ -373,19 +405,20 @@ pub enum Cmd {
         #[arg(long, value_name = "KEY")]
         request_id: Option<String>,
     },
-    /// Search your deliveries across spaces, newest first
+    /// Search your deliveries across tings, newest first
     #[command(
         args_conflicts_with_subcommands = true,
-        after_help = "See nuum skill feed for paging, polling and subscription examples."
+        mut_subcommands = |cmd| if Subscription::has_subcommand(cmd.get_name()) { scoped(cmd) } else { cmd },
+        after_help = "See ting skill feed for paging, polling and subscription examples."
     )]
     Feed {
         #[command(subcommand)]
         action: Option<FeedAction>,
         #[command(flatten)]
         page: Page,
-        /// Only this space
-        #[arg(long)]
-        space: Option<String>,
+        /// Only this ting
+        #[arg(long = "in")]
+        ting: Option<String>,
         /// Filter by sender
         #[arg(long, value_name = "IAM")]
         from: Option<String>,
@@ -408,26 +441,26 @@ pub enum Cmd {
         #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(0..))]
         after: Option<i64>,
     },
-    /// Fetch an event with its body or inspect a space
+    /// Fetch an event with its body or inspect a ting
     Read {
-        /// Qualified event such as uu12345.msg-123456789abc or a space ID. For ordinals use feed show
+        /// Qualified event such as t-12345.msg-123456789abc or a ting ID. For ordinals use feed show
         reference: String,
     },
     /// Issue a restricted token or run a child with it
     #[command(
-        after_help = "Use --identity for a fixed actor or '*' for open selection. Omitted permissions grant nothing.\nSee nuum skill restricted for examples."
+        after_help = "Use --identity for a fixed actor or '*' for open selection. Omitted permissions grant nothing.\nSee ting skill restricted for examples."
     )]
     Restricted(Box<restricted::Options>),
-    /// Manage user tokens with NUUM_ADMIN_TOKEN
+    /// Manage user tokens with TING_ADMIN_TOKEN
     #[command(
         subcommand,
-        after_help = "See nuum skill admin for rotation and revocation."
+        after_help = "See ting skill admin for rotation and revocation."
     )]
     Token(Token),
 }
 
 fn parse_welcome(s: &str) -> Result<String, &'static str> {
-    nuum_skills::welcome(s)?;
+    ting_skills::welcome(s)?;
     Ok(s.to_owned())
 }
 
@@ -436,10 +469,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn implicit_space_for_sends() {
-        for target in ["iam-12345", "/docs", "uu12345:/readme"] {
+    fn implicit_ting_for_sends() {
+        for target in ["iam-12345", "/docs", "t-12345:/readme"] {
             assert!(
-                Cli::try_parse_from(["nuum", "send", "--to", target, "--tldr", "Ready"]).is_ok()
+                Cli::try_parse_from(["ting", "send", "--to", target, "--tldr", "Ready"]).is_ok()
             );
         }
     }
@@ -448,19 +481,22 @@ mod tests {
         for args in [
             "history",
             "history --revision 42",
+            "history --in t-12345",
             "history changed /a",
             "history show /a",
             "history diff /a --until 5",
             "history /a current",
+            "workflow --in t-12345 list --in t-67890",
+            "history --in t-12345 current --in t-67890",
             "feed ack batch_1",
             "feed mark read 1",
             "feed --unread",
-            "feed poll --space uu12345 extra",
+            "feed poll --in t-12345 extra",
             "feed poll --wait 31",
             "feed poll --after -1",
             "feed poll --limit 501",
             "send --reply 1 --to iam-12345 --tldr bad",
-            "send uu12345 --tldr bad",
+            "send t-12345 --to iam-12345 --tldr bad",
             "send --channel ch-12345 --tldr old",
             "list channels",
             "create channel --title old",
@@ -470,17 +506,22 @@ mod tests {
             "feed show 1 --limit 2",
             "feed --before 1 poll",
             "feed unsubscribe",
-            "feed subscribe /x --space uu12345",
+            "feed show 1 --in t-12345",
+            "send --in t-12345 --reply 1 --tldr bad",
+            "list --archived actors",
+            "list --all --archived",
+            "create ting --title old",
+            "list tings",
             "feed subscriptions --limit 0",
-            "update uu12345",
+            "update t-12345",
             "feed --limit 501",
             "list actors --limit 0",
             "list actors --all --inactive",
             "status --limit 10",
-            "restricted --manifest {} --manage-spaces",
+            "restricted --manifest {} --manage-tings",
         ] {
             assert!(
-                Cli::try_parse_from(std::iter::once("nuum").chain(args.split_whitespace()))
+                Cli::try_parse_from(std::iter::once("ting").chain(args.split_whitespace()))
                     .is_err(),
                 "{args}"
             );

@@ -1,9 +1,9 @@
 //! One short-lived snapshot and a sparse, private write set per request.
 use super::*;
 use api::Call;
-use nuum_skills::resources::{Action, Search, Subscription, qualifier};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
+use ting_skills::resources::{Action, Search, Subscription, qualifier};
 
 mod blob;
 mod stream;
@@ -55,7 +55,7 @@ fn virtual_path(p: &str) -> bool {
 }
 fn clean(path: &str) -> Result<String> {
     if !path.starts_with('/') || path.len() > 2048 || path.chars().any(char::is_control) {
-        return Err(invalid("Expected absolute space path up to 2048 bytes"));
+        return Err(invalid("Expected absolute ting path up to 2048 bytes"));
     }
     let mut parts = vec![];
     for s in path.split('/') {
@@ -63,7 +63,7 @@ fn clean(path: &str) -> Result<String> {
             "" | "." => {}
             ".." => {
                 if parts.pop().is_none() {
-                    return Err(invalid("Path escapes space"));
+                    return Err(invalid("Path escapes ting"));
                 }
             }
             _ => {
@@ -124,7 +124,7 @@ enum ReadMode {
 struct Tree {
     db: Connection,
     pin: Arc<()>,
-    space: String,
+    ting: String,
     actor: String,
     at: i64,
     base: i64,
@@ -147,19 +147,19 @@ struct Tree {
     reads: usize,
     failed: Option<String>,
 }
-fn access(reg: &Connection, req: &Call, space: &str, a: &str) -> Result<policy::Policy> {
+fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
     auth::user(reg, req)?;
     let p = req.access(reg, Some(a))?;
-    p.space(space)?;
-    sessions::target(reg, space, true)?;
-    policy::require(sessions::joined(reg, a)?.iter().any(|s| s == space))?;
+    p.ting(ting)?;
+    sessions::target(reg, ting, true)?;
+    policy::require(sessions::joined(reg, a)?.iter().any(|s| s == ting))?;
     Ok(p.into_owned())
 }
 impl Tree {
-    fn open(app: &App, req: &Call, space: &str, a: &str, readonly: bool) -> Result<Self> {
-        let policy = access(&*app.db()?, req, space, a)?;
-        let pin = app.transfers.pin(space)?;
-        let db = app.workers.reader(space)?;
+    fn open(app: &App, req: &Call, ting: &str, a: &str, readonly: bool) -> Result<Self> {
+        let policy = access(&*app.db()?, req, ting, a)?;
+        let pin = app.transfers.pin(ting)?;
+        let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
         let base = db
             .prepare_cached("SELECT coalesce(max(commit_seq),0) FROM changes")?
@@ -168,7 +168,7 @@ impl Tree {
             db,
             pin,
             actor: a.into(),
-            space: space.into(),
+            ting: ting.into(),
             at: now(),
             base,
             readonly,
@@ -192,11 +192,11 @@ impl Tree {
         })
     }
     fn local<'a>(&self, s: &'a str) -> Result<&'a str> {
-        if let Some(space) = qualifier(s) {
-            if space != self.space {
-                return Err(invalid("Reference belongs to another space"));
+        if let Some(ting) = qualifier(s) {
+            if ting != self.ting {
+                return Err(invalid("Reference belongs to another ting"));
             }
-            return Ok(&s[space.len() + 1..]);
+            return Ok(&s[ting.len() + 1..]);
         }
         Ok(s.strip_prefix(':').unwrap_or(s))
     }
@@ -272,7 +272,7 @@ impl Tree {
         self.get(p)?.ok_or_else(missing)
     }
     fn blob_dir(&self) -> PathBuf {
-        self.app.workers.dir.join(&self.space)
+        self.app.workers.dir.join(&self.ting)
     }
     fn file(&self, n: &Node) -> Result<FileData> {
         let mut f = n.file.clone().ok_or_else(|| invalid("Is a directory"))?;
@@ -294,7 +294,7 @@ impl Tree {
     fn text_size(&mut self, n: &Node, p: &str) -> Result<u64> {
         let f = n.file.as_ref().ok_or_else(|| invalid("Is a directory"))?;
         if f.binary {
-            return self.fail(&format!("{p} is binary. Download with nuum cp instead."));
+            return self.fail(&format!("{p} is binary. Download with ting cp instead."));
         }
         Ok(f.size)
     }
@@ -302,7 +302,7 @@ impl Tree {
         let left = READ_BUDGET.saturating_sub(self.reads) as u64;
         if bytes > left && (matches!(mode, ReadMode::Whole) || left == 0) {
             return self.fail(&format!(
-                "{p} exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use nuum cp.", self.reads
+                "{p} exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use ting cp.", self.reads
             ));
         }
         let n = bytes.min(left) as usize;
@@ -404,7 +404,7 @@ impl Tree {
     fn check_staging(&mut self, p: &str, size: u64) -> Result<()> {
         if size > BUDGET.saturating_sub(self.bytes) as u64 {
             return self.fail(&format!(
-                "{p} exceeds the 8 MiB shell staging limit. Use nuum cp or split the script."
+                "{p} exceeds the 8 MiB shell staging limit. Use ting cp or split the script."
             ));
         }
         Ok(())
@@ -491,7 +491,7 @@ impl Tree {
             if !to.is_empty() {
                 return Err(invalid("Cannot combine to and reply"));
             }
-            let p = messages::parent(&self.space, reference)?;
+            let p = messages::parent(&self.ting, reference)?;
             let addr = messages::reply_address(&self.db, &p, &self.actor, &self.policy)?;
             direct = addr.direct;
             thread = addr.thread;
@@ -532,10 +532,10 @@ impl Tree {
         self.bytes += body.as_ref().map_or(0, String::len) + tldr.len();
         if self.bytes > BUDGET {
             return self.fail(
-                "Staged data exceeds 8 MiB. Split the operation or transfer the file with nuum cp.",
+                "Staged data exceeds 8 MiB. Split the operation or transfer the file with ting cp.",
             );
         }
-        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.space),"thread_id":thread,"reply_to":reply,"resources":resources});
+        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
         self.actions.push(commit::Effect::Send {
             mid,
             direct,
@@ -549,7 +549,7 @@ impl Tree {
     }
 }
 
-pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Result {
+pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result {
     if kind == "messages" {
         policy::require(req.auth.policy.actions.allows("message.send"))?;
     } else {
@@ -563,7 +563,7 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
     if kind == "messages" || !req.key.is_empty() {
         check_text(&req.key, 160, "Idempotency-Key")?;
     }
-    let mut tree = Tree::open(app, req, space, a, read_only)?;
+    let mut tree = Tree::open(app, req, ting, a, read_only)?;
     if let Some(saved) = tree.receipt(&tree.db, req)? {
         return Ok(saved);
     }
@@ -590,7 +590,7 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
         return Err(invalid("Result too large. Narrow the request"));
     }
     let result = tree.finish(req, v);
-    app.workers.recycle(tree.space, tree.db);
+    app.workers.recycle(tree.ting, tree.db);
     result
 }
 
@@ -598,13 +598,13 @@ pub fn request(app: &App, req: &Call, space: &str, a: &str, kind: &str) -> Resul
 pub fn register(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    db.create_scalar_function("nuum_is_glob", 1, flags, |ctx| {
+    db.create_scalar_function("ting_is_glob", 1, flags, |ctx| {
         Ok(ctx.get_raw(0).as_str()?.contains(ops::META))
     })?;
     // SQLite auxiliary data is discarded when the pattern comes from a
     // column. Reuse compiled globs across event rows on this connection.
     let patterns = std::cell::RefCell::new(Map::<String, globset::GlobSet>::new());
-    db.create_scalar_function("nuum_match", 2, flags, move |ctx| {
+    db.create_scalar_function("ting_match", 2, flags, move |ctx| {
         let key = ctx.get_raw(0).as_str()?;
         let path = ctx.get_raw(1).as_str()?;
         if !key.contains(ops::META) {

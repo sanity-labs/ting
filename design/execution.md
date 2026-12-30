@@ -1,4 +1,4 @@
-# Executing commands in a space
+# Executing commands in a ting
 
 **Execution design · 29 December 2026** · [Resource trees](resources.md) · [Indexed search](resources.md#indexed-search) · [Current service](service.md)
 
@@ -6,24 +6,24 @@
 
 See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon pins the [Sanity Labs Bashkit fork](https://github.com/sanity-labs/bashkit/tree/047276771fb4fc8af447a0f088dafc9e00c3293d) for segmented file reads. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
 
-## One execution, one space
+## One execution, one ting
 
 ```sh
-nuum exec 'rg -n "rotation" /design'
-nuum exec 'sed -i "s/Status: draft/Status: approved/" /design/auth.md'
-nuum exec --read-only 'sed -n "40,80p" /design/auth.md'
+ting exec 'rg -n "rotation" /design'
+ting exec 'sed -i "s/Status: draft/Status: approved/" /design/auth.md'
+ting exec --read-only 'sed -n "40,80p" /design/auth.md'
 ```
 
-There is no `--write` flag or manual commit step. The actor's grants always apply. Optional `--read-only` further restricts an execution, so a caller can run a script with a guarantee that it cannot change space state or send messages.
+There is no `--write` flag or manual commit step. The actor's grants always apply. Optional `--read-only` further restricts an execution, so a caller can run a script with a guarantee that it cannot change ting state or send messages.
 
-Use a quoted heredoc to keep expansion on the server. The caller can select a space explicitly when several are joined.
+Use a quoted heredoc to keep expansion on the server. The caller can select a ting explicitly when several are joined.
 
 ```sh
-nuum exec --space uu12345 --message "Publish the review" <<'BASH'
+ting exec --in t-12345 --message "Publish the review" <<'BASH'
 set -e -o pipefail
 sed -i 's/Status: draft/Status: ready/' /design/review.md
 rg -n 'Status:' /design/review.md |
-  nuum send --to /design/review.md --to iam-def23 --tldr "Review ready"
+  ting send --to /design/review.md --to iam-def23 --tldr "Review ready"
 BASH
 ```
 
@@ -31,23 +31,23 @@ The recipient gets the line from the edited document as the message body. The ed
 
 ## Shell and service boundary
 
-Run a fresh [Bashkit](https://github.com/everruns/bashkit) interpreter in `nuumd` for each request. The lightweight client sends a script and receives a result. Inside the script, use Unix commands for files and a single virtual `nuum` command for service operations.
+Run a fresh [Bashkit](https://github.com/everruns/bashkit) interpreter in `tingd` for each request. The lightweight client sends a script and receives a result. Inside the script, use Unix commands for files and a single virtual `ting` command for service operations.
 
 ```sh
-nuum exec --read-only <<'BASH'
+ting exec --read-only <<'BASH'
 cd /design || exit 1
 ls -la
 sed -n '40,80p' auth.md
-nuum meta /design/auth.md
-nuum search 'rotation' '/design/**'
+ting meta /design/auth.md
+ting search 'rotation' '/design/**'
 BASH
 ```
 
-- Mount the selected space at `/` through a permission-aware virtual filesystem. Read [text files](resources.md#text-files-in-sqlite) from the space database on demand. Never materialize the whole tree for a script.
-- Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`nuum search`](resources.md#indexed-search) for indexed content and metadata.
-- Register `nuum` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `nuum`, including `nuum send` and `nuum workflow start`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `nuum --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
-- Bind the space, actor and credential outside the interpreter. Neither shell paths nor virtual `nuum` arguments can switch spaces. Resolve [cross-space references](resources.md#a-link-is-passive) on the host before starting a separate request.
-- Keep connector control, [client transfers with `nuum cp`](resources.md#copying-between-hosts-and-spaces), token administration and nested `nuum exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
+- Mount the selected ting at `/` through a permission-aware virtual filesystem. Read [text files](resources.md#text-files-in-sqlite) from the ting database on demand. Never materialize the whole tree for a script.
+- Let each Unix utility handle its own arguments, traversal and output using Bashkit's supported syntax. Use `find` for names, `rg` for matching lines and [`ting search`](resources.md#indexed-search) for indexed content and metadata.
+- Register `ting` as a [Clap builtin](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/docs/clap-builtins.md). Keep service verbs under `ting`, including `ting send` and `ting workflow start`. Share argument definitions, help and [embedded guides](../skills/README.md) with the host CLI. Shell `ting --help` lists only available subcommands. Direct CLI, API and shell operations call the same Rust service functions.
+- Bind the ting, actor and credential outside the interpreter. Neither shell paths nor virtual `ting` arguments can switch tings. Resolve [cross-ting references](resources.md#a-link-is-passive) on the host before starting a separate request.
+- Keep connector control, [client transfers with `ting cp`](resources.md#copying-between-hosts-and-tings), token administration and nested `ting exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
 
 ### Output and redirection
 
@@ -55,35 +55,35 @@ Send results to stdout and diagnostics to stderr. The location of a redirect det
 
 ```sh
 # Save the result on the host for later turns.
-nuum search 'rotation' '/projects/**' > findings.txt
+ting search 'rotation' '/projects/**' > findings.txt
 sed -n '80,120p' findings.txt
 
 # Limit output before it crosses the network.
-nuum exec --read-only 'tree -L 2 /projects | head -n 40'
+ting exec --read-only 'tree -L 2 /projects | head -n 40'
 
-# Stage an ordinary file in the space.
-nuum exec 'nuum search "rotation" /projects > /reports/rotation.txt'
+# Stage an ordinary file in the ting.
+ting exec 'ting search "rotation" /projects > /reports/rotation.txt'
 ```
 
-Within a script, `/tmp` is private, writable scratch space even in read-only mode. Discard it on exit without revisions or events. Redirecting to an ordinary space path requires write access and stages an edit. Defer server-managed `/.tmp` results until clients need reuse across requests.
+Within a script, `/tmp` is private, writable scratch ting even in read-only mode. Discard it on exit without revisions or events. Redirecting to an ordinary ting path requires write access and stages an edit. Defer server-managed `/.tmp` results until clients need reuse across requests.
 
-Keep pipelines and redirected output free of display cutoffs and preview banners. If a hard limit interrupts a result, report incomplete output on stderr and return a nonzero status. The [feed](routing.md#one-ledger-across-spaces) keeps its own paging contract.
+Keep pipelines and redirected output free of display cutoffs and preview banners. If a hard limit interrupts a result, report incomplete output on stderr and return a nonzero status. The [feed](routing.md#one-ledger-across-tings) keeps its own paging contract.
 
-### Allow only commands needed for space work
+### Allow only commands needed for ting work
 
-Keep one explicit allowlist in Nuum. A Bashkit upgrade must never silently expose a new command. Apply the same list to ordinary and read-only executions. A token or execution option can only reduce the available authority.
+Keep one explicit allowlist in Ting. A Bashkit upgrade must never silently expose a new command. Apply the same list to ordinary and read-only executions. A token or execution option can only reduce the available authority.
 
 | Purpose | Examples to enable |
 | --- | --- |
 | Inspect resources | `ls`, `tree`, `find`, `stat`, `cat`, `head`, `tail`, `wc` |
 | Process text and pipelines | `rg`, `sed`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
 | Edit the virtual tree | `mkdir`, `cp`, `mv`, `rm` and redirection through the staged filesystem |
-| Nuum operations | Approved subcommands of `nuum`, subject to the same commit rules |
+| Ting operations | Approved subcommands of `ting`, subject to the same commit rules |
 
-Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` builtin. Use it to filter JSON inside the space before returning results to the client. For example, list the slugs of available guides.
+Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` builtin. Use it to filter JSON inside the ting before returning results to the client. For example, list the slugs of available guides.
 
 ```sh
-nuum skill --json | jq -r '.items[].topic'
+ting skill --json | jq -r '.items[].topic'
 ```
 
 Exclude unrelated commands even when they have virtual implementations. This includes `curl`, `wget`, `git`, `ssh`, package managers, database consoles and extra language runtimes. Leave optional integrations disabled at build time. Never fall back to a host command or a general host callback.
@@ -94,20 +94,20 @@ Compare the effective command inventory with the reviewed list on upgrades. Gene
 
 ### Permissions and limits
 
-Enforce read-only access at the filesystem and service boundaries. Reject changes to space resources through redirection, `sed -i`, renames and domain actions such as `nuum send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
+Enforce read-only access at the filesystem and service boundaries. Reject changes to ting resources through redirection, `sed -i`, renames and domain actions such as `ting send` even if the script would later undo them. Checking the final diff alone cannot enforce this guarantee.
 
-Bound execution time, commands, memory, filesystem reads, staged bytes, result bytes and concurrent executions. Keep those limits in the Nuum filesystem adapter too. Bashkit's [configuration guide](https://github.com/everruns/bashkit/blob/main/docs/configuration.md) describes the limits a custom filesystem must supply.
+Bound execution time, commands, memory, filesystem reads, staged bytes, result bytes and concurrent executions. Keep those limits in the Ting filesystem adapter too. Bashkit's [configuration guide](https://github.com/everruns/bashkit/blob/main/docs/configuration.md) describes the limits a custom filesystem must supply.
 
 The [large file layer](large-files.md#shell-search-and-history) keeps these execution budgets. Tree operations can use immutable content references while raw transfers stream outside the interpreter.
 
 ## From snapshot to commit
 
-1. **Read.** Borrow a reader connection. Begin a deferred read transaction and read the space's tree revision to establish the snapshot. Keep this view for all resource reads during the script. Record which files, paths and query results the script observes.
+1. **Read.** Borrow a reader connection. Begin a deferred read transaction and read the ting's tree revision to establish the snapshot. Keep this view for all resource reads during the script. Record which files, paths and query results the script observes.
 2. **Stage.** Put writes in a private copy-on-write overlay. Record intentional moves and domain actions separately. Later commands see earlier changes, including directory listings, glob expansion and searches. Merge staged content with index results so an overwritten or removed file cannot match on its old text.
 3. **Finish the script.** On a nonzero final shell status, execution error, cancellation or exceeded limit, discard pending effects. Ordinary shell control flow still works. A non-match handled by an `if` is not a failed script. Use `set -e -o pipefail` when an unhandled command or pipeline failure should stop execution.
 4. **Reduce.** Compare the final state of touched resources with their original state. Apply the [inline storage threshold](resources.md#text-files-in-sqlite) on the final bytes of every new or changed persistent file, including appends, redirects and moves from scratch. Capture the resulting changes and dependencies, then release the reader. If there are no durable changes or actions, return the output immediately. No writer, revision comparison or edit conflict is needed.
-5. **Validate.** For persistent effects, acquire the space writer and start a short `BEGIN IMMEDIATE` transaction. Check the current credential, identity, space state, grants and destination eligibility. Validate the observations below against the current state while holding the writer. A conflict or authorization failure aborts the whole commit.
-6. **Publish.** Apply resource changes, revision history, index updates, staged actions and events in the space database. Give them one commit ID, actor, time and optional `--message`. Return the [space version](resources.md#space-versions-and-incremental-review) as `version` for durable tree changes. Within the script, staged resources have a null `revision` until the writer assigns it. Commit once, then wake [routers](routing.md#routing-and-recovery). Return success only after commit.
+5. **Validate.** For persistent effects, acquire the ting writer and start a short `BEGIN IMMEDIATE` transaction. Check the current credential, identity, ting state, grants and destination eligibility. Validate the observations below against the current state while holding the writer. A conflict or authorization failure aborts the whole commit.
+6. **Publish.** Apply resource changes, revision history, index updates, staged actions and events in the ting database. Give them one commit ID, actor, time and optional `--message`. Return the [ting version](resources.md#ting-versions-and-incremental-review) as `version` for durable tree changes. Within the script, staged resources have a null `revision` until the writer assigns it. Commit once, then wake [routers](routing.md#routing-and-recovery). Return success only after commit.
 
 The caller receives a successful result, a failure or a conflict. Keep shell output separate from the commit outcome. A printed success line inside a script is provisional. Never automatically rerun a conflicting script. Use a request ID and a durable commit receipt to resolve a lost response without publishing twice.
 
@@ -122,7 +122,7 @@ The caller receives a successful result, a failure or a conflict. Keep shell out
 | Copy with `cp` to a new path | A fresh resource with its own ID and metadata |
 | Copy with `cp` over an existing file | Update destination content while preserving its ID and metadata |
 | Rename a resource with `mv` | A move preserving its ID, metadata, history and direct subscribers |
-| Assign a file or directory with `nuum workflow start` | A [workflow](workflows.md) and an event, with no content write |
+| Assign a file or directory with `ting workflow start` | A [workflow](workflows.md) and an event, with no content write |
 | Send two messages without changing any files | Two distinct messages in one commit |
 
 A tool's internal file operations can obscure its intent. Bashkit's [in-place sed implementation](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/builtins/sed/mod.rs) replaces a file through a temporary rename. An in-place edit must preserve the original resource ID and produce no temporary resources, headstones or intermediate events. A deliberate delete and recreation at the same path changes identity. The adapter uses Bashkit's direct-replacement fallback for its reserved sed temporary names. A comparison of paths and bytes alone cannot recover it.
@@ -134,14 +134,14 @@ A staged send resolves its targets to IDs in the script's view. Preserve the ord
 Validate dependencies **only when committing persistent effects**. A send or assignment counts even when the filesystem diff is empty. A read can still fail for an ordinary reason such as lost authority or a timeout.
 
 ```sh
-nuum exec 'if rg -q "^Status: approved$" /design/auth.md; then
-  nuum workflow update wf-abc123xy --state in-progress:completed
+ting exec 'if rg -q "^Status: approved$" /design/auth.md; then
+  ting workflow update wf-abc123xy --state in-progress:completed
 fi'
 ```
 
 If approval is withdrawn while the script runs, the task must stay open. The changed document matters even though the script only wrote to the task. If the condition was false and nothing was staged, return normally.
 
-Use a monotonically increasing resource-tree revision per space as a fast check. Advance it for committed tree changes. Ordinary messages do not advance it. An unchanged revision skips tree comparisons. Always check permissions and any dependencies outside that counter. A changed counter alone is insufficient evidence of a conflict.
+Use a monotonically increasing resource-tree revision per ting as a fast check. Advance it for committed tree changes. Ordinary messages do not advance it. An unchanged revision skips tree comparisons. Always check permissions and any dependencies outside that counter. A changed counter alone is insufficient evidence of a conflict.
 
 | Observation | Validate before committing |
 | --- | --- |
@@ -151,7 +151,7 @@ Use a monotonically increasing resource-tree revision per space as a fast check.
 | Listing, glob, `find`, `rg` or ranked search | Relevant membership, content, ordering and counts, including newly matching resources |
 | Domain operation | Relevant state, destination IDs and eligibility under current grants |
 
-Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of subscription metadata also validate the space subscription sequence.
+Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of subscription metadata also validate the ting subscription sequence.
 
 Report all detected conflicts the caller may still inspect, in one response. Include the path, kind of change, expected and actual revisions, and actor and time when visible. Return machine-readable details alongside a compact diagnostic. Never disclose newly inaccessible resources.
 
@@ -164,20 +164,20 @@ Discarded 1 edit and 1 message.
 
 ## SQLite and storage boundaries
 
-The [writer pool](../server/src/workers.rs) serializes commits per space. Executions open independent read-only connections within the server's dispatch limit. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
+The [writer pool](../server/src/workers.rs) serializes commits per ting. Executions open independent read-only connections within the server's dispatch limit. [SQLite WAL](https://www.sqlite.org/wal.html) allows a writer to commit while readers use older snapshots. Limit reader lifetimes so long scripts cannot indefinitely delay checkpointing. Release the read transaction before opening the write transaction to avoid [stale snapshot promotion](https://www.sqlite.org/isolation.html).
 
-The atomic boundary is one space database. The same SQLite transaction publishes inline bytes and durable blob references, revisions, metadata, index entries and events. The shared registry, actor feeds and remote servers are outside that transaction.
+The atomic boundary is one ting database. The same SQLite transaction publishes inline bytes and durable blob references, revisions, metadata, index entries and events. The shared registry, actor feeds and remote servers are outside that transaction.
 
 Initially expose only mutations that can commit in this boundary. Registry-backed operations such as today's subscription changes require a durable coordination design before they can join a script. Do not call a separately committing HTTP endpoint from a builtin. Coordinate live authorization checks with revocation through the commit boundary.
 
 ## Evidence and implementation checks
 
-A disposable Bashkit 0.25.0 probe used an in-memory filesystem and a mock Clap command. An in-place edit followed by `rg` piped the updated line into the command. A failed script retained writes in a plain virtual filesystem. Repeating the experiment with an [overlay](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/fs/overlay.rs) isolated the edit and a move from the base. The probe did not implement a Nuum commit.
+A disposable Bashkit 0.25.0 probe used an in-memory filesystem and a mock Clap command. An in-place edit followed by `rg` piped the updated line into the command. A failed script retained writes in a plain virtual filesystem. Repeating the experiment with an [overlay](https://github.com/everruns/bashkit/blob/6c40e6727a9df1724fa8e8a92f6ca245fa2afbc0/crates/bashkit/src/fs/overlay.rs) isolated the edit and a move from the base. The probe did not implement a Ting commit.
 
 The [storage tests](../server/src/tree/tests.rs) and [end-to-end suite](../tests/e2e.py) cover the implementation. Keep checking these cases as the shell evolves.
 
-- Compare a search run on the host with the same `nuum search` inside the shell. Check that shell help lists only permitted operations and that a qualified reference cannot escape the selected space.
-- Redirect output locally, to scratch and to a space path. Only the space path creates a revision. Force an output limit and verify a nonzero status and no commit.
+- Compare a search run on the host with the same `ting search` inside the shell. Check that shell help lists only permitted operations and that a qualified reference cannot escape the selected ting.
+- Redirect output locally, to scratch and to a ting path. Only the ting path creates a revision. Force an output limit and verify a nonzero status and no commit.
 - Stage a message and append one byte to a 64 KiB file. Check that the file becomes a blob, the index drops its old content and the message commits. Exceed the read budget in a second script and verify rollback.
 - Hold a reader open across another commit. Its two reads agree and it returns without a conflict. Repeat with a net-zero edit.
 - Race two independent edits and then two edits to the same file. Both independent edits succeed. Only one competing edit succeeds.

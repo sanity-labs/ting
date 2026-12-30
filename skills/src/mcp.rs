@@ -60,7 +60,7 @@ impl State {
                 return Some(error(id, -32602, "Missing clientCapabilities"));
             }
         }
-        let info = || json!({"name":"nuum-skills","version":env!("CARGO_PKG_VERSION")});
+        let info = || json!({"name":"ting-skills","version":env!("CARGO_PKG_VERSION")});
         let method = method?;
         let mut capabilities = json!({"resources":{}});
         if handler.is_some() {
@@ -92,12 +92,12 @@ impl State {
                 return Some(error(id, -32600, "Initialize first"));
             }
             "tools/list" if handler.is_some() => json!({"tools":[{
-                "name":"nuum_query","description":"Read a Nuum view. See nuum://skills/live for query objects. Feed reads may ingest deliveries.",
+                "name":"ting_query","description":"Read a Ting view. See ting://skills/live for query objects. Feed reads may ingest deliveries.",
                 "inputSchema":{"type":"object","properties":{"query":{"type":"object","required":["type"]}},"required":["query"],"additionalProperties":false}
             }]}),
             "tools/call" if handler.is_some() => {
-                if params["name"] != "nuum_query" || !params["arguments"]["query"].is_object() {
-                    return Some(error(id, -32602, "Expected nuum_query with a query object"));
+                if params["name"] != "ting_query" || !params["arguments"]["query"].is_object() {
+                    return Some(error(id, -32602, "Expected ting_query with a query object"));
                 }
                 match handler?(params["arguments"]["query"].clone()) {
                     Ok(page) => {
@@ -124,7 +124,7 @@ impl State {
                 let Some(uri) = params["uri"].as_str() else {
                     return Some(error(id, -32602, "Missing resource URI"));
                 };
-                let Some(topic) = uri.strip_prefix("nuum://skills/").and_then(Topic::find) else {
+                let Some(topic) = uri.strip_prefix("ting://skills/").and_then(Topic::find) else {
                     return Some(error(
                         id,
                         if modern { -32602 } else { -32002 },
