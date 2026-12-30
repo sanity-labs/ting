@@ -118,7 +118,7 @@ pub struct Visibility {
 pub enum List {
     /// Find actor IDs for direct messages
     Actors {
-        /// Ting roster, active in the last seven days by default
+        /// Only members of this ting. Active in the last seven days by default
         #[arg(long = "in")]
         ting: Option<String>,
         /// Only actors with a live connector
@@ -127,7 +127,7 @@ pub enum List {
         /// Only actors with no activity in the last seven days
         #[arg(long, conflicts_with = "all")]
         inactive: bool,
-        /// Include inactive ting members
+        /// Include inactive and closed actors
         #[arg(long)]
         all: bool,
     },

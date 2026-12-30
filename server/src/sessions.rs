@@ -158,7 +158,12 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
         return Err(Error(
             404,
             "no_identity",
-            "No identity. Use ting list and ting join <ID>, or run ting iam --name NAME or ting connect first.".into(),
+            if manual {
+                "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting join <TING> creates one."
+            } else {
+                "The selected identity is not registered or was closed. ting join <TING> or ting iam --name NAME registers it."
+            }
+            .into(),
         ));
     }
     let (name, desc) = if req.path == "tings" {

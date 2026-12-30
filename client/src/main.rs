@@ -67,7 +67,7 @@ impl List {
                     "connected"
                 } else if inactive {
                     "inactive"
-                } else if all || ting.is_none() {
+                } else if all {
                     "all"
                 } else {
                     "active"
@@ -82,6 +82,19 @@ impl List {
     }
 }
 
+/// Relative time for human output.
+fn ago(ms: i64, now: i64) -> String {
+    let secs = (now - ms).max(0) / 1000;
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86400),
+    }
+}
+fn ago_value(v: &Value, now: i64) -> String {
+    v.as_i64().map_or_else(|| "never".into(), |ms| ago(ms, now))
+}
 fn key() -> String {
     format!("{:032x}", OsRng.r#gen::<u128>())
 }
@@ -144,6 +157,37 @@ fn status(v: &Value) -> String {
         attribution(v),
         if desc.is_empty() { "(none)" } else { &desc }
     );
+    if let Some(d) = v["harness_detection"].as_object() {
+        let list = |k: &str| {
+            d[k].as_array()
+                .map(|a| a.iter().map(safe).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let (checked, present) = (list("checked"), list("present"));
+        let source = safe(&v["identity_source"]);
+        s += &match v["harness"].as_str() {
+            Some(h) => format!("\nIdentity     {h} session ({source})"),
+            None => format!("\nIdentity     {source}"),
+        };
+        s += &if present.is_empty() {
+            format!(
+                "\nHarness      none detected (checked {})",
+                checked.join(", ")
+            )
+        } else {
+            format!("\nHarness      {}", present.join(", "))
+        };
+        for note in list("notes") {
+            s += &format!("\n             {note}")
+        }
+        let missing = list("delivery_missing");
+        if !missing.is_empty() {
+            s += &format!(
+                "\nNative delivery unavailable: {} not set",
+                missing.join(", ")
+            )
+        }
+    }
     if let Some(items) = v["joined"].as_array().filter(|a| !a.is_empty()) {
         for item in items {
             s += &format!("\nJoined       {}  {}", handle(item), safe(&item["title"]));
@@ -218,7 +262,11 @@ fn display(v: &Value) {
     } else if v["tldr"].is_string() || v["subscriptions"].is_array() {
         if v["tldr"].is_string() {
             if v["seq"].is_number() && !v["ordinal"].is_number() {
-                println!("#{}  {} ms", v["seq"], v["created_ms"]);
+                println!(
+                    "#{}  {}",
+                    v["seq"],
+                    ago_value(&v["created_ms"], keys::now_ms())
+                );
             }
             println!("{}", delivery::summary(v));
         }
@@ -250,8 +298,13 @@ fn display(v: &Value) {
         println!("{}", text(&v["reference"]))
     } else if v["title"].is_string() {
         println!(
-            "{}{}  {}  {}  {}",
+            "{}{}{}  {}  {}  {}",
             handle(v),
+            v["id"]
+                .as_str()
+                .filter(|id| v["slug"].is_string() && id.starts_with("t-"))
+                .map(|id| format!("  {id}"))
+                .unwrap_or_default(),
             v["ting"]
                 .as_str()
                 .map(|s| format!("  {s}"))
@@ -283,14 +336,8 @@ fn display(v: &Value) {
             attribution(v),
             text(&v["kind"]),
             safe(&v["description"]),
-            v["last_activity_ms"]
-                .as_i64()
-                .map(|n| format!("{n} ms"))
-                .unwrap_or_else(|| "never".into()),
-            v["last_connected_ms"]
-                .as_i64()
-                .map(|n| format!("{n} ms"))
-                .unwrap_or_else(|| "never".to_owned())
+            ago_value(&v["last_activity_ms"], keys::now_ms()),
+            ago_value(&v["last_connected_ms"], keys::now_ms())
         );
         if v["close_reason"].is_string() {
             println!("  {}", safe(&v["close_reason"]));
@@ -302,17 +349,22 @@ fn display(v: &Value) {
 fn main() -> Result<()> {
     let (cli, host_ting) = Cli::parse_host();
     let json = cli.json;
-    let result = run(cli, host_ting);
+    let detection = http::Detection::current(&cli);
+    let result = run(cli, host_ting, &detection);
     if let Err(e) = &result
         && let Some(err) = e.downcast_ref::<http::HttpError>()
-        && err.kind == "structure"
     {
-        resources::reject(&err.details, json);
+        if err.kind == "structure" {
+            resources::reject(&err.details, json);
+        } else if err.kind == "no_identity" {
+            eprintln!("{}", detection.explain());
+            std::process::exit(1)
+        }
     }
     result
 }
 
-fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
+fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Result<()> {
     match cli.cmd {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
         Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
@@ -349,6 +401,10 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
         }
     };
     let identity = matches!(cli.cmd, Cmd::Iam { action: None, .. });
+    // Stderr hints for text mode: shown when the result is empty, and always.
+    let is_status = matches!(cli.cmd, Cmd::Status);
+    let mut empty_hint = "";
+    let mut footer = "";
     let mut out = match cli.cmd {
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);
@@ -419,12 +475,42 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             Token::Revoke { id } => delete(&format!("admin/tokens/{}", part(&id)?)),
             Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
         },
-        Cmd::Create(details) => post("tings", details.body()),
+        Cmd::Create(details) => {
+            let out = post("tings", details.body())?;
+            if !cli.json {
+                let (id, slug) = (safe(&out["id"]), safe(&out["slug"]));
+                let handle = if slug.is_empty() { &id } else { &slug };
+                let named = if slug.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (slug {slug})")
+                };
+                eprintln!("Created ting {id}{named}. Join it with ting join {handle}.")
+            }
+            Ok(out)
+        }
         Cmd::List {
             kind, visibility, ..
         } => match kind {
-            Some(kind) => get(&kind.path()?),
-            None => get(&format!("tings?filter={}", visibility.filter())),
+            Some(kind) => {
+                empty_hint = "No actors match. --all includes inactive ones.";
+                if matches!(
+                    kind,
+                    List::Actors {
+                        connected: false,
+                        inactive: false,
+                        all: false,
+                        ..
+                    }
+                ) {
+                    footer = "Showing active actors. --all includes inactive and closed ones."
+                }
+                get(&kind.path()?)
+            }
+            None => {
+                empty_hint = "No tings. Create one with ting create --title TITLE.";
+                get(&format!("tings?filter={}", visibility.filter()))
+            }
         },
         Cmd::Update {
             id,
@@ -454,7 +540,16 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             deliver,
         } => return delivery::connect(client, tings, profile.body(), deliver, cli.json),
         Cmd::Join { id, profile } => {
-            client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())
+            let out = client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())?;
+            if !cli.json
+                && let Some(item) = out["joined"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r["id"] == id.as_str() || r["slug"] == id.as_str())
+                })
+            {
+                println!("Joined {} ({}).", handle(item), safe(&item["id"]))
+            }
+            Ok(out)
         }
         Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
         Cmd::Status => get("status"),
@@ -636,6 +731,8 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
                     query.append_pair(k, &s);
                 }
             }
+            empty_hint =
+                "No deliveries yet. Run ting connect to receive new events, or ting feed poll.";
             get(&format!("feed?{}", query.finish()))
         }
         Cmd::Read { reference } => {
@@ -656,6 +753,9 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
         if !client.harness.is_empty() {
             out["harness"] = json!(client.harness)
         }
+        if is_status {
+            out["harness_detection"] = detection.json()
+        }
     }
     if !cli.json {
         eprint!("{}", ting_skills::structure::diagnostics(&out));
@@ -663,9 +763,6 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
     if cli.json {
         println!("{out}")
     } else {
-        if let Some(identity) = out["identity"].as_str() {
-            eprintln!("TING_IDENTITY={identity}")
-        }
         if identity {
             if out["protected"] == false {
                 eprintln!("Legacy identity. No signing key is registered.");
@@ -679,6 +776,20 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
         } else {
             display(&out)
         }
+    }
+    if !cli.json {
+        let empty = out.as_array().is_some_and(Vec::is_empty)
+            || ["items", "events"]
+                .iter()
+                .any(|k| out[*k].as_array().is_some_and(Vec::is_empty));
+        for hint in [(empty, empty_hint), (true, footer)] {
+            if hint.0 && !hint.1.is_empty() {
+                eprintln!("{}", hint.1)
+            }
+        }
+    }
+    if let Some(identity) = out["identity"].as_str() {
+        client.identity_notice(identity, text(&out["name"]), !cli.json)
     }
     Ok(())
 }

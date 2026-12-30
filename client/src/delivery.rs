@@ -346,6 +346,37 @@ fn listen(client: &Client, route: &str) -> Result<()> {
         }
     }
 }
+fn preflight(route: &str, harness: &str) -> Result<()> {
+    if route != harness {
+        if route == "spinor" {
+            bail!(
+                "--deliver spinor needs SPINOR_SESSION_ID, SPINOR_MESSAGING_SOCKET and SPINOR_MESSAGING_TOKEN from Spinor. SPINOR_SESSION_ID is not set (older Spinor versions do not set it)."
+            )
+        }
+        let key = http::HARNESS_KEYS
+            .iter()
+            .find(|(h, _)| *h == route)
+            .map_or("a harness session ID", |(_, key)| key);
+        bail!(
+            "--deliver {route} needs {key}, which is not set. Run inside {route} or use --deliver stdout."
+        )
+    }
+    let missing: Vec<_> = http::delivery_keys(route)
+        .iter()
+        .filter(|key| http::env_value(key).is_none())
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "--deliver {route} needs {}, which {} not set.",
+        missing
+            .iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(" and "),
+        if missing.len() == 1 { "is" } else { "are" }
+    );
+    Ok(())
+}
 pub fn connect(
     mut client: Client,
     tings: Vec<String>,
@@ -354,14 +385,18 @@ pub fn connect(
     structured: bool,
 ) -> Result<()> {
     let route = match deliver.as_str() {
-        "auto" if client.harness.is_empty() => "stdout".to_string(),
+        "auto" if client.harness.is_empty() => {
+            eprintln!(
+                "No harness session detected; streaming JSON lines to stdout. See ting skill connect."
+            );
+            "stdout".to_string()
+        }
         "auto" => client.harness.clone(),
         _ => deliver,
     };
-    ensure!(
-        route == "stdout" || route == client.harness,
-        "Native delivery requires a matching harness session"
-    );
+    if route != "stdout" {
+        preflight(&route, &client.harness)?
+    }
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     body["instance"] = json!(key());
     body["route"] = json!(route);
@@ -387,15 +422,18 @@ pub fn connect(
                     .and_then(|m| m.remove("lease"))
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .context("Missing lease")?;
-                if let Some(identity) = state.as_object_mut().and_then(|m| m.remove("identity")) {
+                let minted = state.as_object_mut().and_then(|m| m.remove("identity"));
+                if let Some(identity) = &minted {
                     state.as_object_mut().unwrap().remove("session");
-                    client.identity = text(&identity).to_owned();
-                    eprintln!("TING_IDENTITY={}", client.identity);
+                    client.identity = text(identity).to_owned();
                 }
                 if structured {
                     eprintln!("{state}")
                 } else {
                     eprintln!("{}\nDelivery     {route}", status(&state))
+                }
+                if minted.is_some() {
+                    client.identity_notice(&client.identity, text(&state["name"]), true)
                 }
                 // Reconnect from the server snapshot. Replaying original CLI
                 // arguments would undo later joins, leaves or profile changes.
