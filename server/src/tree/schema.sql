@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS changes(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS resource_history ON changes(resource,commit_seq);
 CREATE UNIQUE INDEX IF NOT EXISTS path_history ON changes(path,commit_seq) WHERE path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS old_path_history ON changes(old_path,commit_seq) WHERE old_path IS NOT NULL;
 CREATE TABLE IF NOT EXISTS event_targets(
  seq INTEGER NOT NULL, resource TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(seq,resource,path)
 ) STRICT;

@@ -28,7 +28,7 @@ pub struct MessageCount {
     pub total: Option<i64>,
     pub latest_ms: Option<i64>,
     pub seq: Option<i64>,
-    pub subtree_sig: Option<String>,
+    pub membership_rev: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,7 +232,7 @@ impl ResourceRow {
             total: v["messages"]["total"].as_i64(),
             latest_ms: v["messages"]["latest_ms"].as_i64(),
             seq: v["messages"]["seq"].as_i64(),
-            subtree_sig: v["messages"]["subtree_sig"].as_str().map(ToOwned::to_owned),
+            membership_rev: v["messages"]["membership_rev"].as_i64(),
         };
         let workflow = v.get("workflow").and_then(WorkflowRow::parse);
         Some(Self {
@@ -369,8 +369,7 @@ pub struct ChatState {
     pub loading_older: bool,
     pub loaded: bool,
     pub error: Option<String>,
-    pub subtree_sig: Option<String>,
-    pub replace_on_next_snapshot: bool,
+    pub membership_rev: Option<i64>,
 }
 
 impl ChatState {
@@ -382,8 +381,7 @@ impl ChatState {
         self.loading_older = false;
         self.loaded = false;
         self.error = None;
-        self.subtree_sig = None;
-        self.replace_on_next_snapshot = false;
+        self.membership_rev = None;
     }
 
     pub fn oldest_seq(&self) -> Option<i64> {
@@ -746,11 +744,10 @@ impl Model {
             let newly_appended = prev_max_seq
                 .map(|max_old| rows.iter().filter(|m| m.seq > max_old).count())
                 .unwrap_or(0);
-            if self.chat.replace_on_next_snapshot {
-                // A move or deletion changed this folder's subtree membership;
-                // discard any previously loaded older history so moved-out
-                // messages below the snapshot window cannot linger.
-                self.chat.replace_on_next_snapshot = false;
+            let is_reset = change["reset"].as_bool().unwrap_or(false);
+            if is_reset {
+                // Server signalled a subtree membership change (move/delete);
+                // replace all loaded messages so moved-out older rows cannot linger.
                 self.chat.messages.clear();
                 self.chat.merge_rows(rows);
                 self.chat.more_older = snapshot_more;
@@ -785,30 +782,16 @@ impl Model {
                 }
             }
             self.chat.through = change["through"].as_i64();
+            if let Some(rev) = change["membership_rev"].as_i64() {
+                self.chat.membership_rev = Some(rev);
+            }
             self.chat.loading_older = false;
             self.chat.loaded = true;
             self.chat.error = None;
             effect.chat_snapshot = true;
         } else if let Some(items) = change["append"].as_array() {
             let rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
-            let existing_seqs: BTreeSet<i64> = self.chat.messages.iter().map(|m| m.seq).collect();
-            let newly_added_seqs: Vec<i64> = rows
-                .iter()
-                .map(|m| m.seq)
-                .filter(|s| !existing_seqs.contains(s))
-                .collect();
             let added = self.chat.merge_rows(rows);
-            if !newly_added_seqs.is_empty()
-                && let Some((mut total, mut max_seq, mut sum_seq)) =
-                    self.chat.subtree_sig.as_deref().and_then(parse_subtree_sig)
-            {
-                for s in newly_added_seqs {
-                    total += 1;
-                    max_seq = max_seq.max(s);
-                    sum_seq += s;
-                }
-                self.chat.subtree_sig = Some(format!("{total}:{max_seq}:{sum_seq}"));
-            }
             if let Some(t) = change["through"].as_i64() {
                 self.chat.through = Some(t);
             }
@@ -1080,43 +1063,6 @@ pub fn messages_query(
         q["before"] = json!(seq);
     }
     q
-}
-
-/// Parse a server `messages.subtree_sig` (`"{total}:{max_seq}:{sum_seq}"`).
-pub fn parse_subtree_sig(s: &str) -> Option<(i64, i64, i64)> {
-    let mut parts = s.split(':');
-    let total = parts.next()?.parse().ok()?;
-    let max_seq = parts.next()?.parse().ok()?;
-    let sum_seq = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((total, max_seq, sum_seq))
-}
-
-/// Returns true when `new` is strictly a tail append of one or more brand-new
-/// messages (`seq > old_max`) on top of `old`, with no moves, deletions, or
-/// older messages inserted.
-pub fn is_pure_tail_append(old: Option<&str>, new: Option<&str>) -> bool {
-    let (Some(o), Some(n)) = (
-        old.and_then(parse_subtree_sig),
-        new.and_then(parse_subtree_sig),
-    ) else {
-        return false;
-    };
-    let (old_total, old_max, old_sum) = o;
-    let (new_total, new_max, new_sum) = n;
-    let delta_total = new_total - old_total;
-    let delta_sum = new_sum - old_sum;
-    if delta_total <= 0 || new_max <= old_max {
-        return false;
-    }
-    if delta_total == 1 {
-        delta_sum == new_max
-    } else {
-        delta_sum > old_max.saturating_mul(delta_total)
-            && delta_sum <= new_max.saturating_mul(delta_total)
-    }
 }
 
 /// Compute relative label for a message's resource targets when viewing a folder or root.

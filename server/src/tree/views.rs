@@ -133,6 +133,7 @@ impl Tree {
                     items,
                     more: paths.len() > limit,
                     through: None,
+                    membership_rev: None,
                 });
             }
             Query::Search { text, path, .. } => self.action(Action::Search(Box::new(Search {
@@ -199,19 +200,19 @@ impl Tree {
                 WHERE t.resource=?1 AND e.type='message' AND (?2 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?2)))")?
                 .query_row(params![n.id,self.senders()],|r|Ok(json!({"count":r.get::<_,i64>(0)?,"latest_ms":r.get::<_,Option<i64>>(1)?,"seq":r.get::<_,Option<i64>>(2)?})))?;
             if n.dir() {
-                let (total, max_seq, sum_seq): (i64, i64, i64) = if p == "/" {
+                let total: i64 = if p == "/" {
                     self.db
                         .prepare_cached(
-                            "SELECT count(*), coalesce(max(e.seq), 0), coalesce(sum(e.seq), 0) FROM events e
+                            "SELECT count(*) FROM events e
                             WHERE e.type='message' AND (?1 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?1)))",
                         )?
-                        .query_row(params![self.senders()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .query_row(params![self.senders()], |r| r.get(0))?
                 } else {
                     let lo = format!("{p}/");
                     let hi = format!("{p}0");
                     self.db
                         .prepare_cached(
-                            "SELECT count(DISTINCT t.seq), coalesce(max(t.seq), 0), coalesce(sum(DISTINCT t.seq), 0)
+                            "SELECT count(DISTINCT t.seq)
                             FROM resources r
                             JOIN event_targets t ON t.resource = r.id
                             JOIN events e ON e.seq = t.seq
@@ -219,12 +220,10 @@ impl Tree {
                               AND e.type='message'
                               AND (?4 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?4)))",
                         )?
-                        .query_row(params![p, lo, hi, self.senders()], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                        })?
+                        .query_row(params![p, lo, hi, self.senders()], |r| r.get(0))?
                 };
                 messages["total"] = json!(total);
-                messages["subtree_sig"] = json!(format!("{total}:{max_seq}:{sum_seq}"));
+                messages["membership_rev"] = json!(subtree_membership_rev(&self.db, p)?);
             }
             row["messages"] = messages;
         }
@@ -312,6 +311,7 @@ impl Tree {
             sql.push_str(" AND created_ms<?");
             args.push(n.into());
         }
+        let mut subtree_path: Option<String> = None;
         if let Some(to) = s.to.as_deref() {
             let to = self.local(to)?;
             if valid(to, "iam-", 5) {
@@ -335,6 +335,7 @@ impl Tree {
                         // (including direct messages and messages to deleted files).
                     }
                     Some(p) => {
+                        subtree_path = Some(p.to_string());
                         let lo = format!("{p}/");
                         let hi = format!("{p}0");
                         sql.push_str(
@@ -426,6 +427,34 @@ impl Tree {
                 messages::attribute(&reg, v)?;
             }
         }
-        Page::stream(items, more, after, head, "seq")
+        let mut page = Page::stream(items, more, after, head, "seq")?;
+        if let Some(ref p) = subtree_path {
+            page.membership_rev = Some(subtree_membership_rev(&self.db, p)?);
+        }
+        Ok(page)
     }
+}
+
+/// Latest commit sequence that moved or deleted a resource into, out of, or
+/// within folder `p`. New messages, content edits, and newly created files do
+/// not change this revision.
+fn subtree_membership_rev(db: &Connection, p: &str) -> Result<i64> {
+    if p == "/" {
+        return Ok(0);
+    }
+    let lo = format!("{p}/");
+    let hi = format!("{p}0");
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce(max(commit_seq), 0) FROM (
+                SELECT max(commit_seq) AS commit_seq FROM changes
+                WHERE (path=?1 OR (path>=?2 AND path<?3))
+                  AND old_path IS NOT NULL AND old_path!=path
+                UNION ALL
+                SELECT max(commit_seq) AS commit_seq FROM changes
+                WHERE (old_path=?1 OR (old_path>=?2 AND old_path<?3))
+                  AND (path IS NULL OR path!=old_path)
+            )",
+        )?
+        .query_row(params![p, lo, hi], |r| r.get(0))?)
 }

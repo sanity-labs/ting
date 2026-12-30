@@ -271,6 +271,7 @@ pub struct Page {
     pub items: Vec<Value>,
     pub more: bool,
     pub through: Option<i64>,
+    pub membership_rev: Option<i64>,
 }
 impl Page {
     pub fn state(mut items: Vec<Value>, limit: usize) -> Self {
@@ -280,6 +281,7 @@ impl Page {
             items,
             more,
             through: None,
+            membership_rev: None,
         }
     }
     // Latest windows and backward pages come from descending scans.
@@ -308,6 +310,7 @@ impl Page {
             items,
             more,
             through: Some(through),
+            membership_rev: None,
         })
     }
 }
@@ -385,5 +388,6 @@ fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
         items: std::mem::take(result["items"].as_array_mut().unwrap()),
         more: result["next"].is_string(),
         through: None,
+        membership_rev: None,
     })
 }

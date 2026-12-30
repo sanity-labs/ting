@@ -101,6 +101,7 @@ struct View {
     forward: Option<Query>,
     // Streams retain only a forward position. State views retain a bounded window.
     seen: Option<i64>,
+    membership_rev: Option<i64>,
     state: Option<Vec<Value>>,
     more: bool,
     bytes: usize,
@@ -158,6 +159,7 @@ impl Views {
                 forward: query.stream().map(|_| query.forward_batch()),
                 query,
                 seen: None,
+                membership_rev: None,
                 state: None,
                 more: false,
                 bytes: 0,
@@ -219,6 +221,39 @@ impl Views {
                         self.map.remove(&name);
                     }
                     Ok(p) => {
+                        if let Some(rev) = p.membership_rev
+                            && v.membership_rev.is_some_and(|prev| prev != rev)
+                        {
+                            // Subtree membership changed (move/delete): re-read
+                            // a fresh full snapshot and emit with `reset: true`.
+                            match query::batch(app, req, &group, &[(&v.query, None)]) {
+                                Ok(mut fresh) => {
+                                    if let Some(Ok(fp)) = fresh.pop()
+                                        && let Some(n) = fp.through
+                                    {
+                                        v.seen = Some(n);
+                                        v.membership_rev = fp.membership_rev;
+                                        let mut change = json!({
+                                            "view": name,
+                                            "snapshot": fp.items,
+                                            "through": n,
+                                            "more": fp.more,
+                                            "reset": true
+                                        });
+                                        if let Some(r) = fp.membership_rev {
+                                            change["membership_rev"] = json!(r);
+                                        }
+                                        changes.push(change);
+                                    }
+                                }
+                                Err(e) if e.0 == 401 => return Err(e),
+                                Err(e) => {
+                                    changes.push(json!({"view":name,"error":e.1,"message":e.2,"closed":true}));
+                                    self.map.remove(&name);
+                                }
+                            }
+                            continue;
+                        }
                         if p.through.is_none() {
                             retained -= v.bytes;
                             v.bytes = p.items.iter().map(|row| row.to_string().len()).sum();
@@ -269,9 +304,16 @@ fn ids(rows: &[Value]) -> Vec<&str> {
 impl View {
     fn apply(&mut self, name: &str, p: Page) -> Option<Value> {
         if let Some(n) = p.through {
+            if p.membership_rev.is_some() {
+                self.membership_rev = p.membership_rev;
+            }
             let first = self.seen.replace(n).is_none();
             if first && self.query.stream()?.after.is_none() {
-                return Some(json!({"view":name,"snapshot":p.items,"through":n,"more":p.more}));
+                let mut change = json!({"view":name,"snapshot":p.items,"through":n,"more":p.more});
+                if let Some(rev) = p.membership_rev {
+                    change["membership_rev"] = json!(rev);
+                }
+                return Some(change);
             }
             return (first || !p.items.is_empty())
                 .then(|| json!({"view":name,"append":p.items,"through":n,"more":p.more}));

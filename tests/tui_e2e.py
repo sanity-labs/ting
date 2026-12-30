@@ -624,6 +624,56 @@ class TuiE2E(unittest.TestCase):
         })["items"]
         self.assertEqual(len(sub_msgs), 1)
 
+    def test_live_subtree_chat_reset_on_moves_and_deletes(self):
+        # Set up /mv (closed folder) and /src with older and newer messages.
+        self.call(
+            "exec",
+            "--in",
+            self.ting_id,
+            "mkdir -p /mv /src/sub && echo a > /src/older.md && echo b > /mv/base.md && echo c > /src/newer.md && echo d > /src/sub/deep.md",
+            identity="seed:luca",
+        )
+        self.call("send", "--in", self.ting_id, "--to", "/src/older.md", "--tldr", "older-from-src", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/mv/base.md", "--tldr", "mv-base-msg", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/src/newer.md", "--tldr", "newer-from-src-1", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/src/newer.md", "--tldr", "newer-from-src-2", identity="seed:luca")
+        self.call("send", "--in", self.ting_id, "--to", "/src/sub/deep.md", "--tldr", "deep-sub-msg", identity="seed:luca")
+
+        tui = self.spawn_tui(cols=120, rows=40)
+        tui.wait_for("▸ mv")
+        # Navigate to closed /mv (2 rows below /: design, then mv).
+        tui.send("\x1b[B\x1b[B")
+        tui.wait_for("mv-base-msg")
+
+        # 1. Move in a file whose messages are NEWER than /mv's: server sends
+        #    `reset: true` and the open chat updates immediately.
+        self.call("exec", "--in", self.ting_id, "mv /src/newer.md /mv/newer.md", identity="seed:luca")
+        tui.wait_for("newer-from-src-1")
+        tui.wait_for("newer-from-src-2")
+
+        # 2. Move in a file whose message is OLDER than /mv's.
+        self.call("exec", "--in", self.ting_id, "mv /src/older.md /mv/older.md", identity="seed:luca")
+        tui.wait_for("older-from-src")
+
+        # 3. Move in a subfolder (/src/sub -> /mv/sub).
+        self.call("exec", "--in", self.ting_id, "mv /src/sub /mv/sub", identity="seed:luca")
+        tui.wait_for("deep-sub-msg")
+
+        # 4. Move out /mv/newer.md -> its messages disappear immediately.
+        self.call("exec", "--in", self.ting_id, "mv /mv/newer.md /src/newer.md", identity="seed:luca")
+        tui.wait_absent("newer-from-src-1")
+        tui.wait_absent("newer-from-src-2")
+
+        # 5. Delete /mv/older.md -> its message disappears immediately.
+        self.call("exec", "--in", self.ting_id, "rm /mv/older.md", identity="seed:luca")
+        tui.wait_absent("older-from-src")
+        # Remaining messages stay visible.
+        tui.wait_for("mv-base-msg")
+        tui.wait_for("deep-sub-msg")
+
+        tui.send("q")
+        self.assertEqual(tui.wait_exit(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
