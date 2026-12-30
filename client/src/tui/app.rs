@@ -478,13 +478,6 @@ impl App {
                                 self.composer.clear();
                             }
                             self.drafts.remove(&draft_key);
-                            if self
-                                .notice
-                                .as_ref()
-                                .is_some_and(|n| !n.is_error || n.text.starts_with("Send"))
-                            {
-                                self.notice = None;
-                            }
                         } else if let Some(d) = self.drafts.get_mut(&draft_key) {
                             d.sending = false;
                             d.pending_key = None;
@@ -492,7 +485,13 @@ impl App {
                                 d.text.clear();
                             }
                         }
-                        self.notice = None;
+                        if self
+                            .notice
+                            .as_ref()
+                            .is_some_and(|n| n.text.starts_with("Send"))
+                        {
+                            self.notice = None;
+                        }
                     }
                     Err(reason) => {
                         // Keep the draft and its idempotency key so retrying reuses it.
