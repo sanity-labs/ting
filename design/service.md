@@ -243,6 +243,7 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `GET /feed/subscriptions` | List active subscriptions. Filter by `ting` and `matching`. |
 | `POST /tings/{ting_id}/subscriptions` | Send `{"op":"subscribe","target":"/docs/**","because":"Review docs"}` or `{"op":"unsubscribe","id":"sub-abc123456789"}`. |
 | `POST /tings/{ting_id}/exec`, `POST /tings/{ting_id}/copy` | Execute a script or copy files within this ting. |
+| `GET`/`HEAD`/`PUT`/`DELETE /tings/{ting_id}/files/{path}`, `POST /tings/{ting_id}/files` | [Read, write, delete or batch-commit files](files.md) with ETags and preconditions. |
 | `/tings/{ting_id}/transfers` | [Prepare, stream, resume and commit copies](large-files.md#http-and-recovery). |
 | `GET /feed`, `GET /feed?ting={ting_id}` | Page through event summaries across the actor ledger or in one ting. See [filters](routing.md#one-ledger-across-tings). |
 | `POST /query`, WebSocket `/live` | Read or observe [views](live.md). |

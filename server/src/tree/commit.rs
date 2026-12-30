@@ -436,6 +436,26 @@ impl Tree {
         Ok(None)
     }
     fn digest(&self, req: &Call) -> String {
+        if let Some(digest) = &req.digest {
+            return digest.clone();
+        }
+        if req.method == "POST"
+            && matches!(
+                req.path.split('/').collect::<Vec<_>>().as_slice(),
+                ["tings", _, "files"]
+            )
+        {
+            return hex(&hash(
+                &json!([
+                    "files",
+                    req.method,
+                    req.path,
+                    req.body,
+                    hex(&hash(&req.token))
+                ])
+                .to_string(),
+            ));
+        }
         hex(&hash(
             &json!([req.path, req.body, hex(&hash(&req.token))]).to_string(),
         ))
@@ -455,10 +475,17 @@ impl Tree {
         let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
+        let transfer_commit = req.is_some_and(|r| {
+            r.method == "POST"
+                && matches!(
+                    r.path.split('/').collect::<Vec<_>>().as_slice(),
+                    ["tings", _, "transfers", _, "commit"]
+                )
+        });
         if let Some(req) = req
             && self.actions.is_empty()
             && self.staged.is_empty()
-            && !req.path.ends_with("/commit")
+            && !transfer_commit
         {
             access(&*self.app.db()?, req, &self.ting, &self.actor)?;
             return Ok(out);
@@ -528,6 +555,16 @@ impl Tree {
                 out["version"] = json!(seq);
                 if out.get("revision").is_some() {
                     out["revision"] = json!(seq);
+                }
+                if let Some(files) = out.get_mut("files").and_then(Value::as_array_mut) {
+                    for file in files {
+                        if file["path"]
+                            .as_str()
+                            .is_some_and(|p| self.staged.contains_key(p))
+                        {
+                            file["revision"] = json!(seq);
+                        }
+                    }
                 }
                 if key.is_some() {
                     tx.execute(

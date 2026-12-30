@@ -42,12 +42,13 @@ export async function proof(method,authority,path,headers,body="",base) {
   if (!id || id==="*") return {};
   const k = pair(id,base);
   const result={"x-ting-keys":k.public};
-  if (!(method==="PATCH" && path.endsWith("/data")))
+  if (!(method==="PATCH" && /^\/v1\/tings\/[^/]+\/transfers\/[^/]+\/data$/.test(path.split("?")[0])))
     result["content-digest"]="sha-256=:"+digest(body,"base64")+":";
   Object.assign(h,result);
   const fields={"@method":method,"@authority":authority,"@request-target":path};
   for (const name of ["authorization","x-ting-identity","x-ting-session","x-ting-harness",
-    "x-ting-external","x-ting-lease","idempotency-key","range","upload-offset","x-ting-keys","content-digest"])
+    "x-ting-external","x-ting-lease","idempotency-key","range","upload-offset",
+    "if-match","if-none-match","x-ting-keys","content-digest"])
     if (name in h) fields[name]=h[name];
   const params='("'+Object.keys(fields).join('" "')+'");created='+Math.floor(Date.now()/1000)+
     ';nonce="'+randomBytes(16).toString("hex")+'";alg="ed25519";tag="ting-v1"';
@@ -58,7 +59,8 @@ export async function proof(method,authority,path,headers,body="",base) {
   return result;
 }
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const {method,path,headers,body}=JSON.parse(readFileSync(0));
+  const {method,path,headers,body,body_b64}=JSON.parse(readFileSync(0));
   const base=process.env.TING_URL;
-  console.log(JSON.stringify(await proof(method,new URL(base).host,path,headers,body,base)));
+  const payload=body_b64!==undefined?Buffer.from(body_b64,"base64"):body;
+  console.log(JSON.stringify(await proof(method,new URL(base).host,path,headers,payload,base)));
 }

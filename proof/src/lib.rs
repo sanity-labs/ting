@@ -16,6 +16,8 @@ pub const FIELDS: &[&str] = &[
     "idempotency-key",
     "range",
     "upload-offset",
+    "if-match",
+    "if-none-match",
     "x-ting-keys",
     "content-digest",
 ];
@@ -114,5 +116,77 @@ impl Request<'_> {
             .verify(base.as_bytes(), &sig)
             .ok()?;
         Some((created + 60, nonce))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn condition_headers_are_covered_in_order_and_omitted_when_absent() {
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let keys = public_keys(&key, [9; 32]);
+        let req = Request {
+            method: "PUT",
+            authority: "127.0.0.1:7744",
+            target: "/v1/tings/t-12345/files/a.txt",
+        };
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut h = BTreeMap::from([
+            ("authorization", "Bearer tok".to_owned()),
+            ("x-ting-keys", keys.clone()),
+            ("content-digest", digest_header(b"hello")),
+        ]);
+        let (input_plain, sig_plain) =
+            req.sign(|k| h.get(k).map(String::as_str), &key, 1000, nonce);
+        assert_eq!(
+            input_plain,
+            "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-keys\" \"content-digest\");created=1000;nonce=\"0123456789abcdef0123456789abcdef\";alg=\"ed25519\";tag=\"ting-v1\""
+        );
+        h.insert("signature-input", input_plain);
+        h.insert("signature", sig_plain);
+        assert_eq!(
+            req.verify(|k| h.get(k).map(String::as_str), 1000),
+            Some((1060, nonce))
+        );
+
+        let mut hc = BTreeMap::from([
+            ("authorization", "Bearer tok".to_owned()),
+            ("upload-offset", "0".to_owned()),
+            ("if-match", "\"deadbeef\"".to_owned()),
+            ("if-none-match", "*".to_owned()),
+            ("x-ting-keys", keys),
+            ("content-digest", digest_header(b"hello")),
+        ]);
+        let (input, sig) = req.sign(|k| hc.get(k).map(String::as_str), &key, 1000, nonce);
+        assert!(
+            input.contains(
+                "\"upload-offset\" \"if-match\" \"if-none-match\" \"x-ting-keys\" \"content-digest\""
+            ),
+            "unexpected input: {input}"
+        );
+        hc.insert("signature-input", input);
+        hc.insert("signature", sig);
+        assert_eq!(
+            req.verify(|k| hc.get(k).map(String::as_str), 1000),
+            Some((1060, nonce))
+        );
+
+        // Tampering with or stripping if-match fails verification.
+        let mut tampered = hc.clone();
+        tampered.insert("if-match", "\"other\"".to_owned());
+        assert!(
+            req.verify(|k| tampered.get(k).map(String::as_str), 1000)
+                .is_none()
+        );
+
+        let mut stripped = hc.clone();
+        stripped.remove("if-match");
+        assert!(
+            req.verify(|k| stripped.get(k).map(String::as_str), 1000)
+                .is_none()
+        );
     }
 }
