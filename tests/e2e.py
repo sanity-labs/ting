@@ -743,7 +743,13 @@ echo after >>/docs/a.md
             finally:
                 conn.close()
 
+        self.call("update", self.ting_id, "--slug", "files")
+        base = "tings/files/transfers"
         src = prepare(source="/source")
+        self.call("update", self.ting_id, "--slug", "documents")
+        self.assertIn("Use 'documents'", raw(src, "HEAD", 200)[1]["X-Ting-Warning"])
+        self.assertIn("Use 'documents'", raw(src, "GET", 200)[1]["X-Ting-Warning"])
+        base = "tings/documents/transfers"
         self.call("exec", "echo newer >/source", actor="b")
         raw(src, "GET", 404, actor="codex:b")
         self.assertEqual(raw(src, "GET", 206, Range="bytes=1-2")[0], data[1:3])
@@ -2486,6 +2492,159 @@ BODY
         body = self.call("read", reference, "--session", second["session"])["body"]
         self.assertTrue(body.endswith("$TOKEN placeholders.\n"))
 
+    def slug_cli(self, *args, actor="a", error=False):
+        p = subprocess.run(
+            [BIN / "ting", *args], input="", text=True, capture_output=True,
+            env=dict(self.env, CODEX_THREAD_ID=actor), timeout=8,
+        )
+        self.assertEqual(bool(p.returncode), error, (args, p.stdout, p.stderr))
+        return p
+
+    def test_slug_lifecycle(self):
+        first = self.ting_id
+        self.assertIsNone(self.call("read", first)["slug"])
+        self.assertIn(first, self.slug_cli("list").stdout)
+        second = self.call("create", "--title", "Engineering", "--slug", "eng")
+        self.assertEqual(second["slug"], "eng")
+        self.assertEqual(self.call("read", "eng"), second)
+        self.call("update", "eng", "--slug", "engineering", "--description", "Main")
+        self.call("update", "engineering", "--title", "New title")
+        for name in ("eng", "engineering"):
+            self.call("update", first, "--title", "Overwritten", "--slug", name, error="409")
+            self.call("create", "--title", "Collision", "--slug", name, error="409")
+        self.assertEqual(self.call("read", first)["title"], "Review")
+        self.assertEqual(len(self.call("list")["items"]), 2)
+        p = self.slug_cli("--json", "read", "eng")
+        self.assertIn("'eng' is deprecated. Use 'engineering'", p.stderr)
+        self.assertEqual(json.loads(p.stdout)["slug"], "engineering")
+        self.assertEqual(json.loads(p.stdout)["id"], second["id"])
+        self.assertTrue(self.slug_cli("read", "eng").stdout.startswith("engineering "))
+        self.assertNotIn(second["id"], self.slug_cli("list").stdout)
+        changed = self.slug_cli("update", "eng", "--slug", "team")
+        self.assertIn("Use 'team'", changed.stderr)
+        reclaimed = self.slug_cli("update", "eng", "--slug", "eng")
+        self.assertIn("was deprecated", reclaimed.stderr)
+        self.assertEqual(self.slug_cli("read", "eng").stderr, "")
+        self.assertIn("deprecated", self.slug_cli("read", "engineering").stderr)
+        self.call("update", "eng", "--slug", "eng")
+        self.call("archive", "engineering")
+        stop(self.server)
+        self.start_server()
+        self.assertEqual(self.call("read", "engineering")["state"], "archived")
+        self.assertEqual(self.call("list", "--archived")["items"][0]["slug"], "eng")
+        for name in ("eng", "engineering"):
+            self.call("update", first, "--slug", name, error="409")
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            self.assertEqual(db.execute("SELECT slug,ting_id FROM ting_slugs ORDER BY slug").fetchall(),
+                             [("eng", second["id"]), ("engineering", second["id"]), ("team", second["id"])])
+
+    def test_slug_validation_and_concurrent_claim(self):
+        for slug in ["", "BAD", "not ok", "déjà", ".", "x.y", "a/b", "a:b", "x_y",
+                     "-a", "a-", "a--b", "123", "subscribed", "t-12345", "t-a1bc2", "res-abcd1234",
+                     "x" * 64, None, 123, {}, []]:
+            with self.subTest(slug=slug):
+                self.http("POST", "tings", {"slug": slug, "title": "Invalid"}, code=422)
+                self.http("PATCH", "tings/" + self.ting_id, {"slug": slug}, code=422)
+        self.call("update", self.ting_id, "--slug", "x" * 63)
+        self.call("read", "unknown", error="404")
+
+        def claim(n):
+            return self.http("POST", "tings", {"title": str(n), "slug": "release-3"}, code=(200, 409))
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(claim, range(12)))
+        self.assertEqual([r for r in results if "id" in r], [self.call("read", "release-3")])
+        self.assertEqual(len(self.call("list")["items"]), 2)
+        self.assertEqual(len(list((Path(self.tmp) / "tings").glob("*.sqlite"))), 2)
+
+    def test_slug_migrate_registry(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("exec", "echo retained >/note", actor="a")
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            db.executescript("DROP TABLE ting_slugs; ALTER TABLE tings DROP COLUMN slug; PRAGMA user_version=10;")
+        self.start_server()
+        self.assertIsNone(self.call("status", actor="a")["joined"][0]["slug"])
+        self.call("update", self.ting_id, "--slug", "notes")
+        self.assertEqual(self.call("exec", "--in", "notes", "cat /note", actor="a")["stdout"], "retained\n")
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (11,))
+
+    def test_slug_selectors_and_rendering(self):
+        first = self.ting_id
+        self.call("update", first, "--slug", "review")
+        second = self.call("create", "--title", "Archive", "--slug", "store")["id"]
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+        self.connect("a", "review", "store")
+        self.assertEqual({r["id"] for r in run("status")["joined"]}, {first, second})
+        self.assertIn("review", self.slug_cli("status").stdout)
+        self.assertIn("review", run("exec", "pwd", error="--in"))
+        run("exec", "echo special >/note", env={"TING_IN": "review"})
+        self.assertEqual(run("meta", "--in", first, "review:/note")["reference"], first + ":/note")
+        self.assertEqual(run("meta", "--in", "review", first + ":/note")["path"], "/note")
+        run("meta", "--in", "review", "store:/note", error="Conflicting ting")
+        run("cp", "review:/note", first + ":/copy")
+        run("cp", "review:/copy", "store:/copy")
+        self.assertEqual(run("exec", "--in", "store", "cat /copy")["stdout"], "special\n")
+        self.assertIn("review:/note", self.slug_cli("search", "special", "review:/note").stdout)
+        task = run("workflow", "start", "review:/note")
+        self.assertIn("review:" + task["id"], self.slug_cli("workflow", "show", "review:" + task["id"]).stdout)
+        self.assertTrue(run("history", "review:/note")["items"])
+        sub = run("feed", "subscribe", "review:/note")
+        self.assertEqual(run("feed", "subscriptions", "--in", first, "--matching", "review:/note")["items"][0]["id"], sub["id"])
+        self.assertIn("review." + sub["id"], self.slug_cli("feed", "subscriptions").stdout)
+        run("feed", "unsubscribe", "review." + sub["id"])
+        self.call("update", first, "--slug", "final")
+        shell = run("exec", "--in", "final", "ting meta review:/note")
+        self.assertIn("deprecated", shell["stderr"])
+        self.assertIn("final:/note", shell["stdout"])
+        self.assertIn("another ting", self.slug_cli("exec", "--in", first, "ting meta store:/copy", error=True).stderr)
+        self.assertIn("deprecated", self.slug_cli("meta", "review:/missing", error=True).stderr)
+        self.assertTrue(run("list", "actors", "--in", "review")["items"])
+        self.assertEqual(run("leave", "review")["joined"][0]["id"], second)
+
+    def test_slug_delivery_and_permissions(self):
+        first = self.ting_id
+        self.call("update", first, "--slug", "old")
+        self.call("join", "old", actor="a")
+        self.call("join", "old", actor="b")
+        self.call("exec", "echo hello >/note", actor="a")
+        sub = self.call("feed", "subscribe", "old:/note", actor="b")
+        token = self.restrict(identity="codex:a", tings=["old"], actions=["resource.read"])
+        args = ["--tldr", "literal old:/note", "--request-id", "one"]
+        msg = self.call("send", "--to", "old:/note", *args, actor="a")
+        self.assertEqual(msg["reference"], first + "." + msg["id"])
+        self.call("update", "old", "--slug", "new")
+        self.assertEqual(self.call("send", "--to", "new:/note", *args, actor="a"), msg)
+        self.assertEqual(self.http("GET", "tings/new", token=token)["id"], first)
+        self.http("PATCH", "tings/new", {"slug": "stolen"}, token=token, code=403)
+        self.http("GET", "tings/old", token=self.restrict(), code=404)
+        self.http("GET", "tings/old", token="invalid", code=401)
+        self.assertEqual(self.http("POST", "query", {"type":"messages","ting":"old"}, token=token)["items"][0]["id"], msg["id"])
+        conn = self.http("POST", "connect", {"instance":"slug", "tings":["new"]}, identity="codex:b")
+        brief = self.http("GET", "connection/events?view=brief", identity="codex:b", **{"X-Ting-Lease":conn["lease"]})["text"]
+        for ref in ["new:/note", "new." + msg["id"], "new." + sub["id"], "literal old:/note"]:
+            self.assertIn(ref, brief)
+        self.assertNotIn(first, brief)
+        for cmd in [("feed", "--in", "old"), ("feed", "show", "1"),
+                    ("messages", "--to", "new:/note"), ("read", "old." + msg["id"])]:
+            p = self.slug_cli(*cmd, actor="b")
+            self.assertIn("new." + msg["id"], p.stdout)
+            self.assertIn("new:/note", p.stdout)
+            self.assertIn("literal old:/note", p.stdout)
+            self.assertNotIn(first, p.stdout)
+        reply = self.slug_cli("send", "--reply", "old." + msg["id"], "--tldr", "answer", actor="b")
+        self.assertIn("deprecated", reply.stderr)
+        self.assertTrue(reply.stdout.startswith("new.msg-"))
+        self.assertIn("Reply to new." + msg["id"], self.slug_cli("read", reply.stdout.strip()).stdout)
+        self.assertEqual(self.call("feed", "poll", "--in", "old", actor="b")["events"][0]["ting"], first)
+        self.call("leave", "new", actor="b")
+        reader = self.restrict(identity="codex:b", tings="subscribed")
+        self.assertEqual(self.http("GET", "feed?ting=new", token=reader)["items"][0]["id"], msg["id"])
+        self.assertEqual(self.http("GET", "tings/new/events/" + msg["id"], token=reader)["id"], msg["id"])
+        self.http("GET", "tings/new", token=reader, code=403)
+
     def test_ting_selection(self):
         first = self.ting_id
         second = self.call("create", "--title", "Release review")["id"]
@@ -2562,7 +2721,7 @@ BODY
     def test_registry_requires_fresh_directory(self):
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (11,))
             db.execute("PRAGMA user_version=9")
         attempt = subprocess.run(
             [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],

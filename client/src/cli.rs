@@ -80,6 +80,9 @@ pub enum Edit {
 
 #[derive(Args)]
 pub struct Details {
+    /// Optional installation-wide slug, e.g. release-review
+    #[arg(long)]
+    pub slug: Option<String>,
     /// Display title, up to 256 characters
     #[arg(long)]
     pub title: String,
@@ -296,7 +299,7 @@ pub enum Cmd {
         after_help = "Native delivery starts with one brief, then batches live events for up to a minute. See ting skill connect."
     )]
     Connect {
-        /// Ting IDs to replace visible joins. Omit to resume
+        /// Ting slugs or IDs to replace visible joins. Omit to resume
         #[arg(value_name = "TING")]
         tings: Vec<String>,
         #[command(flatten)]
@@ -307,14 +310,14 @@ pub enum Cmd {
     },
     /// Add a ting to saved joins without restarting
     Join {
-        /// Ting ID (t-12345). Use ting feed subscribe for files and folders
+        /// Ting slug or ID (t-12345). Use ting feed subscribe for files and folders
         id: String,
         #[command(flatten)]
         profile: Profile,
     },
     /// Pause new arrivals from a ting. Copies already in the feed stay eligible
     Leave {
-        /// Ting (t-12345). Delivered copies survive
+        /// Ting slug or ID (t-12345). Delivered copies survive
         id: String,
     },
     /// List tings (default) or actors
@@ -331,10 +334,13 @@ pub enum Cmd {
     /// Create a ting
     Create(Details),
     /// Change ting details or connection instructions
-    #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["title","description","welcome"]))]
+    #[command(group = clap::ArgGroup::new("changes").required(true).multiple(true).args(["slug","title","description","welcome"]))]
     Update {
-        /// Ting (t-12345)
+        /// Ting slug or ID (t-12345)
         id: String,
+        /// Set the local slug. Previous slugs stay reserved and warn on use
+        #[arg(long)]
+        slug: Option<String>,
         /// New display title
         #[arg(long)]
         title: Option<String>,
@@ -347,7 +353,7 @@ pub enum Cmd {
     },
     /// Browse ting correspondence including direct messages (ting skill messages)
     Messages {
-        /// Ting ID (or TING_IN, or the only joined ting)
+        /// Ting slug or ID (or TING_IN, or the only joined ting)
         #[arg(long = "in")]
         ting: Option<String>,
         /// Sender IAM
@@ -386,7 +392,7 @@ pub enum Cmd {
         after_help = "ting send --in t-12345 --to iam-7h2k9 --tldr 'Ready?'\nting send --to /reports --tldr 'Results' < report.md\nting send --reply 42 --tldr 'Done'\nSee ting skill send for routing and retries."
     )]
     Send {
-        /// Ting ID. Defaults to target ting, TING_IN or sole join
+        /// Ting slug or ID. Defaults to target ting, TING_IN or sole join
         #[arg(long = "in", conflicts_with = "reply")]
         ting: Option<String>,
         /// Actor, file, folder or stable resource ID. Repeat for multiple targets
@@ -443,7 +449,7 @@ pub enum Cmd {
     },
     /// Fetch an event with its body or inspect a ting
     Read {
-        /// Qualified event such as t-12345.msg-123456789abc or a ting ID. For ordinals use feed show
+        /// Qualified event such as t-12345.msg-123456789abc or a ting slug or ID. For ordinals use feed show
         reference: String,
     },
     /// Issue a restricted token or run a child with it

@@ -9,6 +9,8 @@ ting --identity app:reviewer feed subscribe t-12345:/checks
 ting restricted --identity app:reviewer --ting subscribed --action resource.read --users iam-7h2k9 --action message.send --expires 24h -- claude
 ```
 
+A fixed `--ting` accepts a slug or ID. Slugs resolve to permanent IDs when issuing the token.
+
 The worker runs `ting connect` to resume the joins you manage. This grant
 allows reading the entire joined tree and posting to its resources. Repeat
 `--users` for each IAM the worker may address directly. The child gets a replacement `TING_TOKEN`. Isolate other

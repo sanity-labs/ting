@@ -15,12 +15,14 @@ Each ting has a versioned tree of text and binary files. Run Unix commands with 
 
 ## Work in a ting
 
-Find a ting with `ting list` or create one with `ting create --title "Release review"`. Join with the same identity you will use for edits. Replace `t-12345` below with the ID from the result.
+Find a ting with `ting list` or create one with `ting create --title "Release review" --slug review`. Join with the same identity you will use for edits.
 
-For work in one ting, use `--in t-12345` or a qualified path like `t-12345:/design/review.md`. Without either, Ting uses `TING_IN`, then your sole joined ting. Each execution stays in one ting. [Status, actor discovery and your feed](design/ting.md#scope) ignore `TING_IN`. Use `ting list actors --in t-12345` or `ting feed --in t-12345` to narrow the results.
+Each ting has a permanent ID and can have one [local slug](design/ting.md#local-slugs). Use either wherever you select a ting. For example, `ting update review --slug release-review` changes the handle to `release-review`. The old slug stays reserved, still works and prints a warning on stderr. Use `--json` to see both the ID and current slug.
+
+For work in one ting, use `--in review` or a qualified path like `review:/design/review.md`. Without either, Ting uses `TING_IN`, then your sole joined ting. Each execution stays in one ting. [Status, actor discovery and your feed](design/ting.md#scope) ignore `TING_IN`. Use `ting list actors --in review` or `ting feed --in review` to narrow the results.
 
 ```sh
-ting join t-12345
+ting join review
 ting exec 'mkdir -p /design && echo "Status: draft" > /design/review.md'
 ting feed subscribe '/design/**'
 ting exec --message "Publish review" <<'BASH'
@@ -269,9 +271,9 @@ ting token revoke-all
 
 Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect to existing identities. Stop the local example with `kill "$server_pid"`.
 
-Start with a fresh data directory. The registry uses schema 10 and each ting uses schema 11. There is no migration path. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schema 10 to 11 on startup, preserving existing tings and joins. Older registries require a fresh directory. Per-ting databases remain at schema 11. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
-The registry holds identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
+The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 
 ## Verify
 

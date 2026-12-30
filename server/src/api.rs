@@ -133,9 +133,10 @@ pub async fn handle(
     headers: HeaderMap,
     Query(query): Query<BTreeMap<String, String>>,
     bytes: Bytes,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
-    let req = Arc::new(parse(&app, method, uri, headers, query, &bytes)?);
+    let mut req = parse(&app, method, uri, headers, query, &bytes)?;
+    let mut slugs = slugs::Resolver::default();
 
     let wait = if matches!(
         (req.method.as_str(), req.path.as_str()),
@@ -161,21 +162,32 @@ pub async fn handle(
             .acquire_owned()
             .await
             .map_err(|_| unavailable())?;
-        let (a, q) = (app.clone(), req.clone());
-        let (result, listener, deadline) = tokio::task::spawn_blocking(move || {
+        let a = app.clone();
+        let (q, resolved, result, listener, deadline) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut listener = None;
             let mut deadline = None;
-            let mut result = dispatch(&a, &q, wait != 0, &mut listener, &mut deadline)?;
-            if names && (q.path.starts_with("feed") || q.path.starts_with("tings/")) {
-                messages::with_names(&a, &mut result)?;
-            }
-            Ok::<_, Error>((result, listener, deadline))
+            let result = slugs.request(&a, &mut req).and_then(|()| {
+                let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
+                if req.method == "PATCH" {
+                    slugs.renamed(&result);
+                }
+                if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
+                    messages::with_names(&a, &mut result)?;
+                }
+                Ok(Json(result))
+            });
+            (req, slugs, result, listener, deadline)
         })
         .await
-        .map_err(|_| unavailable())??;
-        let Some(listener) = listener.filter(|_| result.is_null()) else {
-            return Ok(Json(result));
+        .map_err(|_| unavailable())?;
+        req = q;
+        slugs = resolved;
+        let Some(listener) = listener.filter(|_| result.as_ref().is_ok_and(|v| v.0.is_null()))
+        else {
+            let mut response = result.into_response();
+            slugs.headers(&mut response);
+            return Ok(response);
         };
         let wake = deadline
             .map(|t| Instant::now() + Duration::from_millis((t - now()).max(0) as u64))
@@ -189,7 +201,9 @@ pub async fn handle(
             if req.auth.expires.is_some_and(|t| now() >= t) {
                 return Err(auth::denied());
             }
-            return Ok(Json(Value::Null));
+            let mut response = Json(Value::Null).into_response();
+            slugs.headers(&mut response);
+            return Ok(response);
         }
     }
 }
@@ -311,7 +325,7 @@ fn dispatch(
     }
     let op = (req.method.as_str(), path.as_slice());
     let a = {
-        let db = app.db()?;
+        let mut db = app.db()?;
         let parent = auth::user(&db, req)?;
         match op {
             ("GET", ["skills"]) => return Ok(ting_skills::index()),
@@ -326,7 +340,7 @@ fn dispatch(
                 return catalog::read(&db, req, id);
             }
             ("PATCH", ["tings", id]) => {
-                let row = catalog::update(&db, req, id)?;
+                let row = catalog::update(&mut db, req, id)?;
                 app.live.registry();
                 return Ok(row);
             }

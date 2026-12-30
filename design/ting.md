@@ -34,7 +34,27 @@ ting leave t-12345
 ting archive t-12345
 ```
 
-Use the ID returned by creation. Creation normally leaves membership unchanged. Joining adds a ting, leaving pauses new deliveries, and archiving closes the ting for everyone. A bare connection resumes saved joins. Explicit IDs on connect replace the visible set.
+Use the slug or ID returned by creation. Creation normally leaves membership unchanged. Joining adds a ting, leaving pauses new deliveries, and archiving closes the ting for everyone. A bare connection resumes saved joins. Explicit slugs or IDs on connect replace the visible set.
+
+## Local slugs
+
+Each installation has a single namespace. A ting can have one current slug, independent of its title.
+
+```sh
+ting create --title "Engineering" --slug engineering
+ting update engineering --slug eng
+ting join eng
+ting exec --in eng 'ls'
+ting meta eng:/README.md
+```
+
+Use 1–63 lowercase ASCII letters or digits separated by single hyphens. Include at least one letter. Ting IDs, resource IDs and the grant selector `subscribed` are reserved. Omit the slug to create an unnamed ting or preserve an existing slug on update.
+
+The registry stores the current spelling in `tings.slug`. Every spelling ever assigned has a row in `ting_slugs(slug, ting_id, created_ms)`. A transaction reserves the new slug and updates the ting. Reusing a spelling owned by another ting returns HTTP 409, even after rename or archive. A live ting can reclaim any of its own spellings. There is no expiry or release.
+
+A slug is deprecated when it differs from the current field. It resolves to the same ID and the client warns on stderr, including with `--json`. HTTP returns an `X-Ting-Warning` header and live view edits report `warnings`. Human-readable references use the current slug or fall back to the ID. Structured catalog and join records expose `id` and nullable `slug`. Machine references keep canonical IDs.
+
+Resolve selectors before comparing scopes, signing grants, routing, or checking retry keys. A live query stays bound to its resolved ID across renames. A saved feed entry is rendered with the current slug without changing its stored envelope.
 
 ## Scope
 
@@ -46,11 +66,11 @@ Use the ID returned by creation. Creation normally leaves membership unchanged. 
 
 ## Contract and storage
 
-Generate `t-` followed by five lowercase ASCII letters or digits. Use this form everywhere, including qualified messages (`t-12345.msg-abc123456789`), subscriptions and paths. Keep actor, message and resource ID formats unchanged.
+Generate `t-` followed by five lowercase ASCII letters or digits. Use this form in storage and structured references, including qualified messages (`t-12345.msg-abc123456789`), subscriptions and paths. Keep actor, message and resource ID formats unchanged.
 
 Use `/v1/tings`, `ting` and `tings` for HTTP, JSON, live queries and grants. Keep port 7744. Use `TING_*` settings, `X-Ting-*` headers, `ting_` restricted credentials with Ting-specific signing context, `msg_ting_` notices, `ting://skills/` resources and the `ting_query` MCP tool.
 
-Use registry tables `tings` and `joined_tings`, column `ting_id`, schema source `ting.sql` and storage under `tings/<id>.sqlite` and `tings/<id>/blobs/`. Bump the registry schema and require a fresh data directory. No aliases, migrations or dual credential formats.
+Use registry tables `tings` and `joined_tings`, column `ting_id`, schema source `ting.sql` and storage under `tings/<id>.sqlite` and `tings/<id>/blobs/`. Registry schema 11 adds installation-local slugs and upgrades schema 10 in place. Per-ting files are unchanged.
 
 ## Verification
 

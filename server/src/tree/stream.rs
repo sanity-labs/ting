@@ -366,7 +366,12 @@ pub(crate) async fn raw(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         let mut respond = Some(tx);
+        let mut slugs = slugs::Resolver::default();
         let run = || -> Result<Response> {
+            let ting_id = slugs
+                .resolve(&app, &req, &ting_id)?
+                .unwrap_or(&ting_id)
+                .to_owned();
             let actor = authorize(&app, &req, &ting_id, method == Method::PATCH)?;
             let handle = app.transfers.session(&id)?;
             let mut session = handle.try_lock().map_err(|_| busy())?;
@@ -437,6 +442,8 @@ pub(crate) async fn raw(
                     if method == Method::HEAD {
                         return Ok(response);
                     }
+                    let mut response = response;
+                    slugs.headers(&mut response);
                     respond
                         .take()
                         .unwrap()
@@ -458,7 +465,9 @@ pub(crate) async fn raw(
         };
         let result = run();
         if let Some(tx) = respond {
-            let _ = tx.send(result);
+            let mut response = result.into_response();
+            slugs.headers(&mut response);
+            let _ = tx.send(Ok(response));
         }
     });
     rx.await.map_err(|_| unavailable())?

@@ -233,6 +233,17 @@ pub(crate) fn names<'a>(
 // serialization. Normal JSON and raw connector pages need no enrichment.
 pub fn with_names(app: &App, v: &mut Value) -> Result<()> {
     let mut ids = BTreeSet::new();
+    ting_skills::ting_references(v, &mut |id| {
+        ids.insert(id.to_owned());
+        None
+    });
+    if !ids.is_empty() {
+        let slugs = slugs::current(&*app.db()?, ids.iter().map(String::as_str))?;
+        if !slugs.is_empty() {
+            v["ting_slugs"] = json!(slugs);
+        }
+        ids.clear();
+    }
     ting_skills::attributions(v, &mut |value| {
         if let Some(id) = value.as_str().filter(|s| valid(s, "iam-", 5)) {
             ids.insert(id.to_owned());

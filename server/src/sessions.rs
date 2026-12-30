@@ -264,7 +264,7 @@ pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     })?;
     result["connected"] = json!(!result["route"].is_null());
     let sql =
-        "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome FROM joined_tings j
+        "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome,n.slug FROM joined_tings j
              JOIN tings n ON n.id=j.ting_id
              LEFT JOIN participation p ON p.agent_id=j.agent_id AND p.ting_id=j.ting_id
              WHERE j.agent_id=? ORDER BY n.id";
@@ -274,7 +274,7 @@ pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
             Ok(json!({
                 "id": r.get::<_,String>(0)?,
                 "title": r.get::<_,String>(1)?,
-                "cores": [],"welcome":r.get::<_,String>(4)?,
+                "slug":r.get::<_,Option<String>>(5)?, "cores": [],"welcome":r.get::<_,String>(4)?,
                 "last_connected_ms": r.get::<_,Option<i64>>(2)?,
                 "last_activity_ms":r.get::<_,Option<i64>>(3)?
             }))

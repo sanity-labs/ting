@@ -161,7 +161,8 @@ pub(super) fn orientation(
             continue;
         }
         let mut section = format!(
-            "\n{ting_id}  {}",
+            "\n{}  {}",
+            ting["slug"].as_str().unwrap_or(ting_id),
             escape(ting["title"].as_str().unwrap_or_default())
         );
         if full && ting["welcome"].as_str().is_some_and(|s| !s.is_empty()) {

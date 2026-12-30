@@ -24,7 +24,7 @@ pub struct Options {
     /// Fixed description or * for free choice
     #[arg(long)]
     description: Option<String>,
-    /// Ting ID (repeatable), * or subscribed
+    /// Ting slug or ID (repeatable), * or subscribed
     #[arg(long)]
     ting: Vec<String>,
     /// Addressable IAM (repeatable) or *

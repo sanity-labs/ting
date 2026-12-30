@@ -2,11 +2,27 @@ use super::*;
 use std::io::Write;
 use ting_skills::resources::{Action, Subscription, qualifier, render};
 
+// Only mixed selectors and multi-request copies need the ID before dispatch.
+pub fn canonical(c: &Client, name: &str) -> Result<String> {
+    if ting_skills::resources::is_ting_id(name) {
+        return Ok(name.into());
+    }
+    let row = c.call("GET", &ting_path(name)?, Value::Null)?;
+    Ok(row["id"].as_str().context("Expected ting ID")?.into())
+}
+
 pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Result<String> {
     let mut ids = explicit.into_iter();
     if let Some(id) = ids.next() {
-        ensure!(ids.all(|other| other == id), "Conflicting ting selectors");
-        return Ok(checked_ting(id)?.into());
+        let mut selected = checked_ting(id)?.to_owned();
+        for other in ids.filter(|s| *s != id) {
+            selected = canonical(c, &selected)?;
+            ensure!(
+                canonical(c, other)? == selected,
+                "Conflicting ting selectors"
+            );
+        }
+        return Ok(selected);
     }
     if let Ok(id) = std::env::var("TING_IN") {
         checked_ting(&id)?;
@@ -17,18 +33,14 @@ pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Re
     match tings.as_slice() {
         [only] => Ok(checked_ting(text(&only["id"]))?.into()),
         [] => bail!(
-            "No tings joined. Use ting list and ting join <ID>, then select one with --in <ID> or TING_IN."
+            "No tings joined. Use ting list and ting join <ID>, then select one with --in <TING> or TING_IN."
         ),
         _ => {
             let mut hint = String::from(
-                "Select one ting with --in <ID>, TING_IN or a qualified reference (t-12345:/path). Joined tings",
+                "Select one ting with --in <TING>, TING_IN or a qualified reference (t-12345:/path). Joined tings",
             );
             for item in tings {
-                hint.push_str(&format!(
-                    "\n  {}  {}",
-                    safe(&item["id"]),
-                    safe(&item["title"])
-                ));
+                hint.push_str(&format!("\n  {}  {}", handle(item), safe(&item["title"])));
             }
             bail!(hint)
         }

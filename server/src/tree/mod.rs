@@ -146,6 +146,7 @@ struct Tree {
     bytes: usize,
     reads: usize,
     failed: Option<String>,
+    warnings: std::cell::RefCell<Set<String>>,
 }
 fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
     auth::user(reg, req)?;
@@ -189,13 +190,34 @@ impl Tree {
             bytes: 0,
             reads: 0,
             failed: None,
+            warnings: Default::default(),
         })
+    }
+    // A shell builtin can receive a qualified reference after the outer
+    // request was resolved. Never let that switch the execution's ting.
+    fn check_ting(&self, name: &str) -> Result<()> {
+        if name == self.ting {
+            return Ok(());
+        }
+        if ting_skills::resources::is_slug(name) {
+            let db = self.app.db()?;
+            let current: Option<String> = db.prepare_cached(
+                "SELECT t.slug FROM tings t JOIN ting_slugs s ON s.ting_id=t.id WHERE t.id=? AND s.slug=?"
+            )?.query_row(params![self.ting, name], |r| r.get(0)).optional()?;
+            if let Some(current) = current {
+                if current != name {
+                    self.warnings
+                        .borrow_mut()
+                        .insert(slugs::deprecated(name, &current));
+                }
+                return Ok(());
+            }
+        }
+        Err(invalid("Reference belongs to another ting"))
     }
     fn local<'a>(&self, s: &'a str) -> Result<&'a str> {
         if let Some(ting) = qualifier(s) {
-            if ting != self.ting {
-                return Err(invalid("Reference belongs to another ting"));
-            }
+            self.check_ting(ting)?;
             return Ok(&s[ting.len() + 1..]);
         }
         Ok(s.strip_prefix(':').unwrap_or(s))
@@ -476,7 +498,7 @@ impl Tree {
         to: Vec<String>,
         tldr: String,
         body: Option<String>,
-        reply: Option<String>,
+        mut reply: Option<String>,
     ) -> Result {
         if !self.send || self.readonly {
             return self.fail("Sending requires message.send and writable execution");
@@ -487,7 +509,13 @@ impl Tree {
         let mut resources = Set::new();
         let mut thread = mid.clone();
         let mut parent = None;
-        if let Some(reference) = &reply {
+        if let Some(reference) = &mut reply {
+            if let Some((ting, _)) = reference.split_once('.')
+                && ting != self.ting
+            {
+                self.check_ting(ting)?;
+                reference.replace_range(..ting.len(), &self.ting);
+            }
             if !to.is_empty() {
                 return Err(invalid("Cannot combine to and reply"));
             }

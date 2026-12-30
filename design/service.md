@@ -95,9 +95,9 @@ Use qualified references in notifications and reads. They route straight to one 
 
 | Command | Contract |
 | --- | --- |
-| `ting create --title … [--description …]` | Create a ting and return its ID. See [subscription control](restricted-tokens.md#subscription-control) for automatic joins. |
-| `ting list [--archived \| --all]` | Show accessible live tings by default. Include ID, title and description. |
-| `ting read t-12345`, `ting update t-12345 [--title …] [--description …]` | Read or edit a ting. |
+| `ting create --title … [--slug …] [--description …]` | Create a ting and return its slug or ID. See [subscription control](restricted-tokens.md#subscription-control) for automatic joins. |
+| `ting list [--archived \| --all]` | Show accessible live tings by default. Show the current slug or ID, title and description. |
+| `ting read t-12345`, `ting update t-12345 [--slug …] [--title …] [--description …]` | Read or edit a ting. |
 | `ting exec 'echo "Release checks" > /checks'` | Create or overwrite an ordinary file in the selected ting. |
 | `ting feed subscribe /checks`, `ting feed unsubscribe sub-abc123456789` | Start or stop following this resource. |
 | `ting send --to /checks [--to iam-def23 …] --tldr …` | Address one or more resources and actors in one ting. |
@@ -117,7 +117,7 @@ Use qualified references in notifications and reads. They route straight to one 
 | `ting feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
 | `ting feed poll --after 421 [--in t-12345] [--wait 30]` | Return later events oldest first without moving the connector cursor. |
 
-A ting has a nonblank title and an optional description. Follow the [scope rules](ting.md#scope) for `--in`, qualified references and `TING_IN`. There is no directory-wide current ting. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
+A ting has a nonblank title, an optional description and an optional [local slug](ting.md#local-slugs). Follow the [scope rules](ting.md#scope) for `--in`, qualified references and `TING_IN`. There is no directory-wide current ting. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
 ## Intelligible and structured output
 
@@ -125,6 +125,9 @@ A ting has a nonblank title and an optional description. Follow the [scope rules
 **intelligible output**. Optimize for immediate comprehension and give the
 reader the stable IDs needed to act. **Structured output** includes
 `--json`, API results and machine-consumed event streams.
+
+Render ting references with the current [local slug](ting.md#local-slugs) when available.
+Use the permanent ID for tings without slugs and in structured references.
 
 Use one shared formatter for every visible actor attribution in intelligible
 output. Write `Mira (iam-7h2k9)` for a sender, recipient, assignee, successor,

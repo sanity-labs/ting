@@ -125,9 +125,7 @@ impl Tree {
             }
             Subscription::Unsubscribe { id } => {
                 let short = if let Some((ting, short)) = id.split_once('.') {
-                    if ting != self.ting {
-                        return Err(invalid("Subscription belongs to another ting"));
-                    }
+                    self.check_ting(ting)?;
                     short
                 } else {
                     &id

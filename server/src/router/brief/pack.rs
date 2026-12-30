@@ -23,6 +23,7 @@ type Key = (String, String);
 #[derive(Default)]
 struct Notice {
     header: String,
+    slugs: BTreeMap<String, String>,
     total_direct: usize,
     direct: Vec<String>,
     total_groups: usize,
@@ -51,6 +52,7 @@ impl Notice {
             out.push_str("\n\nSubscriptions");
             let visible = if hide { 0 } else { self.groups.len() };
             for ((ting_id, id), g) in self.groups.iter().take(visible) {
+                let ting_id = self.slugs.get(ting_id).unwrap_or(ting_id);
                 write!(out, "\n  {ting_id}.{id}  {}", g.label).unwrap();
                 if g.messages > 0 {
                     write!(out, " · {} message{}", g.messages, plural(g.messages)).unwrap();
@@ -298,7 +300,12 @@ fn select(w: &Window, n: &mut Notice, direct: bool) -> Result<()> {
                 .filter_map(Value::as_str)
                 .filter(|s| *s != w.actor),
         )?;
-        for (v, keys) in batch.iter().zip(matches) {
+        n.slugs.extend(slugs::current(
+            &*w.app.db()?,
+            batch.iter().map(|v| field(v, "ting")),
+        )?);
+        for (v, keys) in batch.iter_mut().zip(matches) {
+            ting_skills::ting_references(v, &mut |id| n.slugs.get(id).cloned());
             let line = message(v, w.actor, &names);
             let mut selected = None;
             if direct {
@@ -366,6 +373,7 @@ pub(super) fn render(w: &Window, first: bool, new: &[String]) -> Result<String> 
     let (total_groups, mut groups) = groups(w)?;
     let files = paths(w, &mut groups)?;
     let mut n = Notice {
+        slugs: slugs::current(&*w.app.db()?, groups.keys().map(|(id, _)| id.as_str()))?,
         header,
         total_direct,
         total_groups,

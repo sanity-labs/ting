@@ -210,6 +210,15 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
     {
         stderr = format!("{reason} No changes committed.\n");
     }
+    for warning in
+        fs.0.lock()
+            .map_err(|_| unavailable())?
+            .warnings
+            .borrow()
+            .iter()
+    {
+        stderr.push_str(&format!("Warning: {warning}\n"));
+    }
     let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
     if r.exit_code != 0 {
         return Ok(out);
