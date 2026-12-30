@@ -393,6 +393,29 @@ fn main() -> Result<()> {
     result
 }
 
+/// `ting status` when the identity could not even be selected locally.
+fn status_without_actor(cli: &Cli, detection: &http::Detection, why: anyhow::Error) -> Result<()> {
+    let probe = Client::new(cli, false, false).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    probe.probe()?;
+    let reason = format!("{why:#}");
+    if cli.json {
+        println!(
+            "{}",
+            json!({"server":{"url":probe.base(),"reachable":true},"token":{"valid":true},
+                "joined":null,"identity":null,
+                "identity_error":{"kind":"selection","message":reason},
+                "harness_detection":detection.json()})
+        );
+    } else {
+        println!(
+            "Server       {} reachable\nToken        accepted\nTings        unknown without an identity\nIdentity     unavailable",
+            probe.base()
+        );
+        eprintln!("{reason}");
+    }
+    Ok(())
+}
+
 fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Result<()> {
     match cli.cmd {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
@@ -414,28 +437,31 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         | Cmd::Update { .. } => false,
         _ => true,
     };
-    let client = Client::new(&cli, admin, needs_identity)?;
+    let client = match Client::new(&cli, admin, needs_identity) {
+        Ok(c) => c,
+        // Selecting an identity failed, but the server and token can still be reported.
+        Err(e) if matches!(cli.cmd, Cmd::Status) => {
+            return status_without_actor(&cli, detection, e);
+        }
+        Err(e) => return Err(e),
+    };
     let get = |path: &str| client.call("GET", path, Value::Null);
     let post = |path: &str, b: Value| client.call("POST", path, b);
     let delete = |path: &str| client.call("DELETE", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
-            if !client.has_selector() {
-                return Err(http::HttpError {
-                    code: 404,
-                    kind: "no_identity".into(),
-                    details: Value::Null,
-                    msg: "No identity selected".into(),
-                }
-                .into());
-            }
             let row = get(&format!("feed/{n}?view=reference")).map_err(|e| {
-                if e.downcast_ref::<http::HttpError>()
-                    .is_some_and(|h| h.code == 404)
-                {
-                    anyhow::anyhow!("Feed item {n} does not exist. See ting feed.")
-                } else {
-                    e
+                let missing = e
+                    .downcast_ref::<http::HttpError>()
+                    .is_some_and(|h| h.kind == "not_found");
+                if !missing {
+                    return e;
+                }
+                // An unselected or unregistered identity has no feed. Say that
+                // instead of claiming the item does not exist.
+                match get("status") {
+                    Err(identity) => identity,
+                    Ok(_) => anyhow::anyhow!("Feed item {n} does not exist. See ting feed."),
                 }
             })?;
             Ok(row["reference"]
@@ -737,30 +763,34 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             };
             let retry = request_id.is_some();
             let key = request_id.unwrap_or_else(key);
+            let scope = client.draft_scope();
             part(&key)?;
             let mut text = body_input(body)?;
             // A retry with the same request ID reuses the body kept from the failed attempt.
             if text.is_none() && retry {
-                text = keys::load_draft(&key);
+                text = keys::load_draft(&scope, &key);
             }
             if let Some(body) = &text {
                 b["body"] = json!(body)
             }
+            let mut saved = false;
             let sent = client.send(&format!("{target}/messages"), b, &key);
             match &sent {
-                Ok(_) => keys::remove_draft(&key),
+                Ok(_) => keys::remove_draft(&scope, &key),
                 Err(e) => {
                     let skip = e
                         .downcast_ref::<http::HttpError>()
                         .is_some_and(|h| h.kind == "no_identity" || h.kind == "structure");
                     if !skip && let Some(body) = &text {
-                        keys::save_draft(&key, body)
+                        saved = keys::save_draft(&scope, &key, body)
                     }
                 }
             }
             sent.map_err(|e| {
-                let kept = if text.is_some() {
+                let kept = if saved {
                     " The body is kept and reused if you omit --body and stdin."
+                } else if text.is_some() {
+                    " The body could not be saved. Supply it again with --body or stdin."
                 } else {
                     ""
                 };

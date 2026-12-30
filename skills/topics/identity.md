@@ -33,8 +33,9 @@ ting join t-12345
 `ting iam` creates an identity only when none exists for the selector (harness
 session, `--identity` or `TING_IDENTITY`). With no selector at all it counts as
 explicit creation: it mints `ses-…` and prints the export line. When the selector
-already has an IAM, `ting iam --name/--description` edits that profile and never
-creates a second one.
+already has an IAM, `ting iam --name` with a different name is an error (names
+are fixed) and repeating the same name does nothing. `ting iam --description`
+still edits the profile. Neither creates a second IAM.
 
 `ting status` works without an identity: it reports the server, the token and
 what identity detection found, and says how to create one. It exits non-zero

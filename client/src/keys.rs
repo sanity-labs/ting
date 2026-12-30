@@ -43,7 +43,8 @@ fn identity_dir(base: &str) -> Result<PathBuf> {
         .join(hash(&format!("{base}\ndefault"))))
 }
 
-fn draft_path(key: &str) -> Option<PathBuf> {
+const DRAFT_DAYS: u64 = 7;
+fn draft_path(scope: &str, key: &str) -> Option<PathBuf> {
     let ok = !key.is_empty()
         && key
             .bytes()
@@ -51,51 +52,69 @@ fn draft_path(key: &str) -> Option<PathBuf> {
     ok.then(|| {
         directory()
             .ok()
-            .map(|d| d.join("drafts").join(format!("{key}.txt")))
+            .map(|d| d.join("drafts").join(hash(&format!("{scope}\n{key}"))))
     })
     .flatten()
 }
-/// Keep the body of a failed send so a retry with its request ID can reuse it.
-pub fn save_draft(key: &str, body: &str) {
-    let Some(path) = draft_path(key) else { return };
+fn expired(path: &std::path::Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age.as_secs() > DRAFT_DAYS * 86400)
+}
+/// Keep the body of a failed send for this server and sender so a retry with its
+/// request ID can reuse it. Returns whether the draft was written completely.
+pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
+    let Some(path) = draft_path(scope, key) else {
+        return false;
+    };
     let dir = path.parent().unwrap();
     if fs::create_dir_all(dir).is_err() {
-        return;
+        return false;
     }
-    // Drop drafts older than a week.
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() > 7 * 86400);
-        if old {
+        if expired(&entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            let _ = f.write_all(body.as_bytes());
-        }
+    let temp = dir.join(format!(
+        ".tmp-{}",
+        hash(&format!("{scope}{key}{}", now_ms()))
+    ));
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = fs::File::create_new(&temp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
     }
-    #[cfg(not(unix))]
-    let _ = fs::write(&path, body);
+    fs::read_to_string(&path).is_ok_and(|saved| saved == body)
 }
-pub fn load_draft(key: &str) -> Option<String> {
-    fs::read_to_string(draft_path(key)?).ok()
+pub fn load_draft(scope: &str, key: &str) -> Option<String> {
+    let path = draft_path(scope, key)?;
+    if expired(&path) {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    fs::read_to_string(path).ok()
 }
-pub fn remove_draft(key: &str) {
-    if let Some(path) = draft_path(key) {
+pub fn remove_draft(scope: &str, key: &str) {
+    if let Some(path) = draft_path(scope, key) {
         let _ = fs::remove_file(path);
     }
 }

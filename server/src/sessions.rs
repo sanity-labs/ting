@@ -389,7 +389,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     let (name, desc) = profile(req)?;
     // Remember an IAM already registered for this selector: `iam` never renames it.
-    let existing_iam = if op == ("POST", &["iam"][..]) && name.is_some() {
+    let existing_iam = if matches!(op, ("POST", ["iam"]) | ("PATCH", ["me"])) && name.is_some() {
         match resolve(&db, req, false) {
             Ok((existing, _)) => {
                 let current: String = db.query_row(

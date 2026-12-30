@@ -1284,6 +1284,54 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("does not match", p.stderr)
 
+    def test_retry_drafts_are_scoped_and_storage_failure_is_honest(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "mine",
+                           "--request-id", "release-7", actor="a", data="a private body")
+        self.assertIn("kept and reused", p.stderr)
+        # Another sender using the same request ID never sees that body.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "theirs",
+                           "--request-id", "release-7", actor="b", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        items = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"]
+        self.assertIsNone(items[-1]["body"])
+        # The owner's draft is intact and its own retry still works.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "mine",
+                           "--request-id", "release-7", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        items = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"]
+        self.assertEqual(items[-1]["body"], "a private body")
+        # When the draft cannot be stored the hint says so.
+        drafts = Path(self.env["TING_CONFIG_DIR"]) / "drafts"
+        shutil.rmtree(drafts)
+        drafts.write_text("not a directory")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x",
+                           "--request-id", "nosave", actor="a", data="lost body")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("could not be saved", p.stderr)
+        self.assertNotIn("kept and reused", p.stderr)
+
+    def test_compat_profile_path_keeps_names_fixed(self):
+        env = {"TING_IDENTITY": "agent:compat"}
+        self.call("iam", "--name", "One", env=env)
+        self.call("profile", "set", "--name", "Two", env=env, error="Names are fixed")
+        self.call("profile", "set", "--name", "One", env=env)
+        self.assertEqual(self.call("profile", "set", "--description", "d", env=env)["description"], "d")
+
+    def test_status_survives_ambiguous_identity_and_ordinals_name_missing_iam(self):
+        env = {"CODEX_THREAD_ID": "t1", "CLAUDE_CODE_SESSION_ID": "c1"}
+        p = self.text_call("--json", "status", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = json.loads(p.stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertIsNone(shown["identity"])
+        self.assertIn("--harness", shown["identity_error"]["message"])
+        p = self.text_call("send", "--reply", "7", "--tldr", "x", actor="never-registered")
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("does not exist", p.stderr)
+
     def test_selector_free_join_and_connect_are_refused_by_the_server(self):
         self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
         self.http("POST", "connect", {"instance": "x"}, code=404)
@@ -3534,11 +3582,9 @@ echo "$@" >> "$DELIVERIES"
         u = self.ting_id
         v = self.call("create", "--title", "Other")["id"]
         self.assertIsNone(self.call("status", actor="a")["identity"])
-        self.call(
-            "status",
-            actor="a",
-            env={"OPENCODE_SESSION_ID": "nested"},
-            error="--harness",
+        self.assertIn(
+            "--harness",
+            self.call("status", actor="a", env={"OPENCODE_SESSION_ID": "nested"})["identity_error"]["message"],
         )
         with ThreadPoolExecutor(4) as pool:
             joins = list(
@@ -3558,13 +3604,13 @@ echo "$@" >> "$DELIVERIES"
         self.call("join", v, actor="a")
         self.call("leave", u, actor="a")
         self.call(
-            "profile", "set", "--name", "Luca", "--description", "testing", actor="a"
+            "profile", "set", "--description", "testing", actor="a"
         )
         stop(p)
         _, restored = self.connect("a")
         self.assertEqual(a, restored)
         self.assertEqual(
-            self.call("list", "actors", "--in", v)["items"][0]["name"], "Luca"
+            self.call("list", "actors", "--in", v)["items"][0]["description"], "testing"
         )
         self.assertEqual(
             len(self.call("list", "actors", "--in", u, "--connected")["items"]), 0
@@ -3698,7 +3744,7 @@ else:
             "SPINOR_MESSAGING_SOCKET": str(Path(self.tmp) / "inbox"),
             "SPINOR_MESSAGING_TOKEN": "only-local",
         }
-        self.call("status", actor="nested", env=env, error="--harness")
+        self.assertIn("--harness", self.call("status", actor="nested", env=env)["identity_error"]["message"])
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(env["SPINOR_MESSAGING_SOCKET"])
             sock.listen(1)

@@ -242,20 +242,32 @@ impl Client {
             .timeout(Duration::from_secs(10))
             .call();
         match self.response(result) {
-            Ok(_) => Ok(()),
-            // Authenticated but not allowed to list: the token itself works.
+            Ok(response) => {
+                let v: Value = serde_json::from_reader(response.into_reader()).unwrap_or_default();
+                ensure!(
+                    v["items"].is_array(),
+                    "Unexpected response from {}. Is this a Ting server?",
+                    self.base
+                );
+                Ok(())
+            }
+            // A recognizable Ting refusal means the token authenticated but may not list.
             Err(e)
                 if e.downcast_ref::<HttpError>()
-                    .is_some_and(|h| h.code != 401 && h.code < 500) =>
+                    .is_some_and(|h| h.code == 403 && h.kind == "forbidden") =>
             {
                 Ok(())
             }
             Err(e) => Err(e),
         }
     }
-    /// Whether any identity selector (harness, session or explicit) was found.
-    pub fn has_selector(&self) -> bool {
-        !self.identity.is_empty() || !self.session.is_empty()
+    /// Scope for retry drafts: this server and this sender, so unrelated
+    /// callers sharing a config directory never see each other's bodies.
+    pub fn draft_scope(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}",
+            self.base, self.identity, self.session, self.harness, self.external
+        )
     }
     pub fn base(&self) -> &str {
         &self.base
