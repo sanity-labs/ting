@@ -1,0 +1,125 @@
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Automation {
+    /// Inspect the engine, reason, progress and paused ranges
+    Status,
+    /// Discover scripts and their current state
+    List,
+    /// Inspect an automation name or a run ID
+    Show {
+        /// Automation name or run ID
+        name: String,
+    },
+    /// List subscriptions, optionally matched against a path or ID
+    Subscriptions {
+        /// Absolute path or resource ID
+        #[arg(long)]
+        matching: Option<String>,
+    },
+    /// Explain current coverage and recent evaluations, even for missing paths
+    Explain {
+        /// Path or stable resource ID
+        target: String,
+    },
+    /// Inspect recent executions
+    Runs {
+        /// Automation name without .py
+        name: Option<String>,
+        /// Maximum age such as 30m or 1h
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Trace an event or a run through its effects
+    Trace {
+        /// Event ID or run ID
+        id: String,
+    },
+    /// Read diagnostic records in sequence order
+    Logs {
+        /// Automation name without .py
+        name: Option<String>,
+        /// Handler function name
+        #[arg(long)]
+        handler: Option<String>,
+        /// Run ID
+        #[arg(long)]
+        run: Option<String>,
+        /// Maximum age such as 30m or 1h
+        #[arg(long)]
+        since: Option<String>,
+        /// Maximum number of records per page
+        #[arg(long, default_value_t = 50)]
+        #[serde(default = "tail")]
+        tail: u16,
+        /// Resume after this log position
+        #[arg(long)]
+        after: Option<i64>,
+        /// Keep reading new records
+        #[arg(long)]
+        #[serde(skip)]
+        follow: bool,
+    },
+    /// Pause dispatch and prevent pending runs from committing
+    Stop {
+        /// Reason for the change
+        #[arg(long)]
+        because: Option<String>,
+    },
+    /// Resume on new events only
+    Start {
+        /// Reason for the change
+        #[arg(long)]
+        because: Option<String>,
+    },
+    /// Authorize this revision. Read only unless --allow is supplied
+    Enable {
+        /// Automation name without .py
+        name: String,
+        /// Reason for the change
+        #[arg(long)]
+        because: Option<String>,
+        /// Grant resource.write or message.send, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default)]
+        allow: Vec<String>,
+        /// Require this specific revision, as shown by automation list
+        #[arg(long)]
+        revision: Option<i64>,
+    },
+    /// End an automation's authorization
+    Disable {
+        /// Automation name without .py
+        name: String,
+        /// Reason for the change
+        #[arg(long)]
+        because: Option<String>,
+    },
+    /// Preview a range of skipped events. Add --apply to submit them
+    Replay {
+        /// First ledger sequence, inclusive
+        #[arg(long)]
+        from: i64,
+        /// Last ledger sequence, inclusive
+        #[arg(long)]
+        to: i64,
+        /// Submit eligible work
+        #[arg(long)]
+        #[serde(default)]
+        apply: bool,
+    },
+    /// Preview current matching resources. Add --apply to evaluate them
+    Reconcile {
+        /// Automation name without .py
+        name: Option<String>,
+        /// Submit eligible work
+        #[arg(long)]
+        #[serde(default)]
+        apply: bool,
+    },
+}
+fn tail() -> u16 {
+    50
+}

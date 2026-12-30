@@ -208,7 +208,9 @@ impl Tree {
                     }
                     p
                 };
-                view.check_target(&rules, &path, target, &mut items)?;
+                if !below(&path, "/.config") {
+                    view.check_target(&rules, &path, target, &mut items)?;
+                }
             }
         }
         if blocking(&items) {

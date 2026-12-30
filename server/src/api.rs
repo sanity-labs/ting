@@ -136,6 +136,13 @@ pub async fn handle(
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
+    // Queue manual shells before they can occupy all HTTP dispatch slots.
+    static SHELLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let _shell = if req.path.ends_with("/exec") {
+        Some(SHELLS.acquire().await.map_err(|_| unavailable())?)
+    } else {
+        None
+    };
     let mut slugs = slugs::Resolver::default();
 
     let wait = if matches!(
@@ -383,6 +390,9 @@ fn dispatch(
                 kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages"),
             ],
         ) => tree::request(app, req, ting_id, &a, kind),
+        ("POST", ["tings", ting_id, "automation"]) => {
+            tree::automation::request(app, req, ting_id, &a)
+        }
         ("GET", ["tings", ting_id, "messages" | "events", mid]) => {
             messages::read(app, req, ting_id, &a, mid)
         }

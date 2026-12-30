@@ -5,6 +5,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 use ting_skills::resources::{Action, Search, Subscription, qualifier};
 
+pub(crate) mod automation;
 mod blob;
 mod stream;
 use blob::FileData;
@@ -161,6 +162,15 @@ fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::P
 impl Tree {
     fn open(app: &App, req: &Call, ting: &str, a: &str, readonly: bool) -> Result<Self> {
         let policy = access(&*app.db()?, req, ting, a)?;
+        Self::snapshot(app, ting, a, readonly, policy)
+    }
+    fn snapshot(
+        app: &App,
+        ting: &str,
+        a: &str,
+        readonly: bool,
+        policy: policy::Policy,
+    ) -> Result<Self> {
         let pin = app.transfers.pin(ting)?;
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
@@ -388,6 +398,9 @@ impl Tree {
         Ok(paths.into_iter().collect())
     }
     fn writable(&mut self, p: &str) -> Result<()> {
+        if self.actor.starts_with("automation-") && below(p, "/.config") {
+            return self.fail("Automations cannot write configuration");
+        }
         if p == "/tmp" || below(p, "/.actors") {
             return self.fail("Reserved virtual path");
         }
@@ -460,6 +473,7 @@ impl Tree {
         };
         if n.file.as_ref().is_none_or(|old| old.digest != f.digest) {
             n.content_rev = None;
+            n.meta.as_object_mut().unwrap().remove("flags");
         }
         n.file = Some(f);
         self.stage(p, Some(n))
@@ -630,30 +644,46 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
 pub fn register(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    db.create_scalar_function("ting_accepts", 2, flags, |ctx| {
+        Ok(subscriptions::accepts(
+            ctx.get_raw(0).as_str()?,
+            ctx.get_raw(1).as_str()?,
+        ))
+    })?;
     db.create_scalar_function("ting_is_glob", 1, flags, |ctx| {
         Ok(ctx.get_raw(0).as_str()?.contains(ops::META))
     })?;
     // SQLite auxiliary data is discarded when the pattern comes from a
     // column. Reuse compiled globs across event rows on this connection.
-    let patterns = std::cell::RefCell::new(Map::<String, globset::GlobSet>::new());
-    db.create_scalar_function("ting_match", 2, flags, move |ctx| {
-        let key = ctx.get_raw(0).as_str()?;
-        let path = ctx.get_raw(1).as_str()?;
-        if !key.contains(ops::META) {
-            return Ok(key == path);
-        }
-        let mut cache = patterns.borrow_mut();
-        if let Some(matcher) = cache.get(key) {
-            return Ok(matcher.is_match(path));
-        }
-        let matcher = ops::pattern(key).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let matched = matcher.is_match(path);
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key.to_owned(), matcher);
-        Ok(matched)
-    })?;
+    for (function, count) in [("ting_match", 2), ("ting_hook", 3)] {
+        let patterns = std::cell::RefCell::new(Map::<String, globset::GlobSet>::new());
+        db.create_scalar_function(function, count, flags, move |ctx| {
+            let key = ctx.get_raw(0).as_str()?;
+            let path = ctx.get_raw(if count == 3 { 2 } else { 1 }).as_str()?;
+            if count == 3 {
+                if key == ctx.get_raw(1).as_str()? {
+                    return Ok(true);
+                }
+                if below(path, "/.config") && !below(key, "/.config") {
+                    return Ok(false);
+                }
+            }
+            if !key.contains(ops::META) {
+                return Ok(key == path);
+            }
+            let mut cache = patterns.borrow_mut();
+            if let Some(matcher) = cache.get(key) {
+                return Ok(matcher.is_match(path));
+            }
+            let matcher = ops::pattern(key).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let matched = matcher.is_match(path);
+            if cache.len() >= 512 {
+                cache.clear()
+            }
+            cache.insert(key.to_owned(), matcher);
+            Ok(matched)
+        })?;
+    }
     Ok(())
 }
 

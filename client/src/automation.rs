@@ -1,0 +1,127 @@
+use super::*;
+use std::io::Write;
+use ting_skills::automation::Automation;
+
+pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool) -> Result<()> {
+    let ting = resources::select(c, ting.as_deref())?;
+    let endpoint = format!("tings/{ting}/automation");
+    loop {
+        let v = c.call("POST", &endpoint, json!(action))?;
+        if let Automation::Logs {
+            follow,
+            after,
+            since,
+            ..
+        } = &mut action
+        {
+            let lines = v["items"].as_array().context("Expected log records")?;
+            for row in lines {
+                if json {
+                    println!("{row}")
+                } else {
+                    println!(
+                        "{}  {}  {}.{}  {}  {}",
+                        row["at"],
+                        safe(&row["run"]),
+                        safe(&row["name"]),
+                        safe(&row["handler"]),
+                        safe(&row["stream"]),
+                        safe(&row["text"])
+                    )
+                }
+            }
+            io::stdout().flush()?;
+            if !*follow {
+                return Ok(());
+            }
+            *after = Some(v["next"].as_i64().context("Expected a log position")?);
+            *since = None;
+            if lines.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(250))
+            }
+        } else {
+            if json {
+                println!("{v}")
+            } else if let Some(rows) = v["items"].as_array() {
+                if v["engine"].is_object() {
+                    state(&v["engine"])
+                }
+                for r in rows {
+                    if r["run"].is_string() {
+                        println!(
+                            "{}  {}  → {}.{} ({}) → {}  {}",
+                            safe(&r["cause"]),
+                            safe(&r["type"]),
+                            safe(&r["name"]),
+                            safe(&r["handler"]),
+                            safe(&r["run"]),
+                            safe(&r["effect_type"]),
+                            safe(&r["effect"])
+                        );
+                    } else if r["status"].is_string() {
+                        println!(
+                            "{}  {}.{}  {}  {}  {}  {}ms",
+                            safe(&r["id"]),
+                            safe(&r["name"]),
+                            safe(&r["handler"]),
+                            safe(&r["type"]),
+                            safe(&r["status"]),
+                            safe(&r["outcome"]),
+                            r["duration_ms"]
+                        );
+                    } else if r["target"].is_string() {
+                        println!(
+                            "{}.{}  {}  {}  {}  {}  {}",
+                            safe(&r["name"]),
+                            safe(&r["handler"]),
+                            safe(&r["target"]),
+                            r["events"],
+                            safe(&r["because"]),
+                            safe(&r["reason"]),
+                            safe(&r["last_output"])
+                        );
+                    } else {
+                        println!(
+                            "{}  rev {}  {}  {}",
+                            safe(&r["name"]),
+                            r["revision"],
+                            if r["enabled"] == true {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                            safe(&r["summary"])
+                        );
+                    }
+                }
+            } else if v["state"].is_string() {
+                state(&v)
+            } else {
+                println!("{}", serde_json::to_string_pretty(&v)?)
+            }
+            return Ok(());
+        }
+    }
+}
+fn state(v: &Value) {
+    println!(
+        "Engine  {}  {}  by {} at {}\n{} enabled, {} disabled  checkpoint {}/{}",
+        safe(&v["state"]),
+        safe(&v["reason"]),
+        safe(&v["actor"]),
+        v["at"],
+        v["enabled"],
+        v["disabled"],
+        v["cursor"],
+        v["head"]
+    );
+    if v["incident"].is_object() {
+        println!(
+            "Trace   ting automation trace {}",
+            safe(&v["incident"]["root"])
+        )
+    }
+    for p in v["pauses"].as_array().into_iter().flatten() {
+        println!("Paused  {}–{}  {}", p["from"], p["to"], safe(&p["reason"]))
+    }
+}

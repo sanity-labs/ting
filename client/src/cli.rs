@@ -225,6 +225,14 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Inspect, operate and debug event-driven Monty handlers
+    Automation {
+        /// Select a ting by slug or ID
+        #[arg(long = "in", global = true)]
+        ting: Option<String>,
+        #[command(subcommand)]
+        action: ting_skills::automation::Automation,
+    },
     /// Execute a virtual shell script atomically in a ting
     #[command(
         after_help = "Use a quoted heredoc or ting exec 'ls -la /'. See ting skill resources."

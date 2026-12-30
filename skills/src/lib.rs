@@ -1,4 +1,5 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
+pub mod automation;
 mod mcp;
 pub use mcp::{serve, serve_queries};
 use serde_json::{Value, json};

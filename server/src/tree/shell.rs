@@ -1,10 +1,13 @@
 use super::*;
+use bashkit::hooks::HookAction;
 use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
-    LimitExceeded, Python, PythonLimits, ShellFeatures,
+    ExtFunctionResult, LimitExceeded, MontyObject, Python, PythonLimits, ShellFeatures,
 };
 use ting_skills::resources::render;
 use vfs::Fs;
+
+pub(super) const COMMAND_DIR: &str = "/.config/scripts/bin";
 
 #[derive(Parser)]
 #[command(name = "ting", about = "Work with resources in this ting")]
@@ -123,27 +126,40 @@ impl Builtin for Fs {
     }
 }
 
-const MONTY_HELP: &str = "Usage: monty [-c CODE | FILE | -]
+const MONTY_HELP: &str = "Usage: monty [-c CODE | FILE [ARG ...] | -]
 Run a Python subset in this ting. Omit FILE or use - to read code from stdin.
 Use print() for output and pathlib for files. See ting skill monty for examples.
 ";
 
-struct Monty(Python);
+struct Monty(PythonLimits);
 
 #[async_trait::async_trait]
 impl Builtin for Monty {
     async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
-        // Bashkit silently ignores extra arguments. Monty has no script argv.
+        let mut python = Python::with_limits(self.0.clone());
         match ctx.args {
             [flag] if matches!(flag.as_str(), "-h" | "--help") => {
                 return Ok(ExecResult::ok(MONTY_HELP));
             }
             [] if ctx.stdin.is_some() => {}
-            [arg] if arg == "-" || arg == "--version" || arg == "-V" || !arg.starts_with('-') => {}
+            [arg] if matches!(arg.as_str(), "-" | "--version" | "-V") => {}
+            [file, ..] if !file.starts_with('-') => {
+                // Bashkit passes the script path to Monty but drops the remaining
+                // arguments. Supply them as data, separate from the script source.
+                let argv = MontyObject::list(ctx.args.iter().cloned().map(MontyObject::string));
+                python = python.with_external_handler_and_prelude(
+                    vec!["__ting_args".into()],
+                    Arc::new(move |_, _, _| {
+                        let value = argv.clone();
+                        Box::pin(async move { ExtFunctionResult::Return(value) })
+                    }),
+                    "argv = __ting_args()".into(),
+                );
+            }
             [flag, _] if flag == "-c" => {}
             _ => return Ok(ExecResult::err(MONTY_HELP, 2)),
         }
-        let mut result = self.0.execute(ctx).await?;
+        let mut result = python.execute(ctx).await?;
         if let Some(message) = result.stderr.strip_prefix("python3: ") {
             result.stderr = format!("monty: {message}").into();
         }
@@ -220,6 +236,9 @@ fn allowed(name: &str) -> bool {
     )
 }
 pub(super) fn interpreter(fs: &Fs) -> Bash {
+    build(fs, |limits| Box::new(Monty(limits)))
+}
+pub(super) fn build(fs: &Fs, command: impl FnOnce(PythonLimits) -> Box<dyn Builtin>) -> Bash {
     let timeout = Duration::from_secs(5);
     let memory = 32 * 1024 * 1024;
     let python = PythonLimits::default()
@@ -240,11 +259,22 @@ pub(super) fn interpreter(fs: &Fs) -> Bash {
         .rootfs(false)
         .follow_symlinks(false)
         .limits(limits)
-        .shell_features(ShellFeatures::none().file_redirects(true))
+        .env("PATH", COMMAND_DIR)
+        .shell_features(
+            ShellFeatures::none()
+                .file_redirects(true)
+                .script_execution(true),
+        )
+        // Bashkit couples PATH lookup to these interpreter-only commands.
+        // They bypass builtin_filter, so keep the previous restrictions here.
+        .before_tool(Box::new(|event| match event.name.as_str() {
+            "bash" | "sh" | "exec" | "source" | "." => HookAction::Cancel(event.name),
+            _ => HookAction::Continue(event),
+        }))
         .builtin_filter(allowed)
         // Opt in at build time without registering Bashkit's python aliases.
         .env("BASHKIT_ALLOW_INPROCESS_PYTHON", "1")
-        .builtin("monty", Box::new(Monty(Python::with_limits(python))))
+        .builtin("monty", command(python))
         .builtin("python", Box::new(PythonHint))
         .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))

@@ -183,9 +183,9 @@ fn ambiguity_literal_priority_and_whole_segments() {
     }
     let err = commit(&mut bad, &r).unwrap_err();
     let report: Value = serde_json::from_str(&err.2).unwrap();
-    assert_eq!(report["findings"].as_array().unwrap().len(), 4);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 3);
     assert!(err.2.contains("ambiguous"));
-    assert!(err.2.contains("/.config/unexpected"));
+    assert!(!err.2.contains("/.config/unexpected"));
 }
 
 #[test]

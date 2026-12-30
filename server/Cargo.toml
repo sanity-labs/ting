@@ -35,5 +35,9 @@ regex-syntax = "0.8"
 serde_norway = "0.9"
 jsonschema = { version = "0.60", default-features = false }
 
+ruff_python_ast = "0.0.14"
+ruff_python_parser = "0.0.14"
+ruff_text_size = "0.0.14"
+
 [dev-dependencies]
 shlex.workspace=true

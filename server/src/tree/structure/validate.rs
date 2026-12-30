@@ -60,7 +60,7 @@ impl Rules {
         let mut at = "/".to_string();
         for part in path.split('/').filter(|v| !v.is_empty()) {
             let next = child(&at, part);
-            if next == BASE {
+            if next == "/.config" {
                 return Ok(None);
             }
             let rule = current.rule;
@@ -68,19 +68,7 @@ impl Rules {
                 .matches(part)
                 .map_err(|msg| finding("ambiguous", &next, &rule.source, msg))?;
             let Some(b) = b else {
-                if next == "/.config" {
-                    // The structure directory itself is implicit. Siblings
-                    // still need declarations unless the root is open.
-                    if path == next || below(path, BASE) || rule.additional {
-                        return Ok(None);
-                    }
-                    return Err(finding(
-                        "unexpected",
-                        path,
-                        ROOT,
-                        "Declare .config/ and its children in root.yaml. Only .config/structure/ is implicit.",
-                    ));
-                } else if rule.additional {
+                if rule.additional {
                     return Ok(None);
                 }
                 let mut f = finding(
@@ -148,14 +136,17 @@ impl Rules {
     pub fn presence(&self, r: &Rule, path: &str, children: &[String], items: &mut Findings) {
         let mut seen = Set::new();
         for p in children {
-            if p != BASE
+            if p != "/.config"
                 && let Ok(Some(b)) = r.matches(name(p))
             {
                 seen.insert(&b.key);
             }
         }
         for b in &r.children {
-            if b.presence == "allowed" || seen.contains(&b.key) {
+            if (path == "/" && b.key.trim_end_matches('/') == ".config")
+                || b.presence == "allowed"
+                || seen.contains(&b.key)
+            {
                 continue;
             }
             let Some(t) = b.resolve(self) else { continue };
@@ -285,7 +276,7 @@ impl View<'_> {
         let mut paths = Set::new();
         if !full {
             for (p, n) in &self.tree.staged {
-                if below(p, BASE) || virtual_path(p) {
+                if below(p, "/.config") || virtual_path(p) {
                     continue;
                 }
                 if n.is_some() {
@@ -303,7 +294,7 @@ impl View<'_> {
         };
         let mut skipped = Set::new();
         while let Some(path) = pending.pop() {
-            if below(&path, BASE) {
+            if below(&path, "/.config") {
                 continue;
             }
             let Some(n) = self.get(&path)? else { continue };
@@ -323,9 +314,6 @@ impl View<'_> {
                 }
             };
             let Some(m) = matched else {
-                if path == "/.config" && full {
-                    pending.extend(self.children(&path)?)
-                }
                 continue;
             };
             if m.rule.dir != n.dir() {

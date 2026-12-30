@@ -75,6 +75,23 @@ pub enum History {
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// List custom commands or read one command's documentation
+    Scripts {
+        /// Command name for full documentation
+        command: Option<String>,
+    },
+    /// Mark the current content revision or withdraw a flag
+    Flag {
+        /// Committed file path or resource ID
+        target: String,
+        /// Flag to set on this content revision
+        #[arg(default_value = "approved")]
+        name: String,
+        /// Withdraw the flag
+        #[arg(long)]
+        #[serde(default)]
+        clear: bool,
+    },
     /// Discover types and templates, inspect a path, validate or create resources
     #[command(
         args_conflicts_with_subcommands = true,
@@ -167,6 +184,8 @@ impl Action {
                     .map(String::as_str)
             }),
             Self::Workflow { query } => query.target(),
+            Self::Scripts { .. } => None,
+            Self::Flag { target, .. } => Some(target),
             Self::Meta { target, .. } | Self::Archive { target } | Self::Restore { target, .. } => {
                 Some(target)
             }
@@ -181,6 +200,10 @@ pub enum Subscription {
     Subscribe {
         /// Paths stay in place. IDs follow moves. Quote globs like '/docs/**/[ab]?.md'
         target: String,
+        /// Event types or categories, e.g. resource,workflow.completed
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default)]
+        events: Vec<String>,
         /// Private reason for this subscription, up to 1024 characters
         #[arg(long)]
         because: Option<String>,
@@ -241,6 +264,9 @@ fn workflow_line(r: &Value) -> String {
 }
 
 pub fn render(v: &Value) -> String {
+    if v["command"].is_string() {
+        return format!("{}\n", v["description"].as_str().unwrap_or(""));
+    }
     if v["structure"].is_string() {
         return crate::structure::render(v);
     }
@@ -267,7 +293,13 @@ pub fn render(v: &Value) -> String {
         return items
             .iter()
             .map(|r| {
-                if r["type"] == "task" {
+                if let Some(c) = r["command"].as_str() {
+                    format!(
+                        "{}  {}\n",
+                        c.escape_debug(),
+                        r["summary"].as_str().unwrap_or("").escape_debug()
+                    )
+                } else if r["type"] == "task" {
                     workflow_line(r)
                 } else if let Some(change) = r["change"].as_str() {
                     let path = r["path"].as_str().unwrap_or_default();

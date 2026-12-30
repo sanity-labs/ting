@@ -1,0 +1,180 @@
+use super::*;
+use ting_skills::automation::Automation::*;
+
+pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result {
+    let op = serde_json::from_value(req.body.clone()).map_err(|e| invalid(format!("{e}")))?;
+    let grant = access(&*app.db()?, req, ting, actor)?;
+    policy::require(grant.actions.allows("resource.read"))?;
+    if matches!(
+        op,
+        Status
+            | List
+            | Show { .. }
+            | Subscriptions { .. }
+            | Explain { .. }
+            | Runs { .. }
+            | Trace { .. }
+            | Logs { .. }
+    ) {
+        // Arbitrary output can include identities, messages and file content.
+        if matches!(
+            op,
+            Logs { .. } | Show { .. } | Trace { .. } | Runs { .. } | Explain { .. }
+        ) {
+            policy::require(grant.users == policy::Selector::All)?;
+        }
+        let db = app.workers.reader(ting)?;
+        db.execute_batch("BEGIN")?;
+        let mut v = inspect::read(&db, op)?;
+        if let Some(actor) = v["actor"].as_str()
+            && !grant.users.allows(actor)
+        {
+            v["actor"] = Value::Null;
+        }
+        db.execute_batch("ROLLBACK")?;
+        app.workers.recycle(ting.into(), db);
+        access(&*app.db()?, req, ting, actor)?;
+        return Ok(v);
+    }
+    policy::require(req.auth.parent.is_none())?;
+    app.workers.run(ting, |db| {
+        let tx = db.transaction()?;
+        let before = head(&tx)?;
+        let token = auth::user(&*app.db()?, req)?;
+        let result = match op {
+            Stop { because } => transition(&tx, actor, false, because, None)?,
+            Start { because } => transition(&tx, actor, true, because, None)?,
+            Enable {
+                name,
+                because,
+                allow,
+                revision,
+            } => {
+                if allow.iter().any(|x| {
+                    !matches!(
+                        x.as_str(),
+                        "resource.write" | "message.send" | "resource.read"
+                    )
+                }) {
+                    return Err(invalid("Expected resource.write or message.send"));
+                }
+                let mut actions = allow.into_iter().collect::<Set<_>>();
+                actions.insert("resource.read".into());
+                let grants = json!({"token":token,"actions":actions});
+                switch(&tx, actor, &name, Some(grants), because, revision)?
+            }
+            Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
+            Replay { from, to, apply } => worker::replay(&tx, from, to, apply)?,
+            Reconcile { name, apply } => worker::reconcile(&tx, actor, name, apply)?,
+            _ => unreachable!(),
+        };
+        let listeners = index_events(&tx, before)?;
+        access(&*app.db()?, req, ting, actor)?;
+        tx.commit()?;
+        app.automations.arm(ting);
+        publish(app, ting, listeners)?;
+        Ok(result)
+    })
+}
+pub(super) fn transition(
+    db: &Connection,
+    actor: &str,
+    on: bool,
+    because: Option<String>,
+    incident: Option<Value>,
+) -> Result {
+    let (_, running) = engine(db)?;
+    if running == on {
+        return inspect::status(db);
+    }
+    let reason = because.unwrap_or_else(|| {
+        if on {
+            "Started by operator"
+        } else {
+            "Stopped by operator"
+        }
+        .into()
+    });
+    check_text(&reason, 1024, "Reason")?;
+    let resource = Tree::lookup(db, DIR)?.map_or_else(|| "automation-engine".into(), |n| n.id);
+    let seq = event(
+        db,
+        if on {
+            "automation.started"
+        } else {
+            "automation.stopped"
+        },
+        actor,
+        &resource,
+        DIR,
+        &reason,
+    )?;
+    db.execute(
+        "INSERT INTO engine VALUES(?,?,?,?,?,?)",
+        params![
+            seq,
+            on,
+            actor,
+            now(),
+            reason,
+            incident.map(|v| v.to_string())
+        ],
+    )?;
+    if !on {
+        db.execute("UPDATE runs SET status='skipped',ended=?,outcome='Engine stopped' WHERE status='pending'",[now()])?;
+    }
+    inspect::status(db)
+}
+fn switch(
+    db: &Connection,
+    actor: &str,
+    name: &str,
+    grants: Option<Value>,
+    because: Option<String>,
+    revision: Option<i64>,
+) -> Result {
+    let (prev, rid, rev, enabled): (i64, String, i64, bool) = db.query_row(
+        "SELECT seq,resource,revision,enabled FROM definitions WHERE name=? AND end_seq IS NULL",
+        [name],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let on = grants.is_some();
+    if revision.is_some_and(|r| r != rev) {
+        return Err(conflict("Definition revision changed"));
+    }
+    if on {
+        Tree::live(db, &rid)?;
+    } else if !enabled {
+        return inspect::definition(db, name);
+    }
+    let reason = because.unwrap_or_else(|| {
+        if on {
+            "Revision authorized"
+        } else {
+            "Disabled by operator"
+        }
+        .into()
+    });
+    check_text(&reason, 1024, "Reason")?;
+    let seq = event(
+        db,
+        if on {
+            "automation.enabled"
+        } else {
+            "automation.disabled"
+        },
+        actor,
+        &rid,
+        &child(DIR, &format!("{name}.py")),
+        &reason,
+    )?;
+    db.execute(
+        "UPDATE definitions SET end_seq=? WHERE seq=?",
+        params![seq, prev],
+    )?;
+    db.execute("INSERT INTO definitions(seq,resource,revision,name,description,enabled,actor,at,reason,grants)
+        SELECT ?,resource,revision,name,description,?,?,?,?,? FROM definitions WHERE seq=?",
+        params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
+    db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because FROM hooks WHERE definition=?",params![seq,prev])?;
+    inspect::definition(db, name)
+}

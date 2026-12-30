@@ -30,6 +30,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
     };
     app.workers.initialize(TING_ID, Some(A)).unwrap();

@@ -107,6 +107,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(1)),
     };
     let ting = "t-12345";
@@ -128,7 +129,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
                 (1,'start','subscription.started','iam-abcde','res-abcdefgh',0),
                 (135,'stop','subscription.ended','iam-abcde','res-abcdefgh',0),
                 (9000,'again','subscription.started','iam-abcde','/docs/**',0);
-            INSERT INTO subscriptions VALUES
+            INSERT INTO subscriptions(id,actor,target,glob,because,start_seq,end_seq) VALUES
                 ('sub-a','iam-abcde','res-abcdefgh',0,NULL,1,135),
                 ('sub-b','iam-abcde','/docs/**',1,NULL,9000,NULL);
             WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<140)

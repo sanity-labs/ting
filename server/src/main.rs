@@ -95,6 +95,7 @@ struct App {
     waits: api::Waits,
     transfers: tree::Transfers,
     dispatch: Arc<Semaphore>,
+    automations: tree::automation::Scheduler,
 }
 impl App {
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -257,6 +258,8 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("Cannot recover {ting_id}"))?;
         db.execute("UPDATE tings SET state='live' WHERE id=?", [ting_id])?;
     }
+    let live_tings = strings(&db, "SELECT id FROM tings WHERE state='live'", [])
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let app = App {
         structures: Default::default(),
         retention: i64::from(args.retention_days) * 86400000,
@@ -267,6 +270,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
     };
     let pools = [app.workers.clone(), app.routers.clone()];
@@ -287,6 +291,9 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
                 }
             }
         })?;
+    app.automations
+        .start(&app, live_tings)
+        .map_err(|e| anyhow::anyhow!("Automation recovery: {e:?}"))?;
     app.transfers.start(&app.workers)?;
     let router = Router::new()
         .route(

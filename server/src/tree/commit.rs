@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) enum Origin<'a> {
+    Request(&'a Call),
+    Automation(&'a automation::Job),
+}
+
 pub(super) enum Effect {
     Subscription(subscriptions::Record, bool),
     Send {
@@ -12,6 +17,18 @@ pub(super) enum Effect {
         reply: Option<String>,
     },
     Restore(String),
+    Stage {
+        project: String,
+        key: String,
+        workflow: String,
+    },
+    Gate {
+        project: String,
+        key: String,
+        previous: Option<String>,
+        ready: bool,
+        run: String,
+    },
     Workflow(Box<workflow::Record>),
 }
 
@@ -273,6 +290,41 @@ impl Tree {
         for op in &self.actions {
             match op {
                 Effect::Restore(_) => {}
+                Effect::Stage {
+                    project,
+                    key,
+                    workflow,
+                } => {
+                    if tx.execute(
+                        "INSERT OR IGNORE INTO stages VALUES(?,?,?)",
+                        params![project, key, workflow],
+                    )? != 1
+                    {
+                        return Err(conflict("Workflow stage already started"));
+                    }
+                }
+                Effect::Gate {
+                    project,
+                    key,
+                    previous,
+                    ready,
+                    run,
+                } => {
+                    let seen = tx
+                        .query_row(
+                            "SELECT run FROM gates WHERE project=? AND gate=?",
+                            params![project, key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    if &seen != previous {
+                        return Err(conflict("Gate changed during execution"));
+                    }
+                    tx.execute(
+                        "INSERT OR REPLACE INTO gates VALUES(?,?,?,?)",
+                        params![project, key, ready, run],
+                    )?;
+                }
                 Effect::Workflow(record) => record.apply(tx, &self.actor, at)?,
                 Effect::Subscription(record, on) => {
                     if *on && !record.target.starts_with('/') {
@@ -368,23 +420,35 @@ impl Tree {
             &json!([req.path, req.body, hex(&hash(&req.token))]).to_string(),
         ))
     }
-    pub(super) fn finish(&mut self, req: &Call, mut out: Value) -> Result {
+    pub(super) fn finish(&mut self, req: &Call, out: Value) -> Result {
+        self.commit(Origin::Request(req), out)
+    }
+    pub(super) fn commit(&mut self, origin: Origin<'_>, mut out: Value) -> Result {
         if let Some(err) = &self.failed {
             return Err(invalid(err));
         }
+        let (req, job) = match origin {
+            Origin::Request(r) => (Some(r), None),
+            Origin::Automation(j) => (None, Some(j)),
+        };
         self.reduce()?;
+        let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
-        if self.actions.is_empty() && self.staged.is_empty() && !req.path.ends_with("/commit") {
+        if let Some(req) = req
+            && self.actions.is_empty()
+            && self.staged.is_empty()
+            && !req.path.ends_with("/commit")
+        {
             access(&*self.app.db()?, req, &self.ting, &self.actor)?;
             return Ok(out);
         }
         if self.readonly {
             return Err(invalid("Read-only execution"));
         }
-        let key = (!req.key.is_empty()).then_some(&req.key);
-        let digest = key.map(|_| self.digest(req));
-        let message = req.body["message"].as_str();
+        let key = req.filter(|r| !r.key.is_empty()).map(|r| &r.key);
+        let digest = req.filter(|_| key.is_some()).map(|r| self.digest(r));
+        let message = req.and_then(|r| r.body["message"].as_str());
         if let Some(m) = message {
             check_text(m, 1024, "Commit message")?;
         }
@@ -392,7 +456,8 @@ impl Tree {
             .actions
             .iter()
             .any(|a| matches!(a, Effect::Send { .. }));
-        let notify = is_send
+        let notify = job.is_some()
+            || is_send
             || !self.staged.is_empty()
             || self
                 .actions
@@ -400,8 +465,13 @@ impl Tree {
                 .any(|e| matches!(e, Effect::Workflow(_)));
         self.app.workers.run(&self.ting, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(saved) = self.receipt(&tx, req)? {
+            if let Some(req) = req
+                && let Some(saved) = self.receipt(&tx, req)?
+            {
                 return Ok(saved);
+            }
+            if let Some(job) = job {
+                job.check(&tx)?;
             }
             self.validate(&tx)?;
             self.enforce_structure(&tx, &mut out)?;
@@ -446,35 +516,41 @@ impl Tree {
                     )?;
                 }
             }
+            let changed = definitions.install(&tx, &self.actor)?;
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;
-            access(&reg, req, &self.ting, &self.actor)?;
+            if let Some(req) = req {
+                access(&reg, req, &self.ting, &self.actor)?;
+            }
             for actor in &self.addressed {
                 self.check_actor(&reg, actor)?;
             }
             self.effects(&tx, &reg, at)?;
             drop(reg);
+            if let Some(job) = job {
+                job.complete(&tx, before.unwrap(), self.base, &out)?;
+            }
             let wake = match before {
-                Some(seq) => {
-                    // Index the new ledger slice once, after bodies are present
-                    // and outside the registry lock. Roll back with the events.
-                    tx.prepare_cached(
-                        "INSERT INTO event_text(rowid,tldr,body)
-                         SELECT seq,tldr,body FROM events LEFT JOIN event_bodies ON event_seq=seq
-                         WHERE seq>? AND (tldr IS NOT NULL OR body IS NOT NULL) ORDER BY seq",
-                    )?
-                    .execute([seq])?;
-                    listeners(&tx, seq)?
-                }
+                Some(seq) => automation::index_events(&tx, seq)?,
                 None => vec![],
             };
-            auth::user(&*self.app.db()?, req)?;
-            tx.commit()?;
+            if let Some(req) = req {
+                auth::user(&*self.app.db()?, req)?;
+                tx.commit()?;
+            } else if let Some(job) = job {
+                let reg = self.app.db()?;
+                job.authorize(&reg, &self.ting)?;
+                tx.commit()?;
+            }
+            if changed {
+                self.app.automations.arm(&self.ting);
+            }
             if notify {
+                self.app.automations.wake(&self.app, &self.ting);
                 messages::published(
                     &self.app,
                     &self.ting,
-                    is_send.then_some(self.actor.as_str()),
+                    (is_send && job.is_none()).then_some(self.actor.as_str()),
                     at,
                 )?;
                 for actor in wake {
@@ -490,7 +566,7 @@ impl Tree {
 // IDs and literal paths share an index. Only patterns need to match paths.
 // Deduplicate after the range scans to avoid a full scan in actor order.
 // Replay checks subscriptions at the event sequence.
-fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
+pub(super) fn listeners(db: &Connection, after: i64) -> Result<Vec<String>> {
     strings(
         db,
         "SELECT DISTINCT actor_id FROM (
