@@ -6,7 +6,7 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import { abortError, networkError } from "./error.js";
+import { TingError, abortError, networkError } from "./error.js";
 import {
   buildTarget,
   isAbortFailure,
@@ -140,11 +140,37 @@ export interface SignedTransportOptions {
   WebSocket?: typeof globalThis.WebSocket;
 }
 
+const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
+
+function validateToken(token: string): void {
+  if (typeof token !== "string" || !VISIBLE_ASCII_RE.test(token)) {
+    throw new RangeError("Ting token must be non-empty visible ASCII without whitespace");
+  }
+}
+
+function validateIdentity(identity: string): void {
+  if (
+    typeof identity !== "string" ||
+    identity === "*" ||
+    identity.length > 1024 ||
+    !VISIBLE_ASCII_RE.test(identity)
+  ) {
+    throw new RangeError(
+      "Ting identity must be 1–1024 visible ASCII characters other than *",
+    );
+  }
+}
+
 export function signedTransport(options: SignedTransportOptions): Transport {
   const baseUrl = normalizeBaseUrl(options.url);
   const parsedBase = new URL(baseUrl);
   if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") {
     throw new Error(`signedTransport requires an http:// or https:// URL (got "${options.url}")`);
+  }
+
+  validateToken(options.token);
+  if (options.identity !== undefined) {
+    validateIdentity(options.identity);
   }
 
   const pair = options.keys !== undefined ? parseKeys(options.keys) : undefined;
@@ -172,7 +198,23 @@ export function signedTransport(options: SignedTransportOptions): Transport {
       let payload: string | undefined;
       let bodyBytes: Buffer = EMPTY_BYTES;
       if (req.body !== undefined) {
-        payload = JSON.stringify(req.body);
+        try {
+          payload = JSON.stringify(req.body);
+        } catch (err) {
+          throw new TingError({
+            status: 422,
+            code: "invalid_input",
+            message: err instanceof Error ? err.message : "Request body is not JSON-serializable",
+            cause: err,
+          });
+        }
+        if (payload === undefined) {
+          throw new TingError({
+            status: 422,
+            code: "invalid_input",
+            message: "Request body is not JSON-serializable",
+          });
+        }
         bodyBytes = Buffer.from(payload, "utf8");
         if (!("content-type" in headers)) {
           headers["content-type"] = "application/json";

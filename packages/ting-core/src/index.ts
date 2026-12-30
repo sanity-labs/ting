@@ -108,7 +108,7 @@ export type {
   SearchResult,
   SendMessageParams,
   SendMessageResult,
-  SetFieldsOptions,
+  SetFieldsParams,
   StartWorkflowParams,
   StructureAbsent,
   StructureCatalog,

@@ -22,7 +22,7 @@ own versions and tags. JavaScript tooling stays inside `packages/`.
 ```ts
 interface Transport {
   request(req: TingRequest): Promise<TingResponse>
-  live(): Promise<LiveSocket>   // resolves when authenticated and ready for frames
+  live(): Promise<LiveSocket>   // resolves once open and the login frame (if any) has been sent; tingd sends no ack, so bad auth arrives as an {error, message} frame followed by close
 }
 ```
 

@@ -304,8 +304,15 @@ export interface HoldConnectionParams {
   name?: string;
   description?: string;
   kind?: ActorKind;
-  /** Interval in ms between lease renewals. Default: 10_000 (lease TTL is 45s). */
+  /**
+   * Interval in ms between lease renewals. Default: 10_000 (tingd lease TTL is 45s).
+   * In Node, the background timer is unreferenced so it does not keep the process alive on its own.
+   */
   renewIntervalMs?: number;
+  /** Expected server lease TTL in ms before repeated failed renewals mark the lease lost. Default: 45_000. */
+  leaseTtlMs?: number;
+  /** Per-renewal timeout in ms so a hung renewal cannot block later attempts. Default: min(renewIntervalMs, 10_000). */
+  renewTimeoutMs?: number;
   /** Called if the held lease expires, is superseded, or is rejected on renewal. */
   onLost?: (error: import("./error.js").TingError) => void;
 }
@@ -414,7 +421,8 @@ export interface ResourceMeta {
   findings?: StructureFinding[];
 }
 
-export interface SetFieldsOptions extends WriteOptions {
+export interface SetFieldsParams {
+  fields?: Record<string, string>;
   owner?: string;
 }
 
@@ -727,13 +735,10 @@ export type StructureGetResult =
 
 export type StructureGetParams =
   | string
-  | {
-      target?: string;
-      schema?: boolean;
-      type?: string;
-      templates?: boolean | string;
-      template?: string;
-    };
+  | { target?: string; schema?: boolean; type?: never; templates?: never; template?: never }
+  | { type: string; schema?: boolean; target?: never; templates?: never; template?: never }
+  | { templates: true | string; target?: never; type?: never; template?: never; schema?: never }
+  | { template: string; target?: never; type?: never; templates?: never; schema?: never };
 
 export interface StructureValidateValid {
   structure: "validate";

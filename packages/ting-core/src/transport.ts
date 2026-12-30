@@ -1,4 +1,4 @@
-import { abortError, networkError } from "./error.js";
+import { TingError, abortError, networkError } from "./error.js";
 import {
   buildTarget,
   isAbortFailure,
@@ -70,7 +70,23 @@ export function relayTransport(options: RelayTransportOptions): Transport {
 
       let payload: string | undefined;
       if (req.body !== undefined) {
-        payload = JSON.stringify(req.body);
+        try {
+          payload = JSON.stringify(req.body);
+        } catch (err) {
+          throw new TingError({
+            status: 422,
+            code: "invalid_input",
+            message: err instanceof Error ? err.message : "Request body is not JSON-serializable",
+            cause: err,
+          });
+        }
+        if (payload === undefined) {
+          throw new TingError({
+            status: 422,
+            code: "invalid_input",
+            message: "Request body is not JSON-serializable",
+          });
+        }
         if (!("content-type" in headers)) {
           headers["content-type"] = "application/json";
         }
@@ -100,7 +116,7 @@ export function relayTransport(options: RelayTransportOptions): Transport {
       }
     },
 
-    live(signal?: AbortSignal): Promise<LiveSocket> {
+    async live(signal?: AbortSignal): Promise<LiveSocket> {
       const wsUrl = resolveLiveWsUrl(baseUrl);
       return openWebSocket(wsUrl, {
         WebSocket: options.WebSocket,

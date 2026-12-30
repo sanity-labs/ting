@@ -63,7 +63,7 @@ import type {
   SearchResult,
   SendMessageParams,
   SendMessageResult,
-  SetFieldsOptions,
+  SetFieldsParams,
   StartWorkflowParams,
   StructureCreateParams,
   StructureCreateResult,
@@ -82,6 +82,7 @@ import type {
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 100;
 const DEFAULT_RENEW_INTERVAL_MS = 10_000;
+const DEFAULT_LEASE_TTL_MS = 45_000;
 
 const RECEIPT_WRITE_RE =
   /^\/v1\/tings\/[^/]+\/(?:messages|exec|copy|subscriptions|resources|transfers\/[^/]+\/commit)$/;
@@ -105,8 +106,8 @@ export interface TingScope {
     meta(target: string, options?: RequestOptions): Promise<ResourceMeta>;
     setFields(
       target: string,
-      fields: Record<string, string>,
-      options?: SetFieldsOptions,
+      params: SetFieldsParams,
+      options?: WriteOptions,
     ): Promise<ResourceMeta>;
     search(params?: SearchResourcesParams, options?: RequestOptions): Promise<SearchResult>;
     archive(target: string, options?: WriteOptions): Promise<ResourceMeta>;
@@ -140,12 +141,26 @@ export interface TingScope {
     changed(params: HistoryRangeParams, options?: RequestOptions): Promise<HistoryChangedResult>;
     diff(params: HistoryRangeParams, options?: RequestOptions): Promise<HistoryDiffResult>;
     show(params: HistoryShowParams, options?: RequestOptions): Promise<HistoryShowResult>;
-    versions(target: string, options?: RequestOptions): Promise<FileVersionsResult>;
+    versions(
+      target: string,
+      params?: undefined,
+      options?: RequestOptions,
+    ): Promise<FileVersionsResult>;
+    versions(
+      target: string,
+      params: { revision?: undefined },
+      options?: RequestOptions,
+    ): Promise<FileVersionsResult>;
     versions(
       target: string,
       params: { revision: number },
       options?: RequestOptions,
     ): Promise<FileVersion>;
+    versions(
+      target: string,
+      params?: { revision?: number },
+      options?: RequestOptions,
+    ): Promise<FileVersionsResult | FileVersion>;
   };
   readonly structure: {
     get(params?: StructureGetParams, options?: RequestOptions): Promise<StructureGetResult>;
@@ -160,8 +175,7 @@ export interface TingScope {
 export interface TingClient {
   readonly transport: Transport;
   readonly me: {
-    get(options?: RequestOptions): Promise<MeStatus>;
-    get(params: MeGetParams, options?: RequestOptions): Promise<MeStatus>;
+    get(params?: MeGetParams, options?: RequestOptions): Promise<MeStatus>;
     update(params: MeUpdateParams, options?: RequestOptions): Promise<MeStatus>;
     close(params?: MeCloseParams, options?: RequestOptions): Promise<CloseIdentityResult>;
   };
@@ -177,7 +191,16 @@ export interface TingClient {
   };
   readonly feed: {
     list(params?: ListFeedParams, options?: RequestOptions): Promise<CursorPage<FeedEvent>>;
-    get(ordinal: number, options?: RequestOptions): Promise<FeedDelivery>;
+    get(
+      ordinal: number,
+      params?: undefined,
+      options?: RequestOptions,
+    ): Promise<FeedDelivery>;
+    get(
+      ordinal: number,
+      params: { view?: undefined },
+      options?: RequestOptions,
+    ): Promise<FeedDelivery>;
     get(
       ordinal: number,
       params: { view: "subscriptions" },
@@ -272,6 +295,20 @@ export function createClient(options: CreateClientOptions): TingClient {
     const { retryable, idempotencyKey } = policy;
     const signal = req.signal;
 
+    if (idempotencyKey !== undefined) {
+      if (
+        idempotencyKey.trim().length === 0 ||
+        idempotencyKey.length > 160 ||
+        /[\x00-\x1f\x7f]/.test(idempotencyKey)
+      ) {
+        throw new TingError({
+          status: 422,
+          code: "invalid_input",
+          message: "Idempotency-Key must be non-blank text up to 160 characters",
+        });
+      }
+    }
+
     const headers = normalizeHeaders(
       req.headers,
       idempotencyKey !== undefined ? { "idempotency-key": idempotencyKey } : undefined,
@@ -279,9 +316,15 @@ export function createClient(options: CreateClientOptions): TingClient {
     const requestToSend: TingRequest =
       Object.keys(headers).length > 0 ? { ...req, headers } : req;
 
+    let outcomeUnknown = false;
+    const attachKey = (err: TingError): TingError =>
+      outcomeUnknown && idempotencyKey !== undefined
+        ? withIdempotencyKey(err, idempotencyKey)
+        : err;
+
     for (let attempt = 0; ; attempt += 1) {
       if (signal?.aborted) {
-        throw abortError(signal.reason, attempt > 0 ? idempotencyKey : undefined);
+        throw attachKey(abortError(signal.reason));
       }
 
       let response;
@@ -297,52 +340,52 @@ export function createClient(options: CreateClientOptions): TingClient {
           err = networkError(rawErr);
         }
 
+        if (err.code === "network" || err.code === "aborted") {
+          outcomeUnknown = true;
+        }
+
         if (err.code === "aborted") {
-          throw idempotencyKey !== undefined ? withIdempotencyKey(err, idempotencyKey) : err;
+          throw attachKey(err);
         }
 
         if (err.code === "network" && retryable && attempt < maxRetries) {
           try {
             await sleep(backoffDelay(retryDelayMs, attempt), signal);
           } catch (sleepErr) {
-            if (sleepErr instanceof TingError && idempotencyKey !== undefined) {
-              throw withIdempotencyKey(sleepErr, idempotencyKey);
+            if (sleepErr instanceof TingError) {
+              throw attachKey(sleepErr);
             }
             throw sleepErr;
           }
           continue;
         }
 
-        if (err.code === "network" && idempotencyKey !== undefined) {
-          throw withIdempotencyKey(err, idempotencyKey);
-        }
-        throw err;
+        throw attachKey(err);
       }
 
       if (response.status >= 200 && response.status < 300) {
         return response.body as T;
       }
 
-      const unknownOutcome = response.status === 503;
-      const err = parseErrorResponse(
-        response.status,
-        response.body,
-        unknownOutcome ? idempotencyKey : undefined,
-      );
+      if (response.status >= 500) {
+        outcomeUnknown = true;
+      }
 
-      if (unknownOutcome && retryable && attempt < maxRetries) {
+      const err = parseErrorResponse(response.status, response.body);
+
+      if (response.status === 503 && retryable && attempt < maxRetries) {
         try {
           await sleep(backoffDelay(retryDelayMs, attempt), signal);
         } catch (sleepErr) {
-          if (sleepErr instanceof TingError && idempotencyKey !== undefined) {
-            throw withIdempotencyKey(sleepErr, idempotencyKey);
+          if (sleepErr instanceof TingError) {
+            throw attachKey(sleepErr);
           }
           throw sleepErr;
         }
         continue;
       }
 
-      throw err;
+      throw attachKey(err);
     }
   }
 
@@ -371,6 +414,8 @@ export function createClient(options: CreateClientOptions): TingClient {
   ): Promise<ConnectionLease> {
     const instance = params.instance ?? randomId();
     const renewIntervalMs = params.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
+    const leaseTtlMs = params.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    const renewTimeoutMs = params.renewTimeoutMs ?? Math.max(50, Math.min(renewIntervalMs, 10_000));
     const body = compactObject({
       instance,
       route: params.route,
@@ -380,6 +425,7 @@ export function createClient(options: CreateClientOptions): TingClient {
       kind: params.kind,
     });
 
+    // opts.signal applies only to acquiring the lease, matching every other method.
     const status = await callWrite<MeStatus>(
       { method: "POST", path: "/connect", body },
       opts,
@@ -395,12 +441,13 @@ export function createClient(options: CreateClientOptions): TingClient {
 
     let active = true;
     let released = false;
+    let releaseInFlight: Promise<void> | undefined;
     let renewing = false;
+    let lastRenewedAt = Date.now();
     let currentStatus = status;
 
     const stopTimer = () => {
       clearInterval(timer);
-      opts?.signal?.removeEventListener("abort", onSignalAbort);
     };
 
     const failLease = (err: TingError) => {
@@ -411,26 +458,37 @@ export function createClient(options: CreateClientOptions): TingClient {
     };
 
     const renewOnce = async () => {
-      if (!active || renewing) return;
+      if (!active || renewing || releaseInFlight !== undefined) return;
       renewing = true;
       try {
         // Renewal is idempotent (extends expiry for the same lease generation),
-        // so retry transient network/503 errors before giving up on the lease.
-        currentStatus = await callRead<MeStatus>({
-          method: "POST",
-          path: "/connection/renew",
-          body: {},
-          headers: { "x-ting-lease": lease },
-        });
+        // so retry transient network/503 errors within the per-renewal timeout.
+        const renewSignal =
+          typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(renewTimeoutMs)
+            : undefined;
+        const nextStatus = await callRead<MeStatus>(
+          {
+            method: "POST",
+            path: "/connection/renew",
+            body: {},
+            headers: { "x-ting-lease": lease },
+          },
+          { signal: renewSignal },
+        );
+        if (!active) return;
+        currentStatus = nextStatus;
+        lastRenewedAt = Date.now();
       } catch (err) {
         if (!active) return;
         const tingErr = err instanceof TingError ? err : networkError(err);
-        if (
+        const terminalStatus =
           tingErr.status === 401 ||
           tingErr.status === 403 ||
           tingErr.status === 409 ||
-          tingErr.status === 410
-        ) {
+          tingErr.status === 410;
+        const expired = Date.now() - lastRenewedAt >= leaseTtlMs;
+        if (terminalStatus || expired) {
           failLease(tingErr);
         }
       } finally {
@@ -438,48 +496,48 @@ export function createClient(options: CreateClientOptions): TingClient {
       }
     };
 
-    const release = async (releaseOpts?: RequestOptions): Promise<void> => {
-      if (released) return;
-      released = true;
-      const wasActive = active;
-      active = false;
-      stopTimer();
-      if (!wasActive) return;
-      try {
-        await callWrite<MeStatus>(
-          {
-            method: "DELETE",
-            path: "/connection",
-            headers: { "x-ting-lease": lease },
-          },
-          releaseOpts,
-        );
-      } catch (err) {
-        if (err instanceof TingError && err.code === "stale_lease") {
-          return;
-        }
-        throw err;
+    const release = (releaseOpts?: RequestOptions): Promise<void> => {
+      if (released) return Promise.resolve();
+      if (!active) {
+        released = true;
+        stopTimer();
+        return Promise.resolve();
       }
-    };
+      if (releaseInFlight !== undefined) return releaseInFlight;
 
-    const onSignalAbort = () => {
-      void release().catch(() => {
-        // Best-effort release when caller's signal aborts.
-      });
+      const promise = (async () => {
+        try {
+          await callWrite<MeStatus>(
+            {
+              method: "DELETE",
+              path: "/connection",
+              headers: { "x-ting-lease": lease },
+            },
+            releaseOpts,
+          );
+          released = true;
+          active = false;
+          stopTimer();
+        } catch (err) {
+          if (err instanceof TingError && err.code === "stale_lease") {
+            released = true;
+            active = false;
+            stopTimer();
+            return;
+          }
+          throw err;
+        } finally {
+          releaseInFlight = undefined;
+        }
+      })();
+      releaseInFlight = promise;
+      return promise;
     };
 
     const timer = setInterval(() => {
       void renewOnce();
     }, renewIntervalMs);
     (timer as { unref?: () => void }).unref?.();
-
-    if (opts?.signal !== undefined) {
-      if (opts.signal.aborted) {
-        onSignalAbort();
-      } else {
-        opts.signal.addEventListener("abort", onSignalAbort, { once: true });
-      }
-    }
 
     const handle: ConnectionLease = {
       get lease() {
@@ -518,7 +576,16 @@ export function createClient(options: CreateClientOptions): TingClient {
       return callIdempotentWrite<T>({ method: "POST", path: `${basePath}/resources`, body }, opts);
     }
 
-    function versions(target: string, opts?: RequestOptions): Promise<FileVersionsResult>;
+    function versions(
+      target: string,
+      params?: undefined,
+      opts?: RequestOptions,
+    ): Promise<FileVersionsResult>;
+    function versions(
+      target: string,
+      params: { revision?: undefined },
+      opts?: RequestOptions,
+    ): Promise<FileVersionsResult>;
     function versions(
       target: string,
       params: { revision: number },
@@ -526,23 +593,21 @@ export function createClient(options: CreateClientOptions): TingClient {
     ): Promise<FileVersion>;
     function versions(
       target: string,
-      paramsOrOpts?: { revision: number } | RequestOptions,
+      params?: { revision?: number },
+      opts?: RequestOptions,
+    ): Promise<FileVersionsResult | FileVersion>;
+    function versions(
+      target: string,
+      params?: { revision?: number },
       opts?: RequestOptions,
     ): Promise<FileVersionsResult | FileVersion> {
-      if (
-        paramsOrOpts !== undefined &&
-        "revision" in paramsOrOpts &&
-        typeof paramsOrOpts.revision === "number"
-      ) {
+      if (params?.revision !== undefined) {
         return postResourceRead<FileVersion>(
-          { op: "history", target, revision: paramsOrOpts.revision },
+          { op: "history", target, revision: params.revision },
           opts,
         );
       }
-      return postResourceRead<FileVersionsResult>(
-        { op: "history", target },
-        paramsOrOpts as RequestOptions | undefined,
-      );
+      return postResourceRead<FileVersionsResult>({ op: "history", target }, opts);
     }
 
     return {
@@ -586,15 +651,18 @@ export function createClient(options: CreateClientOptions): TingClient {
 
         setFields(
           target: string,
-          fields: Record<string, string>,
-          opts?: SetFieldsOptions,
+          params: SetFieldsParams,
+          opts?: WriteOptions,
         ): Promise<ResourceMeta> {
-          const set = Object.entries(fields).map(([key, value]) => `${key}=${value}`);
+          const set =
+            params.fields !== undefined
+              ? Object.entries(params.fields).map(([key, value]) => `${key}=${value}`)
+              : [];
           const body = compactObject({
             op: "meta",
             target,
             set: set.length > 0 ? set : undefined,
-            owner: opts?.owner,
+            owner: params.owner,
           });
           return postResourceWrite<ResourceMeta>(body, opts);
         },
@@ -919,7 +987,7 @@ export function createClient(options: CreateClientOptions): TingClient {
               op: "structure",
               query: { kind: "template", name: params.template },
             };
-          } else if (params.templates !== undefined && params.templates !== false) {
+          } else if (params.templates !== undefined) {
             body = {
               op: "structure",
               query: compactObject({
@@ -973,25 +1041,27 @@ export function createClient(options: CreateClientOptions): TingClient {
     };
   }
 
-  function meGet(opts?: RequestOptions): Promise<MeStatus>;
-  function meGet(params: MeGetParams, opts?: RequestOptions): Promise<MeStatus>;
-  function meGet(
-    paramsOrOpts?: MeGetParams | RequestOptions,
-    opts?: RequestOptions,
-  ): Promise<MeStatus> {
-    if (paramsOrOpts !== undefined && "view" in paramsOrOpts) {
-      return callRead<MeStatus>(
-        { method: "GET", path: "/status", query: { view: paramsOrOpts.view } },
-        opts,
-      );
-    }
+  function meGet(params?: MeGetParams, opts?: RequestOptions): Promise<MeStatus> {
     return callRead<MeStatus>(
-      { method: "GET", path: "/status" },
-      paramsOrOpts as RequestOptions | undefined,
+      {
+        method: "GET",
+        path: "/status",
+        query: params?.view !== undefined ? { view: params.view } : undefined,
+      },
+      opts,
     );
   }
 
-  function feedGet(ordinal: number, opts?: RequestOptions): Promise<FeedDelivery>;
+  function feedGet(
+    ordinal: number,
+    params?: undefined,
+    opts?: RequestOptions,
+  ): Promise<FeedDelivery>;
+  function feedGet(
+    ordinal: number,
+    params: { view?: undefined },
+    opts?: RequestOptions,
+  ): Promise<FeedDelivery>;
   function feedGet(
     ordinal: number,
     params: { view: "subscriptions" },
@@ -1009,22 +1079,16 @@ export function createClient(options: CreateClientOptions): TingClient {
   ): Promise<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>;
   function feedGet(
     ordinal: number,
-    paramsOrOpts?: { view?: "subscriptions" | "reference" } | RequestOptions,
+    params?: { view?: "subscriptions" | "reference" },
     opts?: RequestOptions,
   ): Promise<FeedDelivery | FeedSubscriptionsView | FeedReferenceView> {
-    if (paramsOrOpts !== undefined && "view" in paramsOrOpts) {
-      return callRead<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>(
-        {
-          method: "GET",
-          path: `/feed/${ordinal}`,
-          query: { view: paramsOrOpts.view },
-        },
-        opts,
-      );
-    }
-    return callRead<FeedDelivery>(
-      { method: "GET", path: `/feed/${ordinal}` },
-      paramsOrOpts as RequestOptions | undefined,
+    return callRead<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>(
+      {
+        method: "GET",
+        path: `/feed/${ordinal}`,
+        query: params?.view !== undefined ? { view: params.view } : undefined,
+      },
+      opts,
     );
   }
 

@@ -308,4 +308,11 @@ describe("transports: signed live socket, minimal relay, and browser bundle", ()
       `Unexpected external dependencies in browser bundle: ${inputs.join(", ")}`,
     );
   });
+
+  it("relayTransport.live() with a relative URL rejects asynchronously outside a browser", async () => {
+    const t = relayTransport({ url: "/api" });
+    const promise = t.live(); // Must return a rejected Promise, not throw synchronously.
+    assert.ok(promise instanceof Promise);
+    await assert.rejects(promise, /Cannot resolve relative WebSocket URL/);
+  });
 });

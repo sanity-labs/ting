@@ -175,11 +175,10 @@ describe("ting-core client against real tingd", () => {
     assert.equal(meta1.kind, "file");
     assert.match(meta1.id, /^res-/);
 
-    const meta2 = await t.resources.setFields(
-      "/docs/guide.md",
-      { title: "User Guide", status: "draft" },
-      { owner: bobActorId },
-    );
+    const meta2 = await t.resources.setFields("/docs/guide.md", {
+      fields: { title: "User Guide", status: "draft" },
+      owner: bobActorId,
+    });
     assert.equal(meta2.fields.title, "User Guide");
     assert.equal(meta2.fields.status, "draft");
     assert.equal(meta2.owner, bobActorId);
@@ -561,6 +560,95 @@ describe("ting-core client against real tingd", () => {
 
     const afterRelease = await alice.me.get();
     assert.equal(afterRelease.connected, false);
+  });
+
+  it("ting.connection.hold fires onLost on stale lease and TTL expiry, and allows retrying release", async () => {
+    // 1) Stale lease on renewal -> active becomes false and onLost fires with 409.
+    const lostErrors: TingError[] = [];
+    const lease1 = await alice.connection.hold({
+      renewIntervalMs: 60,
+      onLost: (err) => lostErrors.push(err),
+    });
+    try {
+      // Externally release the lease so the next renewal receives 409 stale_lease.
+      await alice.request({
+        method: "DELETE",
+        path: "/connection",
+        headers: { "x-ting-lease": lease1.lease },
+      });
+
+      const deadline = Date.now() + 2000;
+      while (lease1.active && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(lease1.active, false);
+      assert.equal(lostErrors.length, 1);
+      assert.equal(lostErrors[0]?.status, 409);
+      assert.equal(lostErrors[0]?.code, "stale_lease");
+    } finally {
+      await lease1.release();
+    }
+
+    // 2) Unreachable server past leaseTtlMs -> active becomes false and onLost fires.
+    let dropRenew = false;
+    let failFirstRelease = false;
+    const flakyKeys = generateKeys();
+    const flakyAlice = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:lease-flaky",
+        keys: flakyKeys,
+        fetch: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (dropRenew && url.endsWith("/v1/connection/renew")) {
+            throw new TypeError("Simulated offline daemon");
+          }
+          if (failFirstRelease && init?.method === "DELETE" && url.endsWith("/v1/connection")) {
+            failFirstRelease = false;
+            throw new TypeError("Simulated failed release");
+          }
+          return globalThis.fetch(input, init);
+        },
+      }),
+      retries: 0,
+      retryDelayMs: 5,
+    });
+    await flakyAlice.me.update({ name: "Lease Flaky" });
+
+    const expiryErrors: TingError[] = [];
+    const lease2 = await flakyAlice.connection.hold({
+      renewIntervalMs: 40,
+      leaseTtlMs: 120,
+      onLost: (err) => expiryErrors.push(err),
+    });
+    dropRenew = true;
+    const expiryDeadline = Date.now() + 2000;
+    while (lease2.active && Date.now() < expiryDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(lease2.active, false);
+    assert.equal(expiryErrors.length, 1);
+    assert.equal(expiryErrors[0]?.code, "network");
+
+    // 3) Failed release() can be retried and succeeds on the second attempt.
+    dropRenew = false;
+    await flakyAlice.request({
+      method: "DELETE",
+      path: "/connection",
+      headers: { "x-ting-lease": lease2.lease },
+    });
+    const lease3 = await flakyAlice.connection.hold({ renewIntervalMs: 5000 });
+    failFirstRelease = true;
+    await assert.rejects(
+      () => lease3.release(),
+      (err: unknown) => err instanceof TingError && err.code === "network",
+    );
+    assert.equal(lease3.active, true, "Lease remains active if release failed");
+    await lease3.release();
+    assert.equal(lease3.active, false);
+    const finalStatus = await flakyAlice.me.get();
+    assert.equal(finalStatus.connected, false);
   });
 
   it("ting.restrict issues a scoped token and ting.request reaches unmapped routes", async () => {
