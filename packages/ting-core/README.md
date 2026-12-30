@@ -27,7 +27,7 @@ import { generateKeys, signedTransport } from "ting-core/node";
 //    For a persistent identity, save and reuse the 64-byte `keys` across runs;
 //    generating new keys for an existing identity is rejected with 403 identity_proof.
 const transport = signedTransport({
-  url: process.env.TING_URL ?? "http://127.0.0.1:4100",
+  url: process.env.TING_URL ?? "http://127.0.0.1:7744",
   token: process.env.TING_TOKEN!,
   identity: `bot:watcher-${randomUUID().slice(0, 8)}`,
   keys: generateKeys(),
@@ -55,13 +55,16 @@ const stop = messages.subscribe(() => {
   // Load older history once the initial snapshot is live and `more` is true:
   if (messages.status === "live" && messages.more && !loadedOlder) {
     loadedOlder = true;
-    void messages.loadOlder();
+    void messages.loadOlder().catch((err) => {
+      console.error("Failed to load older messages:", err);
+    });
   }
 });
 
-// Unsubscribe on shutdown (the view closes after a short idle delay).
-process.on("SIGINT", () => {
+// Close all views, the live socket, and any held leases on shutdown.
+process.on("SIGINT", async () => {
   stop();
+  await ting.close();
   process.exit(0);
 });
 ```
@@ -122,12 +125,13 @@ Failed preconditions reject with `TingError` (`status: 412`, `code: "preconditio
 - **`status`** is `"connecting" | "live" | "reconnecting" | "closed"`. Note that a stream view can report `"reconnecting"` during a multi-frame forward catch-up burst even while the socket is healthy; check `view.status === "live"` before treating a stream and state window as fully caught up.
 - **`more`** on stream views indicates whether older historical pages remain for `loadOlder()`, not remaining forward catch-up.
 - **Long-lived streams**: `view.rows` retains every appended row. To bound memory on a permanent stream, open a replacement view with `after: oldView.through`, wait for `status === "live"`, then unsubscribe from `oldView`.
+- **Shutdown**: call `await ting.close()` to close all live views and the WebSocket immediately, stop timers and retries, and release any held connection leases (best-effort). Calling `close()` more than once is safe; subsequent requests and live subscriptions fail with `TingError` (`code: "closed"`).
 
 ## Runnable example
 
 See [`examples/follow-ting.mjs`](./examples/follow-ting.mjs) for a script that follows a ting's messages, events, and resources in real time while you edit it with the `ting` CLI:
 
 ```bash
-TING_URL=http://127.0.0.1:4100 TING_TOKEN=ting_... TING_ID=review \
+TING_URL=http://127.0.0.1:7744 TING_TOKEN=ting_... TING_ID=review \
   node packages/ting-core/examples/follow-ting.mjs
 ```

@@ -303,7 +303,15 @@ interface InternalView {
 
 export function createLiveManager(config: CreateLiveManagerOptions): {
   live<Q extends TingQuery>(query: Q): LiveView<Q>;
+  close(): void;
 } {
+  let managerClosed = false;
+  const closedError = () =>
+    new TingError({
+      status: 409,
+      code: "closed",
+      message: "Client is closed",
+    });
   const { transport, query: runHttpQuery } = config;
   const scheduler = config.scheduler ?? DEFAULT_SCHEDULER;
   const closeDelayMs = Math.max(0, config.options?.closeDelayMs ?? DEFAULT_CLOSE_DELAY_MS);
@@ -1672,6 +1680,16 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
   }
 
   function activateView(view: InternalView): void {
+    if (managerClosed) {
+      if (view.lifecycle !== "closed") {
+        closeViewTerminally(view, closedError(), false);
+      }
+      scheduler.queueMicrotask(() => {
+        notifyViews([view]);
+        clearSubscriptions(view);
+      });
+      return;
+    }
     if (view.lifecycle === "active") {
       view.closeTimer = clearTimer(view.closeTimer);
       return;
@@ -1767,6 +1785,18 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
 
     const subscribe = (listener: () => void): (() => void) => {
       if (view.lifecycle === "closed") {
+        if (managerClosed) {
+          const entry: SubscriptionEntry = { fn: listener, active: true };
+          view.subscriptions.add(entry);
+          scheduler.queueMicrotask(() => {
+            notifyViews([view]);
+            clearSubscriptions(view);
+          });
+          return () => {
+            entry.active = false;
+            view.subscriptions.delete(entry);
+          };
+        }
         return () => {};
       }
       const entry: SubscriptionEntry = { fn: listener, active: true };
@@ -1842,10 +1872,33 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       }
 
       const created = createViewEntry(key, sanitized);
+      if (managerClosed) {
+        created.lifecycle = "closed";
+        created.status = "closed";
+        created.error = closedError();
+        return created.handle as LiveView<Q>;
+      }
       const ref = new WeakRef(created);
       idleByKey.set(key, ref);
       idleRegistry?.register(created, { key, ref });
       return created.handle as LiveView<Q>;
+    },
+
+    close(): void {
+      if (managerClosed) return;
+      managerClosed = true;
+      const err = closedError();
+      closeAllViewsTerminally(err);
+      for (const ref of idleByKey.values()) {
+        const view = ref.deref();
+        if (view !== undefined && view.lifecycle !== "closed") {
+          view.lifecycle = "closed";
+          view.status = "closed";
+          view.error = err;
+          clearSubscriptions(view);
+        }
+      }
+      idleByKey.clear();
     },
   };
 }

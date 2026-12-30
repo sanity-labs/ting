@@ -255,6 +255,12 @@ export interface TingClient {
   restrict(manifest: RestrictManifest, options?: RequestOptions): Promise<RestrictedTokenResult>;
   request<T = unknown>(req: TingRequest, options?: RawRequestOptions): Promise<T>;
   in(ting: string): TingScope;
+  /**
+   * Close all live views and the live socket immediately, stop timers and retries,
+   * and release any held connection leases (best-effort). Safe to call more than once.
+   * Subsequent requests and live subscriptions fail with `TingError` (`code: "closed"`).
+   */
+  close(): Promise<void>;
 }
 
 function compactObject(obj: Record<string, unknown>): Record<string, unknown> {
@@ -372,13 +378,38 @@ export function createClient(options: CreateClientOptions): TingClient {
   const { transport } = options;
   const maxRetries = Math.max(0, options.retries ?? DEFAULT_RETRIES);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  let closed = false;
+  let closePromise: Promise<void> | undefined;
+  const clientAbort = new AbortController();
+  const heldLeases = new Set<ConnectionLease>();
+
+  function closedError(): TingError {
+    return new TingError({
+      status: 409,
+      code: "closed",
+      message: "Client is closed",
+    });
+  }
 
   async function executeResponse(
     req: TingRequest,
-    policy: { retryable: boolean; idempotencyKey?: string; allow304?: boolean },
+    policy: {
+      retryable: boolean;
+      idempotencyKey?: string;
+      allow304?: boolean;
+      allowWhileClosing?: boolean;
+    },
   ): Promise<TingResponse> {
-    const { retryable, idempotencyKey, allow304 = false } = policy;
-    const signal = req.signal;
+    const { retryable, idempotencyKey, allow304 = false, allowWhileClosing = false } = policy;
+    if (closed && !allowWhileClosing) {
+      throw closedError();
+    }
+    const signal =
+      allowWhileClosing
+        ? req.signal
+        : req.signal !== undefined && typeof AbortSignal.any === "function"
+          ? AbortSignal.any([req.signal, clientAbort.signal])
+          : req.signal ?? clientAbort.signal;
 
     if (idempotencyKey !== undefined) {
       if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
@@ -603,13 +634,14 @@ export function createClient(options: CreateClientOptions): TingClient {
 
       const promise = (async () => {
         try {
-          await callWrite<MeStatus>(
+          await executeResponse(
             {
               method: "DELETE",
               path: "/connection",
               headers: { "x-ting-lease": lease },
+              signal: releaseOpts?.signal,
             },
-            releaseOpts,
+            { retryable: false, allowWhileClosing: true },
           );
           released = true;
           active = false;
@@ -648,8 +680,17 @@ export function createClient(options: CreateClientOptions): TingClient {
       get active() {
         return active;
       },
-      release,
+      async release(releaseOpts?: RequestOptions): Promise<void> {
+        try {
+          await release(releaseOpts);
+        } finally {
+          if (!active) {
+            heldLeases.delete(handle);
+          }
+        }
+      },
     };
+    heldLeases.add(handle);
 
     if (typeof Symbol.asyncDispose === "symbol") {
       (handle as ConnectionLease & { [Symbol.asyncDispose]?: () => Promise<void> })[
@@ -981,7 +1022,7 @@ export function createClient(options: CreateClientOptions): TingClient {
           );
         },
 
-        get(id: string, opts?: RequestOptions): Promise<MessageDetail> {
+        async get(id: string, opts?: RequestOptions): Promise<MessageDetail> {
           return callRead<MessageDetail>(
             { method: "GET", path: `${basePath}/messages/${encodeSegment(id)}` },
             opts,
@@ -1391,7 +1432,7 @@ export function createClient(options: CreateClientOptions): TingClient {
         );
       },
 
-      get(ting: string, opts?: RequestOptions): Promise<Ting> {
+      async get(ting: string, opts?: RequestOptions): Promise<Ting> {
         return callRead<Ting>({ method: "GET", path: `/tings/${encodeSegment(ting)}` }, opts);
       },
 
@@ -1402,7 +1443,7 @@ export function createClient(options: CreateClientOptions): TingClient {
         );
       },
 
-      update(ting: string, params: UpdateTingParams, opts?: RequestOptions): Promise<Ting> {
+      async update(ting: string, params: UpdateTingParams, opts?: RequestOptions): Promise<Ting> {
         return callWrite<Ting>(
           {
             method: "PATCH",
@@ -1413,7 +1454,7 @@ export function createClient(options: CreateClientOptions): TingClient {
         );
       },
 
-      archive(ting: string, opts?: RequestOptions): Promise<ArchiveTingResult> {
+      async archive(ting: string, opts?: RequestOptions): Promise<ArchiveTingResult> {
         return callWrite<ArchiveTingResult>(
           { method: "POST", path: `/tings/${encodeSegment(ting)}/archive`, body: {} },
           opts,
@@ -1489,6 +1530,24 @@ export function createClient(options: CreateClientOptions): TingClient {
     query: runQuery,
 
     live: liveManager.live,
+
+    close(): Promise<void> {
+      if (closePromise !== undefined) return closePromise;
+      closed = true;
+      liveManager.close();
+      clientAbort.abort(closedError());
+      const leases = [...heldLeases];
+      heldLeases.clear();
+      closePromise = Promise.allSettled(
+        leases.map((lease) =>
+          lease.release({
+            signal:
+              typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(3_000) : undefined,
+          }),
+        ),
+      ).then(() => {});
+      return closePromise;
+    },
 
     restrict(
       manifest: RestrictManifest,

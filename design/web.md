@@ -55,7 +55,7 @@ people. `localhost` works for development.
 | --- | --- |
 | `/ting/auth/*` | Register, log in, log out, add a passkey, read the current user |
 | `/ting/v1/*` | Sign and forward allowed ting requests as the session's user |
-| `/ting/live` | Relay one ting live socket for each browser socket |
+| `/ting/v1/live` | Relay one ting live socket for each browser socket |
 | `/ting/content` | Load file contents in batches |
 
 - Discard any ting credential, identity, key or signature header sent by the
@@ -72,54 +72,7 @@ HTTP and WebSocket upgrade. The app can mount it beside its own framework.
 
 ## File HTTP interface
 
-Add conventional file routes to `tingd`. `exec` stays as it is for scripts and
-for changes that combine edits with messages or workflows. Messages already have
-`POST /v1/tings/{ting}/messages`.
-
-| Route under `/v1/tings/{ting}` | Operation |
-| --- | --- |
-| `GET /files/{path}` | Return the file's bytes. `If-None-Match` can return 304. |
-| `PUT /files/{path}` | Create or replace a file with the request body |
-| `DELETE /files/{path}` | Delete a file |
-| `POST /files` | Apply several changes in one commit |
-
-```http
-PUT /v1/tings/t-12345/files/todos/a1.json
-If-Match: "df20119d…"
-
-{"title":"Check the log","done":true}
-```
-
-- The `ETag` is the quoted `blake3` hash that live rows already carry.
-- `If-Match` requires that content. `If-None-Match: *` on a `PUT` requires that
-  the path is free. A `PUT` with neither overwrites. A failed condition returns
-  412 with the current hash and revision.
-- A write returns the commit `version` with each file's path, resource ID,
-  revision and hash. An overwrite keeps the resource ID. A write that changes
-  nothing commits nothing.
-- `PUT` creates missing parent folders where the structure permits them.
-- Permissions, structure validation, events, history and idempotency keys work as
-  they do for `exec`. A race during the commit still returns 409.
-- Request bodies share the existing 8 MiB staging limit. Larger files use
-  [transfers](large-files.md). Folders are listed with queries.
-
-A batch can also check a file that it only read. `null` means the path must be free.
-
-```json
-{"message":"Finish the review","changes":[
-  {"op":"put","path":"/todos/a1.json","content":"{…}","if_match":"df20119d…"},
-  {"op":"put","path":"/todos/b2.json","content":"{…}","if_match":null},
-  {"op":"check","path":"/settings.json","if_match":"c11df74d…"},
-  {"op":"delete","path":"/todos/c3.json"}
-]}
-```
-
-The handlers stage changes in the same tree that `exec` uses and share its commit
-path. Two parts of the request layer need work. It currently parses bodies as JSON,
-so these routes need raw bodies and responses. `If-Match` and `If-None-Match` must
-join the optional headers covered by the [request signature](identity.md#wire-format),
-in the server, the Rust client and the Node test client. Otherwise a proxy could
-remove a condition without detection.
+Direct file CRUD and atomic batch commits live in [design/files.md](files.md).
 
 ## Collections and content
 

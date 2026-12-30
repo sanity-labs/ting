@@ -3,7 +3,7 @@
  * Follows a ting's messages, events, and resources in real time while the CLI edits it.
  *
  * Usage:
- *   TING_URL=http://127.0.0.1:4100 TING_TOKEN=ting_... TING_ID=review \
+ *   TING_URL=http://127.0.0.1:7744 TING_TOKEN=ting_... TING_ID=review \
  *     node packages/ting-core/examples/follow-ting.mjs
  *
  * Optional:
@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { createClient } from "../dist/index.js";
 import { generateKeys, signedTransport } from "../dist/node.js";
 
-const url = process.env.TING_URL ?? "http://127.0.0.1:4100";
+const url = process.env.TING_URL ?? "http://127.0.0.1:7744";
 const token = process.env.TING_TOKEN;
 const ting = process.env.TING_ID;
 const identity = process.env.TING_IDENTITY ?? `example:follower-${randomUUID().slice(0, 8)}`;

@@ -853,8 +853,20 @@ describe("live views survive repeated SIGKILL and restart of tingd during writes
         await writer.tings.update(ting.id, { slug: "crash-recovery-renamed" });
       }
 
-      // SIGKILL and restart tingd!
+      // Fire writes in flight across the SIGKILL and restart of tingd!
+      const inflightWrites = [1, 2].map((i) =>
+        w.messages.send({
+          to: ["/"],
+          tldr: `r${round}-inflight-${i}`,
+        }),
+      );
       await daemon.restart("SIGKILL");
+      const inflightSettled = await Promise.allSettled(inflightWrites);
+      for (const outcome of inflightSettled) {
+        if (outcome.status === "fulfilled") {
+          expectedMessages += 1;
+        }
+      }
 
       // Immediately write MORE changes after restart (potentially while reader is still reconnecting,
       // testing both stream catch-up replay and state view offline diffing).

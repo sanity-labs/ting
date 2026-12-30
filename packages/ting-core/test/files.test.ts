@@ -167,7 +167,7 @@ describe("ting-core t.files against real tingd", () => {
       (err: unknown) => err instanceof TingError && err.status === 404,
     );
 
-    // Valid atomic batch: update a, create b, check c, delete c? (unique paths, so put a, put b, delete c).
+    // Valid atomic batch: update a, create b, delete c.
     const res = await t.files.commit({
       message: "Atomic batch",
       changes: [
@@ -180,9 +180,161 @@ describe("ting-core t.files against real tingd", () => {
     assert.ok(typeof res.version === "number");
     assert.equal(res.files.length, 3);
 
+    const aEntry = res.files.find((f) => f.path === "/batch/a.json");
+    assert.ok(aEntry?.blake3);
+
+    // Successful batch `check` passes precondition and is omitted from `res.files`.
+    const resWithCheck = await t.files.commit({
+      message: "Batch with passing check",
+      changes: [
+        { op: "check", path: "/batch/a.json", ifMatch: aEntry.blake3 },
+        { op: "put", path: "/batch/d.json", content: '{"v":1}\n', ifMatch: null },
+      ],
+    });
+    assert.ok(typeof resWithCheck.commit === "string");
+    assert.deepEqual(
+      resWithCheck.files.map((f) => f.path),
+      ["/batch/d.json"],
+    );
+
     const gotB = await t.files.get("/batch/b.json");
     assert.equal(gotB.notModified, false);
     assert.equal(gotB.text(), '{"v":1}\n');
+  });
+
+  it("retries lost responses on files.put and files.commit with one commit each", async () => {
+    let dropNextPut = false;
+    let dropNextCommit = false;
+    let putAttempts = 0;
+    let commitAttempts = 0;
+
+    const flaky = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:files-lost-resp",
+        keys: generateKeys(),
+        fetch: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const res = await globalThis.fetch(input, init);
+          if (init?.method === "PUT" && url.includes("/files/lost/put.txt")) {
+            putAttempts += 1;
+            if (dropNextPut) {
+              dropNextPut = false;
+              throw new TypeError("Simulated lost response after PUT commit");
+            }
+          }
+          if (init?.method === "POST" && url.endsWith("/files")) {
+            commitAttempts += 1;
+            if (dropNextCommit) {
+              dropNextCommit = false;
+              throw new TypeError("Simulated lost response after POST /files commit");
+            }
+          }
+          return res;
+        },
+      }),
+      retries: 2,
+      retryDelayMs: 5,
+    });
+    await flaky.me.update({ name: "Files Lost Resp" });
+    const t = flaky.in(tingId);
+    await t.join();
+
+    const histBeforePut = await t.history.current();
+    dropNextPut = true;
+    const putRes = await t.files.put("/lost/put.txt", "once\n", { createOnly: true });
+    assert.equal(putAttempts, 2);
+    assert.ok(typeof putRes.commit === "string");
+    const histAfterPut = await t.history.current();
+    assert.equal(histAfterPut.current - histBeforePut.current, 1, "files.put retry must produce ONE commit");
+
+    dropNextCommit = true;
+    const commitRes = await t.files.commit({
+      message: "Lost response batch",
+      changes: [{ op: "put", path: "/lost/batch.txt", content: "once\n", ifMatch: null }],
+    });
+    assert.equal(commitAttempts, 2);
+    assert.ok(typeof commitRes.commit === "string");
+    const histAfterCommit = await t.history.current();
+    assert.equal(
+      histAfterCommit.current - histAfterPut.current,
+      1,
+      "files.commit retry must produce ONE commit",
+    );
+  });
+
+  it("client.close() closes views/socket, releases held leases, is idempotent, and rejects later calls", async () => {
+    const ephemeral = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:files-close",
+        keys: generateKeys(),
+      }),
+      retries: 0,
+    });
+    await ephemeral.me.update({ name: "Close Test" });
+    await ephemeral.in(tingId).join();
+
+    const lease = await ephemeral.connection.hold({ renewIntervalMs: 5000 });
+    assert.equal(lease.active, true);
+
+    const view = ephemeral.live({ type: "resources", ting: tingId, path: "/**" });
+    const stop = view.subscribe(() => {});
+    const deadline = Date.now() + 3000;
+    while (view.status !== "live" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(view.status, "live");
+
+    await ephemeral.close();
+    // Safe to call twice.
+    await ephemeral.close();
+
+    assert.equal(view.status, "closed");
+    assert.equal(view.error?.code, "closed");
+    assert.equal(lease.active, false);
+    stop();
+
+    // Plain requests reject with code "closed".
+    await assert.rejects(
+      () => ephemeral.me.get(),
+      (err: unknown) => err instanceof TingError && err.status === 409 && err.code === "closed",
+    );
+
+    // Later live subscriptions fail clearly with code "closed".
+    const laterView = ephemeral.live({ type: "messages", ting: tingId });
+    let notified = false;
+    const stopLater = laterView.subscribe(() => {
+      notified = true;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(notified, true);
+    assert.equal(laterView.status, "closed");
+    assert.equal(laterView.error?.code, "closed");
+    stopLater();
+  });
+
+  it("tings.get/update/archive and messages.get reject asynchronously on '.' or '..' IDs", async () => {
+    for (const bad of [".", ".."]) {
+      await assert.rejects(
+        () => alice.tings.get(bad),
+        (err: unknown) => err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+      await assert.rejects(
+        () => alice.tings.update(bad, { title: "x" }),
+        (err: unknown) => err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+      await assert.rejects(
+        () => alice.tings.archive(bad),
+        (err: unknown) => err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+      await assert.rejects(
+        () => alice.in(tingId).messages.get(bad),
+        (err: unknown) => err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+    }
   });
 
   it("rejects '.' and '..' path segments before sending any request", async () => {
