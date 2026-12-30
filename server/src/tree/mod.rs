@@ -453,7 +453,18 @@ impl Tree {
     }
     fn create(&mut self, p: &str, dir: bool) -> Result<Node> {
         self.writable(p)?;
-        if !self.node(parent(p))?.dir() {
+        let up = parent(p);
+        let Some(folder) = self.get(up)? else {
+            // The wording keeps the non-disclosure: absent and inaccessible look alike.
+            return Err(Error(
+                404,
+                "not_found",
+                format!(
+                    "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}') or copy a directory with -r."
+                ),
+            ));
+        };
+        if !folder.dir() {
             return Err(invalid("Parent is not a directory"));
         }
         Ok(Node::new(&self.actor, dir))

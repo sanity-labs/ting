@@ -1033,6 +1033,19 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("Implement monsters", err)
         self.assertIn("assignee=" + b, err)
 
+    def test_cp_upload_creates_missing_parents(self):
+        self.call("join", self.ting_id, actor="a")
+        src = Path(self.tmp) / "a.md"
+        src.write_text("hello")
+        self.call("cp", str(src), ":/decisions/2026/a.md", actor="a")
+        self.assertEqual(self.call("exec", "cat /decisions/2026/a.md", actor="a")["stdout"], "hello")
+        # A file in the way is still an error, not silently replaced.
+        self.call("cp", str(src), ":/decisions/2026/a.md/b.md", actor="a", error="not a directory")
+        # Other writes into a missing folder explain how to create it.
+        p = self.text_call("exec", "echo x >/nope/a.md", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
+
     def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)

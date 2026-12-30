@@ -107,6 +107,20 @@ impl Tree {
         }
         Ok(dst)
     }
+    // Uploads create missing parent folders, as a recursive copy does. Rules
+    // still apply, because each folder is staged like any other write. An
+    // existing file in the way is left for the import to reject.
+    pub(super) fn upload(
+        &mut self,
+        p: &str,
+        entries: &[Entry],
+        files: Option<&[FileData]>,
+    ) -> Result<()> {
+        if p != "/" && !virtual_path(p) && self.get(parent(p))?.is_none() {
+            self.mkdir(parent(p), true)?;
+        }
+        self.import(p, entries, files)
+    }
     // A dry run resolves the same paths before any network bytes arrive.
     pub(super) fn import(
         &mut self,

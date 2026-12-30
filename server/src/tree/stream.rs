@@ -116,7 +116,7 @@ impl Upload {
         t.observed.clone_from(&self.observed);
         t.paths.extend(self.observed.keys().cloned());
         t.validate(&t.db)?;
-        t.import(&self.dest, &self.entries, Some(&self.files))?;
+        t.upload(&self.dest, &self.entries, Some(&self.files))?;
         t.finish(req, json!({"reference":format!("{}:{}",t.ting,self.dest)}))
     }
 }
@@ -270,7 +270,7 @@ pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &
                 }) {
                     return Err(invalid("Expected 64 hexadecimal digits per BLAKE3 digest"));
                 }
-                tree.import(&dest, &entries, None)?;
+                tree.upload(&dest, &entries, None)?;
                 let lengths: Vec<_> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
                 if lengths.iter().flatten().map(|n| *n as u128).sum::<u128>() > MAX_BYTES as u128 {
                     return Err(invalid("Upload exceeds 1 TiB. Split the transfer."));
