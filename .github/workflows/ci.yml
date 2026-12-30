@@ -33,9 +33,35 @@ jobs:
       - run: cargo build --locked
       - run: python3 tests/e2e.py
 
+  packages:
+    name: Packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin tingd
+      - run: pnpm install --frozen-lockfile
+        working-directory: packages
+      - run: pnpm -r run typecheck
+        working-directory: packages
+      - run: pnpm -r test
+        working-directory: packages
+
   release:
     name: Tag workspace version
-    needs: verify
+    needs: [verify, packages]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
