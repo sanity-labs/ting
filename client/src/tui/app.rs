@@ -189,9 +189,9 @@ pub struct MentionPicker {
 pub struct Draft {
     pub text: String,
     pub recipients: Vec<Recipient>,
-    /// `(text_that_was_sent, idempotency_key)` so retries of identical text
-    /// reuse the same idempotency key.
-    pub pending_key: Option<(String, String)>,
+    /// `(text_that_was_sent, to_list, idempotency_key)` so retries of identical
+    /// text and recipients reuse the same idempotency key.
+    pub pending_key: Option<(String, Vec<String>, String)>,
     pub sending: bool,
 }
 
@@ -2773,7 +2773,7 @@ impl App {
         let Some(key) = self.current_draft_key() else {
             return;
         };
-        if self.composer.text.is_empty() {
+        if self.composer.text.is_empty() && self.active_recipients.is_empty() {
             if let Some(d) = self.drafts.get_mut(&key) {
                 d.text.clear();
                 d.recipients.clear();
@@ -2823,28 +2823,8 @@ impl App {
             return;
         }
 
-        let draft_key = self.canvas_target.draft_key();
-        let entry = self
-            .drafts
-            .entry((ting_id.clone(), draft_key.clone()))
-            .or_default();
-        if entry.sending {
-            return;
-        }
-        entry.text = raw.clone();
-        // Reuse the idempotency key if retrying the exact same text.
-        let idempotency_key = match &entry.pending_key {
-            Some((prev, key)) if *prev == raw => key.clone(),
-            _ => {
-                let k = random_key();
-                entry.pending_key = Some((raw.clone(), k.clone()));
-                k
-            }
-        };
-        entry.sending = true;
-
         // Target `/` by path; files and folders by stable resource ID when known,
-        // plus any actors bound via @-mentions.
+        // plus any explicit recipients in the recipient line.
         let primary_to = if self.canvas_target.path == "/" {
             "/".to_owned()
         } else {
@@ -2859,6 +2839,27 @@ impl App {
                 to.push(r.actor_id.clone());
             }
         }
+
+        let draft_key = self.canvas_target.draft_key();
+        let entry = self
+            .drafts
+            .entry((ting_id.clone(), draft_key.clone()))
+            .or_default();
+        if entry.sending {
+            return;
+        }
+        entry.text = raw.clone();
+        entry.recipients = self.active_recipients.clone();
+        // Reuse the idempotency key only when both text and full `to` list match.
+        let idempotency_key = match &entry.pending_key {
+            Some((prev_text, prev_to, key)) if *prev_text == raw && *prev_to == to => key.clone(),
+            _ => {
+                let k = random_key();
+                entry.pending_key = Some((raw.clone(), to.clone(), k.clone()));
+                k
+            }
+        };
+        entry.sending = true;
 
         self.notice = Some(Notice {
             text: "Sending…".to_owned(),
@@ -4450,5 +4451,141 @@ mod tests {
             app.next_timer_deadline().is_none_or(|d| d > after),
             "loading timer should not spin after firing"
         );
+    }
+
+    #[test]
+    fn recipients_without_text_survive_node_and_ting_switches() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-me".into(),
+            name: "Ada".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "actors",
+                "snapshot": [
+                    {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "Dev"}
+                ]
+            })],
+            warnings: vec![],
+        });
+        app.focus = Focus::Canvas;
+        app.canvas_view = CanvasView::Chat;
+
+        // Pick Bea without typing any text.
+        app.on_key(key(KeyCode::Char('@')), now);
+        app.on_key(key(KeyCode::Enter), now);
+        assert!(app.composer.text.is_empty());
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
+
+        // Switch to another node and back -> recipient must still be there.
+        app.selected_index = 1;
+        assert!(app.open_selected_in_canvas());
+        assert!(app.active_recipients.is_empty());
+        app.selected_index = 0;
+        assert!(app.open_selected_in_canvas());
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
+
+        // Switch to another ting and back -> recipient must still be there.
+        app.active_ting = Some("t-other".into());
+        app.load_active_draft();
+        assert!(app.active_recipients.is_empty());
+        app.active_ting = Some("t-61tyx".into());
+        app.load_active_draft();
+        assert_eq!(app.active_recipients.len(), 1);
+        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
+    }
+
+    #[test]
+    fn changing_recipients_after_failed_send_rotates_idempotency_key() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-me".into(),
+            name: "Ada".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(app.views_generation),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "actors",
+                "snapshot": [
+                    {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "Dev"}
+                ]
+            })],
+            warnings: vec![],
+        });
+        app.focus = Focus::Canvas;
+        app.canvas_view = CanvasView::Chat;
+
+        // First send: `"same text"` to `["/"]`.
+        app.composer.set("same text");
+        let _ = app.drain_outbound();
+        app.on_key(key(KeyCode::Enter), now);
+        let key1 = app
+            .drain_outbound()
+            .into_iter()
+            .find_map(|c| match c {
+                NetCommand::SendMessage {
+                    idempotency_key, ..
+                } => Some(idempotency_key),
+                _ => None,
+            })
+            .expect("first send");
+
+        // Simulate lost response / failed send.
+        app.apply_net_event(NetEvent::SendResult {
+            ting_id: "t-61tyx".into(),
+            draft_key: "/".into(),
+            sent_text: "same text".into(),
+            result: Err("connection reset".into()),
+        });
+
+        // Unchanged retry must reuse the exact same idempotency key.
+        app.on_key(key(KeyCode::Enter), now);
+        let key2 = app
+            .drain_outbound()
+            .into_iter()
+            .find_map(|c| match c {
+                NetCommand::SendMessage {
+                    idempotency_key, ..
+                } => Some(idempotency_key),
+                _ => None,
+            })
+            .expect("unchanged retry");
+        assert_eq!(key1, key2);
+
+        // Fail again, then add Bea as a recipient -> must get a fresh idempotency key.
+        app.apply_net_event(NetEvent::SendResult {
+            ting_id: "t-61tyx".into(),
+            draft_key: "/".into(),
+            sent_text: "same text".into(),
+            result: Err("connection reset".into()),
+        });
+        app.active_recipients.push(Recipient {
+            actor_id: "iam-bea".into(),
+            display_name: "Bea".into(),
+        });
+        app.on_key(key(KeyCode::Enter), now);
+        let key3 = app
+            .drain_outbound()
+            .into_iter()
+            .find_map(|c| match c {
+                NetCommand::SendMessage {
+                    idempotency_key, ..
+                } => Some(idempotency_key),
+                _ => None,
+            })
+            .expect("retry with new recipient");
+        assert_ne!(key1, key3);
     }
 }
