@@ -922,7 +922,9 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertEqual([e["type"] for e in right],
                          ["workflow.updated","message","workflow.completed"])
         self.assertEqual(left[-1]["id"], right[0]["id"])
-        self.assertEqual(right[-1]["workflow"], {"id":task,"state":"completed"})
+        done = right[-1]["workflow"]
+        self.assertEqual((done["id"], done["state"]), (task, "completed"))
+        self.assertEqual((done["assignee"], done["description"]), (c, None))
         for actor, events in [("b",left),("c",right)]:
             self.assertEqual(self.call("feed","subscriptions",actor=actor)["items"], [])
             for event in events:
@@ -938,6 +940,129 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.send("/new", "outside")
         tail = self.call("feed","poll","--after",str(left[-1]["ordinal"]),"--wait","0",actor="b")
         self.assertEqual([e["type"] for e in tail["events"]],["workflow.completed"])
+
+    def text_call(self, *args, actor=None, data="", env=None):
+        """Run ting in text mode. Returns the finished process."""
+        settings = self.env.copy()
+        if actor:
+            settings["CODEX_THREAD_ID"] = actor
+        settings.update(env or {})
+        return subprocess.run([BIN / "ting", *args], env=settings, input=data,
+                              text=True, capture_output=True, timeout=8, check=False)
+
+    def test_own_workflow_events_not_pushed(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+        run("join", self.ting_id)
+        b, c = [self.call("join", self.ting_id, actor=i)["actor_id"] for i in ("b","c")]
+        task = self.call("workflow", "create", "/doc", "--assign", b, actor="a")["id"]
+        self.call("workflow", "update", task, "--assign", c, actor="b")
+        self.call("workflow", "update", task, "--state", "completed", actor="c")
+        left, right = [self.call("feed", "poll", "--wait", "0", actor=i)["events"] for i in ("b","c")]
+        # b reassigned the task itself and c completed it: neither hears their own change.
+        self.assertEqual([e["type"] for e in left], ["workflow.started"])
+        self.assertEqual([e["type"] for e in right], ["workflow.updated"])
+        # The ledger still holds every change.
+        shown = self.call("workflow", "show", task, actor="c")
+        self.assertEqual(shown["state"], "completed")
+
+    def test_resource_owner_receives_messages(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="c")
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        sent = self.send("/doc", "for the owner")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["for the owner"])
+        # A thread reply by another member reaches the owner too, without a subscription.
+        self.call("send", "--reply", sent["reference"], "--tldr", "thread", actor="c")
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["for the owner", "thread"])
+        # The owner's own post is never echoed to the owner.
+        self.call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "mine", actor="b")
+        after = str(got[-1]["ordinal"])
+        self.assertIsNone(self.call("feed", "poll", "--after", after, "--wait", "0", actor="b"))
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        self.assertNotEqual(a, b)
+
+    def test_owner_without_resource_access_is_skipped(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        # b only holds a DM-only credential, so resource messages must not reach it.
+        dm = self.restrict(identity="codex:b", tings=[self.ting_id], actions=["message.send"], users="*")
+        sent = self.send("/doc", "private")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        poll = self.call("feed", "poll", "--wait", "0", actor="b",
+                         env={"TING_TOKEN": dm})
+        self.assertFalse((poll or {}).get("events"))
+
+    def test_send_receipt_reports_who_was_notified(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("join", self.ting_id, actor="b")
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        # Nobody else follows: no warning, the receipt just says so.
+        sent = self.send("/doc", "x")
+        self.assertEqual(sent["notified"], {"count": 0, "actors": []})
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "y", actor="a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("No one will be notified", p.stderr)
+        self.assertIn("Notified nobody", p.stderr)
+        b = self.call("feed", "subscribe", "/doc", actor="b")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "z", actor="a")
+        self.assertRegex(p.stderr, r"Notified .*\(iam-")
+        # A long audience is only counted.
+        for i in range(6):
+            self.call("join", self.ting_id, actor=f"m{i}")
+            self.call("feed", "subscribe", "/doc", actor=f"m{i}")
+        sent = self.send("/doc", "many")
+        self.assertEqual(sent["notified"]["count"], 7)
+        self.assertNotIn("actors", sent["notified"])
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "w", actor="a")
+        self.assertIn("Notified 7 actors", p.stderr)
+
+    def test_unconnected_sender_warning(self):
+        self.call("join", self.ting_id, actor="a")
+        pb, b = self.connect("b", self.ting_id)
+        first = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi", actor="a")
+        self.assertIn("You have not connected in this ting", first.stderr)
+        # Polling the feed does not count as connecting.
+        self.call("feed", "poll", "--wait", "0", actor="a")
+        again = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi2", actor="a")
+        self.assertIn("You have not connected in this ting", again.stderr)
+        p, _ = self.connect("a")
+        quiet = self.text_call("send", "--in", self.ting_id, "--to", b, "--tldr", "hi3", actor="a")
+        self.assertNotIn("You have not connected", quiet.stderr)
+
+    def test_assignment_guard_names_last_change(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("join", self.ting_id, actor="c")
+        task = self.call("workflow", "create", "/doc", "--assign", b,
+                         "--description", "Implement monsters", actor="a")["id"]
+        err = self.call("workflow", "update", task, "--assign", "none:me", actor="c", error="Assignment guard failed")
+        self.assertIn("last changed by", err)
+        self.assertIn("Implement monsters", err)
+        self.assertIn("assignee=" + b, err)
+
+    def test_cp_parents_option(self):
+        self.call("join", self.ting_id, actor="a")
+        src = Path(self.tmp) / "a.md"
+        src.write_text("hello")
+        # Without the option the error names the missing parent and the fix.
+        err = self.call("cp", str(src), ":/decisions/2026/a.md", actor="a", error="Parent folder /decisions/2026 not found")
+        self.assertIn("--parents", err)
+        self.call("cp", "--parents", str(src), ":/decisions/2026/a.md", actor="a")
+        self.assertEqual(self.call("exec", "cat /decisions/2026/a.md", actor="a")["stdout"], "hello")
+        self.call("cp", "-p", str(src), ":/other/b.md", actor="a")
+        # A file in the way is still an error, not silently replaced.
+        self.call("cp", "-p", str(src), ":/decisions/2026/a.md/b.md", actor="a", error="not a directory")
+        p = self.text_call("exec", "echo x >/nope/a.md", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
 
     def test_ting_shell(self):
         def run(*args, **kw):
@@ -2755,7 +2880,8 @@ sys.exit(17)"""
         self.send("/owned", "for owner")
         live = self.http("GET", path, **h)
         self.assertIn("for owner", live["text"])
-        self.assertNotIn("Addressed to you", live["text"])
+        # The owner's copy is a direct delivery, with no subscription row.
+        self.assertIn("Addressed to you", live["text"])
         self.http("POST", "connection/delivered", {"through": 2}, **h)
         h = connect()
         self.http("GET", path, **h)
@@ -2999,7 +3125,8 @@ echo "$@" >> "$DELIVERIES"
         self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
         with sqlite3.connect(Path(self.tmp) / "tings" / f"{self.ting_id}.sqlite") as db:
             self.assertEqual(
-                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (1,)
+                # The owner of /alerts (b) and the reply's addressee, the system actor.
+                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (2,)
             )
         proc, restored = self.connect(None, env=env)
         self.assertEqual(restored, actor)

@@ -562,3 +562,17 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
     }
     req.page("actors", rows)
 }
+
+/// Replies wait in the feed until the sender connects. Polling does not count
+/// as connecting, so the warning persists until `ting connect` runs.
+pub fn unconnected_warning(app: &App, ting: &str, actor: &str) -> Result<Option<String>> {
+    let db = app.db()?;
+    let never: bool = db
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM participation WHERE ting_id=? AND agent_id=? AND last_connected_ms IS NOT NULL)",
+        )?
+        .query_row(params![ting, actor], |r| r.get(0))?;
+    Ok(never.then(|| {
+        "You have not connected in this ting, so replies wait in your feed. Run ting connect or poll with ting feed.".into()
+    }))
+}

@@ -222,20 +222,103 @@ fn definition(
         }
     };
     let dir = folder.unwrap_or(f.kind.as_deref() != Some("file"));
-    if f.kind
-        .as_deref()
-        .is_some_and(|k| k != if dir { "folder" } else { "file" })
-        || folder.is_none() && (f.reference.is_some() || f.presence.is_some())
-        || f.reference.is_some()
-            && (!f.children.is_empty()
-                || f.format.is_some()
-                || f.schema.is_some()
-                || f.frontmatter.is_some()
-                || f.additional.is_some())
-        || dir && (f.format.is_some() || f.schema.is_some() || f.frontmatter.is_some())
-        || !dir && (f.additional.is_some() || !f.children.is_empty())
+    // Name the entry, so a nested definition points at the offending key.
+    let entry = source.split_once('#').map_or("", |(_, key)| key);
+    let at = |text: String| {
+        if entry.is_empty() {
+            text
+        } else {
+            format!("{entry}: {text}")
+        }
+    };
+    if let Some(kind) = f.kind.as_deref()
+        && kind != if dir { "folder" } else { "file" }
     {
-        error(items,"Incompatible kind, child entries or keywords. Put content rules in the referenced type.".into());
+        error(
+            items,
+            at(match (folder, kind) {
+                (Some(_), "file" | "folder") => format!(
+                    "$kind: {kind} contradicts the key, which declares a {}. End folder keys with / and file keys without",
+                    if dir { "folder" } else { "file" }
+                ),
+                _ => format!("$kind must be file or folder, not {kind}"),
+            }),
+        );
+    }
+    if folder.is_none() {
+        let keys: Vec<_> = [
+            f.reference.is_some().then_some("$use"),
+            f.presence.is_some().then_some("$presence"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !keys.is_empty() {
+            error(
+                items,
+                at(format!(
+                    "{} belong on an entry inside a folder, not at the top of a type definition",
+                    keys.join(" and ")
+                )),
+            );
+        }
+    }
+    if f.reference.is_some() {
+        let mut keys: Vec<String> = f.children.keys().cloned().collect();
+        for (name, present) in [
+            ("$format", f.format.is_some()),
+            ("$schema", f.schema.is_some()),
+            ("$frontmatter", f.frontmatter.is_some()),
+            ("$additional", f.additional.is_some()),
+        ] {
+            if present {
+                keys.push(name.into());
+            }
+        }
+        if !keys.is_empty() {
+            error(
+                items,
+                at(format!(
+                    "$use cannot be combined with {}. Put content rules in the referenced type",
+                    keys.join(", ")
+                )),
+            );
+        }
+    }
+    if dir {
+        let keys: Vec<_> = [
+            ("$format", f.format.is_some()),
+            ("$schema", f.schema.is_some()),
+            ("$frontmatter", f.frontmatter.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(k, on)| on.then_some(k))
+        .collect();
+        if !keys.is_empty() {
+            error(
+                items,
+                at(format!("Folders cannot have {}", keys.join(", "))),
+            );
+        }
+    } else {
+        let mut keys: Vec<String> = f.children.keys().cloned().collect();
+        if f.additional.is_some() {
+            keys.push("$additional".into());
+        }
+        if !keys.is_empty() {
+            let why = if f.kind.as_deref() == Some("file") {
+                "$kind: file"
+            } else {
+                "a key without a trailing /"
+            };
+            error(
+                items,
+                at(format!(
+                    "Files cannot have child entries or $additional ({} found). This entry is a file because of {why}",
+                    keys.join(", ")
+                )),
+            );
+        }
     }
     let presence = f.presence.unwrap_or_else(|| "allowed".into());
     if !matches!(presence.as_str(), "required" | "recommended" | "allowed") {

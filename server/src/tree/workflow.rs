@@ -68,10 +68,30 @@ impl Record {
             Some(a) if t.visible(a) => a,
             Some(_) => "hidden",
         };
-        conflict(&format!(
+        let mut text = format!(
             "{reason}. {} state={} assignee={actor}",
             self.id, self.state
-        ))
+        );
+        // Say who changed it last and when, so the caller can judge the clash.
+        let last: Option<(String, i64)> =
+            t.db.prepare_cached(
+                "SELECT e.actor_id,e.created_ms FROM workflow_versions w JOIN events e USING(seq)
+                 WHERE w.id=? AND w.next_seq IS NULL",
+            )
+            .and_then(|mut q| q.query_row([&self.id], |r| Ok((r.get(0)?, r.get(1)?))))
+            .ok();
+        if let Some((by, ms)) = last {
+            let by = if t.visible(&by) { by } else { "hidden".into() };
+            text.push_str(&format!("; last changed by {by}"));
+            if let Some(time) = chrono::DateTime::from_timestamp_millis(ms) {
+                text.push_str(&format!(" at {}", time.format("%Y-%m-%dT%H:%MZ")));
+            }
+        }
+        if let Some(d) = self.description.as_deref().filter(|d| !d.is_empty()) {
+            let short: String = d.chars().take(80).collect();
+            text.push_str(&format!(": \"{short}\""));
+        }
+        conflict(&text)
     }
 
     pub fn apply(&self, db: &Connection, actor: &str, at: i64) -> Result<()> {

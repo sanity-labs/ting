@@ -42,6 +42,10 @@ pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool)
         } else {
             if json {
                 println!("{v}")
+            } else if let Automation::Enable { .. } | Automation::Disable { .. } = &action {
+                definition(&v)
+            } else if let Automation::Test { .. } = &action {
+                test(&v)
             } else if let Some(rows) = v["items"].as_array() {
                 if v["engine"].is_object() {
                     state(&v["engine"])
@@ -124,4 +128,87 @@ fn state(v: &Value) {
     for p in v["pauses"].as_array().into_iter().flatten() {
         println!("Paused  {}–{}  {}", p["from"], p["to"], safe(&p["reason"]))
     }
+}
+fn definition(v: &Value) {
+    let name = safe(&v["name"]);
+    if v["enabled"] == true {
+        let allows: Vec<_> = v["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| *a != "resource.read")
+            .map(safe)
+            .collect();
+        let allows = if allows.is_empty() {
+            "read only".to_owned()
+        } else {
+            format!("allows {}", allows.join(", "))
+        };
+        println!("Enabled {name} at revision {} ({allows}).", v["revision"])
+    } else {
+        println!("Disabled {name} at revision {}.", v["revision"])
+    }
+}
+fn test(v: &Value) {
+    let target = format!("{}.{}", safe(&v["name"]), safe(&v["handler"]));
+    if v["committed"] == true || v["run"].is_string() {
+        println!(
+            "Applied {target} to {} as run {}: {} ({}).",
+            safe(&v["event"]),
+            safe(&v["run"]),
+            safe(&v["status"]),
+            safe(&v["outcome"])
+        );
+        return;
+    }
+    println!(
+        "Dry run of {target} on {} (sequence {}). Nothing was committed.",
+        safe(&v["event"]),
+        v["seq"]
+    );
+    for (label, key) in [("Stdout", "stdout"), ("Stderr", "stderr")] {
+        let text = v[key].as_str().unwrap_or_default();
+        if !text.is_empty() {
+            println!("{label}:");
+            for line in text.lines() {
+                println!("  {}", ting_skills::escape(line));
+            }
+        }
+    }
+    let effects = v["effects"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if effects.is_empty() {
+        println!("Effects: none")
+    }
+    for e in effects {
+        match e["kind"].as_str() {
+            Some("send") => println!(
+                "Would send {} to {}",
+                safe(&e["tldr"]),
+                e["to"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(safe)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("write") => println!(
+                "Would {} {}",
+                if e["deleted"] == true {
+                    "delete"
+                } else {
+                    "write"
+                },
+                safe(&e["path"])
+            ),
+            _ => println!("Would {}", safe(&e["kind"])),
+        }
+    }
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        println!("Warning: {}", safe(w))
+    }
+    if v["error"].is_string() {
+        println!("Error: {}", safe(&v["error"]))
+    }
+    println!("Add --apply to commit this as a run.");
 }

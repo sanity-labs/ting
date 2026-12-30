@@ -26,11 +26,30 @@ struct Resolution {
 #[derive(Default)]
 pub struct Resolver {
     resolved: BTreeMap<String, Resolution>,
+    extra: Vec<String>,
 }
 
 impl Resolver {
     pub fn warnings(&self) -> impl Iterator<Item = &str> {
-        self.resolved.values().filter_map(|r| r.warning.as_deref())
+        self.resolved
+            .values()
+            .filter_map(|r| r.warning.as_deref())
+            .chain(self.extra.iter().map(String::as_str))
+    }
+
+    pub fn extend<'a>(&mut self, warnings: impl Iterator<Item = &'a str>) {
+        // Header values are ASCII. Paths can hold other characters.
+        self.extra.extend(warnings.map(|w| {
+            w.chars()
+                .map(|c| {
+                    if c.is_ascii() && !c.is_control() {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect()
+        }));
     }
 
     // A PATCH through an older spelling can change the recommendation.

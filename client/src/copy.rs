@@ -339,12 +339,14 @@ fn endpoint(s: &str, default: Option<&str>) -> Result<Option<(String, String)>> 
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     c: &Client,
     scope: Option<&str>,
     source: &str,
     dest: &str,
     recursive: bool,
+    parents: bool,
     at: Option<i64>,
     json: bool,
 ) -> Result<Value> {
@@ -431,8 +433,11 @@ pub fn run(
     } else {
         vec![]
     };
-    let (upload, _) =
-        Transfer::start(c, &ting_id, json!({"name":name,"dest":p,"entries":entries}))?;
+    let (upload, _) = Transfer::start(
+        c,
+        &ting_id,
+        json!({"name":name,"dest":p,"entries":entries,"parents":parents}),
+    )?;
     let mut offset = 0;
     let mut attempts = 0;
     loop {

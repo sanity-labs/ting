@@ -221,6 +221,44 @@ fn invalid_definitions_are_rejected_before_any_instance_exists() {
 }
 
 #[test]
+fn incompatible_definitions_name_the_entry_and_keyword() {
+    let (_dir, app, r) = setup();
+    for (root, expect) in [
+        (
+            "x: {$kind: file, y: {}}",
+            "x: Files cannot have child entries or $additional (y found)",
+        ),
+        ("x: {$kind: file, $additional: true}", "$kind: file"),
+        ("x/: {$kind: file}", "x/: $kind: file contradicts the key"),
+        ("x/: {$format: json}", "x/: Folders cannot have $format"),
+        (
+            "x/: {$schema: s.json, $frontmatter: f.yaml}",
+            "Folders cannot have $schema, $frontmatter",
+        ),
+        (
+            "$presence: required",
+            "$presence belong on an entry inside a folder",
+        ),
+        ("$use: file", "$use belong on an entry inside a folder"),
+        (
+            "d/: {README.md: {$use: file, $format: json}}",
+            "d/README.md: $use cannot be combined with $format",
+        ),
+        (
+            "d/: {README.md: {$use: file, extra: {}}}",
+            "$use cannot be combined with extra",
+        ),
+    ] {
+        let mut t = Tree::open(&app, &r, TING_ID, A, false).unwrap();
+        configure(&mut t, root);
+        t.put(&child(BASE, "file.yaml"), b"$kind: file").unwrap();
+        let err = commit(&mut t, &r).expect_err(root);
+        assert_eq!(err.1, "structure", "{root}");
+        assert!(err.2.contains(expect), "{root}: {}", err.2);
+    }
+}
+
+#[test]
 fn identical_schema_revision_reuses_compiled_rules_and_rollback_is_isolated() {
     let (_dir, app, r) = setup();
     let open = || Tree::open(&app, &r, TING_ID, A, false).unwrap();

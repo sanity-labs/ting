@@ -274,6 +274,9 @@ pub enum Cmd {
         /// Copy directories recursively
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Create missing parent folders of an uploaded destination, like mkdir -p
+        #[arg(short = 'p', long)]
+        parents: bool,
         /// Read the ting source at this historical version
         #[arg(long)]
         at: Option<i64>,
@@ -334,6 +337,9 @@ pub enum Cmd {
         /// Route notifications to a harness or stream JSON lines
         #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode","spinor"])]
         deliver: String,
+        /// With --deliver stdout, include each message body in its JSON line
+        #[arg(long)]
+        bodies: bool,
     },
     /// Add a ting to saved joins without restarting
     Join {
