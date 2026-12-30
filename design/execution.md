@@ -78,6 +78,7 @@ Keep one explicit allowlist in Ting. A Bashkit upgrade must never silently expos
 | Inspect resources | `ls`, `tree`, `find`, `stat`, `cat`, `head`, `tail`, `wc` |
 | Process text and pipelines | `rg`, `sed`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
 | Edit the virtual tree | `mkdir`, `cp`, `mv`, `rm` and redirection through the staged filesystem |
+| Python subset | `monty` for scripts, `python` and `python3` for guidance only |
 | Ting operations | Approved subcommands of `ting`, subject to the same commit rules |
 
 Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` builtin. Use it to filter JSON inside the ting before returning results to the client. For example, list the slugs of available guides.
@@ -85,6 +86,8 @@ Enable Bashkit's optional `jq` feature in the daemon and allow the virtual `jq` 
 ```sh
 ting skill --json | jq -r '.items[].topic'
 ```
+
+Enable the pinned fork's experimental `python` feature and register its interpreter as [`monty`](../skills/topics/monty.md). The daemon opts into in-process execution when it builds the shell. Install Bashkit's metered allocator and set a 32 MiB budget per invocation within the shell deadline. Use the shell filesystem and exported shell variables. Leave filesystem module imports and host callbacks disabled. Both `python` and `python3` point to `monty` on stderr and exit 127 without running code.
 
 Exclude unrelated commands even when they have virtual implementations. This includes `curl`, `wget`, `git`, `ssh`, package managers, database consoles and extra language runtimes. Leave optional integrations disabled at build time. Never fall back to a host command or a general host callback.
 

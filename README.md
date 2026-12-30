@@ -35,6 +35,8 @@ ting meta /design/review.md
 ting cp -r :/design ./snapshot
 ```
 
+Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
+
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
 
 `ting cp` [streams files](design/large-files.md) between hosts and tings. Use `ting cp - :/clip.mp4 < clip.mp4` for stdin or `ting cp --at 42 :/clip.mp4 - > prior.mp4` for a historical download. A recursive upload publishes atomically. Local downloads install each verified file separately. Upload limits are 1 TiB, 8,192 entries and 8 MiB of inline text.
@@ -92,7 +94,7 @@ For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{top
 
 ## Build
 
-Use a recent stable Rust toolchain and a C compiler for bundled SQLite. Build either package independently.
+Building `tingd` requires Rust 1.96 or newer for Monty and a C compiler for bundled SQLite. Build either package independently.
 
 ```sh
 cargo build --locked --release -p ting

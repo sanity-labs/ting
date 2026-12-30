@@ -1,7 +1,7 @@
 use super::*;
 use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
-    LimitExceeded, ShellFeatures,
+    LimitExceeded, Python, PythonLimits, ShellFeatures,
 };
 use ting_skills::resources::render;
 use vfs::Fs;
@@ -105,6 +105,47 @@ impl Builtin for Fs {
         })
     }
 }
+
+const MONTY_HELP: &str = "Usage: monty [-c CODE | FILE | -]
+Run a Python subset in this ting. Omit FILE or use - to read code from stdin.
+Use print() for output and pathlib for files. See ting skill monty for examples.
+";
+
+struct Monty(Python);
+
+#[async_trait::async_trait]
+impl Builtin for Monty {
+    async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
+        // Bashkit silently ignores extra arguments. Monty has no script argv.
+        match ctx.args {
+            [flag] if matches!(flag.as_str(), "-h" | "--help") => {
+                return Ok(ExecResult::ok(MONTY_HELP));
+            }
+            [] if ctx.stdin.is_some() => {}
+            [arg] if arg == "-" || arg == "--version" || arg == "-V" || !arg.starts_with('-') => {}
+            [flag, _] if flag == "-c" => {}
+            _ => return Ok(ExecResult::err(MONTY_HELP, 2)),
+        }
+        let mut result = self.0.execute(ctx).await?;
+        if let Some(message) = result.stderr.strip_prefix("python3: ") {
+            result.stderr = format!("monty: {message}").into();
+        }
+        Ok(result)
+    }
+}
+
+struct PythonHint;
+
+#[async_trait::async_trait]
+impl Builtin for PythonHint {
+    async fn execute(&self, _: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
+        Ok(ExecResult::err(
+            "Python is unavailable here. Use monty for a sandboxed Python subset. Try monty --help.\n",
+            127,
+        ))
+    }
+}
+
 fn allowed(name: &str) -> bool {
     matches!(
         name,
@@ -156,15 +197,24 @@ fn allowed(name: &str) -> bool {
             | "help"
             | "command"
             | "ting"
+            | "monty"
+            | "python"
+            | "python3"
     )
 }
 pub(super) fn interpreter(fs: &Fs) -> Bash {
+    let timeout = Duration::from_secs(5);
+    let memory = 32 * 1024 * 1024;
+    let python = PythonLimits::default()
+        .max_duration(timeout)
+        .max_memory(memory)
+        .vfs_imports(false);
     let limits = ExecutionLimits::new()
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .max_commands(2000)
         .max_total_loop_iterations(10000)
         .max_aggregate_input_bytes(READ_BUDGET as u64)
-        .max_live_intermediate_bytes(32 * 1024 * 1024)
+        .max_live_intermediate_bytes(memory as u64)
         .max_stdout_bytes(1024 * 1024)
         .max_stderr_bytes(128 * 1024);
     Bash::builder()
@@ -175,6 +225,11 @@ pub(super) fn interpreter(fs: &Fs) -> Bash {
         .limits(limits)
         .shell_features(ShellFeatures::none().file_redirects(true))
         .builtin_filter(allowed)
+        // Opt in at build time without registering Bashkit's python aliases.
+        .env("BASHKIT_ALLOW_INPROCESS_PYTHON", "1")
+        .builtin("monty", Box::new(Monty(Python::with_limits(python))))
+        .builtin("python", Box::new(PythonHint))
+        .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))
         .build()
 }

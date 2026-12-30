@@ -33,6 +33,10 @@ use std::{
 use ting_skills::Audience;
 use tokio::sync::Semaphore;
 
+// Bashkit meters each in-process Monty run through this allocator.
+#[global_allocator]
+static ALLOC: bashkit::MeteredAllocator = bashkit::MeteredAllocator;
+
 #[derive(Parser)]
 #[command(
     version,
