@@ -7,6 +7,7 @@ mod keys;
 mod provenance;
 mod resources;
 mod restricted;
+mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
 use cli::*;
@@ -417,13 +418,38 @@ fn status_without_actor(cli: &Cli, detection: &http::Detection, why: anyhow::Err
 }
 
 fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Result<()> {
-    match cli.cmd {
-        Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
+    let Some(ref cmd_ref) = cli.cmd else {
+        if !cli.json
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && !http::in_agent_session()
+        {
+            let client = Client::new(&cli, false, true).map_err(|e| {
+                if e.to_string().contains("TING_TOKEN") {
+                    anyhow::anyhow!("{e}\nRun `ting --help` for commands and options.")
+                } else {
+                    e
+                }
+            })?;
+            let target = host_ting.or_else(|| {
+                std::env::var("TING_IN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return tui::run(client, target);
+        }
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let _ = command.write_help(&mut io::stderr());
+        eprintln!();
+        std::process::exit(2);
+    };
+    match cmd_ref {
+        Cmd::Skill { topic } => return Ok(Audience::Client.show(*topic, cli.json)?),
         Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
         _ => {}
     }
-    let admin = matches!(cli.cmd, Cmd::Token(_));
-    let needs_identity = match &cli.cmd {
+    let admin = matches!(cmd_ref, Cmd::Token(_));
+    let needs_identity = match cmd_ref {
         Cmd::Resource(Action::Archive { target }) => {
             target.contains(':')
                 || target.starts_with('/')
@@ -440,7 +466,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let client = match Client::new(&cli, admin, needs_identity) {
         Ok(c) => c,
         // Selecting an identity failed, but the server and token can still be reported.
-        Err(e) if matches!(cli.cmd, Cmd::Status) => {
+        Err(e) if matches!(cli.cmd, Some(Cmd::Status)) => {
             return status_without_actor(&cli, detection, e);
         }
         Err(e) => return Err(e),
@@ -472,12 +498,13 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             Ok(key)
         }
     };
-    let identity = matches!(cli.cmd, Cmd::Iam { action: None, .. });
+    let cmd = cli.cmd.expect("subcommand checked above");
+    let identity = matches!(cmd, Cmd::Iam { action: None, .. });
     // Stderr hints for text mode: shown when the result is empty, and always.
-    let is_status = matches!(cli.cmd, Cmd::Status);
+    let is_status = matches!(cmd, Cmd::Status);
     let mut empty_hint = "";
     let mut footer = "";
-    let mut out = match cli.cmd {
+    let mut out = match cmd {
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);
         }
@@ -541,6 +568,14 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             };
             println!("{}", post("query", body)?);
             return Ok(());
+        }
+        Cmd::Tui { ting } => {
+            let target = ting.or(host_ting).or_else(|| {
+                std::env::var("TING_IN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return tui::run(client, target);
         }
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {

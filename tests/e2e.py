@@ -2736,6 +2736,22 @@ PY""")
         self.http("GET", "connection/events?wait=10", token=token, code=401, **headers)
         self.assertFalse(self.http("GET", "status", identity="app:wait")["connected"])
 
+    def test_identity_order(self):
+        def identity(*args, **env):
+            return self.call(*args, "iam", "--name", "Same", env=env)["actor_id"]
+
+        mine = identity(TING_IDENTITY="human:me")
+        agent = identity(CODEX_THREAD_ID="a")
+        self.assertNotEqual(mine, agent)
+        both = {"TING_IDENTITY": "human:me", "CODEX_THREAD_ID": "a"}
+        self.assertEqual(identity(**both), agent)
+        self.assertEqual(identity("--identity", "human:me", **both), mine)
+        fixed = self.restrict(identity="codex:a", tings="*", actions="*")
+        self.assertEqual(
+            self.call("iam", env={"TING_IDENTITY": "human:me", "TING_TOKEN": fixed})["actor_id"],
+            agent,
+        )
+
     def test_restricted_wrapper(self):
         parent = dict(
             self.env,
@@ -2986,6 +3002,47 @@ sys.exit(17)"""
         events = dict(type="events", ting=u, search="quartz")
         self.assertEqual(len(self.http("POST", "query", events, identity="codex:c")["items"]), 1)
         self.assertEqual(search("quartz")["items"], [])
+
+    def test_reads_without_identity(self):
+        u = self.ting_id
+        self.call("join", u, actor="a")
+        self.call("workflow", "create", "/a", "--assign", "me", actor="a", data="hey")
+        self.call("send", "--to", "/a", "--tldr", "Look here", actor="a")
+        roster = self.http("GET", f"tings/{u}/actors")["items"]
+
+        def query(kind, code=200, token=None, **fields):
+            q = dict(fields, type=kind)
+            if kind != "feed":
+                q["ting"] = u
+            return self.http("POST", "query", q, code=code, token=token)
+
+        row = query("resource", path="/a", include=["content", "messages", "workflow"])["items"][0]
+        self.assertIn("hey", row["content"])
+        self.assertEqual(row["messages"]["count"], 1)
+        self.assertEqual(len(query("resources", path="/*")["items"]), 1)
+        self.assertEqual(len(query("workflows")["items"]), 1)
+        self.assertEqual(query("messages")["items"][0]["tldr"], "Look here")
+        self.assertEqual(len(query("search", text="hey")["items"]), 1)
+        query("resources", path="/*", owner="me", code=422)
+        query("workflows", assigned_to="me", code=422)
+        query("feed", code=(401, 403, 404, 422))
+        # Reading leaves no trace, and every other operation still needs an actor.
+        self.assertEqual(self.http("GET", f"tings/{u}/actors")["items"], roster)
+        for path, body in [
+            ("messages", {"to": ["/a"], "tldr": "no"}),
+            ("exec", {"script": "cat /a", "read_only": True}),
+            ("resources", {"op": "meta", "target": "/a"}),
+            ("transfers", {"source": "/a"}),
+        ]:
+            self.http("POST", f"tings/{u}/{path}", body, code=(401, 403, 404, 422))
+        # A restricted token never becomes an anonymous reader.
+        for identity in (None, "*"):
+            grant = {"identity": identity} if identity else {}
+            token = self.restrict(tings="*", users="*", actions="*", **grant)
+            query("resources", path="/*", token=token, code=(401, 403, 404, 422))
+        # An identity that has not joined is still turned away.
+        self.http("POST", "query", {"type": "resources", "ting": u, "path": "/*"},
+                  identity="codex:stranger", code=(403, 404, 409, 422))
 
     def test_query_interfaces(self):
         self.call("join",self.ting_id,actor="a")

@@ -9,6 +9,12 @@ once. Exact reads and replies support this same access. Preserve independent
 participant and personal feed access. The actor feed records actual deliveries
 and retains its private reasons and its own cursor.
 
+A regular user token can run the same ting queries and live views without
+selecting an identity. It can already join any ting, so this reveals nothing
+new. Such a reader leaves no trace in the roster. Filters on `me`, the personal
+feed, transfers and every mutation still need an identity. Restricted tokens
+always act as an enrolled, joined actor.
+
 Use `ting messages` or `GET /v1/tings/{ting}/messages`. Combine sender,
 recipient, root thread ID, full-text search, time range and exclusive sequence bounds.
 Paths and globs match paths at publication. Resource IDs survive moves. Sequence
@@ -84,7 +90,15 @@ each view and can combine tings in one map.
 ```
 
 The first ting yields one batch. The team roster arrives separately from
-the registry. An empty conversation still gets a frontier.
+the registry. An empty conversation still gets a frontier. When `include`
+requests `"messages"`, every resource row includes `messages.count` for
+messages addressed to that resource itself; folder rows also include
+`messages.total` for distinct visible messages targeting any current resource
+at or below the folder (following moves; messages to deleted files no longer
+count under subfolders, while `/` counts and lists every visible message in the
+ting including direct messages and messages to deleted files). Message views
+accept `"subtree": true` with `to` set to a folder path or resource ID to list
+the exact same current-tree set.
 
 ```json
 {"generation":1,"ting":"t-12345","changes":[

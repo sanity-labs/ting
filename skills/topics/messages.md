@@ -4,7 +4,7 @@ Direct messages are visible to joined readers too. Addresses select deliveries.
 `ting feed` holds your copies, with summaries. Pass `--bodies` to `ting messages`, or use
 `ting read REF`, to see bodies. The latest message on a resource is
 `ting messages --to /path --limit 1 --bodies`. `ting messages` includes earlier correspondence
-and needs a joined identity with `resource.read`. Sender visibility still applies.
+and needs `resource.read` and a joined identity. A regular token can also read without selecting one. Sender visibility still applies.
 
 ```sh
 ting messages --in t-12345 --limit 20

@@ -4,7 +4,7 @@ use url::Url;
 
 pub struct Client {
     http: ureq::Agent,
-    keys: Option<keys::Keys>,
+    keys: Option<std::sync::Arc<keys::Keys>>,
     manual: bool,
     base: String,
     token: String,
@@ -15,7 +15,9 @@ pub struct Client {
     pub source: String,
     pub lease: String,
     names: bool,
+    quiet: bool,
     warnings: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pending_warnings: std::cell::RefCell<Vec<String>>,
     page: Vec<(String, String)>,
 }
 pub const HARNESS_KEYS: [(&str, &str); 4] = [
@@ -24,6 +26,12 @@ pub const HARNESS_KEYS: [(&str, &str); 4] = [
     ("opencode", "OPENCODE_SESSION_ID"),
     ("spinor", "SPINOR_SESSION_ID"),
 ];
+
+/// Returns `true` when any known agent harness session variable is present.
+pub fn in_agent_session() -> bool {
+    HARNESS_KEYS.iter().any(|(_, key)| env_value(key).is_some())
+}
+
 /// Variables a harness needs for native delivery, besides its session ID.
 pub fn delivery_keys(harness: &str) -> &'static [&'static str] {
     match harness {
@@ -86,17 +94,19 @@ impl Client {
         let base =
             endpoint(&env_value("TING_URL").unwrap_or_else(|| "http://127.0.0.1:7744".into()))?;
         let mut page = vec![];
-        if let Cmd::List { page: options, .. }
-        | Cmd::Feed {
-            action: None,
-            page: options,
-            ..
-        }
-        | Cmd::Feed {
-            action: Some(FeedAction::Subscriptions { page: options, .. }),
-            ..
-        }
-        | Cmd::Token(Token::List(options)) = &cli.cmd
+        if let Some(
+            Cmd::List { page: options, .. }
+            | Cmd::Feed {
+                action: None,
+                page: options,
+                ..
+            }
+            | Cmd::Feed {
+                action: Some(FeedAction::Subscriptions { page: options, .. }),
+                ..
+            }
+            | Cmd::Token(Token::List(options)),
+        ) = &cli.cmd
         {
             if let Some(c) = &options.cursor {
                 page.push(("cursor".into(), c.clone()))
@@ -122,20 +132,24 @@ impl Client {
             harness: String::new(),
             source: "manual".into(),
             lease: String::new(),
+            quiet: false,
             warnings: Default::default(),
+            pending_warnings: Default::default(),
             names: !cli.json
                 && matches!(
                     cli.cmd,
-                    Cmd::Feed { .. }
-                        | Cmd::Read { .. }
-                        | Cmd::Messages { .. }
-                        | Cmd::Resource(_)
-                        | Cmd::Send { .. }
-                        | Cmd::Cp { .. }
+                    Some(
+                        Cmd::Feed { .. }
+                            | Cmd::Read { .. }
+                            | Cmd::Messages { .. }
+                            | Cmd::Resource(_)
+                            | Cmd::Send { .. }
+                            | Cmd::Cp { .. }
+                    )
                 ),
             page,
         };
-        if bare || admin || matches!(cli.cmd, Cmd::Restricted(_)) {
+        if bare || admin || matches!(cli.cmd, Some(Cmd::Restricted(_))) {
             return Ok(client);
         }
         // An unverified hint only suppresses ambient defaults. The server
@@ -144,12 +158,13 @@ impl Client {
         if !identity && grant.is_none() && cli.identity.is_none() {
             return Ok(client);
         }
-        let explicit = cli.identity.clone().or_else(|| env_value("TING_IDENTITY"));
+        let explicit = cli.identity.clone();
         if cli.session.is_some() && explicit.is_some() {
             bail!("Conflicting identity selectors")
         }
         let auto = explicit.is_none() && grant.as_deref().is_none_or(|v| v == "*");
-        let delivering = matches!(cli.cmd,Cmd::Connect{ref deliver,..} if deliver!="stdout");
+        let delivering =
+            matches!(cli.cmd, Some(Cmd::Connect { ref deliver, .. }) if deliver != "stdout");
         if let Some(session) = &cli.session {
             ensure!(!session.is_empty(), "Empty session handle");
             client.session = session.clone();
@@ -187,27 +202,28 @@ impl Client {
         if let Some(s) = explicit {
             ensure!(!s.is_empty(), "Empty identity");
             client.identity = s;
-            client.source = if cli.identity.is_some() {
-                "--identity"
-            } else {
-                "TING_IDENTITY"
-            }
-            .into();
+            client.source = "--identity".into();
         } else if !auto {
             client.identity = grant.clone().unwrap_or_default();
             client.source = "TING_TOKEN".into();
         } else if !client.harness.is_empty() {
             client.identity = format!("{}:{}", client.harness, client.external);
+        } else if client.session.is_empty()
+            && let Some(s) = env_value("TING_IDENTITY")
+        {
+            // A person can export this globally. Agents keep their session identity.
+            client.identity = s;
+            client.source = "TING_IDENTITY".into();
         }
         let provision = match &cli.cmd {
-            Cmd::Join { .. } | Cmd::Connect { .. } => true,
-            Cmd::Iam {
+            Some(Cmd::Join { .. } | Cmd::Connect { .. }) => true,
+            Some(Cmd::Iam {
                 profile: p,
                 action: None,
-            } => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
+            }) => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
             _ => false,
         };
-        let explicit_iam = matches!(&cli.cmd, Cmd::Iam { action: None, .. });
+        let explicit_iam = matches!(&cli.cmd, Some(Cmd::Iam { action: None, .. }));
         if provision && auto && client.identity.is_empty() && client.session.is_empty() {
             // Only an explicit `ting iam --name ...` creates an identity.
             // Joining or connecting without one is an error.
@@ -234,9 +250,19 @@ impl Client {
         client.keys = keys::Keys::load(
             &client.base,
             selector,
-            provision || matches!(cli.cmd, Cmd::Create(_)),
-        )?;
+            provision || matches!(cli.cmd, Some(Cmd::Create(_))),
+        )?
+        .map(std::sync::Arc::new);
         Ok(client)
+    }
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+    pub fn drain_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_warnings.borrow_mut())
+    }
+    pub fn has_identity(&self) -> bool {
+        !self.identity.is_empty() || !self.session.is_empty()
     }
     /// Check that the server answers and accepts the token, without involving
     /// any actor. A restricted token can always list the tings it may see.
@@ -278,6 +304,94 @@ impl Client {
     }
     pub fn base(&self) -> &str {
         &self.base
+    }
+    /// Ensure a local signing key exists for the configured identity selector.
+    pub fn provision_keys(&mut self) -> Result<()> {
+        let selector = if self.session.is_empty() {
+            &self.identity
+        } else {
+            &self.session
+        };
+        self.keys = keys::Keys::load(&self.base, selector, true)?.map(std::sync::Arc::new);
+        Ok(())
+    }
+    /// Reload an already-provisioned local signing key from disk.
+    pub fn reload_keys(&mut self) -> Result<()> {
+        let selector = if self.session.is_empty() {
+            &self.identity
+        } else {
+            &self.session
+        };
+        self.keys = keys::Keys::load(&self.base, selector, false)?.map(std::sync::Arc::new);
+        Ok(())
+    }
+    /// Create an independent `Client` with its own HTTP agent and warning
+    /// buffers, suitable for moving to a worker thread.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            http: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(90))
+                .timeout_write(Duration::from_secs(90))
+                .build(),
+            keys: self.keys.clone(),
+            manual: self.manual,
+            base: self.base.clone(),
+            token: self.token.clone(),
+            identity: self.identity.clone(),
+            session: self.session.clone(),
+            harness: self.harness.clone(),
+            external: self.external.clone(),
+            source: self.source.clone(),
+            lease: self.lease.clone(),
+            names: false,
+            quiet: self.quiet,
+            warnings: Default::default(),
+            pending_warnings: Default::default(),
+            page: self.page.clone(),
+        }
+    }
+    /// Create an independent anonymous `Client` (no identity or signing headers)
+    /// for read-only browsing with a regular token.
+    pub fn duplicate_anonymous(&self) -> Self {
+        let mut c = self.duplicate();
+        c.keys = None;
+        c.identity.clear();
+        c.session.clear();
+        c.harness.clear();
+        c.external.clear();
+        c.lease.clear();
+        c
+    }
+    /// Build the WebSocket URL (`ws://` or `wss://`) and signed upgrade headers
+    /// for `GET <base>/v1/live`. Omits identity headers when anonymous.
+    pub fn live_upgrade(&self) -> Result<(String, Vec<(String, String)>)> {
+        let http_url = format!("{}/v1/live", self.base);
+        let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = http_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            bail!("Unsupported TING_URL scheme for /v1/live");
+        };
+        let mut headers = vec![("Authorization".to_owned(), format!("Bearer {}", self.token))];
+        if self.has_identity() {
+            for (name, value) in [
+                ("X-Ting-Session", &self.session),
+                ("X-Ting-Identity", &self.identity),
+                ("X-Ting-Lease", &self.lease),
+            ] {
+                if !value.is_empty() {
+                    headers.push((name.to_owned(), value.clone()));
+                }
+            }
+            if let Some(keys) = &self.keys {
+                let proof = keys.sign_headers("GET", &http_url, &headers, Some(&[]))?;
+                headers.extend(proof);
+            }
+        }
+        Ok((ws_url, headers))
     }
     /// Tell the user how to reuse an identity created by `ting iam`.
     pub fn identity_notice(&self, identity: &str) {
@@ -373,7 +487,12 @@ impl Client {
         if let Ok(response) | Err(ureq::Error::Status(_, response)) = &result {
             for warning in response.all("X-Ting-Warning") {
                 if self.warnings.borrow_mut().insert(warning.to_owned()) {
-                    eprintln!("Warning: {}", ting_skills::escape(warning));
+                    let clean = ting_skills::escape(warning);
+                    if self.quiet {
+                        self.pending_warnings.borrow_mut().push(clean);
+                    } else {
+                        eprintln!("Warning: {clean}");
+                    }
                 }
             }
         }
@@ -456,12 +575,12 @@ impl Detection {
             Some("--session".into())
         } else if identity.is_some() {
             Some("--identity".into())
-        } else if get("TING_IDENTITY").is_some() {
-            Some("TING_IDENTITY".into())
         } else if let Some(key) = d.present.first() {
             Some((*key).into())
         } else if get("TING_SESSION_ID").is_some() {
             Some("TING_SESSION_ID".into())
+        } else if get("TING_IDENTITY").is_some() {
+            Some("TING_IDENTITY".into())
         } else {
             None
         };
@@ -509,7 +628,7 @@ impl Detection {
         }
         let keys = HARNESS_KEYS.map(|(_, k)| k);
         let mut s = format!(
-            "Error: No identity (no_identity). Checked --identity, TING_IDENTITY, TING_SESSION_ID, {}, {}, {}, {}.\n",
+            "Error: No identity (no_identity). Checked --identity, {}, {}, {}, {}, TING_SESSION_ID, TING_IDENTITY.\n",
             keys[0], keys[1], keys[2], keys[3]
         );
         for note in &self.notes {
@@ -582,6 +701,21 @@ mod tests {
         assert_eq!(
             detect(None, &["CODEX_THREAD_ID"]).present,
             ["CODEX_THREAD_ID"]
+        );
+        // Harness session and TING_SESSION_ID take precedence over TING_IDENTITY.
+        let codex_and_env = detect(None, &["TING_IDENTITY", "CODEX_THREAD_ID"]);
+        assert_eq!(codex_and_env.source.as_deref(), Some("CODEX_THREAD_ID"));
+        assert!(
+            codex_and_env
+                .explain()
+                .contains("from CODEX_THREAD_ID is not registered")
+        );
+        let session_and_env = detect(None, &["TING_IDENTITY", "TING_SESSION_ID"]);
+        assert_eq!(session_and_env.source.as_deref(), Some("TING_SESSION_ID"));
+        assert!(
+            session_and_env
+                .explain()
+                .contains("from TING_SESSION_ID is not registered")
         );
         let spinor = detect(None, &["SPINOR_SESSION_ID"]);
         assert_eq!(spinor.delivery_missing, ["SPINOR_MESSAGING_SOCKET"]);

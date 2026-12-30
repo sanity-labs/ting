@@ -8,13 +8,13 @@ use ting_skills::resources::{Action, Subscription};
     version,
     mut_subcommands = scope_help,
     about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Set TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
+    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
-    /// Override TING_IDENTITY or set a restricted grant
+    /// Override the detected identity or set a restricted grant
     #[arg(
         long,
         global = true,
@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Global options", value_parser = ["claude","codex","opencode","spinor"])]
     pub harness: Option<String>,
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub cmd: Option<Cmd>,
 }
 
 #[derive(Args)]
@@ -221,6 +221,7 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
             "skill" | "token" => &["identity", "harness"],
             "mcp" => &["identity", "harness", "json"],
             "restricted" => &["harness", "json"],
+            "tui" => &["json"],
             _ => &[],
         };
         cmd.mut_args(|arg| {
@@ -308,6 +309,11 @@ pub enum Cmd {
     Query {
         /// JSON query object, or - for stdin
         query: String,
+    },
+    /// Watch a ting live, read its files and take part in conversations
+    Tui {
+        /// Ting slug or ID (defaults to TING_IN or the sole ting)
+        ting: Option<String>,
     },
     /// Inspect or edit your actor profile without connecting
     #[command(
@@ -538,7 +544,7 @@ mod tests {
             "ting", "send", "--to", "/a", "--tldr", "x", "--body", "- item",
         ])
         .unwrap();
-        let Cmd::Send { body, .. } = cli.cmd else {
+        let Some(Cmd::Send { body, .. }) = cli.cmd else {
             panic!()
         };
         assert_eq!(body.as_deref(), Some("- item"));

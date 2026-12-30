@@ -91,6 +91,10 @@ pub struct Stream {
     pub until: Option<String>,
     #[serde(default)]
     pub bodies: bool,
+    /// When true and `to` names a resource path or ID, match messages targeting
+    /// any current resource at or below that folder (following moves).
+    #[serde(default)]
+    pub subtree: bool,
     #[serde(default = "limit")]
     pub limit: usize,
 }
@@ -122,6 +126,17 @@ impl Query {
             Self::Messages(s) | Self::Events(s) | Self::History(s) => {
                 s.ting.as_deref().unwrap_or_default()
             }
+        }
+    }
+    fn mine(&self) -> bool {
+        match self {
+            Self::Resources {
+                owner, assigned_to, ..
+            } => [owner, assigned_to]
+                .iter()
+                .any(|v| v.as_deref() == Some("me")),
+            Self::Workflows { assigned_to, .. } => assigned_to.as_deref() == Some("me"),
+            _ => false,
         }
     }
     pub fn limit(&self) -> usize {
@@ -256,6 +271,7 @@ pub struct Page {
     pub items: Vec<Value>,
     pub more: bool,
     pub through: Option<i64>,
+    pub membership_rev: Option<i64>,
 }
 impl Page {
     pub fn state(mut items: Vec<Value>, limit: usize) -> Self {
@@ -265,6 +281,7 @@ impl Page {
             items,
             more,
             through: None,
+            membership_rev: None,
         }
     }
     // Latest windows and backward pages come from descending scans.
@@ -293,6 +310,7 @@ impl Page {
             items,
             more,
             through: Some(through),
+            membership_rev: None,
         })
     }
 }
@@ -317,7 +335,14 @@ pub fn batch(app: &App, req: &Call, group: &str, reads: &[Read<'_>]) -> Result<V
         if group == "registry" {
             return Ok(reads.iter().map(|(q, _)| registry(&db, req, q)).collect());
         }
-        sessions::resolve(&db, req, false)?.0
+        if group != "feed" && req.anonymous() {
+            if reads.iter().any(|(q, _)| q.mine()) {
+                return Err(invalid("Select an identity to filter by me"));
+            }
+            String::new()
+        } else {
+            sessions::resolve(&db, req, false)?.0
+        }
     };
     if group == "feed" {
         return Ok(reads
@@ -363,5 +388,6 @@ fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
         items: std::mem::take(result["items"].as_array_mut().unwrap()),
         more: result["next"].is_string(),
         through: None,
+        membership_rev: None,
     })
 }

@@ -14,7 +14,9 @@ Outside a harness, an identity must be created explicitly. Without one,
 (discovery, catalog and skill commands that need only the token still work). Ting never
 invents an identity for you. Either **choose** one and export it in every shell
 or command that acts as you, or let `ting iam --name` generate one and export
-what it prints. `--identity` overrides `TING_IDENTITY`.
+what it prints. `TING_IDENTITY` applies only when no conversation ID is set, so
+you can export your own globally and agents keep theirs. `--identity` overrides
+both.
 
 ```sh
 export TING_IDENTITY=agent:release-bot     # pick a unique, stable name
