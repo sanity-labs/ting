@@ -6,6 +6,7 @@ mod http;
 mod keys;
 mod resources;
 mod restricted;
+mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
 use cli::*;
@@ -411,6 +412,14 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             };
             println!("{}", post("query", body)?);
             return Ok(());
+        }
+        Cmd::Tui { ting } => {
+            let target = ting.or(host_ting).or_else(|| {
+                std::env::var("TING_IN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return tui::run(client, target);
         }
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {

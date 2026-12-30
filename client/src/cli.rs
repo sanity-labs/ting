@@ -221,6 +221,7 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
             "skill" | "token" => &["identity", "harness"],
             "mcp" => &["identity", "harness", "json"],
             "restricted" => &["harness", "json"],
+            "tui" => &["json"],
             _ => &[],
         };
         cmd.mut_args(|arg| {
@@ -305,6 +306,11 @@ pub enum Cmd {
     Query {
         /// JSON query object, or - for stdin
         query: String,
+    },
+    /// Watch a ting live, read its files and take part in conversations
+    Tui {
+        /// Ting slug or ID (defaults to TING_IN or the sole ting)
+        ting: Option<String>,
     },
     /// Inspect or edit your actor profile without connecting
     #[command(

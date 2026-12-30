@@ -1,0 +1,206 @@
+//! Terminal interface (`ting tui`). Owns terminal setup, panic-safe restore,
+//! startup theme detection and the non-blocking event loop.
+
+pub mod app;
+pub mod composer;
+pub mod markdown;
+pub mod model;
+pub mod net;
+#[cfg(test)]
+pub mod testing;
+pub mod text;
+pub mod theme;
+mod theme_probe;
+pub mod ui;
+
+use std::io::{self, IsTerminal, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+
+use crate::http::Client;
+use crate::tui::app::App;
+use crate::tui::net::NetHandle;
+use crate::tui::theme::Palette;
+
+const NETWORK_REDRAW_INTERVAL: Duration = Duration::from_millis(160);
+const POLL_SLICE: Duration = Duration::from_millis(40);
+
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn run(client: Client, requested_ting: Option<String>) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("ting tui requires an interactive terminal");
+    }
+
+    // Probe light/dark terminal background BEFORE raw mode or any event reader.
+    let palette = theme::detect_terminal();
+    let has_identity = client.has_identity();
+
+    let (mut net, net_rx) = NetHandle::spawn(client);
+    let mut app = App::new(has_identity, requested_ting);
+    for cmd in app.drain_outbound() {
+        net.send(cmd);
+    }
+
+    let mut term = TerminalGuard::enter()?;
+    let run_result = event_loop(&mut term.terminal, &mut app, &mut net, &net_rx, &palette);
+    drop(term);
+    net.shutdown();
+    run_result
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    net: &mut NetHandle,
+    net_rx: &std::sync::mpsc::Receiver<net::NetEvent>,
+    palette: &Palette,
+) -> Result<()> {
+    let mut dirty = true;
+    let mut immediate = true;
+    let mut last_draw = Instant::now()
+        .checked_sub(NETWORK_REDRAW_INTERVAL)
+        .unwrap_or_else(Instant::now);
+
+    loop {
+        if dirty && (immediate || last_draw.elapsed() >= NETWORK_REDRAW_INTERVAL) {
+            terminal.draw(|frame| {
+                let area = frame.area();
+                ui::draw(frame, area, app, palette);
+            })?;
+            dirty = false;
+            immediate = false;
+            last_draw = Instant::now();
+            // Render pass may set `chat_scroll.near_top` -> trigger older paging right away.
+            if app.maybe_request_older_messages() {
+                for cmd in app.drain_outbound() {
+                    net.send(cmd);
+                }
+            }
+        }
+
+        if app.quit {
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        let mut wait = POLL_SLICE;
+        if dirty {
+            let until_draw = NETWORK_REDRAW_INTERVAL.saturating_sub(last_draw.elapsed());
+            wait = wait.min(until_draw);
+        }
+        if let Some(deadline) = app.next_timer_deadline() {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+
+        if event::poll(wait)? {
+            // Drain all ready terminal events before drawing.
+            loop {
+                let ev = event::read()?;
+                let ev_now = Instant::now();
+                match ev {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        app.on_key(key, ev_now);
+                        dirty = true;
+                        immediate = true;
+                    }
+                    Event::Paste(text) => {
+                        app.on_paste(&text);
+                        dirty = true;
+                        immediate = true;
+                    }
+                    Event::Resize(w, h) => {
+                        app.on_resize(w, h);
+                        dirty = true;
+                        immediate = true;
+                    }
+                    _ => {}
+                }
+                if app.quit || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+
+        // Drain all queued network events without blocking.
+        while let Ok(ev) = net_rx.try_recv() {
+            app.apply_net_event(ev);
+            dirty = true;
+        }
+
+        if app.tick(Instant::now()) {
+            dirty = true;
+            immediate = true;
+        }
+
+        for cmd in app.drain_outbound() {
+            net.send(cmd);
+        }
+    }
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        install_panic_hook();
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            let _ = disable_raw_mode();
+            return Err(e.into());
+        }
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(e) => {
+                restore_terminal();
+                return Err(e.into());
+            }
+        };
+        let _ = terminal.clear();
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = self.terminal.show_cursor();
+        restore_terminal();
+    }
+}
+
+fn restore_terminal() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+}
+
+fn install_panic_hook() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev(info);
+    }));
+}

@@ -1,0 +1,1080 @@
+//! Typed rows and live view state for the TUI. Pure data: no I/O or drawing.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde_json::{Value, json};
+
+use crate::tui::text::{sanitize_inline, sanitize_multiline};
+
+pub const VIEW_TINGS: &str = "tings";
+pub const VIEW_ACTORS: &str = "actors";
+pub const VIEW_WORKFLOWS: &str = "workflows";
+pub const VIEW_ROOT: &str = "root";
+pub const VIEW_FOLDER_PREFIX: &str = "folder:";
+pub const VIEW_CHAT_PREFIX: &str = "chat:";
+#[allow(dead_code)]
+pub const VIEW_FILE_PREFIX: &str = "file:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceKind {
+    Folder,
+    File,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageCount {
+    pub count: i64,
+    pub latest_ms: Option<i64>,
+    pub seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TingRow {
+    pub id: String,
+    pub slug: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub joined: Option<bool>,
+}
+
+impl TingRow {
+    pub fn handle(&self) -> &str {
+        self.slug.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn matches_selector(&self, selector: &str) -> bool {
+        self.id == selector || self.slug.as_deref() == Some(selector)
+    }
+
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str()?);
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            slug: v["slug"]
+                .as_str()
+                .map(sanitize_inline)
+                .filter(|s| !s.is_empty()),
+            title: sanitize_inline(v["title"].as_str().unwrap_or_default()),
+            description: sanitize_inline(v["description"].as_str().unwrap_or_default()),
+            state: sanitize_inline(v["state"].as_str().unwrap_or("live")),
+            joined: v["joined"].as_bool(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub connected: bool,
+    pub closed_ms: Option<i64>,
+}
+
+impl ActorRow {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str().or_else(|| v["actor_id"].as_str())?);
+        if id.is_empty() {
+            return None;
+        }
+        let name = sanitize_inline(v["name"].as_str().unwrap_or(&id));
+        Some(Self {
+            id,
+            name,
+            kind: sanitize_inline(v["kind"].as_str().unwrap_or_default()),
+            connected: v["connected"].as_bool().unwrap_or(false),
+            closed_ms: v["closed_ms"].as_i64(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRow {
+    pub id: String,
+    pub resource: String,
+    pub path: String,
+    pub state: String,
+    pub assignee: Option<String>,
+    pub description: Option<String>,
+    pub kind: String,
+}
+
+impl WorkflowRow {
+    pub fn glyph(&self) -> &'static str {
+        match self.state.as_str() {
+            "in-progress" => "◐",
+            "pending" => "○",
+            _ => "○",
+        }
+    }
+
+    pub fn is_in_progress(&self) -> bool {
+        self.state == "in-progress"
+    }
+
+    pub fn state_label(&self) -> &str {
+        match self.state.as_str() {
+            "in-progress" => "in progress",
+            "pending" => "pending",
+            other => other,
+        }
+    }
+
+    pub fn parse(v: &Value) -> Option<Self> {
+        if v.is_null() {
+            return None;
+        }
+        let id = sanitize_inline(v["id"].as_str()?);
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            resource: sanitize_inline(v["resource"].as_str().unwrap_or_default()),
+            path: sanitize_inline(v["path"].as_str().unwrap_or_default()),
+            state: sanitize_inline(v["state"].as_str().unwrap_or("pending")),
+            assignee: v["assignee"]
+                .as_str()
+                .map(sanitize_inline)
+                .filter(|s| !s.is_empty()),
+            description: v["description"]
+                .as_str()
+                .map(sanitize_inline)
+                .filter(|s| !s.is_empty()),
+            kind: sanitize_inline(v["type"].as_str().unwrap_or("task")),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceRow {
+    pub id: String,
+    pub path: String,
+    pub kind: ResourceKind,
+    pub children: Option<i64>,
+    pub messages: MessageCount,
+    pub workflow: Option<WorkflowRow>,
+    pub size: Option<i64>,
+    pub format: Option<String>,
+    pub storage: Option<String>,
+    pub owner: Option<String>,
+    pub updated_ms: Option<i64>,
+    /// Populated by the File view (`include: ["content"]`); seam for File view.
+    #[allow(dead_code)]
+    pub content: Option<String>,
+}
+
+impl ResourceRow {
+    pub fn name(&self) -> &str {
+        if self.path == "/" {
+            "/"
+        } else {
+            self.path.rsplit('/').next().unwrap_or(&self.path)
+        }
+    }
+
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str()?);
+        let path = sanitize_inline(v["path"].as_str()?);
+        if id.is_empty() || path.is_empty() {
+            return None;
+        }
+        let kind = match v["kind"].as_str() {
+            Some("folder") => ResourceKind::Folder,
+            _ => ResourceKind::File,
+        };
+        let messages = MessageCount {
+            count: v["messages"]["count"].as_i64().unwrap_or(0),
+            latest_ms: v["messages"]["latest_ms"].as_i64(),
+            seq: v["messages"]["seq"].as_i64(),
+        };
+        let workflow = v.get("workflow").and_then(WorkflowRow::parse);
+        Some(Self {
+            id,
+            path,
+            kind,
+            children: v["children"].as_i64(),
+            messages,
+            workflow,
+            size: v["size"].as_i64(),
+            format: v["format"].as_str().map(sanitize_inline),
+            storage: v["storage"].as_str().map(sanitize_inline),
+            owner: v["owner"].as_str().map(sanitize_inline),
+            updated_ms: v["updated_ms"].as_i64(),
+            content: v["content"].as_str().map(sanitize_multiline),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageResource {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageRow {
+    pub id: String,
+    pub reference: String,
+    pub seq: i64,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub created_ms: i64,
+    pub tldr: String,
+    pub body: Option<String>,
+    pub reply_to: Option<String>,
+    pub thread_id: Option<String>,
+    pub to: Vec<String>,
+    pub resources: Vec<MessageResource>,
+}
+
+impl MessageRow {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str()?);
+        let seq = v["seq"].as_i64()?;
+        let sender = sanitize_inline(v["sender"].as_str().unwrap_or_default());
+        let sender_name = v["sender_name"]
+            .as_str()
+            .map(sanitize_inline)
+            .filter(|s| !s.is_empty());
+        let reference = sanitize_inline(v["reference"].as_str().unwrap_or(&id));
+        let created_ms = v["created_ms"].as_i64().unwrap_or(0);
+        let tldr = sanitize_inline(v["tldr"].as_str().unwrap_or_default());
+        let body = v["body"]
+            .as_str()
+            .map(sanitize_multiline)
+            .filter(|s| !s.trim().is_empty());
+        let reply_to = v["reply_to"]
+            .as_str()
+            .map(sanitize_inline)
+            .filter(|s| !s.is_empty());
+        let thread_id = v["thread_id"]
+            .as_str()
+            .map(sanitize_inline)
+            .filter(|s| !s.is_empty());
+        let to = v["to"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(sanitize_inline))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let resources = v["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let rid = sanitize_inline(r["id"].as_str()?);
+                let raw_ref = r["reference"].as_str()?;
+                let path = raw_ref.split_once(':').map(|(_, p)| p).unwrap_or(raw_ref);
+                Some(MessageResource {
+                    id: rid,
+                    path: sanitize_inline(path),
+                })
+            })
+            .collect();
+        Some(Self {
+            id,
+            reference,
+            seq,
+            sender,
+            sender_name,
+            created_ms,
+            tldr,
+            body,
+            reply_to,
+            thread_id,
+            to,
+            resources,
+        })
+    }
+
+    pub fn display_sender<'a>(&'a self, actors: &'a BTreeMap<String, ActorRow>) -> &'a str {
+        if let Some(name) = &self.sender_name {
+            return name;
+        }
+        if let Some(actor) = actors.get(&self.sender) {
+            return &actor.name;
+        }
+        &self.sender
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FolderListing {
+    pub rows: Vec<ResourceRow>,
+    pub more: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChatState {
+    pub view_id: String,
+    pub messages: Vec<MessageRow>,
+    pub through: Option<i64>,
+    pub more_older: bool,
+    pub loading_older: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
+impl ChatState {
+    pub fn reset(&mut self, view_id: String) {
+        self.view_id = view_id;
+        self.messages.clear();
+        self.through = None;
+        self.more_older = false;
+        self.loading_older = false;
+        self.loaded = false;
+        self.error = None;
+    }
+
+    pub fn oldest_seq(&self) -> Option<i64> {
+        self.messages.first().map(|m| m.seq)
+    }
+
+    /// Merge rows in ascending `seq` order, deduplicating by `seq`.
+    /// Returns the number of newly inserted rows.
+    pub fn merge_rows(&mut self, incoming: Vec<MessageRow>) -> usize {
+        if incoming.is_empty() {
+            return 0;
+        }
+        let mut by_seq: BTreeMap<i64, MessageRow> = std::mem::take(&mut self.messages)
+            .into_iter()
+            .map(|m| (m.seq, m))
+            .collect();
+        let before = by_seq.len();
+        for row in incoming {
+            by_seq.insert(row.seq, row);
+        }
+        let added = by_seq.len().saturating_sub(before);
+        self.messages = by_seq.into_values().collect();
+        added
+    }
+
+    pub fn find_by_reply_ref(&self, reply_ref: &str) -> Option<&MessageRow> {
+        let msg_id = reply_ref
+            .split_once('.')
+            .map(|(_, id)| id)
+            .unwrap_or(reply_ref);
+        self.messages
+            .iter()
+            .find(|m| m.reference == reply_ref || m.id == msg_id)
+    }
+}
+
+/// Clean seam for File view (implemented in the next task).
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub struct FileState {
+    pub view_id: String,
+    pub resource: Option<ResourceRow>,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeRow {
+    Node {
+        id: Option<String>,
+        path: String,
+        name: String,
+        kind: ResourceKind,
+        depth: usize,
+        expanded: bool,
+        messages: i64,
+        workflow: Option<Box<WorkflowRow>>,
+        workflow_rollup: usize,
+    },
+    More {
+        parent: String,
+        depth: usize,
+    },
+    Error {
+        parent: String,
+        depth: usize,
+        message: String,
+    },
+}
+
+impl TreeRow {
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Node { path, .. } => Some(path),
+            Self::More { .. } | Self::Error { .. } => None,
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Node { id, .. } => id.as_deref(),
+            Self::More { .. } | Self::Error { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub tings: Vec<TingRow>,
+    pub tings_loaded: bool,
+    pub tings_error: Option<String>,
+
+    pub actors: BTreeMap<String, ActorRow>,
+    pub actors_loaded: bool,
+    pub actors_error: Option<String>,
+
+    pub root: Option<ResourceRow>,
+    pub root_error: Option<String>,
+
+    pub folders: BTreeMap<String, FolderListing>,
+
+    pub workflows: Vec<WorkflowRow>,
+    pub workflows_error: Option<String>,
+    pub folder_workflow_counts: BTreeMap<String, usize>,
+
+    pub chat: ChatState,
+    #[allow(dead_code)]
+    pub file: FileState,
+}
+
+/// Summary of what a live batch changed so `App` can preserve selection & scroll.
+#[derive(Clone, Debug, Default)]
+pub struct BatchEffect {
+    pub tings_changed: bool,
+    pub tree_changed: bool,
+    pub chat_snapshot: bool,
+    pub chat_appended: usize,
+}
+
+impl Model {
+    #[allow(dead_code)]
+    pub fn clear_ting_data(&mut self) {
+        self.actors.clear();
+        self.actors_loaded = false;
+        self.actors_error = None;
+        self.root = None;
+        self.root_error = None;
+        self.folders.clear();
+        self.workflows.clear();
+        self.workflows_error = None;
+        self.folder_workflow_counts.clear();
+        self.chat = ChatState::default();
+        self.file = FileState::default();
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.actors.values().filter(|a| a.connected).count()
+    }
+
+    pub fn actor_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.actors.get(id).map(|a| a.name.as_str()).unwrap_or(id)
+    }
+
+    pub fn find_resource_by_path(&self, path: &str) -> Option<&ResourceRow> {
+        if path == "/" {
+            return self.root.as_ref();
+        }
+        let parent = parent_path(path);
+        if let Some(listing) = self.folders.get(parent)
+            && let Some(row) = listing.rows.iter().find(|r| r.path == path)
+        {
+            return Some(row);
+        }
+        self.folders
+            .values()
+            .flat_map(|l| l.rows.iter())
+            .find(|r| r.path == path)
+    }
+
+    pub fn find_resource_by_id(&self, id: &str) -> Option<&ResourceRow> {
+        if let Some(root) = &self.root
+            && root.id == id
+        {
+            return Some(root);
+        }
+        self.folders
+            .values()
+            .flat_map(|l| l.rows.iter())
+            .find(|r| r.id == id)
+    }
+
+    pub fn apply_changes(&mut self, changes: &[Value], active_chat_view: &str) -> BatchEffect {
+        let mut effect = BatchEffect::default();
+        for change in changes {
+            let Some(view) = change["view"].as_str() else {
+                continue;
+            };
+            if view == VIEW_TINGS {
+                apply_state_vec(
+                    &mut self.tings,
+                    &mut self.tings_error,
+                    change,
+                    TingRow::parse,
+                    |r| r.id.as_str(),
+                );
+                self.tings_loaded = true;
+                effect.tings_changed = true;
+            } else if view == VIEW_ACTORS {
+                let mut rows: Vec<ActorRow> = self.actors.values().cloned().collect();
+                apply_state_vec(
+                    &mut rows,
+                    &mut self.actors_error,
+                    change,
+                    ActorRow::parse,
+                    |r| r.id.as_str(),
+                );
+                self.actors = rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+                self.actors_loaded = true;
+            } else if view == VIEW_WORKFLOWS {
+                apply_state_vec(
+                    &mut self.workflows,
+                    &mut self.workflows_error,
+                    change,
+                    WorkflowRow::parse,
+                    |r| r.id.as_str(),
+                );
+                self.recompute_workflow_rollups();
+                effect.tree_changed = true;
+            } else if view == VIEW_ROOT {
+                let mut rows: Vec<ResourceRow> = self.root.clone().into_iter().collect();
+                apply_state_vec(
+                    &mut rows,
+                    &mut self.root_error,
+                    change,
+                    ResourceRow::parse,
+                    |r| r.id.as_str(),
+                );
+                self.root = rows.into_iter().next();
+                effect.tree_changed = true;
+            } else if let Some(folder_path) = view.strip_prefix(VIEW_FOLDER_PREFIX) {
+                let listing = self.folders.entry(folder_path.to_owned()).or_default();
+                let more = apply_state_vec(
+                    &mut listing.rows,
+                    &mut listing.error,
+                    change,
+                    ResourceRow::parse,
+                    |r| r.id.as_str(),
+                );
+                if let Some(more) = more {
+                    listing.more = more;
+                }
+                listing.loaded = true;
+                effect.tree_changed = true;
+            } else if view == active_chat_view && view.starts_with(VIEW_CHAT_PREFIX) {
+                self.apply_chat_change(change, &mut effect);
+            } else if view == self.file.view_id && view.starts_with(VIEW_FILE_PREFIX) {
+                let mut rows: Vec<ResourceRow> = self.file.resource.clone().into_iter().collect();
+                apply_state_vec(
+                    &mut rows,
+                    &mut self.file.error,
+                    change,
+                    ResourceRow::parse,
+                    |r| r.id.as_str(),
+                );
+                self.file.resource = rows.into_iter().next();
+                self.file.loaded = true;
+            }
+        }
+        effect
+    }
+
+    fn apply_chat_change(&mut self, change: &Value, effect: &mut BatchEffect) {
+        if change["closed"] == true {
+            let msg = format_view_error(change);
+            self.chat.messages.clear();
+            self.chat.more_older = false;
+            self.chat.loading_older = false;
+            self.chat.loaded = true;
+            self.chat.error = Some(msg);
+            effect.chat_snapshot = true;
+            return;
+        }
+        if let Some(items) = change["snapshot"].as_array() {
+            let rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
+            self.chat.messages.clear();
+            self.chat.merge_rows(rows);
+            self.chat.through = change["through"].as_i64();
+            self.chat.more_older = change["more"].as_bool().unwrap_or(false);
+            self.chat.loading_older = false;
+            self.chat.loaded = true;
+            self.chat.error = None;
+            effect.chat_snapshot = true;
+        } else if let Some(items) = change["append"].as_array() {
+            let rows: Vec<MessageRow> = items.iter().filter_map(MessageRow::parse).collect();
+            let added = self.chat.merge_rows(rows);
+            if let Some(t) = change["through"].as_i64() {
+                self.chat.through = Some(t);
+            }
+            self.chat.loaded = true;
+            self.chat.error = None;
+            effect.chat_appended += added;
+        }
+    }
+
+    pub fn recompute_workflow_rollups(&mut self) {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for wf in &self.workflows {
+            if wf.path.is_empty() {
+                continue;
+            }
+            *counts.entry("/".to_owned()).or_insert(0) += 1;
+            let mut cur = wf.path.as_str();
+            // Include the path itself if it's a folder, plus every ancestor folder.
+            if self
+                .find_resource_by_path(cur)
+                .is_some_and(|r| r.kind == ResourceKind::Folder)
+                && cur != "/"
+            {
+                *counts.entry(cur.to_owned()).or_insert(0) += 1;
+            }
+            while let Some((dir, _)) = cur.rsplit_once('/') {
+                if dir.is_empty() {
+                    break;
+                }
+                *counts.entry(dir.to_owned()).or_insert(0) += 1;
+                cur = dir;
+            }
+        }
+        self.folder_workflow_counts = counts;
+    }
+
+    pub fn flatten_tree(&self, expanded: &BTreeSet<String>) -> Vec<TreeRow> {
+        let mut out = Vec::new();
+        let root_expanded = expanded.contains("/");
+        let (root_id, root_msgs, root_wf) = match &self.root {
+            Some(r) => (Some(r.id.clone()), r.messages.count, r.workflow.clone()),
+            None => (None, 0, None),
+        };
+        out.push(TreeRow::Node {
+            id: root_id,
+            path: "/".to_owned(),
+            name: "/".to_owned(),
+            kind: ResourceKind::Folder,
+            depth: 0,
+            expanded: root_expanded,
+            messages: root_msgs,
+            workflow: root_wf.map(Box::new),
+            workflow_rollup: self.folder_workflow_counts.get("/").copied().unwrap_or(0),
+        });
+        if root_expanded {
+            self.push_children("/", 1, expanded, &mut out);
+        }
+        out
+    }
+
+    fn push_children(
+        &self,
+        folder: &str,
+        depth: usize,
+        expanded: &BTreeSet<String>,
+        out: &mut Vec<TreeRow>,
+    ) {
+        let Some(listing) = self.folders.get(folder) else {
+            return;
+        };
+        if let Some(err) = &listing.error {
+            out.push(TreeRow::Error {
+                parent: folder.to_owned(),
+                depth,
+                message: err.clone(),
+            });
+            return;
+        }
+        let mut sorted: Vec<&ResourceRow> = listing.rows.iter().collect();
+        sorted.sort_by(|a, b| {
+            let ka = matches!(a.kind, ResourceKind::File);
+            let kb = matches!(b.kind, ResourceKind::File);
+            ka.cmp(&kb).then_with(|| a.name().cmp(b.name()))
+        });
+        for row in sorted {
+            let is_dir = row.kind == ResourceKind::Folder;
+            let is_exp = is_dir && expanded.contains(&row.path);
+            let rollup = if is_dir {
+                self.folder_workflow_counts
+                    .get(&row.path)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            out.push(TreeRow::Node {
+                id: Some(row.id.clone()),
+                path: row.path.clone(),
+                name: row.name().to_owned(),
+                kind: row.kind,
+                depth,
+                expanded: is_exp,
+                messages: row.messages.count,
+                workflow: row.workflow.clone().map(Box::new),
+                workflow_rollup: rollup,
+            });
+            if is_exp {
+                self.push_children(&row.path, depth + 1, expanded, out);
+            }
+        }
+        if listing.more {
+            out.push(TreeRow::More {
+                parent: folder.to_owned(),
+                depth,
+            });
+        }
+    }
+}
+
+/// Apply a live state view change (`snapshot`, `upsert`/`remove`/`order`, or `closed`).
+/// Returns `Some(more)` when the frame carries a `more` flag.
+fn apply_state_vec<T>(
+    rows: &mut Vec<T>,
+    error: &mut Option<String>,
+    change: &Value,
+    parse: fn(&Value) -> Option<T>,
+    id_of: fn(&T) -> &str,
+) -> Option<bool> {
+    if change["closed"] == true {
+        rows.clear();
+        *error = Some(format_view_error(change));
+        return Some(false);
+    }
+    let more = change["more"].as_bool();
+    if let Some(items) = change["snapshot"].as_array() {
+        *rows = items.iter().filter_map(parse).collect();
+        *error = None;
+        return more;
+    }
+    if change["upsert"].is_array() || change["remove"].is_array() || change["order"].is_array() {
+        let mut map: HashMap<String, T> = std::mem::take(rows)
+            .into_iter()
+            .map(|r| (id_of(&r).to_owned(), r))
+            .collect();
+        if let Some(rem) = change["remove"].as_array() {
+            for id in rem.iter().filter_map(Value::as_str) {
+                map.remove(&sanitize_inline(id));
+            }
+        }
+        if let Some(ups) = change["upsert"].as_array() {
+            for item in ups {
+                if let Some(parsed) = parse(item) {
+                    map.insert(id_of(&parsed).to_owned(), parsed);
+                }
+            }
+        }
+        if let Some(order) = change["order"].as_array() {
+            let mut ordered = Vec::with_capacity(order.len());
+            for id in order.iter().filter_map(Value::as_str) {
+                if let Some(item) = map.remove(&sanitize_inline(id)) {
+                    ordered.push(item);
+                }
+            }
+            *rows = ordered;
+        } else {
+            *rows = map.into_values().collect();
+        }
+        *error = None;
+        return more;
+    }
+    more
+}
+
+fn format_view_error(change: &Value) -> String {
+    let err = sanitize_inline(change["error"].as_str().unwrap_or("error"));
+    let msg = sanitize_inline(change["message"].as_str().unwrap_or_default());
+    if msg.is_empty() { err } else { msg }
+}
+
+/// Parent directory of an absolute resource path.
+pub fn parent_path(path: &str) -> &str {
+    if path == "/" {
+        return "/";
+    }
+    match path.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((dir, _)) => dir,
+    }
+}
+
+/// Escape glob metacharacters (`* ? [ ] { } \`) in a real resource path.
+pub fn glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escape glob metacharacters including `,` for use inside `{a,b}` braces.
+pub fn glob_escape_braces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\' | ',') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Pattern for direct children of `folder`: `/*` for root, `<escaped>/*` otherwise.
+pub fn folder_children_pattern(folder: &str) -> String {
+    if folder == "/" {
+        "/*".to_owned()
+    } else {
+        format!("{}/{}", glob_escape(folder), "*")
+    }
+}
+
+/// `to` filter for Chat on a node:
+/// - Root `/`: `None` (all messages in the ting, including direct ones)
+/// - File: `Some(resource_id)` (survives moves)
+/// - Folder `/a/b`: `Some("/{a/b,a/b/**}")` (with glob chars escaped)
+pub fn chat_to_filter(path: &str, kind: ResourceKind, resource_id: Option<&str>) -> Option<String> {
+    if path == "/" {
+        return None;
+    }
+    if kind == ResourceKind::File
+        && let Some(id) = resource_id
+    {
+        return Some(id.to_owned());
+    }
+    let rel = path.trim_start_matches('/');
+    let esc = glob_escape_braces(rel);
+    Some(format!("/{{{esc},{esc}/**}}"))
+}
+
+/// Build a `POST /v1/query` or live `messages` query object.
+pub fn messages_query(ting_id: &str, to: Option<&str>, before: Option<i64>, limit: usize) -> Value {
+    let mut q = json!({
+        "type": "messages",
+        "ting": ting_id,
+        "limit": limit,
+        "bodies": true,
+    });
+    if let Some(target) = to {
+        q["to"] = json!(target);
+    }
+    if let Some(seq) = before {
+        q["before"] = json!(seq);
+    }
+    q
+}
+
+/// Compute relative label for a message's resource targets when viewing a folder or root.
+pub fn relative_target_label(folder_path: &str, msg: &MessageRow) -> Option<String> {
+    if msg.resources.is_empty() {
+        return (!msg.to.is_empty()).then(|| "direct".to_owned());
+    }
+    let mut labels = Vec::new();
+    for r in &msg.resources {
+        if r.path == folder_path {
+            continue;
+        }
+        let rel = if folder_path == "/" {
+            r.path.clone()
+        } else if let Some(rest) = r
+            .path
+            .strip_prefix(folder_path)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            rest.to_owned()
+        } else {
+            r.path.clone()
+        };
+        if !labels.contains(&rel) {
+            labels.push(rel);
+        }
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_escaping_handles_metacharacters_and_commas() {
+        assert_eq!(glob_escape("/a*b?[c]{d}\\e"), r"/a\*b\?\[c\]\{d\}\\e");
+        assert_eq!(folder_children_pattern("/"), "/*");
+        assert_eq!(folder_children_pattern("/a[1]"), r"/a\[1\]/*");
+        assert_eq!(
+            chat_to_filter("/", ResourceKind::Folder, Some("res-11111111")),
+            None
+        );
+        assert_eq!(
+            chat_to_filter(
+                "/design/review.md",
+                ResourceKind::File,
+                Some("res-m1asa6vy")
+            ),
+            Some("res-m1asa6vy".to_owned())
+        );
+        assert_eq!(
+            chat_to_filter("/design", ResourceKind::Folder, Some("res-qhemcy8a")),
+            Some("/{design,design/**}".to_owned())
+        );
+        assert_eq!(
+            chat_to_filter("/a,b/c*", ResourceKind::Folder, None),
+            Some(r"/{a\,b/c\*,a\,b/c\*/**}".to_owned())
+        );
+    }
+
+    #[test]
+    fn state_snapshot_upsert_remove_order_and_closed() {
+        let mut model = Model::default();
+        let snap = json!([{
+            "view": "folder:/",
+            "snapshot": [
+                {"id": "res-2", "path": "/README.md", "kind": "file", "messages": {"count": 1}},
+                {"id": "res-1", "path": "/design", "kind": "folder", "messages": {"count": 2}}
+            ],
+            "more": false
+        }]);
+        model.apply_changes(snap.as_array().unwrap(), "");
+        let expanded = BTreeSet::from(["/".to_owned()]);
+        let rows = model.flatten_tree(&expanded);
+        // Root, then folder /design before file /README.md
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].path(), Some("/"));
+        assert_eq!(rows[1].path(), Some("/design"));
+        assert_eq!(rows[2].path(), Some("/README.md"));
+
+        // Upsert + remove + order + more
+        let delta = json!([{
+            "view": "folder:/",
+            "remove": ["res-2"],
+            "upsert": [
+                {"id": "res-3", "path": "/tasks", "kind": "folder", "messages": {"count": 0}}
+            ],
+            "order": ["res-1", "res-3"],
+            "more": true
+        }]);
+        model.apply_changes(delta.as_array().unwrap(), "");
+        let rows = model.flatten_tree(&expanded);
+        assert_eq!(rows.len(), 4); // /, /design, /tasks, More
+        assert_eq!(rows[1].path(), Some("/design"));
+        assert_eq!(rows[2].path(), Some("/tasks"));
+        assert!(matches!(rows[3], TreeRow::More { .. }));
+
+        // Closed error discards rows for that view only
+        let closed = json!([{
+            "view": "folder:/",
+            "closed": true,
+            "error": "forbidden",
+            "message": "No access"
+        }]);
+        model.apply_changes(closed.as_array().unwrap(), "");
+        assert!(model.folders["/"].rows.is_empty());
+        assert_eq!(model.folders["/"].error.as_deref(), Some("No access"));
+    }
+
+    #[test]
+    fn workflow_rollups_count_nested_active_workflows() {
+        let mut model = Model::default();
+        let wfs = json!([{
+            "view": "workflows",
+            "snapshot": [
+                {"id": "wf-1", "resource": "res-a", "path": "/design/api/spec.md", "state": "in-progress"},
+                {"id": "wf-2", "resource": "res-b", "path": "/design/review.md", "state": "pending"},
+                {"id": "wf-3", "resource": "res-c", "path": "/tasks/one.md", "state": "pending"}
+            ],
+            "more": false
+        }]);
+        model.apply_changes(wfs.as_array().unwrap(), "");
+        assert_eq!(model.folder_workflow_counts.get("/"), Some(&3));
+        assert_eq!(model.folder_workflow_counts.get("/design"), Some(&2));
+        assert_eq!(model.folder_workflow_counts.get("/design/api"), Some(&1));
+        assert_eq!(model.folder_workflow_counts.get("/tasks"), Some(&1));
+    }
+
+    #[test]
+    fn chat_snapshot_append_and_older_page_deduplicate_by_seq() {
+        let mut model = Model::default();
+        model.chat.reset("chat:root".to_owned());
+        let snap = json!([{
+            "view": "chat:root",
+            "snapshot": [
+                {"id": "msg-2", "seq": 20, "sender": "iam-1", "sender_name": "Bea", "created_ms": 2000, "tldr": "Second"},
+                {"id": "msg-3", "seq": 30, "sender": "iam-2", "sender_name": "Luca", "created_ms": 3000, "tldr": "Third"}
+            ],
+            "through": 30,
+            "more": true
+        }]);
+        let eff = model.apply_changes(snap.as_array().unwrap(), "chat:root");
+        assert!(eff.chat_snapshot);
+        assert!(model.chat.more_older);
+        assert_eq!(model.chat.oldest_seq(), Some(20));
+
+        // Append with one duplicate and one new message; `more: false` on forward append must not clear `more_older`
+        let app = json!([{
+            "view": "chat:root",
+            "append": [
+                {"id": "msg-3", "seq": 30, "sender": "iam-2", "sender_name": "Luca", "created_ms": 3000, "tldr": "Third"},
+                {"id": "msg-4", "seq": 40, "sender": "iam-2", "sender_name": "Luca", "created_ms": 4000, "tldr": "Fourth"}
+            ],
+            "through": 40,
+            "more": false
+        }]);
+        let eff = model.apply_changes(app.as_array().unwrap(), "chat:root");
+        assert_eq!(eff.chat_appended, 1);
+        assert!(model.chat.more_older);
+        assert_eq!(
+            model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            [20, 30, 40]
+        );
+
+        // Prepend older page
+        let older = vec![
+            MessageRow::parse(&json!({
+                "id": "msg-1", "seq": 10, "sender": "iam-1", "sender_name": "Bea", "created_ms": 1000, "tldr": "First"
+            }))
+            .unwrap(),
+        ];
+        model.chat.merge_rows(older);
+        assert_eq!(
+            model
+                .chat
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            [10, 20, 30, 40]
+        );
+    }
+
+    #[test]
+    fn relative_target_labels_strip_current_folder() {
+        let m = MessageRow::parse(&json!({
+            "id": "msg-1",
+            "seq": 1,
+            "sender": "iam-1",
+            "created_ms": 1000,
+            "tldr": "hi",
+            "resources": [{"id": "res-1", "reference": "t-12345:/design/review.md"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            relative_target_label("/design", &m).as_deref(),
+            Some("review.md")
+        );
+        assert_eq!(
+            relative_target_label("/", &m).as_deref(),
+            Some("/design/review.md")
+        );
+        assert_eq!(relative_target_label("/design/review.md", &m), None);
+    }
+}

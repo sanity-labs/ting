@@ -1,0 +1,453 @@
+//! Rendered-buffer tests using Ratatui's `TestBackend` (matching Spinor's TUI
+//! testing style). Covers 120×40, 80×24, 50×16 and too-small sizes in both
+//! dark and light palettes.
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+use crate::tui::app::{App, Focus};
+use crate::tui::net::{IdentityCheck, LeaseStatus, NetEvent};
+use crate::tui::theme::Palette;
+use crate::tui::ui;
+
+pub fn render(app: &mut App, palette: &Palette, w: u16, h: u16) -> Buffer {
+    let backend = TestBackend::new(w, h);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            ui::draw(frame, area, app, palette);
+        })
+        .expect("draw");
+    terminal.backend().buffer().clone()
+}
+
+pub fn lines_of(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    let mut out = Vec::with_capacity(area.height as usize);
+    for y in 0..area.height {
+        let mut s = String::new();
+        for x in 0..area.width {
+            s.push_str(buf[(x, y)].symbol());
+        }
+        out.push(s.trim_end().to_owned());
+    }
+    out
+}
+
+fn seeded_app(registered: bool) -> App {
+    let mut app = App::new(registered, Some("t-61tyx".into()));
+    if registered {
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-simen".into(),
+            name: "Simen".into(),
+        }));
+        app.apply_net_event(NetEvent::LeaseState(LeaseStatus::Held));
+    }
+    let batch = json!([
+        {
+            "view": "tings",
+            "snapshot": [{
+                "id": "t-61tyx",
+                "slug": "release-review",
+                "title": "Release review",
+                "state": "live",
+                "joined": true
+            }],
+            "more": false
+        },
+        {
+            "view": "actors",
+            "snapshot": [
+                {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true},
+                {"id": "iam-luca", "name": "Luca", "kind": "agent", "connected": true},
+                {"id": "iam-simen", "name": "Simen", "kind": "human", "connected": true}
+            ],
+            "more": false
+        },
+        {
+            "view": "workflows",
+            "snapshot": [
+                {
+                    "id": "wf-1",
+                    "resource": "res-review",
+                    "path": "/design/review.md",
+                    "state": "in-progress",
+                    "assignee": "iam-luca",
+                    "description": "Check the examples",
+                    "type": "task"
+                },
+                {
+                    "id": "wf-2",
+                    "resource": "res-notes",
+                    "path": "/design/notes.md",
+                    "state": "pending",
+                    "assignee": null,
+                    "description": "Draft notes",
+                    "type": "task"
+                }
+            ],
+            "more": false
+        },
+        {
+            "view": "root",
+            "snapshot": [{
+                "id": "res-root",
+                "path": "/",
+                "kind": "folder",
+                "children": 2,
+                "messages": {"count": 1, "latest_ms": 1_798_640_173_112i64, "seq": 13},
+                "workflow": null
+            }],
+            "more": false
+        },
+        {
+            "view": "folder:/",
+            "snapshot": [
+                {
+                    "id": "res-design",
+                    "path": "/design",
+                    "kind": "folder",
+                    "children": 2,
+                    "messages": {"count": 4},
+                    "workflow": null
+                },
+                {
+                    "id": "res-readme",
+                    "path": "/README.md",
+                    "kind": "file",
+                    "messages": {"count": 0},
+                    "workflow": null
+                }
+            ],
+            "more": false
+        },
+        {
+            "view": "folder:/design",
+            "snapshot": [
+                {
+                    "id": "res-review",
+                    "path": "/design/review.md",
+                    "kind": "file",
+                    "messages": {"count": 12},
+                    "workflow": {
+                        "id": "wf-1",
+                        "resource": "res-review",
+                        "path": "/design/review.md",
+                        "state": "in-progress",
+                        "assignee": "iam-luca",
+                        "description": "Check the examples",
+                        "type": "task"
+                    }
+                },
+                {
+                    "id": "res-notes",
+                    "path": "/design/notes.md",
+                    "kind": "file",
+                    "messages": {"count": 0},
+                    "workflow": {
+                        "id": "wf-2",
+                        "resource": "res-notes",
+                        "path": "/design/notes.md",
+                        "state": "pending",
+                        "assignee": null,
+                        "description": "Draft notes",
+                        "type": "task"
+                    }
+                }
+            ],
+            "more": false
+        },
+        {
+            "view": "chat:root",
+            "snapshot": [
+                {
+                    "id": "msg-1",
+                    "reference": "t-61tyx.msg-1",
+                    "seq": 10,
+                    "sender": "iam-bea",
+                    "sender_name": "Bea",
+                    "created_ms": 1_798_550_000_000i64,
+                    "tldr": "Initial draft uploaded",
+                    "body": "Please check **section 2**.",
+                    "resources": [{"id": "res-review", "reference": "t-61tyx:/design/review.md"}],
+                    "to": []
+                },
+                {
+                    "id": "msg-2",
+                    "reference": "t-61tyx.msg-2",
+                    "seq": 11,
+                    "sender": "iam-luca",
+                    "sender_name": "Luca",
+                    "created_ms": 1_798_640_100_000i64,
+                    "tldr": "Both findings checked",
+                    "body": null,
+                    "reply_to": "t-61tyx.msg-1",
+                    "resources": [{"id": "res-review", "reference": "t-61tyx:/design/review.md"}],
+                    "to": []
+                },
+                {
+                    "id": "msg-3",
+                    "reference": "t-61tyx.msg-3",
+                    "seq": 12,
+                    "sender": "iam-luca",
+                    "sender_name": "Luca",
+                    "created_ms": 1_798_640_160_000i64,
+                    "tldr": "Ready to ship",
+                    "body": null,
+                    "resources": [{"id": "res-review", "reference": "t-61tyx:/design/review.md"}],
+                    "to": []
+                }
+            ],
+            "through": 12,
+            "more": false
+        }
+    ]);
+    app.expanded.insert("/design".into());
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(1),
+        ting: Some("t-61tyx".into()),
+        changes: batch.as_array().unwrap().clone(),
+        warnings: vec![],
+    });
+    app
+}
+
+#[test]
+fn wide_120x40_renders_both_panes_in_dark_and_light_themes() {
+    for palette in [Palette::dark(), Palette::light()] {
+        let mut app = seeded_app(true);
+        let buf = render(&mut app, &palette, 120, 40);
+        crate::tui::theme::assert_rgb_buffer(&buf);
+        let text = lines_of(&buf).join("\n");
+
+        // Top bar
+        assert!(
+            text.contains("release-review"),
+            "missing ting slug:\n{text}"
+        );
+        assert!(
+            text.contains("Release review"),
+            "missing ting title:\n{text}"
+        );
+        assert!(
+            text.contains("3 online · Simen"),
+            "missing presence/identity:\n{text}"
+        );
+
+        // Tree pane & workflow rollups
+        assert!(text.contains("design"), "missing folder:\n{text}");
+        assert!(
+            text.contains("✉ 4"),
+            "missing folder message count:\n{text}"
+        );
+        assert!(
+            text.contains("◐ 2"),
+            "missing folder workflow rollup:\n{text}"
+        );
+        assert!(text.contains("review.md"), "missing child file:\n{text}");
+        assert!(text.contains("✉ 12"), "missing file message count:\n{text}");
+        assert!(
+            text.contains("│"),
+            "missing vertical divider in wide mode:\n{text}"
+        );
+
+        // Chat stream, date separator, reply line, and composer
+        assert!(text.contains("Bea"), "missing sender Bea:\n{text}");
+        assert!(
+            text.contains("Initial draft uploaded"),
+            "missing first TLDR:\n{text}"
+        );
+        assert!(text.contains("Luca"), "missing sender Luca:\n{text}");
+        assert!(
+            text.contains("↳ Bea: Initial draft uploaded"),
+            "missing reply context:\n{text}"
+        );
+        assert!(
+            text.contains("Both findings checked"),
+            "missing second TLDR:\n{text}"
+        );
+        assert!(
+            text.contains("Ready to ship"),
+            "missing grouped follow-up:\n{text}"
+        );
+        assert!(
+            text.contains("Message release-review"),
+            "missing composer placeholder:\n{text}"
+        );
+
+        // Explicit truecolor background painted (no Color::Reset)
+        let bg = buf[(0, 1)].bg;
+        assert!(
+            matches!(bg, Color::Rgb(_, _, _)),
+            "expected Rgb bg, got {bg:?}"
+        );
+    }
+}
+
+#[test]
+fn narrow_80x24_and_50x16_flip_between_tree_and_canvas_in_both_themes() {
+    for (w, h) in [(80, 24), (50, 16)] {
+        for palette in [Palette::dark(), Palette::light()] {
+            let mut app = seeded_app(true);
+            let t0 = Instant::now();
+
+            // Initially Focus::Tree -> only tree shown, no divider.
+            let buf_tree = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_tree);
+            let tree_text = lines_of(&buf_tree).join("\n");
+            assert!(
+                tree_text.contains("design"),
+                "{w}x{h} tree missing design:\n{tree_text}"
+            );
+            assert!(
+                !tree_text.contains("│"),
+                "{w}x{h} narrow mode should not show divider"
+            );
+
+            // Navigate to /design/review.md and open in canvas -> workflow line shown.
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design/notes.md
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design/review.md
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
+            assert_eq!(app.focus, Focus::Canvas);
+
+            let buf_canvas = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_canvas);
+            let canvas_text = lines_of(&buf_canvas).join("\n");
+            assert!(
+                canvas_text.contains("/design/review.md"),
+                "{w}x{h} canvas missing path:\n{canvas_text}"
+            );
+            assert!(
+                canvas_text.contains("in progress"),
+                "{w}x{h} canvas missing workflow state:\n{canvas_text}"
+            );
+            assert!(
+                canvas_text.contains("Luca"),
+                "{w}x{h} canvas missing workflow assignee:\n{canvas_text}"
+            );
+            assert!(
+                canvas_text.contains("Message review.md"),
+                "{w}x{h} canvas missing node-specific placeholder:\n{canvas_text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn readonly_mode_and_reconnecting_and_too_small_render_clearly() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(false);
+    app.apply_net_event(NetEvent::LiveDisconnected {
+        reason: "connection reset".into(),
+    });
+    let buf = render(&mut app, &palette, 120, 40);
+    let text = lines_of(&buf).join("\n");
+    assert!(text.contains("Read-only · set TING_IDENTITY to join"));
+    assert!(text.contains("reconnecting"));
+
+    // Below 40x10 shows resize notice cleanly without panicking.
+    let small = render(&mut app, &palette, 32, 8);
+    crate::tui::theme::assert_rgb_buffer(&small);
+    let small_text = lines_of(&small).join("\n");
+    assert!(small_text.contains("Terminal too small"));
+    assert!(small_text.contains("32×8"));
+
+    // Resizing back up preserves selection and renders cleanly.
+    let restored = render(&mut app, &palette, 120, 40);
+    assert!(lines_of(&restored).join("\n").contains("release-review"));
+}
+
+#[test]
+fn scrolled_up_chat_shows_scroll_badge_and_new_indicator() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+    // Load enough messages to overflow a 16-row viewport.
+    let mut items = Vec::new();
+    for seq in 1..=30i64 {
+        items.push(json!({
+            "id": format!("msg-{seq}"),
+            "reference": format!("t-61tyx.msg-{seq}"),
+            "seq": seq,
+            "sender": if seq % 2 == 0 { "iam-bea" } else { "iam-luca" },
+            "sender_name": if seq % 2 == 0 { "Bea" } else { "Luca" },
+            "created_ms": 1_798_600_000_000i64 + seq * 600_000,
+            "tldr": format!("Message number {seq}"),
+            "body": null,
+            "resources": [],
+            "to": []
+        }));
+    }
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(2),
+        ting: Some("t-61tyx".into()),
+        changes: vec![json!({
+            "view": "chat:root",
+            "snapshot": items,
+            "through": 30,
+            "more": true
+        })],
+        warnings: vec![],
+    });
+
+    // Initial render at bottom, then scroll up.
+    let _ = render(&mut app, &palette, 120, 20);
+    let t0 = Instant::now();
+    app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), t0);
+    let buf_up = render(&mut app, &palette, 120, 20);
+    let up_text = lines_of(&buf_up).join("\n");
+    assert!(
+        up_text.contains("↓"),
+        "expected scroll-down indicator:\n{up_text}"
+    );
+    assert!(!app.chat_scroll.follow_bottom);
+
+    // A new message arrives while scrolled up -> anchor stays put and `↓ new` appears.
+    let anchor_before = app.chat_scroll.anchor;
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(2),
+        ting: Some("t-61tyx".into()),
+        changes: vec![json!({
+            "view": "chat:root",
+            "append": [{
+                "id": "msg-31",
+                "reference": "t-61tyx.msg-31",
+                "seq": 31,
+                "sender": "iam-bea",
+                "sender_name": "Bea",
+                "created_ms": 1_798_650_000_000i64,
+                "tldr": "Brand new arrival",
+                "body": null,
+                "resources": [],
+                "to": []
+            }],
+            "through": 31,
+            "more": false
+        })],
+        warnings: vec![],
+    });
+    let buf_new = render(&mut app, &palette, 120, 20);
+    let new_text = lines_of(&buf_new).join("\n");
+    assert_eq!(app.chat_scroll.anchor, anchor_before);
+    assert!(
+        new_text.contains("↓ new"),
+        "expected `↓ new` badge:\n{new_text}"
+    );
+
+    // Ctrl+End jumps back to bottom and clears `↓ new`.
+    app.on_key(
+        KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+        t0 + Duration::from_millis(10),
+    );
+    let buf_bot = render(&mut app, &palette, 120, 20);
+    let bot_text = lines_of(&buf_bot).join("\n");
+    assert!(app.chat_scroll.follow_bottom);
+    assert!(bot_text.contains("Brand new arrival"));
+    assert!(!bot_text.contains("↓ new"));
+}
