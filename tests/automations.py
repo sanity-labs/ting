@@ -287,6 +287,7 @@ def copy(e):
         source = """@subscribe("/trigger", events="resource")
 def ping(e):
     print("saw", e.type)
+    print(repr(e))
     send("/log", "handled")"""
         self.install(source, allow=["message.send"])
         self.shell("echo 1 >/trigger")
@@ -296,6 +297,7 @@ def ping(e):
         dry = self.automation("test", name="check", event=str(row["seq"]))
         self.assertFalse(dry["committed"])
         self.assertIn("saw", dry["stdout"])
+        self.assertIn("targets", dry["stdout"])
         self.assertEqual([e["kind"] for e in dry["effects"]], ["send"])
         self.assertEqual(dry["effects"][0]["tldr"], "handled")
         self.assertEqual(self.messages(), 1)
