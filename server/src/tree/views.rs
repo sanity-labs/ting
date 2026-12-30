@@ -395,7 +395,7 @@ impl Tree {
             )?;
             let mut v = event.value;
             v["seq"] = json!(row.get::<_, i64>(0)?);
-            if subtree_path.is_some()
+            if s.subtree
                 && let Some(res) = v["resources"].as_array_mut()
             {
                 let mut cur_path = self

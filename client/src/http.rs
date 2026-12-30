@@ -575,12 +575,12 @@ impl Detection {
             Some("--session".into())
         } else if identity.is_some() {
             Some("--identity".into())
-        } else if get("TING_IDENTITY").is_some() {
-            Some("TING_IDENTITY".into())
         } else if let Some(key) = d.present.first() {
             Some((*key).into())
         } else if get("TING_SESSION_ID").is_some() {
             Some("TING_SESSION_ID".into())
+        } else if get("TING_IDENTITY").is_some() {
+            Some("TING_IDENTITY".into())
         } else {
             None
         };
@@ -628,7 +628,7 @@ impl Detection {
         }
         let keys = HARNESS_KEYS.map(|(_, k)| k);
         let mut s = format!(
-            "Error: No identity (no_identity). Checked --identity, TING_IDENTITY, TING_SESSION_ID, {}, {}, {}, {}.\n",
+            "Error: No identity (no_identity). Checked --identity, {}, {}, {}, {}, TING_SESSION_ID, TING_IDENTITY.\n",
             keys[0], keys[1], keys[2], keys[3]
         );
         for note in &self.notes {
@@ -701,6 +701,21 @@ mod tests {
         assert_eq!(
             detect(None, &["CODEX_THREAD_ID"]).present,
             ["CODEX_THREAD_ID"]
+        );
+        // Harness session and TING_SESSION_ID take precedence over TING_IDENTITY.
+        let codex_and_env = detect(None, &["TING_IDENTITY", "CODEX_THREAD_ID"]);
+        assert_eq!(codex_and_env.source.as_deref(), Some("CODEX_THREAD_ID"));
+        assert!(
+            codex_and_env
+                .explain()
+                .contains("from CODEX_THREAD_ID is not registered")
+        );
+        let session_and_env = detect(None, &["TING_IDENTITY", "TING_SESSION_ID"]);
+        assert_eq!(session_and_env.source.as_deref(), Some("TING_SESSION_ID"));
+        assert!(
+            session_and_env
+                .explain()
+                .contains("from TING_SESSION_ID is not registered")
         );
         let spinor = detect(None, &["SPINOR_SESSION_ID"]);
         assert_eq!(spinor.delivery_missing, ["SPINOR_MESSAGING_SOCKET"]);
