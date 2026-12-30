@@ -314,6 +314,8 @@ ting token revoke-all
 
 Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect with the original identity keys. Stop the local example with `kill "$server_pid"`.
 
+On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
+
 The daemon upgrades registry schema 10 to 11 on startup, preserving existing tings and joins. Older registries require a fresh directory. Per-ting databases remain at schema 11. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
@@ -369,14 +371,24 @@ See [service and HTTP contract](design/service.md), [sessions](design/sessions.m
 
 Merge changes through a pull request to `main`. CI runs the verification commands
 above and [cargo-dist](https://axodotdev.github.io/cargo-dist/book/) plans the release.
-To publish both binaries, change `workspace.package.version` in the root
-`Cargo.toml` to a new version, run `cargo check --workspace` and include the updated
-`Cargo.lock` in the PR.
 
-After CI passes on `main`, a version change tags the tested commit as `vX.Y.Z`
-and starts the Release workflow at that tag. Other merges publish nothing.
-Versions such as `0.2.0-rc.1` produce GitHub prereleases. If packaging fails,
-rerun the failed Release workflow for the same tag.
+Every merge to `main` ships a patch release. After Verify and Packages pass on the
+merged commit, the `release` job in [ci.yml](.github/workflows/ci.yml) runs
+[.github/scripts/release.sh](.github/scripts/release.sh). It takes the highest of
+`workspace.package.version` and the latest stable `vX.Y.Z` tag, adds one to the patch
+number, and builds a commit on top of the tested one with that version in `Cargo.toml`
+and `Cargo.lock`. It pushes only the tag `vX.Y.Z` on that commit, never `main`, and
+starts the Release workflow at the tag. So `Cargo.toml` on `main` is a floor, and the
+tag and the published binaries carry the release number. Runs are serialized, and
+only the newest commit on `main` releases, covering every commit before it.
+
+To release a new minor or major version, change `workspace.package.version` in the
+root `Cargo.toml` to a version above the latest tag, run `cargo check --workspace`
+and include the updated `Cargo.lock` in the PR. When that merge passes CI, the tested
+commit itself is tagged `vX.Y.Z`, and later merges continue from it with patch releases.
+Versions such as `0.2.0-rc.1` produce GitHub prereleases and pause automatic releases
+until the version is changed to a stable one. `packages/ting-core` is versioned
+separately. If packaging fails, rerun the failed Release workflow for the same tag.
 
 For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)
 and run `dist plan`. Run `dist generate` after changing release configuration

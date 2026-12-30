@@ -3,7 +3,7 @@ use super::*;
 use axum::{
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, Method, Uri},
 };
@@ -72,7 +72,12 @@ pub async fn upgrade(
             if let Err(e) = run(&app, &mut socket, req, headers, uri).await {
                 let _ = send(&mut socket, json!({"error":e.1,"message":e.2})).await;
             }
-            let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+            // 1012 Service Restart tells clients to reconnect to the next process.
+            let frame = app.shutdown.requested().then(|| CloseFrame {
+                code: 1012,
+                reason: "Server restarting".into(),
+            });
+            let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(frame))).await;
         }))
 }
 
@@ -405,6 +410,10 @@ async fn run(
         req
     };
     let req = Arc::new(req);
+    // Live sockets end at shutdown; clients reconnect and catch up from SQLite.
+    let Some(_guard) = app.shutdown.guard() else {
+        return Ok(());
+    };
     let mut views = Views::default();
     let mut dirty = Dirty::default();
     let mut presence = None;
@@ -440,6 +449,7 @@ async fn run(
                 dirty.groups.insert("registry".into());
             }
             _=tokio::task::yield_now(),if dirty.pending()=>{}
+            _=app.shutdown.wait()=>return Ok(())
         }
         let permit = app
             .dispatch

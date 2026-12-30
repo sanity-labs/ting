@@ -52,8 +52,8 @@ class AutomationTests:
             time.sleep(0.01)
         self.fail(rows[:4])
 
-    def restart_automation(self):
-        self.server.terminate()
+    def restart_automation(self, crash=False):
+        self.server.kill() if crash else self.server.terminate()
         self.server.wait(timeout=4)
         self.start_server()
 
@@ -614,7 +614,7 @@ def update(e):
         self.install(SLOW, allow=["resource.write"])
         self.shell("echo trigger >/src")
         row = self.wait_runs(1, "running")[0]
-        self.restart_automation()
+        self.restart_automation(crash=True)
         recovered = self.wait_runs(1)[0]
         self.assertEqual(
             (row["id"], recovered["attempt"], recovered["status"]),
@@ -623,6 +623,15 @@ def update(e):
         self.restart_automation()
         self.assertEqual(self.wait_runs(1), [recovered])
         self.assertEqual(self.shell("cat /out")["stdout"], "absent")
+
+    def test_automation_sigterm_drains_running_run(self):
+        self.automation_setup()
+        self.install(SLOW, allow=["resource.write"])
+        self.shell("echo trigger >/src")
+        row = self.wait_runs(1, "running")[0]
+        self.restart_automation()
+        done = self.wait_runs(1)[0]
+        self.assertEqual((done["id"], done["attempt"], done["status"]), (row["id"], 1, "succeeded"))
 
     def test_automation_timeout_and_default_grants(self):
         self.automation_setup()
