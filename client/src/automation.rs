@@ -194,7 +194,11 @@ fn test(v: &Value) {
             ),
             Some("write") => println!(
                 "Would {} {}",
-                if e["deleted"] == true { "delete" } else { "write" },
+                if e["deleted"] == true {
+                    "delete"
+                } else {
+                    "write"
+                },
                 safe(&e["path"])
             ),
             _ => println!("Would {}", safe(&e["kind"])),

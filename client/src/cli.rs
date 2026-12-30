@@ -334,6 +334,9 @@ pub enum Cmd {
         /// Route notifications to a harness or stream JSON lines
         #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode","spinor"])]
         deliver: String,
+        /// With --deliver stdout, include each message body in its JSON line
+        #[arg(long)]
+        bodies: bool,
     },
     /// Add a ting to saved joins without restarting
     Join {

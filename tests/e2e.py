@@ -1048,6 +1048,35 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
 
+    def test_stdout_connector_bodies_and_later_joins(self):
+        self.call("join", self.ting_id, actor="a")
+        plain, b = self.connect("b", self.ting_id)
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "short", "--body", "the long text", actor="a")
+        event = json.loads(line(plain.stdout))
+        self.assertTrue(event["has_body"])
+        self.assertNotIn("body", event)
+        full, c = self.connect("c", self.ting_id, "--bodies")
+        self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "short", "--body", "the long text", actor="a")
+        self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "no body", actor="a")
+        event = json.loads(line(full.stdout))
+        self.assertEqual((event["tldr"], event["body"]), ("short", "the long text"))
+        self.assertNotIn("body", json.loads(line(full.stdout)))
+        # Native deliveries stay summary-only.
+        p = self.text_call("connect", "--deliver", "codex", "--bodies", actor="b")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--bodies applies to --deliver stdout only", p.stderr)
+
+    def test_running_connector_picks_up_later_joins(self):
+        other = self.call("create", "--title", "Second")["id"]
+        self.call("join", other, actor="a")
+        self.call("exec", "echo x >/doc", "--in", other, actor="a")
+        conn, b = self.connect("b", self.ting_id)
+        # Joined from another process after the connector started.
+        self.call("join", other, actor="b")
+        self.call("feed", "subscribe", f"{other}:/doc", actor="b")
+        self.call("send", "--in", other, "--to", "/doc", "--tldr", "later", actor="a")
+        self.assertEqual(json.loads(line(conn.stdout))["tldr"], "later")
+
     def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)

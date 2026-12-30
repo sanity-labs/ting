@@ -452,7 +452,8 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
             tings,
             profile,
             deliver,
-        } => return delivery::connect(client, tings, profile.body(), deliver, cli.json),
+            bodies,
+        } => return delivery::connect(client, tings, profile.body(), deliver, bodies, cli.json),
         Cmd::Join { id, profile } => {
             client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())
         }

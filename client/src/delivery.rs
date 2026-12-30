@@ -70,11 +70,31 @@ pub fn render(page: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
-fn stream(page: &Value) -> Result<()> {
+// With --bodies, fetch what the summary omits. A failed read is reported in the
+// line itself, because the connector must keep streaming.
+fn inline_body(client: &Client, event: &Value) -> Value {
+    let mut event = event.clone();
+    if event["has_body"] != true {
+        return event;
+    }
+    let read = qualified(text(&event["reference"])).and_then(|(ting, mid)| {
+        client.call("GET", &format!("tings/{ting}/events/{mid}"), Value::Null)
+    });
+    match read {
+        Ok(full) => event["body"] = full["body"].clone(),
+        Err(e) => event["body_error"] = json!(e.to_string()),
+    }
+    event
+}
+fn stream(client: &Client, page: &Value, bodies: bool) -> Result<()> {
     let rows = page["events"].as_array().context("Missing events")?;
     let mut out = io::stdout().lock();
     for event in rows {
-        writeln!(out, "{event}")?;
+        if bodies {
+            writeln!(out, "{}", inline_body(client, event))?;
+        } else {
+            writeln!(out, "{event}")?;
+        }
         out.flush()?;
     }
     Ok(())
@@ -204,9 +224,9 @@ fn opencode(sid: &str, page: &Value, notice: &str) -> Result<()> {
     Ok(())
 }
 
-fn deliver(client: &Client, route: &str, page: &Value, once: bool) -> Result<()> {
+fn deliver(client: &Client, route: &str, page: &Value, once: bool, bodies: bool) -> Result<()> {
     if route == "stdout" {
-        return stream(page);
+        return stream(client, page, bodies);
     }
     let notice = page["text"].as_str().context("Missing prepared brief")?;
     match route {
@@ -250,7 +270,7 @@ fn exchange(client: &Client, method: &str, path: &str, body: Value) -> Result<Va
     client.call(method, path, body)
 }
 
-fn listen(client: &Client, route: &str) -> Result<()> {
+fn listen(client: &Client, route: &str, bodies: bool) -> Result<()> {
     let mut renewed = Instant::now();
     let native = route != "stdout";
     let once = route == "opencode" && private_opencode(&client.external)?;
@@ -309,7 +329,7 @@ fn listen(client: &Client, route: &str) -> Result<()> {
                 client.call("POST", "connection/renew", json!({}))?;
                 renewed = Instant::now();
             }
-            match deliver(client, route, &page, once) {
+            match deliver(client, route, &page, once, bodies) {
                 Ok(()) => break,
                 Err(e)
                     if route == "stdout"
@@ -351,6 +371,7 @@ pub fn connect(
     tings: Vec<String>,
     mut body: Value,
     deliver: String,
+    bodies: bool,
     structured: bool,
 ) -> Result<()> {
     let route = match deliver.as_str() {
@@ -361,6 +382,10 @@ pub fn connect(
     ensure!(
         route == "stdout" || route == client.harness,
         "Native delivery requires a matching harness session"
+    );
+    ensure!(
+        !bodies || route == "stdout",
+        "--bodies applies to --deliver stdout only. Native deliveries stay summary-only. Read a body with ting read REF or ting feed show N"
     );
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     body["instance"] = json!(key());
@@ -402,7 +427,7 @@ pub fn connect(
                 body = json!({"instance":body["instance"],"route":route});
                 delay = 1;
                 started = true;
-                match listen(&client, &route) {
+                match listen(&client, &route, bodies) {
                     Ok(()) => {
                         let _ = client.call("DELETE", "connection", Value::Null);
                         return Ok(());
