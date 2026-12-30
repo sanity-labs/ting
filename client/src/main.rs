@@ -395,7 +395,7 @@ fn main() -> Result<()> {
 
 /// `ting status` when the identity could not even be selected locally.
 fn status_without_actor(cli: &Cli, detection: &http::Detection, why: anyhow::Error) -> Result<()> {
-    let probe = Client::new(cli, false, false).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    let probe = Client::endpoint_only(cli).map_err(|_| anyhow::anyhow!("{why:#}"))?;
     probe.probe()?;
     let reason = format!("{why:#}");
     if cli.json {

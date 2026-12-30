@@ -1313,6 +1313,16 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("could not be saved", p.stderr)
         self.assertNotIn("kept and reused", p.stderr)
 
+    def test_status_with_wildcard_restricted_token_and_ambiguous_harness(self):
+        tok = self.restrict(identity="*")
+        env = {"TING_TOKEN": tok, "CODEX_THREAD_ID": "t1", "CLAUDE_CODE_SESSION_ID": "c1"}
+        p = self.text_call("--json", "status", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = json.loads(p.stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertTrue(shown["server"]["reachable"])
+        self.assertIn("--harness", shown["identity_error"]["message"])
+
     def test_compat_profile_path_keeps_names_fixed(self):
         env = {"TING_IDENTITY": "agent:compat"}
         self.call("iam", "--name", "One", env=env)

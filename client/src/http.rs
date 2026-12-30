@@ -68,7 +68,14 @@ fn endpoint(raw: &str) -> Result<String> {
 }
 
 impl Client {
+    /// A client with only endpoint, transport and token: no identity selection.
+    pub fn endpoint_only(cli: &Cli) -> Result<Self> {
+        Self::build(cli, false, false, true)
+    }
     pub fn new(cli: &Cli, admin: bool, identity: bool) -> Result<Self> {
+        Self::build(cli, admin, identity, false)
+    }
+    fn build(cli: &Cli, admin: bool, identity: bool, bare: bool) -> Result<Self> {
         let token_key = if admin {
             "TING_ADMIN_TOKEN"
         } else {
@@ -128,7 +135,7 @@ impl Client {
                 ),
             page,
         };
-        if admin || matches!(cli.cmd, Cmd::Restricted(_)) {
+        if bare || admin || matches!(cli.cmd, Cmd::Restricted(_)) {
             return Ok(client);
         }
         // An unverified hint only suppresses ambient defaults. The server
