@@ -156,6 +156,7 @@ fn gather(
         dir: meta.is_dir(),
         size: meta.is_file().then_some(meta.len()),
         digest: None,
+        provenance: None,
     });
     if meta.is_dir() {
         ensure!(recurse, "Use -r to copy directories");
@@ -375,7 +376,7 @@ pub fn run(
     ensure!(!json || dest != "-", "Omit --json for raw stdout");
     let mut files = vec![];
     let mut remote = None;
-    let entries: Vec<Entry>;
+    let mut entries: Vec<Entry>;
     let name: String;
     if let Some((ting_id, p)) = src {
         if let Some((to, d)) = &dst
@@ -413,6 +414,7 @@ pub fn run(
             dir: false,
             size: None,
             digest: None,
+            provenance: None,
         }];
     } else {
         let root = Path::new(source);
@@ -426,13 +428,10 @@ pub fn run(
         entries = list;
     }
     let (ting_id, p) = dst.context("Missing destination")?;
-    let local_upload = remote.is_none();
-    let local_root = (local_upload && source != "-").then(|| PathBuf::from(source));
-    let entries_copy = if local_upload {
-        entries.clone()
-    } else {
-        vec![]
-    };
+    if remote.is_none() {
+        let root = (source != "-").then(|| PathBuf::from(source));
+        provenance::annotate(&mut entries, root.as_deref());
+    }
     let (upload, _) = Transfer::start(
         c,
         &ting_id,
@@ -496,16 +495,6 @@ pub fn run(
             (local.size, local.digests)
         };
         ensure!(reply["offset"] == size, "Unexpected upload offset");
-        let committed = upload.commit(size, &digests)?;
-        if local_upload {
-            provenance::record(
-                c,
-                &ting_id,
-                &committed,
-                local_root.as_deref(),
-                &entries_copy,
-            );
-        }
-        return Ok(committed);
+        return upload.commit(size, &digests);
     }
 }

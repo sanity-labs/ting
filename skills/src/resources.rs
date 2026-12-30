@@ -455,6 +455,9 @@ pub struct Entry {
     pub dir: bool,
     pub size: Option<u64>,
     pub digest: Option<String>,
+    /// Where an upload came from. The server adds the uploader and digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
 }
 
 #[cfg(test)]

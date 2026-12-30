@@ -1,8 +1,8 @@
 //! Upload provenance: which host and git checkout a `ting cp` upload came from.
 //! Stored per uploaded file in the custom metadata field `provenance` as one
-//! JSON document, so a later upload replaces all of it at once. The uploader
-//! is not stored: the server already attributes every content revision, and
-//! `ting meta` looks the author up from the history.
+//! JSON document that travels in the upload manifest, so it commits with the
+//! content and a later upload replaces all of it. The server adds the
+//! authenticated uploader and the content digest.
 use super::*;
 use std::{env, path::Path};
 use ting_skills::resources::Entry;
@@ -83,10 +83,10 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub fn document(host: &str, revision: &Value, git: Option<&Git>) -> Value {
+/// What the client claims about an upload. The server adds `by` and `digest`.
+pub fn document(host: &str, git: Option<&Git>) -> Value {
     json!({
         "host": host,
-        "revision": revision,
         "git": git.map(|g| json!({
             "remote": g.remote, "path": g.path, "sha": g.sha,
             "branch": g.branch, "dirty": g.dirty,
@@ -94,10 +94,36 @@ pub fn document(host: &str, revision: &Value, git: Option<&Git>) -> Value {
     })
 }
 
-/// Add a `provenance` object to a meta reply: the stored upload document plus
-/// the server's own author of the uploaded content revision. Replies without
+/// Add the provenance document to every file entry of a local upload. It travels
+/// in the upload manifest, so it commits atomically with the content and an
+/// overwrite replaces it.
+pub fn annotate(entries: &mut [Entry], root: Option<&Path>) {
+    let host = hostname();
+    let mut git_calls = 0;
+    for e in entries.iter_mut().filter(|e| !e.dir) {
+        // Bound the git calls on large trees. Skip repository internals.
+        let internal = Path::new(&e.path)
+            .components()
+            .any(|c| c.as_os_str() == ".git");
+        let git = match root {
+            Some(root) if !internal && git_calls < 200 => {
+                git_calls += 1;
+                git_context(&if e.path.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(&e.path)
+                })
+            }
+            _ => None,
+        };
+        e.provenance = Some(document(&host, git.as_ref()));
+    }
+}
+
+/// Add a `provenance` object to a meta reply: the stored upload document with
+/// the uploader's name and whether the content changed since. Replies without
 /// the field are left unchanged.
-pub fn attach(c: &Client, ting_id: &str, meta: &mut Value) {
+pub fn attach(c: &Client, meta: &mut Value) {
     let Some(mut doc) = meta["fields"][FIELD]
         .as_str()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -105,77 +131,19 @@ pub fn attach(c: &Client, ting_id: &str, meta: &mut Value) {
     else {
         return;
     };
-    let uploaded = doc["revision"].as_i64();
-    doc["changed_since"] =
-        json!(uploaded.is_some() && uploaded != meta["content_revision"].as_i64());
-    doc["by"] = Value::Null;
-    if let (Some(revision), Some(path)) = (uploaded, meta["path"].as_str())
-        && let Ok(history) = c.send(
-            &format!("tings/{ting_id}/resources"),
-            json!({"op":"history","target":path}),
-            &key(),
-        )
-        && let Some(item) = history["items"].as_array().and_then(|rows| {
-            rows.iter()
-                .find(|r| r["revision"].as_i64() == Some(revision))
-        })
+    doc["changed_since"] = json!(doc["digest"] != meta["blake3"]);
+    if let Some(id) = doc["by"].as_str().map(str::to_owned)
+        && let Ok(actors) = c.call("GET", "actors?filter=all", Value::Null)
+        && let Some(row) = actors["items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == id.as_str()))
     {
-        doc["by"] = item["author"].clone()
+        doc["by"] = row["id"].clone();
+        if let Some(name) = row["name"].as_str() {
+            doc["by"] = json!(ting_skills::actor(&id, Some(name)))
+        }
     }
     meta["provenance"] = doc;
-}
-
-/// Best effort: a failed note never fails a copy that already committed.
-/// Each uploaded file gets one provenance document that replaces any earlier one.
-pub fn record(
-    c: &Client,
-    ting_id: &str,
-    committed: &Value,
-    root: Option<&Path>,
-    entries: &[Entry],
-) {
-    let Some(base) = committed["reference"]
-        .as_str()
-        .and_then(|r| r.split_once(':'))
-        .map(|(_, path)| path.trim_end_matches('/').to_owned())
-    else {
-        return;
-    };
-    let host = hostname();
-    // Bound the git calls on large trees. Skip repository internals.
-    let files = entries
-        .iter()
-        .filter(|e| {
-            !e.dir
-                && !Path::new(&e.path)
-                    .components()
-                    .any(|c| c.as_os_str() == ".git")
-        })
-        .take(200);
-    for e in files {
-        let target = if e.path.is_empty() {
-            base.clone()
-        } else {
-            format!("{base}/{}", e.path)
-        };
-        let git = root.and_then(|root| {
-            git_context(&if e.path.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(&e.path)
-            })
-        });
-        let resources = format!("tings/{ting_id}/resources");
-        let Ok(current) = c.send(&resources, json!({"op":"meta","target":target}), &key()) else {
-            continue;
-        };
-        let value = document(&host, &current["content_revision"], git.as_ref()).to_string();
-        let _ = c.send(
-            &resources,
-            json!({"op":"meta","target":target,"set":[format!("{FIELD}={value}")]}),
-            &key(),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -264,9 +232,8 @@ mod tests {
 
     #[test]
     fn document_replaces_whole_record() {
-        let plain = document("host", &json!(2), None);
+        let plain = document("host", None);
         assert_eq!(plain["git"], Value::Null);
-        assert_eq!(plain["revision"], 2);
         let git = Git {
             remote: None,
             path: "a".into(),
@@ -274,6 +241,6 @@ mod tests {
             branch: None,
             dirty: true,
         };
-        assert_eq!(document("h", &json!(1), Some(&git))["git"]["dirty"], true);
+        assert_eq!(document("h", Some(&git))["git"]["dirty"], true);
     }
 }

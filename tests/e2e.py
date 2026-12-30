@@ -1957,8 +1957,10 @@ PY""")
         meta = self.call("meta", "/a.md", actor="a")
         prov = meta["provenance"]
         self.assertEqual(prov["host"], host)
-        self.assertIn(a, prov["by"])
+        self.assertRegex(prov["by"], rf"^.+ \({a}\)$")
         self.assertFalse(prov["changed_since"])
+        # Provenance commits with the content: no extra metadata revision.
+        self.assertEqual(meta["revision"], meta["content_revision"])
         self.assertEqual(prov["git"], {
             "remote": "https://example.com/org/repo.git", "path": "docs/a.md",
             "sha": sha, "branch": "main", "dirty": False})
