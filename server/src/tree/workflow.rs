@@ -73,9 +73,8 @@ impl Record {
             self.id, self.state
         );
         // Say who changed it last and when, so the caller can judge the clash.
-        let last: Option<(String, i64)> = t
-            .db
-            .prepare_cached(
+        let last: Option<(String, i64)> =
+            t.db.prepare_cached(
                 "SELECT e.actor_id,e.created_ms FROM workflow_versions w JOIN events e USING(seq)
                  WHERE w.id=? AND w.next_seq IS NULL",
             )
