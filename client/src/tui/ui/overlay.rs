@@ -4,7 +4,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::tui::app::App;
 use crate::tui::model::ResourceKind;
@@ -40,6 +40,7 @@ fn draw_panel_shell(
     palette: &Palette,
 ) {
     let bg = palette.panel;
+    frame.render_widget(Clear, rect);
     frame.render_widget(Block::default().style(on(palette.text, bg)), rect);
     if rect.height == 0 || rect.width < 4 {
         return;

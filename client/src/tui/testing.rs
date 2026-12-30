@@ -736,3 +736,36 @@ fn untrusted_ansi_and_bidi_sequences_are_stripped_before_drawing() {
     );
     let _ = t0;
 }
+
+#[test]
+fn overlays_clear_background_text_behind_panel() {
+    let t0 = Instant::now();
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+    // Open Quick open over the full tree and chat at 80x24 and type a short query
+    // that matches nothing so the panel has blank rows over tree/chat content.
+    app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL), t0);
+    app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), t0);
+    app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), t0);
+    let buf = render(&mut app, &palette, 80, 24);
+    let rect = app.layout.overlay_area.expect("overlay rect");
+    let mut panel_lines = Vec::new();
+    for y in rect.y..rect.y + rect.height {
+        let mut row = String::new();
+        for x in rect.x..rect.x + rect.width {
+            row.push_str(buf.cell((x, y)).unwrap().symbol());
+        }
+        panel_lines.push(row);
+    }
+    let panel_text = panel_lines.join("\n");
+    assert!(
+        !panel_text.contains("review.md") && !panel_text.contains("Luca"),
+        "background text leaked through Quick open:\n{panel_text}"
+    );
+    // The bottom padding row inside the panel must be completely blank.
+    let last_row = panel_lines.last().unwrap();
+    assert!(
+        last_row.trim().is_empty(),
+        "expected blank bottom padding row in overlay, got: {last_row:?}"
+    );
+}
