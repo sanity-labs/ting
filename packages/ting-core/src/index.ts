@@ -9,6 +9,7 @@ export type {
 export { TingError } from "./error.js";
 export type {
   EditConflict,
+  PreconditionFailure,
   StructureFinding,
   TingErrorOptions,
 } from "./error.js";
@@ -64,6 +65,18 @@ export type {
   FeedReferenceView,
   FeedSubscriptionExplanation,
   FeedSubscriptionsView,
+  FileCommitChange,
+  FileCommitEntry,
+  FileCommitParams,
+  FileCommitResult,
+  FileDeleteParams,
+  FileDeleteResult,
+  FileGetContentResult,
+  FileGetNotModifiedResult,
+  FileGetParams,
+  FileGetResult,
+  FilePutParams,
+  FilePutResult,
   FileVersion,
   FileVersionEntry,
   FileVersionsResult,

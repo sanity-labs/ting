@@ -72,7 +72,16 @@ export function randomId(): string {
   return hex;
 }
 
-export async function parseResponseBody(res: Response): Promise<unknown> {
+export async function parseResponseBody(
+  res: Response,
+  responseType: "json" | "bytes" = "json",
+): Promise<unknown> {
+  if (res.status === 304 || res.status === 204) {
+    return null;
+  }
+  if (responseType === "bytes" && res.status >= 200 && res.status < 300) {
+    return new Uint8Array(await res.arrayBuffer());
+  }
   const text = await res.text();
   if (text.length === 0) return null;
   try {

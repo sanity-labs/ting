@@ -31,6 +31,8 @@ const SIGNED_HEADERS = [
   "idempotency-key",
   "range",
   "upload-offset",
+  "if-match",
+  "if-none-match",
   "x-ting-keys",
   "content-digest",
 ] as const;
@@ -195,9 +197,17 @@ export function signedTransport(options: SignedTransportOptions): Transport {
 
       const headers = normalizeHeaders(baseHeaders, req.headers);
 
-      let payload: string | undefined;
+      let payload: BodyInit | undefined;
       let bodyBytes: Buffer = EMPTY_BYTES;
-      if (req.body !== undefined) {
+      if (req.body instanceof Uint8Array) {
+        bodyBytes = Buffer.from(req.body.buffer, req.body.byteOffset, req.body.byteLength);
+        const copy = new Uint8Array(req.body.byteLength);
+        copy.set(req.body);
+        payload = copy;
+        if (!("content-type" in headers)) {
+          headers["content-type"] = "application/octet-stream";
+        }
+      } else if (req.body !== undefined) {
         try {
           payload = JSON.stringify(req.body);
         } catch (err) {
@@ -236,7 +246,7 @@ export function signedTransport(options: SignedTransportOptions): Transport {
 
       try {
         const res = await fetchImpl(url, init);
-        const body = await parseResponseBody(res);
+        const body = await parseResponseBody(res, req.responseType);
         return { status: res.status, headers: res.headers, body };
       } catch (err) {
         if (isAbortFailure(err, req.signal)) {

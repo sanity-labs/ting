@@ -589,9 +589,10 @@ describe("ting-core client against real tingd", () => {
       await lease1.release();
     }
 
-    // 2) Unreachable server past leaseTtlMs -> active becomes false and onLost fires.
+    // 2) Unreachable server past the 45s server lease TTL -> active becomes false and onLost fires.
     let dropRenew = false;
     let failFirstRelease = false;
+    let renewCount = 0;
     const flakyKeys = generateKeys();
     const flakyAlice = createClient({
       transport: signedTransport({
@@ -601,8 +602,11 @@ describe("ting-core client against real tingd", () => {
         keys: flakyKeys,
         fetch: async (input, init) => {
           const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-          if (dropRenew && url.endsWith("/v1/connection/renew")) {
-            throw new TypeError("Simulated offline daemon");
+          if (url.endsWith("/v1/connection/renew")) {
+            renewCount += 1;
+            if (dropRenew) {
+              throw new TypeError("Simulated offline daemon");
+            }
           }
           if (failFirstRelease && init?.method === "DELETE" && url.endsWith("/v1/connection")) {
             failFirstRelease = false;
@@ -616,33 +620,48 @@ describe("ting-core client against real tingd", () => {
     });
     await flakyAlice.me.update({ name: "Lease Flaky" });
 
-    const expiryErrors: TingError[] = [];
-    const lease2 = await flakyAlice.connection.hold({
-      renewIntervalMs: 40,
-      leaseTtlMs: 120,
-      onLost: (err) => expiryErrors.push(err),
-    });
-    dropRenew = true;
-    const expiryDeadline = Date.now() + 2000;
-    while (lease2.active && Date.now() < expiryDeadline) {
-      await new Promise((r) => setTimeout(r, 25));
+    const realDateNow = Date.now;
+    let clockOffsetMs = 0;
+    Date.now = () => realDateNow() + clockOffsetMs;
+    let lease2;
+    try {
+      const expiryErrors: TingError[] = [];
+      lease2 = await flakyAlice.connection.hold({
+        renewIntervalMs: 30,
+        onLost: (err) => expiryErrors.push(err),
+      });
+      dropRenew = true;
+      clockOffsetMs = 46_000;
+      const expiryDeadline = realDateNow() + 2000;
+      while (lease2.active && realDateNow() < expiryDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(lease2.active, false);
+      assert.equal(expiryErrors.length, 1);
+      assert.equal(expiryErrors[0]?.code, "network");
+    } finally {
+      Date.now = realDateNow;
     }
-    assert.equal(lease2.active, false);
-    assert.equal(expiryErrors.length, 1);
-    assert.equal(expiryErrors[0]?.code, "network");
 
-    // 3) Failed release() can be retried and succeeds on the second attempt.
+    // 3) Failed release() stops background renewals immediately, and can still be retried.
     dropRenew = false;
     await flakyAlice.request({
       method: "DELETE",
       path: "/connection",
       headers: { "x-ting-lease": lease2.lease },
     });
-    const lease3 = await flakyAlice.connection.hold({ renewIntervalMs: 5000 });
+    const lease3 = await flakyAlice.connection.hold({ renewIntervalMs: 30 });
     failFirstRelease = true;
     await assert.rejects(
       () => lease3.release(),
       (err: unknown) => err instanceof TingError && err.code === "network",
+    );
+    const renewsAfterFailedRelease = renewCount;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(
+      renewCount,
+      renewsAfterFailedRelease,
+      "Background renewals must stop once release() is requested",
     );
     assert.equal(lease3.active, true, "Lease remains active if release failed");
     await lease3.release();

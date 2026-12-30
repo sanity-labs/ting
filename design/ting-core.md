@@ -64,8 +64,9 @@ const t = ting.in("review")            // slug or ID, no request
 file transfers and automation control have no methods in the first version.
 
 **Errors.** Reject with a `TingError` carrying ting's `status`, `code`, `message` and
-details such as `conflicts` or `findings`. Use the code `network` when no response
-arrived. A script that ran and exited nonzero returns a result, not an error.
+details such as `conflicts`, `findings` or `failed` (`412 precondition_failed`). Use
+the code `network` when no response arrived. A script that ran and exited nonzero
+returns a result, not an error.
 
 **Retries.** Generate an idempotency key for each write to a route that supports
 one, and accept one from the caller. After a lost response or a 503, retry those
@@ -107,7 +108,7 @@ whether older rows remain. Deduplicate by ting and sequence, or by ordinal for t
 **Reconnecting.** Keep showing the last rows with status `reconnecting`. Retry with
 increasing, randomized delays. Resume streams with `after` set to the last applied
 `through`. Reload state views and compare them with the rows on screen. A view becomes
-`live` again only once it has caught up.
+`live` again only once it has caught up (including across multi-frame forward bursts).
 
 **Closing.** When ting closes a view, for example after the actor leaves, clear its
 rows, set the error and stop. An authentication failure closes all views. A malformed

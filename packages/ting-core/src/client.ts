@@ -7,7 +7,7 @@ import {
 } from "./error.js";
 import { normalizeHeaders, normalizeV1Path, randomId } from "./http.js";
 import { createLiveManager, type LiveOptions, type LiveView } from "./live.js";
-import type { TingRequest, Transport } from "./transport.js";
+import type { TingRequest, TingResponse, Transport } from "./transport.js";
 import type {
   Actor,
   AddSubscriptionParams,
@@ -27,6 +27,14 @@ import type {
   FeedPollResult,
   FeedReferenceView,
   FeedSubscriptionsView,
+  FileCommitParams,
+  FileCommitResult,
+  FileDeleteParams,
+  FileDeleteResult,
+  FileGetParams,
+  FileGetResult,
+  FilePutParams,
+  FilePutResult,
   FileVersion,
   FileVersionsResult,
   HistoryChangedResult,
@@ -105,6 +113,21 @@ export interface TingScope {
   join(params?: JoinParams, options?: RequestOptions): Promise<MeStatus>;
   leave(options?: RequestOptions): Promise<MeStatus>;
   exec(params: string | ExecParams, options?: WriteOptions): Promise<ExecResult>;
+  readonly files: {
+    get(path: string, params?: FileGetParams, options?: RequestOptions): Promise<FileGetResult>;
+    put(
+      path: string,
+      content: string | Uint8Array,
+      params?: FilePutParams,
+      options?: WriteOptions,
+    ): Promise<FilePutResult>;
+    delete(
+      path: string,
+      params?: FileDeleteParams,
+      options?: WriteOptions,
+    ): Promise<FileDeleteResult>;
+    commit(params: FileCommitParams, options?: WriteOptions): Promise<FileCommitResult>;
+  };
   readonly resources: {
     meta(target: string, options?: RequestOptions): Promise<ResourceMeta>;
     setFields(
@@ -268,11 +291,55 @@ function backoffDelay(baseMs: number, attempt: number): number {
   return Math.round(exp * jitter);
 }
 
+const FILE_ITEM_ROUTE_RE = /^\/v1\/tings\/[^/]+\/files\/.+$/;
+const FILE_BATCH_ROUTE_RE = /^\/v1\/tings\/[^/]+\/files$/;
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,160}$/;
+
 function isReceiptWriteRoute(method: string, path: string): boolean {
-  if (method !== "POST") return false;
   const qIndex = path.indexOf("?");
   const rawPath = qIndex === -1 ? path : path.slice(0, qIndex);
-  return RECEIPT_WRITE_RE.test(normalizeV1Path(rawPath));
+  const normalized = normalizeV1Path(rawPath);
+  if (method === "PUT" || method === "DELETE") {
+    return FILE_ITEM_ROUTE_RE.test(normalized);
+  }
+  if (method !== "POST") return false;
+  return RECEIPT_WRITE_RE.test(normalized) || FILE_BATCH_ROUTE_RE.test(normalized);
+}
+
+function encodeFilePath(path: string): string {
+  const trimmed = path.replace(/^\/+/, "");
+  if (trimmed.length === 0) return "";
+  return trimmed
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+function formatStrongEtag(value: string): string {
+  return value.startsWith("\"") && value.endsWith("\"") ? value : `"${value}"`;
+}
+
+function formatIfNoneMatch(value: string | string[]): string {
+  const items = Array.isArray(value) ? value : [value];
+  return items
+    .map((item) => {
+      const trimmed = item.trim();
+      if (
+        trimmed === "*" ||
+        (trimmed.startsWith("\"") && trimmed.endsWith("\"")) ||
+        trimmed.startsWith("W/\"")
+      ) {
+        return trimmed;
+      }
+      return `"${trimmed}"`;
+    })
+    .join(", ");
+}
+
+function parseEtagHash(etag: string | null): string | null {
+  if (etag === null) return null;
+  const match = /^"([0-9a-f]{64})"$/.exec(etag.trim());
+  return match !== null ? match[1]! : null;
 }
 
 function isReadRoute(method: string, path: string): boolean {
@@ -292,23 +359,19 @@ export function createClient(options: CreateClientOptions): TingClient {
   const maxRetries = Math.max(0, options.retries ?? DEFAULT_RETRIES);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
 
-  async function execute<T>(
+  async function executeResponse(
     req: TingRequest,
-    policy: { retryable: boolean; idempotencyKey?: string },
-  ): Promise<T> {
-    const { retryable, idempotencyKey } = policy;
+    policy: { retryable: boolean; idempotencyKey?: string; allow304?: boolean },
+  ): Promise<TingResponse> {
+    const { retryable, idempotencyKey, allow304 = false } = policy;
     const signal = req.signal;
 
     if (idempotencyKey !== undefined) {
-      if (
-        idempotencyKey.trim().length === 0 ||
-        idempotencyKey.length > 160 ||
-        /[\x00-\x1f\x7f]/.test(idempotencyKey)
-      ) {
+      if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
         throw new TingError({
           status: 422,
           code: "invalid_input",
-          message: "Idempotency-Key must be non-blank text up to 160 characters",
+          message: "Idempotency-Key must be 1–160 visible ASCII characters without whitespace",
         });
       }
     }
@@ -367,8 +430,8 @@ export function createClient(options: CreateClientOptions): TingClient {
         throw attachKey(err);
       }
 
-      if (response.status >= 200 && response.status < 300) {
-        return response.body as T;
+      if ((response.status >= 200 && response.status < 300) || (allow304 && response.status === 304)) {
+        return response;
       }
 
       if (response.status >= 500) {
@@ -391,6 +454,14 @@ export function createClient(options: CreateClientOptions): TingClient {
 
       throw attachKey(err);
     }
+  }
+
+  async function execute<T>(
+    req: TingRequest,
+    policy: { retryable: boolean; idempotencyKey?: string },
+  ): Promise<T> {
+    const response = await executeResponse(req, policy);
+    return response.body as T;
   }
 
   function callRead<T>(req: Omit<TingRequest, "signal">, opts?: RequestOptions): Promise<T> {
@@ -418,7 +489,7 @@ export function createClient(options: CreateClientOptions): TingClient {
   ): Promise<ConnectionLease> {
     const instance = params.instance ?? randomId();
     const renewIntervalMs = params.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
-    const leaseTtlMs = params.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    const leaseTtlMs = DEFAULT_LEASE_TTL_MS;
     const renewTimeoutMs = params.renewTimeoutMs ?? Math.max(50, Math.min(renewIntervalMs, 10_000));
     const body = compactObject({
       instance,
@@ -445,6 +516,7 @@ export function createClient(options: CreateClientOptions): TingClient {
 
     let active = true;
     let released = false;
+    let releasing = false;
     let releaseInFlight: Promise<void> | undefined;
     let renewing = false;
     let lastRenewedAt = Date.now();
@@ -462,7 +534,7 @@ export function createClient(options: CreateClientOptions): TingClient {
     };
 
     const renewOnce = async () => {
-      if (!active || renewing || releaseInFlight !== undefined) return;
+      if (!active || renewing || releasing || releaseInFlight !== undefined) return;
       renewing = true;
       try {
         // Renewal is idempotent (extends expiry for the same lease generation),
@@ -480,11 +552,11 @@ export function createClient(options: CreateClientOptions): TingClient {
           },
           { signal: renewSignal },
         );
-        if (!active) return;
+        if (!active || releasing || releaseInFlight !== undefined) return;
         currentStatus = nextStatus;
         lastRenewedAt = Date.now();
       } catch (err) {
-        if (!active) return;
+        if (!active || releasing || releaseInFlight !== undefined) return;
         const tingErr = err instanceof TingError ? err : networkError(err);
         const terminalStatus =
           tingErr.status === 401 ||
@@ -508,6 +580,12 @@ export function createClient(options: CreateClientOptions): TingClient {
         return Promise.resolve();
       }
       if (releaseInFlight !== undefined) return releaseInFlight;
+
+      // Stop background renewals immediately once release is requested so a failed
+      // release does not keep the actor connected indefinitely, while still allowing
+      // callers to retry release().
+      releasing = true;
+      stopTimer();
 
       const promise = (async () => {
         try {
@@ -646,6 +724,152 @@ export function createClient(options: CreateClientOptions): TingClient {
           { method: "POST", path: `${basePath}/exec`, body },
           opts,
         );
+      },
+
+      files: {
+        async get(
+          path: string,
+          params?: FileGetParams,
+          opts?: RequestOptions,
+        ): Promise<FileGetResult> {
+          const headers: Record<string, string> = {};
+          if (params?.ifNoneMatch !== undefined) {
+            headers["if-none-match"] = formatIfNoneMatch(params.ifNoneMatch);
+          }
+          const response = await executeResponse(
+            {
+              method: "GET",
+              path: `${basePath}/files/${encodeFilePath(path)}`,
+              headers,
+              responseType: "bytes",
+              signal: opts?.signal,
+            },
+            { retryable: true, allow304: true },
+          );
+          const etag = response.headers.get("etag");
+          const blake3 = parseEtagHash(etag);
+          if (response.status === 304) {
+            return {
+              notModified: true,
+              bytes: null,
+              etag,
+              blake3,
+              contentType: null,
+            };
+          }
+          const bytes =
+            response.body instanceof Uint8Array
+              ? response.body
+              : typeof response.body === "string"
+                ? new TextEncoder().encode(response.body)
+                : new Uint8Array(0);
+          return {
+            notModified: false,
+            bytes,
+            text() {
+              return new TextDecoder().decode(bytes);
+            },
+            etag,
+            blake3,
+            contentType: response.headers.get("content-type"),
+          };
+        },
+
+        async put(
+          path: string,
+          content: string | Uint8Array,
+          params?: FilePutParams,
+          opts?: WriteOptions,
+        ): Promise<FilePutResult> {
+          if (params?.ifMatch !== undefined && params.createOnly) {
+            throw new TingError({
+              status: 422,
+              code: "invalid_input",
+              message: "Cannot combine ifMatch and createOnly on files.put",
+            });
+          }
+          const headers: Record<string, string> = {};
+          if (params?.ifMatch !== undefined) {
+            headers["if-match"] = formatStrongEtag(params.ifMatch);
+          }
+          if (params?.createOnly) {
+            headers["if-none-match"] = "*";
+          }
+          const bytes =
+            content instanceof Uint8Array ? content : new TextEncoder().encode(content);
+          const idempotencyKey = opts?.idempotencyKey ?? randomId();
+          const response = await executeResponse(
+            {
+              method: "PUT",
+              path: `${basePath}/files/${encodeFilePath(path)}`,
+              body: bytes,
+              headers,
+              signal: opts?.signal,
+            },
+            { retryable: true, idempotencyKey },
+          );
+          const body = response.body as Omit<FilePutResult, "etag">;
+          return {
+            ...body,
+            etag: response.headers.get("etag"),
+          };
+        },
+
+        delete(
+          path: string,
+          params?: FileDeleteParams,
+          opts?: WriteOptions,
+        ): Promise<FileDeleteResult> {
+          const headers: Record<string, string> = {};
+          if (params?.ifMatch !== undefined) {
+            headers["if-match"] = formatStrongEtag(params.ifMatch);
+          }
+          return callIdempotentWrite<FileDeleteResult>(
+            {
+              method: "DELETE",
+              path: `${basePath}/files/${encodeFilePath(path)}`,
+              headers,
+            },
+            opts,
+          );
+        },
+
+        commit(params: FileCommitParams, opts?: WriteOptions): Promise<FileCommitResult> {
+          const changes = params.changes.map((change) => {
+            if (change.op === "put") {
+              return compactObject({
+                op: "put",
+                path: change.path,
+                content: change.content,
+                if_match: change.ifMatch,
+              });
+            }
+            if (change.op === "delete") {
+              return compactObject({
+                op: "delete",
+                path: change.path,
+                if_match: change.ifMatch,
+              });
+            }
+            return {
+              op: "check",
+              path: change.path,
+              if_match: change.ifMatch,
+            };
+          });
+          const body = compactObject({
+            message: params.message,
+            changes,
+          });
+          return callIdempotentWrite<FileCommitResult>(
+            {
+              method: "POST",
+              path: `${basePath}/files`,
+              body,
+            },
+            opts,
+          );
+        },
       },
 
       resources: {

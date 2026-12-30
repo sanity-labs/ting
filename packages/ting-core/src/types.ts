@@ -309,8 +309,6 @@ export interface HoldConnectionParams {
    * In Node, the background timer is unreferenced so it does not keep the process alive on its own.
    */
   renewIntervalMs?: number;
-  /** Expected server lease TTL in ms before repeated failed renewals mark the lease lost. Default: 45_000. */
-  leaseTtlMs?: number;
   /** Per-renewal timeout in ms so a hung renewal cannot block later attempts. Default: min(renewIntervalMs, 10_000). */
   renewTimeoutMs?: number;
   /** Called if the held lease expires, is superseded, or is rejected on renewal. */
@@ -897,3 +895,99 @@ export interface QueryRowMap {
 }
 
 export type QueryRow<Q extends TingQuery> = QueryRowMap[Q["type"]];
+
+// --- Files ---
+
+export interface FileGetParams {
+  /** Conditional ETag(s) (bare 64-hex digest, quoted ETag, or `"*"`). Returns `{ notModified: true }` on HTTP 304. */
+  ifNoneMatch?: string | string[];
+}
+
+export interface FileGetContentResult {
+  notModified: false;
+  bytes: Uint8Array;
+  text(): string;
+  etag: string | null;
+  blake3: string | null;
+  contentType: string | null;
+}
+
+export interface FileGetNotModifiedResult {
+  notModified: true;
+  bytes: null;
+  etag: string | null;
+  blake3: string | null;
+  contentType: null;
+}
+
+export type FileGetResult = FileGetContentResult | FileGetNotModifiedResult;
+
+export interface FilePutParams {
+  /** Require the existing file's BLAKE3 digest (bare 64-hex or quoted ETag) to match. */
+  ifMatch?: string;
+  /** Require the path to be absent (`If-None-Match: *`). Cannot be combined with `ifMatch`. */
+  createOnly?: boolean;
+}
+
+export interface FilePutResult {
+  path: string;
+  id: string;
+  revision: number;
+  blake3: string;
+  commit?: string;
+  version?: number;
+  etag: string | null;
+}
+
+export interface FileDeleteParams {
+  /** Require the existing file's BLAKE3 digest (bare 64-hex or quoted ETag) to match. */
+  ifMatch?: string;
+}
+
+export interface FileDeleteResult {
+  path: string;
+  id: string;
+  revision: number;
+  blake3: null;
+  commit: string;
+  version: number;
+}
+
+export type FileCommitChange =
+  | {
+      op: "put";
+      path: string;
+      content: string;
+      /** Bare 64-hex BLAKE3 digest, `null` to require absence, or omit for unconditional. */
+      ifMatch?: string | null;
+    }
+  | {
+      op: "delete";
+      path: string;
+      /** Bare 64-hex BLAKE3 digest, or omit for unconditional. */
+      ifMatch?: string;
+    }
+  | {
+      op: "check";
+      path: string;
+      /** Bare 64-hex BLAKE3 digest, or `null` to require absence. */
+      ifMatch: string | null;
+    };
+
+export interface FileCommitParams {
+  message?: string;
+  changes: FileCommitChange[];
+}
+
+export interface FileCommitEntry {
+  path: string;
+  id: string;
+  revision: number;
+  blake3: string | null;
+}
+
+export interface FileCommitResult {
+  commit?: string;
+  version?: number;
+  files: FileCommitEntry[];
+}

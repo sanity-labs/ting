@@ -7,6 +7,13 @@ export interface EditConflict {
   actor: string | null;
 }
 
+export interface PreconditionFailure {
+  path: string;
+  expected: string | null;
+  actual: string | null;
+  revision: number | null;
+}
+
 export interface StructureFinding {
   code: string;
   severity: "error" | "recommended" | (string & {});
@@ -27,6 +34,7 @@ export interface TingErrorOptions {
   message: string;
   conflicts?: EditConflict[];
   findings?: StructureFinding[];
+  failed?: PreconditionFailure[];
   committed?: boolean;
   stdout?: string;
   stderr?: string;
@@ -40,6 +48,7 @@ export class TingError extends Error {
   readonly code: string;
   readonly conflicts?: EditConflict[];
   readonly findings?: StructureFinding[];
+  readonly failed?: PreconditionFailure[];
   readonly committed?: boolean;
   readonly stdout?: string;
   readonly stderr?: string;
@@ -53,6 +62,7 @@ export class TingError extends Error {
     this.code = options.code;
     if (options.conflicts !== undefined) this.conflicts = options.conflicts;
     if (options.findings !== undefined) this.findings = options.findings;
+    if (options.failed !== undefined) this.failed = options.failed;
     if (options.committed !== undefined) this.committed = options.committed;
     if (options.stdout !== undefined) this.stdout = options.stdout;
     if (options.stderr !== undefined) this.stderr = options.stderr;
@@ -73,6 +83,8 @@ function defaultErrorCode(status: number): string {
       return "conflict";
     case 410:
       return "identity_closed";
+    case 412:
+      return "precondition_failed";
     case 413:
       return "payload_too_large";
     case 422:
@@ -115,6 +127,7 @@ export function parseErrorResponse(
       message,
       conflicts: Array.isArray(body.conflicts) ? (body.conflicts as EditConflict[]) : undefined,
       findings: Array.isArray(body.findings) ? (body.findings as StructureFinding[]) : undefined,
+      failed: Array.isArray(body.failed) ? (body.failed as PreconditionFailure[]) : undefined,
       committed: typeof body.committed === "boolean" ? body.committed : undefined,
       stdout: typeof body.stdout === "string" ? body.stdout : undefined,
       stderr: typeof body.stderr === "string" ? body.stderr : undefined,

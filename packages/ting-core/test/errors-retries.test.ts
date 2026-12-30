@@ -639,4 +639,106 @@ describe("ting-core errors, aborts, idempotency, and retries", () => {
     );
     assert.equal(fetchCalls, 0);
   });
+
+  it("rejects non-ASCII and whitespace-padded Idempotency-Key values before sending", async () => {
+    let fetchCalls = 0;
+    const c = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "retry:alice",
+        keys,
+        fetch: async (...args) => {
+          fetchCalls += 1;
+          return globalThis.fetch(...args);
+        },
+      }),
+      retries: 2,
+      retryDelayMs: 5,
+    });
+
+    for (const badKey of ["日本", "trailing ", " leading", "with space"]) {
+      await assert.rejects(
+        () =>
+          c.in(tingId).messages.send(
+            { to: ["/doc.md"], tldr: "bad key" },
+            { idempotencyKey: badKey },
+          ),
+        (err: unknown) =>
+          err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+    }
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("does not fire onLost when an in-flight renewal returns 409 during release()", async () => {
+    let resolveRenew!: (res: Response) => void;
+    let renewStarted!: () => void;
+    const renewStartedPromise = new Promise<void>((r) => {
+      renewStarted = r;
+    });
+
+    const c = createClient({
+      transport: {
+        async request(req) {
+          if (req.path === "/connect") {
+            return {
+              status: 200,
+              headers: new Headers(),
+              body: {
+                identity: "test:race",
+                name: "Race",
+                connected: true,
+                lease: "lease-1",
+                tings: [],
+              },
+            };
+          }
+          if (req.path === "/connection/renew") {
+            renewStarted();
+            const res = await new Promise<Response>((r) => {
+              resolveRenew = r;
+            });
+            return {
+              status: res.status,
+              headers: res.headers,
+              body: await res.json(),
+            };
+          }
+          if (req.method === "DELETE" && req.path === "/connection") {
+            // Simulate server processing DELETE before the in-flight renew responds with 409.
+            resolveRenew(
+              new Response(JSON.stringify({ error: "stale_lease", message: "Stale lease" }), {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              status: 200,
+              headers: new Headers(),
+              body: { identity: "test:race", name: "Race", connected: false, tings: [] },
+            };
+          }
+          throw new Error(`Unexpected request: ${req.method} ${req.path}`);
+        },
+        async live() {
+          throw new Error("unused");
+        },
+      },
+      retries: 0,
+    });
+
+    const lostErrors: TingError[] = [];
+    const lease = await c.connection.hold({
+      renewIntervalMs: 20,
+      onLost: (err) => lostErrors.push(err),
+    });
+
+    await renewStartedPromise;
+    await lease.release();
+
+    assert.equal(lease.active, false);
+    assert.equal(lostErrors.length, 0, "onLost must not fire for a renewal 409 during release()");
+  });
 });

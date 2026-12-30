@@ -18,6 +18,7 @@ export interface TingRequest {
   query?: QueryParams;
   body?: unknown;
   headers?: Record<string, string>;
+  responseType?: "json" | "bytes";
   signal?: AbortSignal;
 }
 
@@ -68,8 +69,15 @@ export function relayTransport(options: RelayTransportOptions): Transport {
       const url = `${baseUrl}${target}`;
       const headers = normalizeHeaders(defaultHeaders, req.headers);
 
-      let payload: string | undefined;
-      if (req.body !== undefined) {
+      let payload: BodyInit | undefined;
+      if (req.body instanceof Uint8Array) {
+        const copy = new Uint8Array(req.body.byteLength);
+        copy.set(req.body);
+        payload = copy;
+        if (!("content-type" in headers)) {
+          headers["content-type"] = "application/octet-stream";
+        }
+      } else if (req.body !== undefined) {
         try {
           payload = JSON.stringify(req.body);
         } catch (err) {
@@ -106,7 +114,7 @@ export function relayTransport(options: RelayTransportOptions): Transport {
 
       try {
         const res = await fetchImpl(url, init);
-        const body = await parseResponseBody(res);
+        const body = await parseResponseBody(res, req.responseType);
         return { status: res.status, headers: res.headers, body };
       } catch (err) {
         if (isAbortFailure(err, req.signal)) {

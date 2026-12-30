@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { TingError, createClient, type TingClient } from "ting-core";
+import { generateKeys, signedTransport } from "ting-core/node";
+import { startDaemon, type TestDaemon } from "./harness.js";
+
+describe("ting-core t.files against real tingd", () => {
+  let daemon: TestDaemon;
+  let token: string;
+  let alice: TingClient;
+  let tingId: string;
+
+  before(async () => {
+    daemon = await startDaemon("ting-core-files-");
+    token = await daemon.issueToken("files-suite");
+    const keys = generateKeys();
+    alice = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:files-alice",
+        keys,
+      }),
+      retryDelayMs: 10,
+    });
+    await alice.me.update({ name: "Files Alice" });
+    const created = await alice.tings.create({ title: "Files Test" });
+    tingId = created.id;
+    await alice.in(tingId).join();
+  });
+
+  after(async () => {
+    await daemon.stop();
+  });
+
+  it("supports put, get, 304 Not Modified, ifMatch, createOnly, binary content, and delete with signed proofs", async () => {
+    const t = alice.in(tingId);
+
+    // 1) createOnly succeeds when path is absent, and returns ETag + blake3.
+    const put1 = await t.files.put("/docs/hello world.txt", "hello world\n", { createOnly: true });
+    assert.equal(put1.path, "/docs/hello world.txt");
+    assert.ok(put1.blake3.length === 64);
+    assert.equal(put1.etag, `"${put1.blake3}"`);
+    assert.ok(typeof put1.commit === "string");
+    assert.ok(typeof put1.version === "number");
+
+    // 2) createOnly on an existing path fails with 412 precondition_failed + failed details.
+    await assert.rejects(
+      () => t.files.put("/docs/hello world.txt", "conflict", { createOnly: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof TingError);
+        assert.equal(err.status, 412);
+        assert.equal(err.code, "precondition_failed");
+        assert.ok(Array.isArray(err.failed) && err.failed.length === 1);
+        assert.equal(err.failed[0]?.path, "/docs/hello world.txt");
+        assert.equal(err.failed[0]?.expected, null);
+        assert.equal(err.failed[0]?.actual, put1.blake3);
+        assert.equal(err.failed[0]?.revision, put1.revision);
+        return true;
+      },
+    );
+
+    // 3) get returns bytes, text(), etag, blake3, and safe content-type.
+    const got1 = await t.files.get("/docs/hello world.txt");
+    assert.equal(got1.notModified, false);
+    assert.equal(got1.text(), "hello world\n");
+    assert.equal(got1.blake3, put1.blake3);
+    assert.equal(got1.etag, `"${put1.blake3}"`);
+    assert.equal(got1.contentType, "text/plain; charset=utf-8");
+
+    // 4) get with matching ifNoneMatch returns 304 Not Modified.
+    const got304 = await t.files.get("/docs/hello world.txt", { ifNoneMatch: put1.blake3 });
+    assert.equal(got304.notModified, true);
+    assert.equal(got304.bytes, null);
+    assert.equal(got304.blake3, put1.blake3);
+
+    // 5) put with wrong ifMatch returns 412 with expected/actual.
+    const wrongHash = "0".repeat(64);
+    await assert.rejects(
+      () => t.files.put("/docs/hello world.txt", "v2\n", { ifMatch: wrongHash }),
+      (err: unknown) => {
+        assert.ok(err instanceof TingError);
+        assert.equal(err.status, 412);
+        assert.equal(err.code, "precondition_failed");
+        assert.equal(err.failed?.[0]?.expected, wrongHash);
+        assert.equal(err.failed?.[0]?.actual, put1.blake3);
+        return true;
+      },
+    );
+
+    // 6) put with matching ifMatch succeeds and preserves resource ID.
+    const put2 = await t.files.put("/docs/hello world.txt", "v2\n", { ifMatch: put1.blake3 });
+    assert.equal(put2.id, put1.id);
+    assert.notEqual(put2.blake3, put1.blake3);
+
+    // 7) No-op put commits nothing (omits commit/version) and keeps revision + ETag.
+    const noop = await t.files.put("/docs/hello world.txt", "v2\n", { ifMatch: put2.blake3 });
+    assert.equal(noop.revision, put2.revision);
+    assert.equal(noop.commit, undefined);
+    assert.equal(noop.version, undefined);
+    assert.equal(noop.etag, `"${put2.blake3}"`);
+
+    // 8) Binary content (NUL bytes + invalid UTF-8) round-trips byte-for-byte with application/octet-stream.
+    const bin = new Uint8Array([0x00, 0x01, 0xff, 0xfe, 0x80, 0x42, 0x00, 0x99]);
+    const putBin = await t.files.put("/assets/data.bin", bin, { createOnly: true });
+    const gotBin = await t.files.get("/assets/data.bin");
+    assert.equal(gotBin.notModified, false);
+    assert.deepEqual(gotBin.bytes, bin);
+    assert.equal(gotBin.contentType, "application/octet-stream");
+    assert.equal(gotBin.blake3, putBin.blake3);
+
+    // 9) delete with wrong ifMatch returns 412; matching ifMatch deletes cleanly.
+    await assert.rejects(
+      () => t.files.delete("/assets/data.bin", { ifMatch: wrongHash }),
+      (err: unknown) => err instanceof TingError && err.status === 412 && err.code === "precondition_failed",
+    );
+    const delBin = await t.files.delete("/assets/data.bin", { ifMatch: putBin.blake3 });
+    assert.equal(delBin.path, "/assets/data.bin");
+    assert.equal(delBin.blake3, null);
+    assert.ok(typeof delBin.commit === "string");
+
+    // 10) Deleting missing path with ifMatch returns 412; unconditionally returns 404.
+    await assert.rejects(
+      () => t.files.delete("/assets/data.bin", { ifMatch: putBin.blake3 }),
+      (err: unknown) => err instanceof TingError && err.status === 412 && err.failed?.[0]?.actual === null,
+    );
+    await assert.rejects(
+      () => t.files.delete("/assets/data.bin"),
+      (err: unknown) => err instanceof TingError && err.status === 404,
+    );
+  });
+
+  it("supports atomic batch commits via t.files.commit with put, delete, check, and 412 rollback", async () => {
+    const t = alice.in(tingId);
+
+    const a = await t.files.put("/batch/a.json", '{"v":1}\n', { createOnly: true });
+    const c = await t.files.put("/batch/c.json", '{"v":1}\n', { createOnly: true });
+
+    // Failing check rolls back the entire batch and reports all failed paths.
+    const badHash = "f".repeat(64);
+    await assert.rejects(
+      () =>
+        t.files.commit({
+          message: "Should fail",
+          changes: [
+            { op: "put", path: "/batch/b.json", content: '{"v":1}\n', ifMatch: null },
+            { op: "check", path: "/batch/a.json", ifMatch: badHash },
+          ],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof TingError);
+        assert.equal(err.status, 412);
+        assert.equal(err.code, "precondition_failed");
+        assert.equal(err.failed?.length, 1);
+        assert.equal(err.failed?.[0]?.path, "/batch/a.json");
+        assert.equal(err.failed?.[0]?.expected, badHash);
+        assert.equal(err.failed?.[0]?.actual, a.blake3);
+        return true;
+      },
+    );
+
+    // /batch/b.json was NOT created.
+    await assert.rejects(
+      () => t.files.get("/batch/b.json"),
+      (err: unknown) => err instanceof TingError && err.status === 404,
+    );
+
+    // Valid atomic batch: update a, create b, check c, delete c? (unique paths, so put a, put b, delete c).
+    const res = await t.files.commit({
+      message: "Atomic batch",
+      changes: [
+        { op: "put", path: "/batch/a.json", content: '{"v":2}\n', ifMatch: a.blake3 },
+        { op: "put", path: "/batch/b.json", content: '{"v":1}\n', ifMatch: null },
+        { op: "delete", path: "/batch/c.json", ifMatch: c.blake3 },
+      ],
+    });
+    assert.ok(typeof res.commit === "string");
+    assert.ok(typeof res.version === "number");
+    assert.equal(res.files.length, 3);
+
+    const gotB = await t.files.get("/batch/b.json");
+    assert.equal(gotB.notModified, false);
+    assert.equal(gotB.text(), '{"v":1}\n');
+  });
+});
