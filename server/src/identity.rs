@@ -86,8 +86,11 @@ pub fn verify(
             return Err(proof_error());
         }
     }
-    let stream =
-        method == Method::PATCH && req.path.ends_with("/data") && req.path.contains("/transfers/");
+    let stream = method == Method::PATCH
+        && matches!(
+            req.path.split('/').collect::<Vec<_>>().as_slice(),
+            ["tings", _, "transfers", _, "data"]
+        );
     if !stream && get("content-digest") != Some(ting_proof::digest_header(body).as_str()) {
         return Err(proof_error());
     }

@@ -92,7 +92,7 @@ The [shared Rust implementation](../proof/src/lib.rs) and [independent Node clie
 
 1. `@method`, `@authority`, `@request-target` (origin form with the original query), `authorization`.
 2. The selector headers in order `x-ting-identity`, `x-ting-session`, `x-ting-harness`, `x-ting-external`. An exact grant can supply the selector instead.
-3. `x-ting-lease`, `idempotency-key`, `range`, `upload-offset` when present.
+3. `x-ting-lease`, `idempotency-key`, `range`, `upload-offset`, `if-match`, `if-none-match` when present.
 4. `x-ting-keys` contains the two standard padded base64 public keys, Ed25519 then X25519, separated by one space. `content-digest` is `sha-256=:BASE64:` for the exact body bytes, including empty bodies. Omit the digest for raw upload PATCH only. Preserve the authority and original request target at a TLS proxy.
 
 Use signature label `ting`. Append parameters in order `created` (Unix seconds within 60 seconds of server time), `nonce` (32 random hex digits as a string), `alg="ed25519"` and `tag="ting-v1"`. Use the RFC 9421 signature base and send `Signature-Input` and `Signature`. A WebSocket can use the signed GET upgrade or a login frame with `token`, optional `identity` and a `proof` object containing the four lower-case keys `x-ting-keys`, `content-digest`, `signature-input`, `signature` for GET /v1/live.

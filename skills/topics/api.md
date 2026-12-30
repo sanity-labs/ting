@@ -78,6 +78,16 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 - `subscriptions` accepts `{"op":"subscribe","target":"/docs/**","because":"Review docs"}`
   or `{"op":"unsubscribe","id":"sub-abc123456789"}`.
 - `copy` copies within a ting with `{"source":"/docs","dest":"/backup","recursive":true}`.
+- `GET` (or `HEAD`) `files/{path}` returns raw bytes (`text/plain; charset=utf-8`
+  or `application/octet-stream`, `nosniff`, `ETag` as quoted BLAKE3); `If-None-Match`
+  can return `304`. `PUT files/{path}` writes raw bytes (up to 8 MiB, creates
+  missing parents, supports `If-Match: "<hash>"` or `If-None-Match: *`).
+  `DELETE files/{path}` removes a file (supports `If-Match: "<hash>"`).
+  `POST files` applies `{"message":…,"changes":[{"op":"put"|"delete"|"check","path":"/…","content":…,"if_match":…}]}`
+  in one atomic commit (bare hash or `null` for absent; omitted means unconditional;
+  `check` requires `if_match`). Failed conditions return HTTP 412 with `failed`;
+  concurrent races return HTTP 409 with `conflicts`. Cover `if-match` and
+  `if-none-match` in the RFC 9421 signature after `upload-offset`.
 - POST `transfers` with `{"source":"/report.pdf","at":42}` (version optional).
   GET `transfers/{id}/data` for raw bytes. One byte range is supported.
   Verify each returned manifest entry's `size` and BLAKE3 `digest`.

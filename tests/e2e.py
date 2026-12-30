@@ -288,10 +288,40 @@ class Ting(AutomationTests, unittest.TestCase):
         )
 
     def signed(self, method, path, headers, body=""):
+        payload = dict(method=method, path=path, headers=headers)
+        if isinstance(body, (bytes, bytearray)):
+            payload["body_b64"] = base64.b64encode(body).decode()
+        else:
+            payload["body"] = body
         proof = subprocess.check_output(
             ["node", ROOT / "tests/proof.mjs"], env=self.env, text=True,
-            input=json.dumps(dict(method=method, path=path, headers=headers, body=body)))
+            input=json.dumps(payload))
         return {**headers, **json.loads(proof)}
+
+    def raw_http(
+        self, method, path, body=b"", *, token=None, identity=None, code=200, sign=True, **headers
+    ):
+        headers["Authorization"] = "Bearer " + (token or self.env["TING_TOKEN"])
+        if identity:
+            headers["X-Ting-Identity"] = identity
+        target = "/v1/" + path
+        raw = body.encode() if isinstance(body, str) else body
+        send_headers = self.signed(method, target, headers, raw) if sign else headers
+        conn = http.client.HTTPConnection(
+            self.env["TING_URL"].split("//")[1], timeout=6
+        )
+        try:
+            conn.request(method, target, raw if (raw or method == "PUT") else None, send_headers)
+            response = conn.getresponse()
+            data = response.read()
+            self.assertIn(
+                response.status,
+                code if isinstance(code, tuple) else (code,),
+                (method, path, response.status, data),
+            )
+            return data, response.headers
+        finally:
+            conn.close()
 
     def http(
         self, method, path, body=None, *, token=None, identity=None, code=200, **headers
@@ -3781,6 +3811,509 @@ echo text >'/docs/[draft].md'
         )
         self.send(b, error="422")
         self.assertEqual(len(self.call("feed", "--in", u, "--after", "2", actor="b")["items"]), 10)
+
+    def test_file_routes_crud_conditions_and_binary(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+        self.call("join", u, actor="b")
+        self.call("feed", "subscribe", "/todos/**", "--in", u, actor="b")
+
+        # PUT creates missing parent folders, returns commit version, metadata and ETag.
+        html = b"<html><script>alert(1)</script></html>"
+        raw, hdrs = self.raw_http("PUT", f"tings/{u}/files/todos/a1.html", html, identity=who)
+        r1 = json.loads(raw)
+        self.assertEqual(r1["path"], "/todos/a1.html")
+        self.assertTrue(r1["id"].startswith("res-"))
+        v1 = r1["version"]
+        self.assertGreaterEqual(v1, 1)
+        self.assertEqual(r1["revision"], v1)
+        self.assertTrue(r1["commit"].startswith("cmt-"))
+        h1 = r1["blake3"]
+        self.assertEqual(hdrs["ETag"], f'"{h1}"')
+
+        # GET and HEAD return safe text/plain + nosniff + no-store + ETag.
+        body, gh = self.raw_http("GET", f"tings/{u}/files/todos/a1.html", identity=who)
+        self.assertEqual(body, html)
+        self.assertEqual(gh["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(gh["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(gh["Cache-Control"], "no-store")
+        self.assertEqual(gh["ETag"], f'"{h1}"')
+
+        head_body, hh = self.raw_http("HEAD", f"tings/{u}/files/todos/a1.html", identity=who)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(hh["ETag"], f'"{h1}"')
+        self.assertEqual(hh["Content-Length"], str(len(html)))
+        self.assertEqual(hh["X-Content-Type-Options"], "nosniff")
+
+        # Events, history and feed subscriptions still fire on file route writes.
+        polled = self.call("feed", "poll", "--after", "0", "--wait", "5", "--in", u, actor="b")
+        self.assertTrue(any(item["type"] == "resource.created" for item in polled["events"]))
+        hist = self.call("history", "changed", "/todos/**", "--since", "0", "--in", u, actor="a")
+        self.assertTrue(any(c["path"] == "/todos/a1.html" for c in hist["items"]))
+
+        # If-None-Match on GET and HEAD returns 304 for exact, W/, list, and *.
+        for tag in [f'"{h1}"', f'W/"{h1}"', f'"0000", W/"{h1}"', "*"]:
+            b304, h304 = self.raw_http(
+                "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=304,
+                **{"If-None-Match": tag},
+            )
+            self.assertEqual(b304, b"")
+            self.assertEqual(h304["ETag"], f'"{h1}"')
+            self.assertEqual(h304["X-Content-Type-Options"], "nosniff")
+        self.raw_http(
+            "HEAD", f"tings/{u}/files/todos/a1.html", identity=who, code=304,
+            **{"If-None-Match": f'W/"{h1}"'},
+        )
+        b200, _ = self.raw_http(
+            "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=200,
+            **{"If-None-Match": '"deadbeef"'},
+        )
+        self.assertEqual(b200, html)
+        self.raw_http(
+            "GET", f"tings/{u}/files/todos/a1.html", identity=who, code=422,
+            **{"If-Match": f'"{h1}"'},
+        )
+
+        # No-op PUT commits nothing and keeps existing revision while returning ETag.
+        noop_raw, noop_h = self.raw_http("PUT", f"tings/{u}/files/todos/a1.html", html, identity=who)
+        noop = json.loads(noop_raw)
+        self.assertNotIn("version", noop)
+        self.assertNotIn("commit", noop)
+        self.assertEqual(noop["id"], r1["id"])
+        self.assertEqual(noop["revision"], v1)
+        self.assertEqual(noop_h["ETag"], f'"{h1}"')
+
+        # Overwrite with matching If-Match preserves resource ID and advances version.
+        v2 = b'{"done":true}'
+        r2_raw, r2_h = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", v2, identity=who,
+            **{"If-Match": f'"{h1}"'},
+        )
+        r2 = json.loads(r2_raw)
+        self.assertEqual(r2["id"], r1["id"])
+        self.assertEqual(r2["version"], v1 + 1)
+        self.assertEqual(r2["revision"], v1 + 1)
+        h2 = r2["blake3"]
+        self.assertEqual(r2_h["ETag"], f'"{h2}"')
+
+        # Stale If-Match returns 412 with actual hash/revision and commits nothing.
+        err412_raw, _ = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", b"stale", identity=who, code=412,
+            **{"If-Match": f'"{h1}"'},
+        )
+        err412 = json.loads(err412_raw)
+        self.assertEqual(err412["error"], "precondition_failed")
+        self.assertEqual(err412["failed"], [{
+            "path": "/todos/a1.html", "expected": h1, "actual": h2, "revision": v1 + 1,
+        }])
+        self.assertEqual(self.raw_http("GET", f"tings/{u}/files/todos/a1.html", identity=who)[0], v2)
+
+        # Create-only PUT with If-None-Match: * fails on existing and succeeds on absent.
+        c412_raw, _ = self.raw_http(
+            "PUT", f"tings/{u}/files/todos/a1.html", b"dup", identity=who, code=412,
+            **{"If-None-Match": "*"},
+        )
+        self.assertEqual(json.loads(c412_raw)["failed"][0]["expected"], None)
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"new", identity=who,
+            **{"If-None-Match": "*"},
+        )
+        # Invalid PUT condition forms rejected with 422.
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-Match": f'W/"{h2}"'},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-None-Match": f'"{h2}"'},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/todos/fresh.txt", b"x", identity=who, code=422,
+            **{"If-Match": f'"{h2}"', "If-None-Match": "*"},
+        )
+
+        # Binary content round-trips with application/octet-stream and nosniff.
+        blob = bytes([0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x01])
+        bin_raw, _ = self.raw_http("PUT", f"tings/{u}/files/img.bin", blob, identity=who)
+        bin_meta = json.loads(bin_raw)
+        got_bin, bin_h = self.raw_http("GET", f"tings/{u}/files/img.bin", identity=who)
+        self.assertEqual(got_bin, blob)
+        self.assertEqual(bin_h["Content-Type"], "application/octet-stream")
+        self.assertEqual(bin_h["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(bin_h["ETag"], f'"{bin_meta["blake3"]}"')
+
+        # File > 8 MiB uploaded via transfer returns 422 pointing at transfers on GET.
+        big = Path(self.tmp) / "big.bin"
+        big.write_bytes(b"\0" * (8 * 1024 * 1024 + 17))
+        self.call("cp", str(big), f"{u}:/big.bin", actor="a")
+        big_err, _ = self.raw_http("GET", f"tings/{u}/files/big.bin", identity=who, code=422)
+        self.assertIn("transfers", json.loads(big_err)["message"].lower())
+
+        # DELETE: stale If-Match -> 412, matching If-Match -> 200, missing -> 404.
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=412,
+            **{"If-Match": f'"{h1}"'},
+        )
+        del_raw, _ = self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who,
+            **{"If-Match": f'"{h2}"'},
+        )
+        del_res = json.loads(del_raw)
+        self.assertEqual(del_res["id"], r1["id"])
+        self.assertIsNone(del_res["blake3"])
+        self.assertEqual(del_res["revision"], del_res["version"])
+        self.raw_http("DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=404)
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/todos/a1.html", identity=who, code=412,
+            **{"If-Match": f'"{h2}"'},
+        )
+
+        # Archived resource cannot be overwritten or deleted; active workflow blocks delete.
+        self.call("archive", "/todos/fresh.txt", "--in", u, actor="a")
+        self.raw_http("PUT", f"tings/{u}/files/todos/fresh.txt", b"edit", identity=who, code=422)
+        self.raw_http("DELETE", f"tings/{u}/files/todos/fresh.txt", identity=who, code=422)
+
+        self.raw_http("PUT", f"tings/{u}/files/work.md", b"task", identity=who)
+        self.call("workflow", "start", "/work.md", "--in", u, actor="a")
+        self.raw_http("DELETE", f"tings/{u}/files/work.md", identity=who, code=409)
+
+    def test_file_routes_batch_structure_permissions_and_idempotency(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+
+        # Atomic batch creating files, checking absent path, with commit message.
+        b1 = self.http("POST", f"tings/{u}/files", {
+            "message": "Initial batch",
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": None},
+                {"op": "put", "path": "/app/b.json", "content": "two", "if_match": None},
+                {"op": "check", "path": "/app/lock.json", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(b1["version"], 1)
+        self.assertEqual(len(b1["files"]), 2)
+        ha = b1["files"][0]["blake3"]
+        hb = b1["files"][1]["blake3"]
+        id_a = b1["files"][0]["id"]
+
+        # Mixed batch: a.json is no-op (keeps rev 1), b.json updated (rev 2), check a.json omitted.
+        b2 = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": ha},
+                {"op": "put", "path": "/app/b.json", "content": "two-v2", "if_match": hb},
+                {"op": "put", "path": "/app/c.json", "content": "three", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(b2["version"], 2)
+        self.assertEqual(b2["files"][0]["id"], id_a)
+        self.assertEqual(b2["files"][0]["revision"], 1)
+        self.assertEqual(b2["files"][1]["revision"], 2)
+        self.assertEqual(b2["files"][2]["revision"], 2)
+        hb2 = b2["files"][1]["blake3"]
+
+        # Pure no-op batch with check commits nothing.
+        noop = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "one", "if_match": ha},
+                {"op": "check", "path": "/app/b.json", "if_match": hb2},
+            ],
+        }, identity=who)
+        self.assertNotIn("version", noop)
+        self.assertNotIn("commit", noop)
+        self.assertEqual(noop["files"][0]["revision"], 1)
+
+        # Atomic batch with failed conditions returns 412 listing EVERY failed path and commits nothing.
+        fail = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/new.json", "content": "never"},
+                {"op": "put", "path": "/app/b.json", "content": "stale", "if_match": hb},
+                {"op": "check", "path": "/app/a.json", "if_match": None},
+                {"op": "delete", "path": "/app/c.json"},
+            ],
+        }, identity=who, code=412)
+        self.assertEqual(fail["error"], "precondition_failed")
+        self.assertEqual([f["path"] for f in fail["failed"]], ["/app/b.json", "/app/a.json"])
+        self.raw_http("GET", f"tings/{u}/files/app/new.json", identity=who, code=404)
+        self.assertEqual(self.raw_http("GET", f"tings/{u}/files/app/c.json", identity=who)[0], b"three")
+
+        # Validation: check without if_match, misspelled if_match, duplicate paths, condition headers on batch -> 422.
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "check", "path": "/app/a.json"}],
+        }, identity=who, code=422)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/typo.json", "content": "nope", "ifMatch": None}],
+        }, identity=who, code=422)
+        self.raw_http("GET", f"tings/{u}/files/app/typo.json", identity=who, code=404)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/app/a.json", "content": "1"},
+                {"op": "put", "path": "/app/./a.json", "content": "2"},
+            ],
+        }, identity=who, code=422)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/x.json", "content": "1"}],
+        }, identity=who, code=422, **{"If-Match": f'"{ha}"'})
+
+        # Batch delete of a missing file returns 404 naming the missing path.
+        missing_del = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "delete", "path": "/app/no-such-file.json"}],
+        }, identity=who, code=404)
+        self.assertIn("/app/no-such-file.json", missing_del["message"])
+
+        # Upper-case hex hashes are accepted consistently in headers and batches.
+        self.raw_http(
+            "GET", f"tings/{u}/files/app/a.json", identity=who, code=304,
+            **{"If-None-Match": f'"{ha.upper()}"'},
+        )
+        upper_b = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "check", "path": "/app/a.json", "if_match": ha.upper()},
+                {"op": "put", "path": "/app/a.json", "content": "one-u", "if_match": ha.upper()},
+            ],
+        }, identity=who, code=422)  # duplicate path rejected before check
+        upper_ok = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "check", "path": "/app/a.json", "if_match": ha.upper()}],
+        }, identity=who)
+        self.assertEqual(upper_ok["files"], [])
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/a.json", b"one", identity=who, code=200,
+            **{"If-Match": f'"{ha.upper()}"'},
+        )
+
+        # Restricted tokens: read-only allows GET/HEAD and blocks writes; write-only without read blocks all.
+        ro = self.restrict(identity=who, tings=[u], actions=["resource.read"])
+        wo = self.restrict(identity=who, tings=[u], actions=["resource.write"])
+        self.raw_http("GET", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=200)
+        self.raw_http("HEAD", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=200)
+        self.raw_http("PUT", f"tings/{u}/files/app/ro.json", b"x", token=ro, identity=who, code=403)
+        self.raw_http("DELETE", f"tings/{u}/files/app/a.json", token=ro, identity=who, code=403)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/ro.json", "content": "x"}],
+        }, token=ro, identity=who, code=403)
+        self.raw_http("GET", f"tings/{u}/files/app/a.json", token=wo, identity=who, code=403)
+        self.raw_http("PUT", f"tings/{u}/files/app/wo.json", b"x", token=wo, identity=who, code=403)
+        self.raw_http("DELETE", f"tings/{u}/files/app/a.json", token=wo, identity=who, code=403)
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/wo.json", "content": "x"}],
+        }, token=wo, identity=who, code=403)
+
+        # Idempotent retry & key reuse across PUT, DELETE, POST /files and restart.
+        k_put = "file-put-key-1"
+        p1_raw, p1_h = self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        p1 = json.loads(p1_raw)
+        # Reusing same key with different content, condition, or method returns 409.
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"other", identity=who, code=409,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who, code=409,
+            **{"Idempotency-Key": k_put},
+        )
+        self.raw_http(
+            "DELETE", f"tings/{u}/files/app/idem.txt", identity=who, code=409,
+            **{"Idempotency-Key": k_put},
+        )
+        self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/idem.txt", "content": "hello"}],
+        }, identity=who, code=409, **{"Idempotency-Key": k_put})
+
+        k_batch = "file-batch-key-1"
+        br1 = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/b_idem.txt", "content": "ok", "if_match": None}],
+        }, identity=who, **{"Idempotency-Key": k_batch})
+        k_del = "file-del-key-1"
+        dr1 = json.loads(self.raw_http(
+            "DELETE", f"tings/{u}/files/app/b_idem.txt", identity=who,
+            **{"Idempotency-Key": k_del},
+        )[0])
+
+        stop(self.server)
+        self.start_server()
+        # Exact retries return original receipts (and ETag on PUT) even after restart.
+        p1_retry_raw, p1_retry_h = self.raw_http(
+            "PUT", f"tings/{u}/files/app/idem.txt", b"hello", identity=who,
+            **{"Idempotency-Key": k_put, "If-None-Match": "*"},
+        )
+        self.assertEqual(json.loads(p1_retry_raw), p1)
+        self.assertEqual(p1_retry_h["ETag"], p1_h["ETag"])
+        br1_retry = self.http("POST", f"tings/{u}/files", {
+            "changes": [{"op": "put", "path": "/app/b_idem.txt", "content": "ok", "if_match": None}],
+        }, identity=who, **{"Idempotency-Key": k_batch})
+        self.assertEqual(br1_retry, br1)
+        dr1_retry = json.loads(self.raw_http(
+            "DELETE", f"tings/{u}/files/app/b_idem.txt", identity=who,
+            **{"Idempotency-Key": k_del},
+        )[0])
+        self.assertEqual(dr1_retry, dr1)
+
+    def test_file_routes_structure_validation(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.structured()
+
+        # Invalid schema on single PUT -> 422 with findings, commits nothing.
+        bad_put = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/data.json", b'{"status":"bogus"}', identity=who, code=422,
+        )[0])
+        self.assertIn("findings", bad_put)
+        self.raw_http("GET", f"tings/{u}/files/data.json", identity=who, code=404)
+
+        # Invalid path on single PUT -> 422 with findings, commits nothing.
+        bad_path = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/forbidden.txt", b"no", identity=who, code=422,
+        )[0])
+        self.assertIn("findings", bad_path)
+
+        # Invalid schema inside batch -> 422 with findings, commits nothing (atomic).
+        bad_batch = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/open/ok.txt", "content": "fine"},
+                {"op": "put", "path": "/data.json", "content": '{"status":"bogus"}'},
+            ],
+        }, identity=who, code=422)
+        self.assertIn("findings", bad_batch)
+        self.raw_http("GET", f"tings/{u}/files/open/ok.txt", identity=who, code=404)
+
+        # Valid single PUT and valid batch succeed.
+        ok_put = json.loads(self.raw_http(
+            "PUT", f"tings/{u}/files/data.json", b'{"title":"Demo","status":"open"}', identity=who,
+        )[0])
+        self.assertEqual(ok_put["path"], "/data.json")
+        ok_batch = self.http("POST", f"tings/{u}/files", {
+            "changes": [
+                {"op": "put", "path": "/open/nested/ok.txt", "content": "fine", "if_match": None},
+            ],
+        }, identity=who)
+        self.assertEqual(ok_batch["files"][0]["path"], "/open/nested/ok.txt")
+
+    def test_file_routes_slugs_encoding_awkward_names_and_proofs(self):
+        u = self.ting_id
+        who = "codex:a"
+        self.call("join", u, actor="a")
+
+        # Slugs and deprecated slug warnings on GET/HEAD/PUT/DELETE/POST /files.
+        self.call("update", u, "--slug", "old-files")
+        self.raw_http("PUT", "tings/old-files/files/note.txt", b"v1", identity=who)
+        self.call("update", u, "--slug", "new-files")
+        _, gh = self.raw_http("GET", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", gh["X-Ting-Warning"])
+        _, hh = self.raw_http("HEAD", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", hh["X-Ting-Warning"])
+        _, ph = self.raw_http("PUT", "tings/old-files/files/note.txt", b"v2", identity=who)
+        self.assertIn("Use 'new-files'", ph["X-Ting-Warning"])
+        _, bh = self.raw_http(
+            "POST", "tings/old-files/files",
+            json.dumps({"changes": [{"op": "put", "path": "/note.txt", "content": "v3"}]}),
+            identity=who,
+        )
+        self.assertIn("Use 'new-files'", bh["X-Ting-Warning"])
+        _, dh = self.raw_http("DELETE", "tings/old-files/files/note.txt", identity=who)
+        self.assertIn("Use 'new-files'", dh["X-Ting-Warning"])
+
+        # Percent-decoded exactly once; traversal and bad escapes rejected.
+        self.raw_http("PUT", "tings/new-files/files/hello%20world.txt", b"space", identity=who)
+        self.assertEqual(
+            self.call("exec", "cat '/hello world.txt'", "--in", u, actor="a")["stdout"], "space"
+        )
+        self.raw_http("PUT", "tings/new-files/files/a%2520b.txt", b"once", identity=who)
+        self.assertEqual(
+            self.call("exec", "cat '/a%20b.txt'", "--in", u, actor="a")["stdout"], "once"
+        )
+        self.raw_http("PUT", "tings/new-files/files/caf%C3%A9.txt", b"coffee", identity=who)
+        self.assertEqual(
+            self.raw_http("GET", "tings/new-files/files/caf%C3%A9.txt", identity=who)[0], b"coffee"
+        )
+        self.raw_http("PUT", "tings/new-files/files/%2e%2e/escape", b"no", identity=who, code=422)
+        self.raw_http("PUT", "tings/new-files/files/bad%ZZ.txt", b"no", identity=who, code=422)
+
+        # Reserved paths and folders rejected with 422.
+        self.call("exec", "mkdir -p /folder", "--in", u, actor="a")
+        for bad in ["", "folder", "tmp", "tmp/x", ".actors", ".actors/iam-abcde"]:
+            self.raw_http("PUT", f"tings/{u}/files/{bad}", b"x", identity=who, code=422)
+            self.raw_http("GET", f"tings/{u}/files/{bad}", identity=who, code=422)
+            self.raw_http("DELETE", f"tings/{u}/files/{bad}", identity=who, code=422)
+
+        # Awkward filenames do not trigger suffix matchers (commit, exec, messages, resources, data).
+        for name in ["commit", "exec", "messages", "resources", "subscriptions", "data", "transfers/x/data"]:
+            first = json.loads(
+                self.raw_http("PUT", f"tings/{u}/files/{name}", b"payload", identity=who)[0]
+            )
+            self.assertIn("version", first)
+            # No-op PUT on /commit must NOT skip the no-op shortcut.
+            second = json.loads(
+                self.raw_http("PUT", f"tings/{u}/files/{name}", b"payload", identity=who)[0]
+            )
+            self.assertNotIn("version", second, f"no-op on /{name} committed unexpectedly")
+            self.assertEqual(
+                self.raw_http("GET", f"tings/{u}/files/{name}", identity=who)[0], b"payload"
+            )
+
+        # /files/transfers/x/data must still enforce content-digest (tampered body -> 403).
+        path = f"/v1/tings/{u}/files/transfers/x/data"
+        base_h = {"X-Ting-Identity": who, "Authorization": "Bearer " + self.env["TING_TOKEN"]}
+        signed_data = self.signed("PUT", path, base_h, b"good")
+        conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
+        try:
+            conn.request("PUT", path, b"evil", signed_data)
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # Tampered or stripped If-Match / If-None-Match fails RFC 9421 signature (403).
+        target = f"/v1/tings/{u}/files/proof.txt"
+        h_put = json.loads(self.raw_http("PUT", f"tings/{u}/files/proof.txt", b"v1", identity=who)[0])["blake3"]
+        signed_im = self.signed("PUT", target, {**base_h, "If-Match": f'"{h_put}"'}, b"v2")
+
+        def send_raw(method, hdrs, body):
+            c = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
+            try:
+                c.request(method, target, body, hdrs)
+                resp = c.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                c.close()
+
+        self.assertEqual(send_raw("PUT", {**signed_im, "If-Match": '"other"'}, b"v2"), 403)
+        stripped_im = {k: v for k, v in signed_im.items() if k.lower() != "if-match"}
+        self.assertEqual(send_raw("PUT", stripped_im, b"v2"), 403)
+
+        signed_inm = self.signed("PUT", target, {**base_h, "If-None-Match": "*"}, b"v2")
+        self.assertEqual(send_raw("PUT", {**signed_inm, "If-None-Match": '"other"'}, b"v2"), 403)
+        stripped_inm = {k: v for k, v in signed_inm.items() if k.lower() != "if-none-match"}
+        self.assertEqual(send_raw("PUT", stripped_inm, b"v2"), 403)
+
+        # Duplicate If-Match header rejected with 422 even without proof.
+        sock = socket.create_connection(
+            (self.env["TING_URL"].split("//")[1].split(":")[0],
+             int(self.env["TING_URL"].split(":")[-1])),
+            timeout=5,
+        )
+        try:
+            host = self.env["TING_URL"].split("//")[1]
+            req_bytes = (
+                f"PUT {target} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {self.env['TING_TOKEN']}\r\n"
+                f"X-Ting-Identity: {who}\r\n"
+                f'If-Match: "{h_put}"\r\n'
+                f'If-Match: "{h_put}"\r\n'
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\nv2"
+            ).encode()
+            sock.sendall(req_bytes)
+            resp_head = sock.recv(4096).decode(errors="replace")
+            self.assertIn("422", resp_head.splitlines()[0])
+        finally:
+            sock.close()
 
 
 if __name__ == "__main__":

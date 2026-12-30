@@ -11,6 +11,8 @@ mod stream;
 use blob::FileData;
 pub(crate) use stream::{Transfers, control, raw};
 mod commit;
+mod files;
+pub(crate) use files::file;
 mod history;
 mod ops;
 mod shell;
@@ -616,6 +618,14 @@ impl Tree {
 pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result {
     if kind == "messages" {
         policy::require(req.auth.policy.actions.allows("message.send"))?;
+    } else if kind == "files" {
+        if req.if_match.is_some() || req.if_none_match.is_some() {
+            return Err(invalid("Use per-change if_match in batch requests"));
+        }
+        policy::require(
+            req.auth.policy.actions.allows("resource.read")
+                && req.auth.policy.actions.allows("resource.write"),
+        )?;
     } else {
         policy::require(req.auth.policy.actions.allows("resource.read"))?;
     }
@@ -629,11 +639,14 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
     }
     let mut tree = Tree::open(app, req, ting, a, read_only)?;
     if let Some(saved) = tree.receipt(&tree.db, req)? {
+        tree.db.execute_batch("ROLLBACK")?;
+        app.workers.recycle(tree.ting, tree.db);
         return Ok(saved);
     }
     let v = match kind {
         "exec" => return shell::run(tree, req),
         "copy" => tree.transfer(&req.body)?,
+        "files" => tree.file_batch(&req.body)?,
         "subscriptions" => tree.change(
             serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
         )?,
