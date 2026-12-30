@@ -12,7 +12,7 @@
 #                required status checks does not get in the way. The version in
 #                main's Cargo.toml is the floor; tags carry the real release number.
 #
-# Inputs: BEFORE (github.event.before), GITHUB_SHA, GITHUB_OUTPUT (optional).
+# Inputs: BEFORE (github.event.before), GITHUB_SHA, GH_TOKEN, GITHUB_OUTPUT (optional).
 set -euo pipefail
 
 : "${GITHUB_SHA:?}"
@@ -32,6 +32,26 @@ git fetch --quiet --tags origin "$BRANCH"
 # This also keeps a stale run from tagging old code with a newer version.
 if [[ "$(git rev-parse "origin/$BRANCH")" != "$GITHUB_SHA" ]]; then
   notice "$BRANCH moved past $GITHUB_SHA; the run for the newer commit will release it."
+  exit 0
+fi
+
+# A rerun of a run that already tagged this commit: finish that release
+# instead of cutting another one.
+existing=$(git tag -l 'v*' --points-at "$GITHUB_SHA" | head -n1)
+if [[ -z "$existing" ]]; then
+  for t in $(git tag -l 'v*' --contains "$GITHUB_SHA"); do
+    if [[ "$(git rev-parse "$t^{commit}^" 2>/dev/null)" == "$GITHUB_SHA" ]]; then existing=$t; break; fi
+  done
+fi
+if [[ -n "$existing" ]]; then
+  if gh release view "$existing" >/dev/null 2>&1; then
+    notice "$GITHUB_SHA is already released as $existing."
+  elif [[ -n "$(gh run list --workflow release.yml --branch "$existing" --limit 1 --json databaseId --jq '.[].databaseId')" ]]; then
+    notice "$existing was tagged and its Release run exists; rerun that run if it failed."
+  else
+    echo "$existing was tagged but never started: starting it"
+    echo "tag=$existing" >> "$OUT"
+  fi
   exit 0
 fi
 
@@ -79,8 +99,10 @@ rest, n = re.subn(r'(?m)^(version\s*=\s*)"[^"]*"', lambda m: f'{m.group(1)}"{new
 assert n == 1, "no workspace version"
 open(path, "w").write(head + sep + rest)
 PY
-cargo update --workspace --offline
-cargo metadata --locked --offline --format-version 1 --no-deps > /dev/null
+# Not --offline: a fresh runner has no registry or git dependency cache.
+# --workspace only moves the workspace members; every other entry stays locked.
+cargo update --workspace
+cargo metadata --locked --format-version 1 > /dev/null
 [[ "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')" == "$next" ]]
 
 # A commit that only exists under the tag, on top of the tested commit.
