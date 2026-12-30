@@ -1087,6 +1087,7 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
 
     def test_owner_who_left_before_publication_gets_no_copy(self):
         a, b = self.owner_setup()
+        self.activate("b")  # recently active, so only the current join can disqualify
         self.call("leave", self.ting_id, actor="b")
         sent = self.send("/doc", "after leaving")
         self.assertEqual(sent["notified"]["count"], 0)
@@ -1102,6 +1103,24 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.call("meta", "/second", "--owner", b, "--in", self.ting_id, actor="a")
         event = self.call("feed", "poll", "--wait", "0", actor="b")["events"][0]
         self.assertEqual(event["because"], "you own /doc (system rule)")
+
+    def test_receipt_and_owner_reason_follow_staged_effects_in_one_exec(self):
+        a, b = self.owner_setup()
+        c = self.call("join", self.ting_id, actor="c")["actor_id"]
+        # A workflow assigned earlier in the same script is part of the audience.
+        out = self.call("exec", f"ting workflow start /doc --assign {c}; ting --json send --to /doc --tldr hi",
+                        "--in", self.ting_id, actor="a")
+        self.assertEqual(out["exit_code"], 0, out)
+        receipt = json.loads(out["stdout"].strip().splitlines()[-1])["notified"]
+        self.assertEqual(sorted(x["id"] for x in receipt["actors"]), sorted([b, c]))
+        got = self.call("feed", "poll", "--wait", "0", actor="c")["events"]
+        self.assertIn("hi", [e["tldr"] for e in got])
+        # Ownership moved later in the same script does not change the reason.
+        self.call("exec", f"ting send --to /doc --tldr two; ting meta /doc --owner {c}",
+                  "--in", self.ting_id, actor="a")
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        two = [e for e in events if e["tldr"] == "two"][0]
+        self.assertEqual(two["because"], "you own /doc (system rule)")
 
     def test_selector_free_join_and_connect_are_refused_by_the_server(self):
         self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
@@ -2078,6 +2097,14 @@ PY""")
             "remote": "https://example.com/org/repo.git", "path": "docs/a.md",
             "sha": sha, "branch": "main", "dirty": False})
         self.assertNotIn("s3cret", json.dumps(meta))
+        # A reader restricted from seeing the uploader never learns its id.
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        narrow = self.restrict(identity="codex:b", tings=[self.ting_id],
+                               actions=["resource.read"], users=[b])
+        seen = self.call("meta", "/a.md", "--in", self.ting_id, actor="b", env={"TING_TOKEN": narrow})
+        self.assertNotIn(a, json.dumps(seen))
+        self.assertNotIn("by", json.loads(seen["fields"]["provenance"]))
+        self.assertNotIn("by", seen["provenance"])
         text = self.text("meta", "/a.md", actor="a").stdout
         self.assertRegex(text, rf"Uploaded     by .*\({a}\) from {re.escape(host)}, git: https://example.com/org/repo.git docs/a.md@{sha[:8]}, branch main\n")
         self.assertNotIn("(dirty)", text)

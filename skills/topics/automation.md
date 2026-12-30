@@ -53,10 +53,10 @@ definition and start explicitly. Paused events stay skipped. Preview
 
 | Field | Meaning |
 | --- | --- |
-| `type`, `id`, `seq` | Event type such as `message`, `resource.written` or `workflow.completed`, its ID and ledger sequence |
+| `type`, `id`, `seq` | Event type such as `message`, `resource.updated` or `workflow.completed`, its ID and ledger sequence |
 | `ting`, `reference`, `created_ms` | Ting ID, `ting.id` reference and time in milliseconds |
 | `actor` (also `sender`) | Identity that caused it. `automation-res-…` for an automation, `system` for the engine |
-| `tldr`, `body` | `tldr` is the summary of messages, resource writes and workflow changes, and null on other events. `body` is null unless the event is a message with a body. `has_body` says whether one exists |
+| `tldr`, `body` | `tldr` is the summary of messages, resource changes, workflow changes and automation events, and may be null. `body` is null unless the event is a message with a body. `has_body` says whether one exists |
 | `to` | Actors the sender addressed explicitly. Empty when none, which is usual for resource posts, but a resource post may also address actors |
 | `thread_id`, `reply_to` | Thread root ID and the parent reference. A root message's `thread_id` is its own ID and `reply_to` is null. Both are null on non-message events |
 | `resources` | `[{id, reference}]` on events that carry a summary and target resources (posts, writes, workflow changes). The key is absent on other events, so use `targets`, which is always present |

@@ -10,7 +10,7 @@ pub(super) enum Effect {
     Send {
         mid: String,
         direct: Set<String>,
-        owners: Set<String>,
+        owners: Map<String, String>,
         resources: Set<String>,
         tldr: String,
         body: Option<String>,
@@ -363,28 +363,14 @@ impl Tree {
                         )?
                         .execute(params![seq, actor])?;
                     }
-                    for actor in owners {
+                    for (actor, via) in owners {
                         // An owner who left meanwhile is skipped, not an error.
-                        // The rule keeps the qualifying target at publication.
+                        // The rule keeps the target that qualified at send time.
                         if self.current_member(reg, actor) {
-                            let mut via = None;
-                            for rid in resources {
-                                let owner: Option<String> = tx
-                                    .prepare_cached(
-                                        "SELECT meta->>'owner' FROM resources WHERE id=?",
-                                    )?
-                                    .query_row(params![rid], |r| r.get(0))
-                                    .optional()?
-                                    .flatten();
-                                if owner.as_deref() == Some(actor.as_str()) {
-                                    via = Some(Self::live(tx, rid)?);
-                                    break;
-                                }
-                            }
                             tx.prepare_cached(
                                 "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
                             )?
-                            .execute(params![seq, actor, format!("owner:{}", via.unwrap_or_default())])?;
+                            .execute(params![seq, actor, format!("owner:{via}")])?;
                         }
                     }
                     for rid in resources {

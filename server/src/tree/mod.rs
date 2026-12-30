@@ -550,16 +550,25 @@ impl Tree {
     ) -> Result<Value> {
         for rid in resources {
             let path = self.resolve(rid)?;
+            // Pin the subscription view so a concurrent change fails the commit.
+            if self.subscription_snapshot.get().is_none() {
+                self.subscription_snapshot
+                    .set(Some(Self::subscription_seq(&self.db)?));
+            }
             let found = strings(
                 &self.db,
                 "SELECT s.actor FROM subscriptions s WHERE s.end_seq IS NULL
                     AND ting_accepts(s.filters,'message')
-                    AND (s.target=?1 OR (s.glob=0 AND s.target=?2) OR (s.glob=1 AND ting_match(s.target,?2)))
-                 UNION SELECT w.assignee FROM workflow_versions w WHERE w.resource=?1
-                    AND w.next_seq IS NULL AND NOT w.terminal AND w.assignee IS NOT NULL",
+                    AND (s.target=?1 OR (s.glob=0 AND s.target=?2) OR (s.glob=1 AND ting_match(s.target,?2)))",
                 params![rid, path],
             )?;
             who.extend(found);
+            // The assignment as staged so far in this operation, not the stored one.
+            if let Some(r) = self.active_work(rid)?
+                && let Some(a) = r.assignee
+            {
+                who.insert(a);
+            }
         }
         who.remove(&self.actor);
         let reg = self.app.db()?;
@@ -604,7 +613,7 @@ impl Tree {
         let mid = id("msg-", 12);
         let mut direct = Set::new();
         let mut resources = Set::new();
-        let mut owners = Set::new();
+        let mut owners: Map<String, String> = Map::new();
         let mut thread = mid.clone();
         let mut parent = None;
         if let Some(reference) = &mut reply {
@@ -629,7 +638,9 @@ impl Tree {
                 policy::require(self.policy.actions.allows("resource.read"))?;
                 let path = self.resolve(&rid)?;
                 let node = self.node(&path)?;
-                owners.insert(node.meta["owner"].as_str().unwrap_or_default().to_owned());
+                owners
+                    .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
+                    .or_insert(path.clone());
                 resources.insert(node.id);
             }
             parent = Some(p);
@@ -648,7 +659,9 @@ impl Tree {
                         return Err(invalid("Use an IAM address for actors"));
                     }
                     let node = self.node(&path)?;
-                    owners.insert(node.meta["owner"].as_str().unwrap_or_default().to_owned());
+                    owners
+                        .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
+                        .or_insert(path.clone());
                     resources.insert(node.id);
                 }
             }
@@ -668,9 +681,9 @@ impl Tree {
         // Owners hear about messages on their resources without a subscription.
         // Only a live ting member the sender may address qualifies, and only
         // when the owner's own credential can read resources at delivery.
-        let owners: Set<String> = owners
+        let owners: Map<String, String> = owners
             .into_iter()
-            .filter(|o| {
+            .filter(|(o, _)| {
                 valid(o, "iam-", 5)
                     && *o != self.actor
                     && !direct.contains(o)
@@ -678,7 +691,7 @@ impl Tree {
                     && self.app.db().is_ok_and(|reg| self.current_member(&reg, o))
             })
             .collect();
-        let who: Set<String> = direct.iter().chain(owners.iter()).cloned().collect();
+        let who: Set<String> = direct.iter().chain(owners.keys()).cloned().collect();
         let notified = self.audience(&resources, &direct, who)?;
         let mut result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
         result["notified"] = notified;
