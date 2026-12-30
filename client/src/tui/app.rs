@@ -233,6 +233,7 @@ pub struct App {
     view_opened_gen: HashMap<String, u64>,
     views_generation: u64,
     view_retry_at: Option<Instant>,
+    transient_closed_views: Vec<String>,
     older_retry_at: Option<Instant>,
 }
 
@@ -291,6 +292,7 @@ impl App {
             view_opened_gen: HashMap::new(),
             views_generation: 0,
             view_retry_at: None,
+            transient_closed_views: Vec::new(),
             older_retry_at: None,
         };
         app.tree_rows = app.model.flatten_tree(&app.expanded);
@@ -439,7 +441,10 @@ impl App {
             && now >= deadline
         {
             self.view_retry_at = None;
-            self.sync_views_force();
+            for view_id in self.transient_closed_views.drain(..) {
+                self.last_views.remove(&view_id);
+            }
+            self.sync_views();
             changed = true;
         }
         if let Some(deadline) = self.older_retry_at
@@ -588,8 +593,12 @@ impl App {
                     .collect();
                 let active_chat_id = self.canvas_target.chat_view_id();
                 let effect = self.model.apply_changes(&filtered, &active_chat_id);
-                if effect.transient_view_closed && self.view_retry_at.is_none() {
-                    self.view_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                if !effect.transient_closed_views.is_empty() {
+                    self.transient_closed_views
+                        .extend(effect.transient_closed_views);
+                    if self.view_retry_at.is_none() {
+                        self.view_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
                 if effect.tings_changed {
                     self.resolve_active_ting();
@@ -859,10 +868,11 @@ impl App {
         self.pending_select = None;
         self.notice = None;
         self.view_retry_at = None;
+        self.transient_closed_views.clear();
         self.older_retry_at = None;
         self.tree_rows = self.model.flatten_tree(&self.expanded);
         self.maybe_join_active_ting();
-        self.sync_views_force();
+        self.sync_views();
     }
 
     fn maybe_join_active_ting(&mut self) {
@@ -1920,27 +1930,20 @@ impl App {
         self.load_active_draft();
 
         // Switch chat view cleanly and reset scroll to bottom.
-        let mut cleared_view = false;
         let new_view_id = self.canvas_target.chat_view_id();
         if self.model.chat.view_id != new_view_id {
             self.model.chat.reset(new_view_id);
             self.chat_scroll.reset();
             self.older_retry_at = None;
-            cleared_view = true;
         }
         // Reset file view state & scroll for the newly opened target.
         let new_file_id = self.canvas_target.file_view_id();
         if self.model.file.view_id != new_file_id {
             self.model.file.reset(new_file_id);
             self.file_scroll.reset();
-            cleared_view = true;
         }
         self.notice = None;
-        if cleared_view {
-            self.sync_views_force();
-        } else {
-            self.sync_views();
-        }
+        self.sync_views();
         true
     }
 
@@ -2215,22 +2218,14 @@ impl App {
     }
 
     pub fn sync_views(&mut self) {
-        self.sync_views_inner(false);
-    }
-
-    pub fn sync_views_force(&mut self) {
-        self.sync_views_inner(true);
-    }
-
-    fn sync_views_inner(&mut self, force: bool) {
         let active_folders: BTreeSet<String> = self.active_folder_views().into_iter().collect();
         self.model.retain_folders(&active_folders);
         let views = self.compute_views();
-        if force || views != self.last_views {
+        if views != self.last_views {
             self.views_generation = self.views_generation.wrapping_add(1);
             let gen_now = self.views_generation;
             for (k, v) in &views {
-                if force || self.last_views.get(k) != Some(v) {
+                if self.last_views.get(k) != Some(v) {
                     self.view_opened_gen.insert(k.clone(), gen_now);
                 }
             }
@@ -3106,5 +3101,53 @@ mod tests {
         let future = Instant::now() + Duration::from_secs(10);
         app.tick(future);
         assert!(app.older_retry_at.is_none());
+    }
+
+    #[test]
+    fn opening_node_in_canvas_does_not_drop_in_flight_tree_updates() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let root_gen = app.view_opened_gen["folder:/"];
+
+        // Select `/design` (index 1 in tree_rows) and expand it.
+        let t0 = Instant::now();
+        app.on_key(key(KeyCode::Down), t0);
+        assert_eq!(app.selected_path, "/design");
+        app.on_key(key(KeyCode::Right), t0);
+        let design_gen = app.view_opened_gen["folder:/design"];
+        assert!(design_gen > root_gen);
+
+        // Now open `/design` in the canvas (advancing `views_generation` for the new chat view).
+        assert!(app.open_selected_in_canvas());
+        assert!(app.views_generation > design_gen);
+
+        // 1) Deliver `/design`'s snapshot stamped with the expansion generation.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(design_gen),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/design",
+                "snapshot": [{"id": "res-notes", "path": "/design/notes.txt", "kind": "file", "messages": {"count": 0}}],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        // 2) Deliver an update for `folder:/` stamped with the still-older root generation.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(root_gen),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/",
+                "upsert": [{"id": "res-added", "path": "/added.txt", "kind": "file", "messages": {"count": 0}}]
+            })],
+            warnings: vec![],
+        });
+
+        assert!(
+            app.model
+                .find_resource_by_path("/design/notes.txt")
+                .is_some()
+        );
+        assert!(app.model.find_resource_by_path("/added.txt").is_some());
     }
 }

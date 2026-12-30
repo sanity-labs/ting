@@ -509,7 +509,7 @@ pub struct BatchEffect {
     pub tree_changed: bool,
     pub chat_snapshot: bool,
     pub chat_appended: usize,
-    pub transient_view_closed: bool,
+    pub transient_closed_views: Vec<String>,
 }
 
 impl Model {
@@ -576,7 +576,7 @@ impl Model {
                 continue;
             };
             if change["closed"] == true && change["error"].as_str() == Some("unavailable") {
-                effect.transient_view_closed = true;
+                effect.transient_closed_views.push(view.to_owned());
             }
             if view == VIEW_TINGS {
                 apply_state_vec(
