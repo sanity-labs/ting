@@ -296,6 +296,8 @@ fn display(v: &Value) {
         }
     } else if v["reference"].is_string() {
         println!("{}", text(&v["reference"]))
+    } else if let Some(destination) = v["destination"].as_str() {
+        println!("Saved to {}", ting_skills::escape(destination))
     } else if v["title"].is_string() {
         println!(
             "{}{}{}  {}  {}  {}",

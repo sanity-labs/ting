@@ -263,7 +263,93 @@ fn workflow_line(r: &Value) -> String {
     )
 }
 
+fn is_meta(v: &Value) -> bool {
+    v["path"].is_string()
+        && v["revision"].is_number()
+        && v["fields"].is_object()
+        && matches!(v["kind"].as_str(), Some("file" | "folder"))
+}
+fn meta(v: &Value) -> String {
+    let s = |k: &str| crate::escape(v[k].as_str().unwrap_or_default());
+    let mut out = format!(
+        "{}  {}  {}  rev {} (content {})",
+        s("path"),
+        s("id"),
+        s("kind"),
+        v["revision"],
+        v["content_revision"]
+    );
+    if let Some(size) = v["size"].as_u64() {
+        out += &format!("  {size} bytes")
+    }
+    out += &format!(
+        "\nOwner        {}\nCreator      {}",
+        s("owner"),
+        s("creator")
+    );
+    out += "\nWorkflow     ";
+    match v["workflow"].as_object() {
+        Some(w) => {
+            let f = |k: &str| crate::escape(w.get(k).and_then(Value::as_str).unwrap_or_default());
+            out += &format!("{}  {}  {}", f("id"), f("state"), f("assignee"))
+                .trim_end()
+                .to_owned()
+        }
+        None => out += "none",
+    }
+    if let Some(flags) = v["flags"].as_object().filter(|f| !f.is_empty()) {
+        for (name, flag) in flags {
+            out += &format!(
+                "\nFlags        {}  rev {}  by {}",
+                crate::escape(name),
+                flag["revision"],
+                crate::escape(flag["actor"].as_str().unwrap_or_default())
+            )
+        }
+    } else {
+        out += "\nFlags        none"
+    }
+    let fields: Vec<_> = v["fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, val)| {
+            format!(
+                "{}={}",
+                crate::escape(k),
+                crate::escape(val.as_str().unwrap_or(&val.to_string()))
+            )
+        })
+        .collect();
+    out += &format!(
+        "\nFields       {}",
+        if fields.is_empty() {
+            "none".into()
+        } else {
+            fields.join(" ")
+        }
+    );
+    let subscribers: Vec<_> = v["subscribers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| crate::escape(&x.as_str().map_or_else(|| x.to_string(), str::to_owned)))
+        .collect();
+    out += &format!(
+        "\nSubscribers  {}\n",
+        if subscribers.is_empty() {
+            "(none)".into()
+        } else {
+            subscribers.join(", ")
+        }
+    );
+    out
+}
+
 pub fn render(v: &Value) -> String {
+    if is_meta(v) {
+        return meta(v);
+    }
     if v["command"].is_string() {
         return format!("{}\n", v["description"].as_str().unwrap_or(""));
     }
@@ -333,4 +419,30 @@ pub struct Entry {
     pub dir: bool,
     pub size: Option<u64>,
     pub digest: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn meta_renders_as_text() {
+        let v = json!({"path":"/a.md","id":"res-abc","kind":"file","revision":3,"content_revision":1,
+            "size":3,"owner":"Kite (iam-1)","creator":"Kite (iam-1)","workflow":null,
+            "flags":{"approved":{"actor":"iam-1","revision":1,"at":5}},
+            "fields":{"title":"X"},"subscribers":[]});
+        let text = render(&v);
+        assert!(!text.starts_with('{'));
+        assert!(text.starts_with("/a.md  res-abc  file  rev 3 (content 1)  3 bytes\n"));
+        for line in [
+            "Owner        Kite (iam-1)",
+            "Workflow     none",
+            "Flags        approved  rev 1  by iam-1",
+            "Fields       title=X",
+            "Subscribers  (none)",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
 }

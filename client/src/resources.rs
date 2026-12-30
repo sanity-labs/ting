@@ -76,7 +76,32 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             "Workflow file exceeds 65536 bytes. Use ting cp and then ting workflow start."
         );
     }
+    let flag = match &op {
+        Action::Flag {
+            target,
+            name,
+            clear,
+        } => Some((target.clone(), name.clone(), *clear)),
+        _ => None,
+    };
+    let scripts = matches!(op, Action::Scripts { command: None });
     let v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    if !json && let Some((target, name, clear)) = flag {
+        let (target, name) = (ting_skills::escape(&target), ting_skills::escape(&name));
+        let path = v["path"].as_str().map_or(target, ting_skills::escape);
+        if clear {
+            println!("Cleared flag {name} on {path}.")
+        } else {
+            println!(
+                "Flagged {name} on {path} at content revision {}.",
+                v["content_revision"]
+            )
+        }
+        return Ok(());
+    }
+    if !json && scripts && v["items"].as_array().is_some_and(Vec::is_empty) {
+        eprintln!("No custom commands. See ting skill resources.")
+    }
     if json {
         println!(
             "{}",
