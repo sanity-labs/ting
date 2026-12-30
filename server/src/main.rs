@@ -9,6 +9,7 @@ mod query;
 mod restricted;
 mod router;
 mod sessions;
+mod shutdown;
 mod slugs;
 mod tree;
 mod workers;
@@ -98,6 +99,7 @@ struct App {
     transfers: tree::Transfers,
     dispatch: Arc<Semaphore>,
     automations: tree::automation::Scheduler,
+    shutdown: shutdown::Shutdown,
 }
 impl App {
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -290,6 +292,9 @@ fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long SIGTERM waits for in-flight work before exiting anyway.
+const DRAIN: Duration = Duration::from_secs(30);
+
 #[tokio::main]
 async fn serve(args: Cli) -> anyhow::Result<()> {
     let token = std::env::var("TING_ADMIN_TOKEN").unwrap_or_default();
@@ -340,6 +345,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         transfers: Default::default(),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
+        shutdown: Default::default(),
     };
     identity::recover(&app)
         .map_err(|e| anyhow::anyhow!("Cannot finish identity closure: {e:?}"))?;
@@ -368,7 +374,8 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     app.automations
         .start(&app, live_tings)
         .map_err(|e| anyhow::anyhow!("Automation recovery: {e:?}"))?;
-    app.transfers.start(&app.workers)?;
+    app.transfers.start(&app.workers, app.shutdown.clone())?;
+    let (shutdown, waits) = (app.shutdown.clone(), app.waits.clone());
     let router = Router::new()
         .route(
             "/v1/tings/{ting}/transfers/{id}/data",
@@ -392,7 +399,25 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!("tingd listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    let stop = shutdown.clone();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        shutdown::signal().await;
+        eprintln!("tingd shutting down, draining for up to {DRAIN:?}");
+        stop.begin();
+        waits.all();
+    });
+    let drain = async {
+        server.await?;
+        shutdown.drained().await;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = drain => r?,
+        _ = async {
+            shutdown.wait().await;
+            tokio::time::sleep(DRAIN).await
+        } => eprintln!("tingd drain deadline passed, exiting"),
+    }
     Ok(())
 }
 

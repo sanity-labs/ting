@@ -33,6 +33,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         transfers: Default::default(),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
+        shutdown: Default::default(),
     };
     app.workers.initialize(TING_ID, Some(A)).unwrap();
     let mut req = Call::test(&app);

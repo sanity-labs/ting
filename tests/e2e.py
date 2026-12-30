@@ -7,11 +7,13 @@ import os
 import secrets
 import shutil
 import select
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import re
 import time
 import unittest
@@ -350,6 +352,33 @@ class Ting(AutomationTests, unittest.TestCase):
             return value
         finally:
             conn.close()
+
+    def test_sigterm_drains_long_polls_and_exits(self):
+        self.call("join", self.ting_id, actor="b")
+        self.call("feed", "poll", "--wait", "0", actor="b")
+        token = self.restrict(identity="codex:b", tings=[self.ting_id], actions=["message.send"])
+        self.assertIsNone(self.http("GET", "feed/poll?after=0&wait=0", token=token))
+        result = {}
+
+        def poll():
+            started = time.monotonic()
+            result["value"] = self.http("GET", "feed/poll?after=0&wait=5", token=token)
+            result["elapsed"] = time.monotonic() - started
+
+        waiter = threading.Thread(target=poll)
+        waiter.start()
+        time.sleep(0.5)
+        started = time.monotonic()
+        self.server.send_signal(signal.SIGTERM)
+        waiter.join(6)
+        self.assertIsNone(result.get("value", "missing"))
+        self.assertLess(result["elapsed"], 3)
+        self.assertEqual(self.server.wait(timeout=5), 0)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("shutting down", self.server.stderr.read().decode())
+        # The data directory lock is released for the next process.
+        self.start_server()
+        self.assertIsNone(self.http("GET", "feed/poll?after=0&wait=0", token=token))
 
     def restrict(self, **manifest):
         return self.http("POST", "tokens/restrict", manifest)["token"]

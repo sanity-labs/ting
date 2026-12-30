@@ -110,6 +110,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         transfers: Default::default(),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(1)),
+        shutdown: Default::default(),
     };
     let ting = "t-12345";
     let who = "iam-abcde";

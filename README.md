@@ -300,6 +300,8 @@ ting token revoke-all
 
 Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leases. New user tokens can reconnect with the original identity keys. Stop the local example with `kill "$server_pid"`.
 
+On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
+
 The daemon upgrades registry schema 10 to 11 on startup, preserving existing tings and joins. Older registries require a fresh directory. Per-ting databases remain at schema 11. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
