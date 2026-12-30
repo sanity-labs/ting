@@ -37,6 +37,8 @@ ting cp -r :/design ./snapshot
 
 Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
 
+Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for a review gate, grants and log tailing.
+
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
 
 `ting cp` [streams files](design/large-files.md) between hosts and tings. Use `ting cp - :/clip.mp4 < clip.mp4` for stdin or `ting cp --at 42 :/clip.mp4 - > prior.mp4` for a historical download. A recursive upload publishes atomically. Local downloads install each verified file separately. Upload limits are 1 TiB, 8,192 entries and 8 MiB of inline text.
@@ -327,6 +329,10 @@ Each run connects 1,000 actors, races two claimants on each of 5,000 tasks,
 hands off work, posts review notes, completes tasks and checks 30,000 pushes.
 Incorrect outcomes or any HTTP 503 fail this check. Timing is reported for
 comparison without applying the file workload's thresholds.
+
+### Automation benchmark
+
+Run `cargo build --locked --release` and then `python3 tests/automation_benchmark.py` on an idle multicore host. It checks parallel execution, runs a second handler during a CPU-bound script and measures signed request latency in the same ting. See the [measurements](research/automation-performance.md).
 
 ### Load test
 

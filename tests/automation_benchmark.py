@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.setdefault(
@@ -167,6 +168,25 @@ END""")
     assert max(map(p95, latencies.values())) < min(100, slow["duration_ms"] / 4)
     expected = n * (n - 1) // 2
     assert execute("cat /done-left")["stdout"] == str(expected)
+    # Use a separate signed CLI process so the benchmark client can keep
+    # sending requests while a foreground shell holds its dispatch permit.
+    manual = {k: [] for k in latencies}
+    script = f"monty -c 'x=0\nfor i in range({n}):\n    x+=i\nprint(x)'"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        start = time.perf_counter()
+        shell = pool.submit(t.call, "exec", script, actor="bench")
+        time.sleep(0.05)
+        execute("echo second >/quick")
+        quick = wait(7)[0]
+        assert quick["name"] == "quick" and not shell.done()
+        while not shell.done():
+            probe(len(manual["meta"]), manual)
+            time.sleep(0.003)
+        assert shell.result()["stdout"].strip() == str(expected)
+        manual_ms = (time.perf_counter() - start) * 1000
+    assert len(manual["meta"]) >= 20
+    assert max(map(p95, manual.values())) < min(100, manual_ms / 4)
+
     print(
         json.dumps(
             dict(
@@ -180,6 +200,9 @@ END""")
                 samples_per_operation=i,
                 idle_p95_ms={k: p95(v) for k, v in idle.items()},
                 busy_p95_ms={k: p95(v) for k, v in latencies.items()},
+                manual_ms=round(manual_ms, 1),
+                manual_samples_per_operation=len(manual["meta"]),
+                manual_p95_ms={k: p95(v) for k, v in manual.items()},
             ),
             indent=2,
         )
