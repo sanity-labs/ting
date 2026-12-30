@@ -6,6 +6,7 @@ pub mod composer;
 pub mod markdown;
 pub mod model;
 pub mod net;
+pub mod overlays;
 #[cfg(test)]
 pub mod testing;
 pub mod text;
@@ -21,7 +22,8 @@ use anyhow::{Result, bail};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -116,9 +118,15 @@ fn event_loop(
                         immediate = true;
                     }
                     Event::Paste(text) => {
-                        app.on_paste(&text);
+                        app.on_paste(&text, ev_now);
                         dirty = true;
                         immediate = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        if app.on_mouse(mouse, ev_now) {
+                            dirty = true;
+                            immediate = true;
+                        }
                     }
                     Event::Resize(w, h) => {
                         app.on_resize(w, h);
@@ -159,7 +167,12 @@ impl TerminalGuard {
         install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(e) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(e.into());
         }
@@ -190,7 +203,12 @@ fn restore_terminal() {
     }
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = execute!(
+        stdout,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
 }
 
 fn install_panic_hook() {

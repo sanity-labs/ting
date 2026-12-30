@@ -2,6 +2,8 @@
 //! into a caller-provided `Rect` (never assumes it owns the full terminal).
 
 pub mod chat;
+pub mod file;
+pub mod overlay;
 pub mod tree;
 
 use ratatui::Frame;
@@ -18,6 +20,7 @@ use crate::tui::theme::*;
 pub fn draw(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     app.on_resize(area.width, area.height);
     app.composer.set_palette(*palette);
+    app.layout.clear();
 
     // Paint the whole canvas explicitly so nothing depends on terminal defaults.
     frame.render_widget(
@@ -51,17 +54,26 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
                 Constraint::Min(1),
             ])
             .split(chunks[1]);
+        app.layout.tree_area = panes[0];
+        app.layout.canvas_area = panes[2];
         tree::draw_tree(frame, panes[0], app, palette);
         draw_vertical_rule(frame, panes[1], palette);
         chat::draw_canvas(frame, panes[2], app, palette);
     } else {
         match app.focus {
-            Focus::Tree => tree::draw_tree(frame, chunks[1], app, palette),
-            Focus::Canvas => chat::draw_canvas(frame, chunks[1], app, palette),
+            Focus::Tree => {
+                app.layout.tree_area = chunks[1];
+                tree::draw_tree(frame, chunks[1], app, palette);
+            }
+            Focus::Canvas => {
+                app.layout.canvas_area = chunks[1];
+                chat::draw_canvas(frame, chunks[1], app, palette);
+            }
         }
     }
 
     draw_status_bar(frame, chunks[2], app, palette);
+    overlay::draw_overlay(frame, area, app, palette);
 }
 
 fn draw_too_small(frame: &mut Frame, area: Rect, palette: &Palette) {

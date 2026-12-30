@@ -5,13 +5,16 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::style::Color;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-use crate::tui::app::{App, Focus};
+use crate::tui::app::{App, CanvasView, Focus};
 use crate::tui::net::{IdentityCheck, LeaseStatus, NetEvent};
+use crate::tui::overlays::Overlay;
 use crate::tui::theme::Palette;
 use crate::tui::ui;
 
@@ -310,28 +313,40 @@ fn narrow_80x24_and_50x16_flip_between_tree_and_canvas_in_both_themes() {
                 "{w}x{h} narrow mode should not show divider"
             );
 
-            // Navigate to /design/review.md and open in canvas -> workflow line shown.
+            // Navigate to /design/review.md and open in canvas -> opens in File view with workflow line.
             app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design
             app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design/notes.md
             app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0); // /design/review.md
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
             assert_eq!(app.focus, Focus::Canvas);
+            assert_eq!(app.canvas_view, CanvasView::File);
 
+            let buf_file = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_file);
+            let file_text = lines_of(&buf_file).join("\n");
+            assert!(
+                file_text.contains("/design/review.md"),
+                "{w}x{h} file canvas missing path:\n{file_text}"
+            );
+            assert!(
+                file_text.contains("in progress"),
+                "{w}x{h} file canvas missing workflow state:\n{file_text}"
+            );
+            assert!(
+                file_text.contains("Luca"),
+                "{w}x{h} file canvas missing workflow assignee:\n{file_text}"
+            );
+            assert!(
+                file_text.contains("Loading file"),
+                "{w}x{h} file canvas should show loading before snapshot:\n{file_text}"
+            );
+
+            // Switch to Chat view via `[` -> shows node-specific composer placeholder.
+            app.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), t0);
+            assert_eq!(app.canvas_view, CanvasView::Chat);
             let buf_canvas = render(&mut app, &palette, w, h);
             crate::tui::theme::assert_rgb_buffer(&buf_canvas);
             let canvas_text = lines_of(&buf_canvas).join("\n");
-            assert!(
-                canvas_text.contains("/design/review.md"),
-                "{w}x{h} canvas missing path:\n{canvas_text}"
-            );
-            assert!(
-                canvas_text.contains("in progress"),
-                "{w}x{h} canvas missing workflow state:\n{canvas_text}"
-            );
-            assert!(
-                canvas_text.contains("Luca"),
-                "{w}x{h} canvas missing workflow assignee:\n{canvas_text}"
-            );
             assert!(
                 canvas_text.contains("Message review.md"),
                 "{w}x{h} canvas missing node-specific placeholder:\n{canvas_text}"
@@ -450,4 +465,266 @@ fn scrolled_up_chat_shows_scroll_badge_and_new_indicator() {
     assert!(app.chat_scroll.follow_bottom);
     assert!(bot_text.contains("Brand new arrival"));
     assert!(!bot_text.contains("↓ new"));
+}
+
+#[test]
+fn file_view_renders_markdown_numbered_text_and_binary_metadata_in_both_themes() {
+    let t0 = Instant::now();
+    for palette in [Palette::dark(), Palette::light()] {
+        let mut app = seeded_app(true);
+        // Open /design/review.md (Markdown)
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
+        let view_id = app.canvas_target.file_view_id();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(2),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": view_id,
+                "snapshot": [{
+                    "id": "res-review",
+                    "path": "/design/review.md",
+                    "kind": "file",
+                    "format": "text",
+                    "storage": "inline",
+                    "content": "# Release notes\n\n- Check **examples**\n- Verify `ting tui`"
+                }],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        let buf = render(&mut app, &palette, 120, 40);
+        crate::tui::theme::assert_rgb_buffer(&buf);
+        let text = lines_of(&buf).join("\n");
+        assert!(text.contains("Release notes"), "missing heading:\n{text}");
+        assert!(
+            text.contains("Check examples"),
+            "missing list item:\n{text}"
+        );
+
+        // Plain non-Markdown text gets line numbers (`1 │`).
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(3),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": view_id,
+                "snapshot": [{
+                    "id": "res-review",
+                    "path": "/design/notes.txt",
+                    "kind": "file",
+                    "format": "text",
+                    "storage": "inline",
+                    "content": "alpha\nbeta\ngamma"
+                }],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        let buf_txt = render(&mut app, &palette, 120, 40);
+        crate::tui::theme::assert_rgb_buffer(&buf_txt);
+        let txt_text = lines_of(&buf_txt).join("\n");
+        assert!(
+            txt_text.contains("1 │ alpha"),
+            "missing line numbers:\n{txt_text}"
+        );
+        assert!(
+            txt_text.contains("3 │ gamma"),
+            "missing line 3:\n{txt_text}"
+        );
+
+        // Binary / blob metadata view.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(4),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": view_id,
+                "snapshot": [{
+                    "id": "res-review",
+                    "path": "/design/clip.bin",
+                    "kind": "file",
+                    "format": "binary",
+                    "storage": "blob",
+                    "size": 131072,
+                    "owner": "iam-luca",
+                    "updated_ms": 1_798_640_173_112i64
+                }],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        let buf_bin = render(&mut app, &palette, 120, 40);
+        crate::tui::theme::assert_rgb_buffer(&buf_bin);
+        let bin_text = lines_of(&buf_bin).join("\n");
+        assert!(
+            bin_text.contains("Binary file"),
+            "missing binary label:\n{bin_text}"
+        );
+        assert!(bin_text.contains("128.0 KiB"), "missing size:\n{bin_text}");
+        assert!(bin_text.contains("Luca"), "missing owner:\n{bin_text}");
+    }
+}
+
+#[test]
+fn overlays_render_cleanly_at_120x40_80x24_and_50x16_in_both_themes() {
+    let t0 = Instant::now();
+    for (w, h) in [(120, 40), (80, 24), (50, 16)] {
+        for palette in [Palette::dark(), Palette::light()] {
+            // Quick open with Names + Search error verbatim.
+            let mut app = seeded_app(true);
+            app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL), t0);
+            app.apply_net_event(NetEvent::NamesPage {
+                ting_id: "t-61tyx".into(),
+                generation: 1,
+                items: vec![
+                    json!({"id": "res-spec", "path": "/design/api/spec.md", "kind": "file"}),
+                ],
+                done: true,
+                error: None,
+            });
+            app.on_key(KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE), t0);
+            app.tick(t0 + Duration::from_millis(250));
+            app.apply_net_event(NetEvent::SearchResult {
+                seq: 1,
+                result: Err("unterminated phrase".into()),
+            });
+            let buf_qo = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_qo);
+            let qo_text = lines_of(&buf_qo).join("\n");
+            assert!(
+                qo_text.contains("Quick open"),
+                "{w}x{h} missing Quick open:\n{qo_text}"
+            );
+            assert!(
+                qo_text.contains("Names"),
+                "{w}x{h} missing Names:\n{qo_text}"
+            );
+            assert!(
+                qo_text.contains("Search"),
+                "{w}x{h} missing Search:\n{qo_text}"
+            );
+            assert!(
+                qo_text.contains("unterminated phrase"),
+                "{w}x{h} missing verbatim search error:\n{qo_text}"
+            );
+
+            // Help overlay.
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), t0);
+            app.on_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), t0);
+            let buf_help = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_help);
+            let help_text = lines_of(&buf_help).join("\n");
+            assert!(
+                help_text.contains("Keys"),
+                "{w}x{h} missing Keys:\n{help_text}"
+            );
+
+            // Ting picker overlay.
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), t0);
+            app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL), t0);
+            let buf_tp = render(&mut app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_tp);
+            let tp_text = lines_of(&buf_tp).join("\n");
+            assert!(
+                tp_text.contains("Switch ting"),
+                "{w}x{h} missing Switch ting:\n{tp_text}"
+            );
+
+            // Registration overlay.
+            let mut reg_app = App::new(true, None);
+            reg_app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Unregistered));
+            assert!(matches!(reg_app.overlay, Some(Overlay::Register(_))));
+            let buf_reg = render(&mut reg_app, &palette, w, h);
+            crate::tui::theme::assert_rgb_buffer(&buf_reg);
+            let reg_text = lines_of(&buf_reg).join("\n");
+            assert!(
+                reg_text.contains("Register human identity"),
+                "{w}x{h} missing registration title:\n{reg_text}"
+            );
+            assert!(
+                reg_text.contains("Name (required)"),
+                "{w}x{h} missing Name:\n{reg_text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mouse_clicks_select_tree_toggle_folder_and_switch_view_tabs() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+    let t0 = Instant::now();
+    // Render once at 120x40 to populate layout rects.
+    let _ = render(&mut app, &palette, 120, 40);
+
+    // Click row 2 (/design/notes.md -> index 2: 0='/', 1='/design', 2='/design/notes.md')
+    let tree = app.layout.tree_area;
+    let click_notes = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tree.x + 8,
+        row: tree.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.on_mouse(click_notes, t0));
+    assert_eq!(app.selected_path, "/design/notes.md");
+    assert_eq!(app.canvas_target.path, "/design/notes.md");
+    assert_eq!(app.canvas_view, CanvasView::File);
+
+    // Re-render to get Chat/File tab positions for /design/notes.md, then click Chat tab.
+    let _ = render(&mut app, &palette, 120, 40);
+    let chat_tab = app.layout.chat_tab.expect("chat_tab rect");
+    let click_chat = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chat_tab.x + 1,
+        row: chat_tab.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.on_mouse(click_chat, t0));
+    assert_eq!(app.canvas_view, CanvasView::Chat);
+    assert_eq!(app.focus, Focus::Canvas);
+
+    // Click folder marker on `/design` (row 1, depth 1 -> marker at tree.x + 3).
+    assert!(app.expanded.contains("/design"));
+    let click_marker = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tree.x + 3,
+        row: tree.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.on_mouse(click_marker, t0));
+    assert!(!app.expanded.contains("/design"));
+}
+
+#[test]
+fn untrusted_ansi_and_bidi_sequences_are_stripped_before_drawing() {
+    let palette = Palette::dark();
+    let mut app = seeded_app(true);
+    let t0 = Instant::now();
+    // Inject malicious ANSI escapes & bidi overrides in a file path, sender, tldr and content.
+    app.apply_net_event(NetEvent::LiveBatch {
+        generation: Some(2),
+        ting: Some("t-61tyx".into()),
+        changes: vec![json!({
+            "view": "folder:/",
+            "upsert": [{
+                "id": "res-evil",
+                "path": "/\x1b[31mevil\u{202e}txt\x1b]0;title\x07.txt",
+                "kind": "file",
+                "format": "text",
+                "storage": "inline"
+            }]
+        })],
+        warnings: vec![],
+    });
+    let buf = render(&mut app, &palette, 120, 40);
+    let rendered = lines_of(&buf).join("\n");
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains('\u{202e}'));
+    assert!(!rendered.contains('\x07'));
+    assert!(
+        rendered.contains("eviltxt.txt"),
+        "sanitized filename missing:\n{rendered}"
+    );
+    let _ = t0;
 }

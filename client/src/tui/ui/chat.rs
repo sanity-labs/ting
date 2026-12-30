@@ -37,11 +37,11 @@ pub fn draw_canvas(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
 
     match app.canvas_view {
         CanvasView::Chat => draw_chat(frame, chunks[2], app, palette),
-        CanvasView::File => draw_file_seam(frame, chunks[2], app, palette),
+        CanvasView::File => super::file::draw_file(frame, chunks[2], app, palette),
     }
 }
 
-fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     let row0 = Rect::new(area.x, area.y, area.width, 1);
     let avail = area.width as usize;
 
@@ -62,6 +62,11 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palett
         spans.push(Span::styled(" ".repeat(gap), bg_fill(palette.canvas)));
     }
 
+    let chat_x = area.x + (1 + path_w + gap) as u16;
+    if chat_x + 4 <= area.x + area.width {
+        app.layout.chat_tab = Some(Rect::new(chat_x, area.y, 4, 1));
+    }
+
     let chat_style = if app.canvas_view == CanvasView::Chat {
         bold_on(palette.peak, palette.panel)
     } else {
@@ -70,6 +75,10 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palett
     spans.push(Span::styled("Chat", chat_style));
     if is_file {
         spans.push(Span::styled("   ", bg_fill(palette.canvas)));
+        let file_x = chat_x + 7;
+        if file_x + 4 <= area.x + area.width {
+            app.layout.file_tab = Some(Rect::new(file_x, area.y, 4, 1));
+        }
         let file_style = if app.canvas_view == CanvasView::File {
             bold_on(palette.peak, palette.panel)
         } else {
@@ -518,46 +527,6 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         let vx = (cur_col as u16).min(inner_w as u16);
         frame.set_cursor_position(Position::new(area.x + 3 + vx, area.y + vy as u16));
     }
-}
-
-fn draw_file_seam(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    if area.width < 4 || area.height == 0 {
-        return;
-    }
-    let mut lines = Vec::new();
-    if let Some(res) = app
-        .model
-        .file
-        .resource
-        .as_ref()
-        .or_else(|| app.model.find_resource_by_path(&app.canvas_target.path))
-    {
-        if let Some(content) = &res.content {
-            let max_w = area.width.saturating_sub(2) as usize;
-            for raw in content.lines().take(area.height as usize) {
-                lines.push(Line::from(Span::styled(
-                    format!(" {}", truncate(raw, max_w)),
-                    on(palette.soft, palette.canvas),
-                )));
-            }
-        } else {
-            let size = res
-                .size
-                .map(|s| format!("{s} B"))
-                .unwrap_or_else(|| "unknown size".into());
-            let fmt = res.format.as_deref().unwrap_or("file");
-            lines.push(Line::from(Span::styled(
-                format!(" {} · {fmt} · {size}", res.path),
-                on(palette.muted, palette.canvas),
-            )));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            " Loading file…",
-            on(palette.muted, palette.canvas),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn format_local_time(ms: i64) -> (Option<NaiveDate>, String) {

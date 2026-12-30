@@ -4,16 +4,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use serde_json::{Value, json};
 
 use crate::tui::composer::Composer;
 use crate::tui::model::{
-    Model, ResourceKind, TingRow, TreeRow, VIEW_ACTORS, VIEW_CHAT_PREFIX, VIEW_FILE_PREFIX,
-    VIEW_FOLDER_PREFIX, VIEW_ROOT, VIEW_TINGS, VIEW_WORKFLOWS, chat_to_filter,
+    Model, NameEntry, ResourceKind, SearchHit, TingRow, TreeRow, VIEW_ACTORS, VIEW_CHAT_PREFIX,
+    VIEW_FILE_PREFIX, VIEW_FOLDER_PREFIX, VIEW_ROOT, VIEW_TINGS, VIEW_WORKFLOWS, chat_to_filter,
     folder_children_pattern, messages_query, parent_path,
 };
 use crate::tui::net::{IdentityCheck, LeaseStatus, NetCommand, NetEvent, random_key};
+use crate::tui::overlays::{
+    FileScroll, Overlay, QuickOpenState, RegisterField, RegisterForm, SEARCH_DEBOUNCE,
+    TingPickerState, UiLayout, rect_contains,
+};
 use crate::tui::text::sanitize_inline;
 
 pub const WIDE_BREAKPOINT: u16 = 100;
@@ -39,11 +45,7 @@ pub enum CanvasView {
 pub enum IdentityMode {
     Anonymous,
     Checking,
-    Registered {
-        actor_id: String,
-        name: String,
-    },
-    /// Clean seam for the registration form overlay (next task).
+    Registered { actor_id: String, name: String },
     Unregistered,
 }
 
@@ -87,6 +89,11 @@ impl NodeTarget {
         } else {
             format!("{VIEW_CHAT_PREFIX}dir:{}", self.path)
         }
+    }
+
+    pub fn file_view_id(&self) -> String {
+        let key = self.id.as_deref().unwrap_or(&self.path);
+        format!("{VIEW_FILE_PREFIX}{key}")
     }
 }
 
@@ -171,14 +178,6 @@ pub struct Notice {
     pub is_error: bool,
 }
 
-/// Clean seam for overlays added in the next task (QuickOpen, Register,
-/// TingPicker, Help).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum Overlay {
-    Placeholder,
-}
-
 pub struct App {
     pub quit: bool,
     pub terminal_size: (u16, u16),
@@ -206,11 +205,20 @@ pub struct App {
     pub canvas_view: CanvasView,
     pub canvas_follow_at: Option<Instant>,
     pub chat_scroll: ChatScroll,
+    pub file_scroll: FileScroll,
 
     pub composer: Composer,
     pub drafts: HashMap<String, Draft>,
     pub notice: Option<Notice>,
     pub overlay: Option<Overlay>,
+    pub layout: UiLayout,
+
+    pub names_index: Vec<NameEntry>,
+    pub names_loading: bool,
+    pub names_error: Option<String>,
+    names_ting: Option<String>,
+    names_generation: u64,
+    pending_select: Option<(String, String)>,
 
     pub outbound: Vec<NetCommand>,
     last_views: BTreeMap<String, Value>,
@@ -232,7 +240,9 @@ impl App {
             },
             connection: ConnectionState::Connecting,
             lease: None,
-            requested_ting: requested_ting.filter(|s| !s.trim().is_empty()),
+            requested_ting: requested_ting
+                .map(|s| sanitize_inline(s.trim()))
+                .filter(|s| !s.is_empty()),
             active_ting: None,
             joined_tings: BTreeSet::new(),
             model: Model::default(),
@@ -248,24 +258,33 @@ impl App {
             canvas_view: CanvasView::Chat,
             canvas_follow_at: None,
             chat_scroll: ChatScroll::default(),
+            file_scroll: FileScroll::default(),
             composer,
             drafts: HashMap::new(),
             notice: None,
             overlay: None,
+            layout: UiLayout::default(),
+            names_index: Vec::new(),
+            names_loading: false,
+            names_error: None,
+            names_ting: None,
+            names_generation: 0,
+            pending_select: None,
             outbound: Vec::new(),
             last_views: BTreeMap::new(),
         };
         app.tree_rows = app.model.flatten_tree(&app.expanded);
         app.model.chat.reset(app.canvas_target.chat_view_id());
         if has_identity {
+            // Check identity before opening a ting so an unregistered identity
+            // sees the registration form first.
             app.outbound.push(NetCommand::CheckStatus);
+        } else {
+            if let Some(sel) = app.requested_ting.clone() {
+                app.active_ting = Some(sel);
+            }
+            app.sync_views();
         }
-        // If a ting was specified via CLI arg or TING_IN, we can open views on
-        // it right away (server resolves slugs) and also watch `tings`.
-        if let Some(sel) = app.requested_ting.clone() {
-            app.active_ting = Some(sel);
-        }
-        app.sync_views();
         app
     }
 
@@ -346,8 +365,9 @@ impl App {
         std::mem::take(&mut self.outbound)
     }
 
-    /// Periodic tick: fires the 150 ms canvas follow debounce in wide mode and
-    /// triggers older-message paging when scrolled near the top.
+    /// Periodic tick: fires the 150 ms canvas follow debounce in wide mode,
+    /// fires Quick open's 200 ms search debounce, and triggers older-message
+    /// paging when scrolled near the top.
     /// Returns `true` if state changed and a redraw is needed.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
@@ -359,6 +379,26 @@ impl App {
                 changed = true;
             }
         }
+        if let Some(Overlay::QuickOpen(ref mut state)) = self.overlay
+            && let Some(deadline) = state.search_debounce_at
+            && now >= deadline
+        {
+            state.search_debounce_at = None;
+            let text = state.query.clone();
+            if text.trim().is_empty() {
+                state.search_hits.clear();
+                state.search_error = None;
+                state.search_loading = false;
+            } else if let Some(ting_id) = self.active_ting.clone() {
+                state.search_seq = state.search_seq.wrapping_add(1);
+                state.search_loading = true;
+                state.search_error = None;
+                let seq = state.search_seq;
+                self.outbound
+                    .push(NetCommand::Search { ting_id, text, seq });
+            }
+            changed = true;
+        }
         if self.maybe_request_older_messages() {
             changed = true;
         }
@@ -366,7 +406,16 @@ impl App {
     }
 
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        self.canvas_follow_at
+        let search_at = match &self.overlay {
+            Some(Overlay::QuickOpen(s)) => s.search_debounce_at,
+            _ => None,
+        };
+        match (self.canvas_follow_at, search_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     // ── Network events ───────────────────────────────────────────────────────
@@ -376,20 +425,29 @@ impl App {
             NetEvent::StatusChecked(check) => match check {
                 IdentityCheck::Anonymous => {
                     self.identity = IdentityMode::Anonymous;
+                    if self.active_ting.is_none()
+                        && let Some(sel) = self.requested_ting.clone()
+                    {
+                        self.active_ting = Some(sel);
+                    }
+                    self.resolve_active_ting();
+                    self.sync_views();
                 }
                 IdentityCheck::Registered { actor_id, name } => {
                     self.identity = IdentityMode::Registered { actor_id, name };
                     self.outbound.push(NetCommand::StartLease);
-                    self.maybe_join_active_ting();
+                    if self.active_ting.is_none()
+                        && let Some(sel) = self.requested_ting.clone()
+                    {
+                        self.active_ting = Some(sel);
+                    }
+                    self.resolve_active_ting();
+                    self.sync_views();
                 }
                 IdentityCheck::Unregistered => {
                     self.identity = IdentityMode::Unregistered;
-                    // Drop identity headers on the live socket so anonymous reads work.
-                    self.outbound.push(NetCommand::UseAnonymousLive);
-                    self.notice = Some(Notice {
-                        text: "Unregistered identity · browsing read-only".to_owned(),
-                        is_error: false,
-                    });
+                    // Ask to register before opening a ting. Esc continues read-only.
+                    self.overlay = Some(Overlay::Register(RegisterForm::default()));
                 }
                 IdentityCheck::Fatal(msg) => {
                     self.connection = ConnectionState::Fatal(msg.clone());
@@ -403,11 +461,42 @@ impl App {
                         text: msg,
                         is_error: true,
                     });
+                    // Kick off live socket so reconnect loop runs; LiveConnected will re-check status.
+                    self.sync_views();
+                }
+            },
+            NetEvent::IamRegistered(res) => match res {
+                Ok((actor_id, name)) => {
+                    self.overlay = None;
+                    self.identity = IdentityMode::Registered { actor_id, name };
+                    self.outbound.push(NetCommand::ReloadIdentityLive);
+                    self.outbound.push(NetCommand::StartLease);
+                    if self.active_ting.is_none()
+                        && let Some(sel) = self.requested_ting.clone()
+                    {
+                        self.active_ting = Some(sel);
+                    }
+                    self.resolve_active_ting();
+                    self.sync_views();
+                }
+                Err(err) => {
+                    if let Some(Overlay::Register(ref mut form)) = self.overlay {
+                        form.submitting = false;
+                        form.error = Some(err);
+                    } else {
+                        self.notice = Some(Notice {
+                            text: format!("Registration failed: {err}"),
+                            is_error: true,
+                        });
+                    }
                 }
             },
             NetEvent::LiveConnected => {
                 if !matches!(self.connection, ConnectionState::Fatal(_)) {
                     self.connection = ConnectionState::Live;
+                }
+                if self.identity == IdentityMode::Checking {
+                    self.outbound.push(NetCommand::CheckStatus);
                 }
             }
             NetEvent::LiveDisconnected { reason } => {
@@ -537,6 +626,54 @@ impl App {
                 }
                 self.lease = Some(status);
             }
+            NetEvent::NamesPage {
+                ting_id,
+                generation,
+                items,
+                done,
+                error,
+            } => {
+                if generation != self.names_generation
+                    || self.active_ting.as_deref() != Some(ting_id.as_str())
+                {
+                    return;
+                }
+                let mut seen: BTreeSet<String> =
+                    self.names_index.iter().map(|e| e.path.clone()).collect();
+                for item in &items {
+                    if let Some(entry) = NameEntry::parse(item)
+                        && seen.insert(entry.path.clone())
+                    {
+                        self.names_index.push(entry);
+                    }
+                }
+                self.names_loading = !done;
+                self.names_error = error;
+                if let Some(Overlay::QuickOpen(ref mut state)) = self.overlay {
+                    state.clamp_selection(&self.names_index);
+                }
+            }
+            NetEvent::SearchResult { seq, result } => {
+                let Some(Overlay::QuickOpen(ref mut state)) = self.overlay else {
+                    return;
+                };
+                if state.search_seq != seq {
+                    // Drop responses for superseded input.
+                    return;
+                }
+                state.search_loading = false;
+                match result {
+                    Ok(items) => {
+                        state.search_hits = items.iter().filter_map(SearchHit::parse).collect();
+                        state.search_error = None;
+                    }
+                    Err(err) => {
+                        state.search_hits.clear();
+                        state.search_error = Some(err);
+                    }
+                }
+                state.clamp_selection(&self.names_index);
+            }
             NetEvent::ServerWarning(w) => {
                 self.notice = Some(Notice {
                     text: format!("Warning: {w}"),
@@ -547,6 +684,11 @@ impl App {
     }
 
     fn resolve_active_ting(&mut self) {
+        if self.identity == IdentityMode::Checking
+            || matches!(self.overlay, Some(Overlay::Register(_)))
+        {
+            return;
+        }
         if let Some(sel) = self.active_ting.clone() {
             if let Some(row) = self.model.tings.iter().find(|t| t.matches_selector(&sel)) {
                 let canonical = row.id.clone();
@@ -557,17 +699,52 @@ impl App {
             }
             return;
         }
-        // No explicit ting yet: open the sole ting if there is just one.
-        // (When multiple tings exist, the next task opens the TingPicker overlay.)
+        // No explicit ting yet: open the sole ting if there is just one, or
+        // show the picker when multiple live tings exist.
         if self.model.tings.len() == 1 {
             self.active_ting = Some(self.model.tings[0].id.clone());
             self.maybe_join_active_ting();
-        } else if !self.model.tings.is_empty() && self.requested_ting.is_none() {
-            // Seam for TingPicker in task 2: for now open the first live ting so
-            // multi-ting servers remain immediately browsable.
-            self.active_ting = Some(self.model.tings[0].id.clone());
-            self.maybe_join_active_ting();
+        } else if self.model.tings.len() > 1
+            && self.requested_ting.is_none()
+            && self.overlay.is_none()
+        {
+            self.overlay = Some(Overlay::TingPicker(TingPickerState { selected: 0 }));
         }
+    }
+
+    pub fn switch_ting(&mut self, ting_id: String) {
+        let same = self.active_ting.as_deref() == Some(ting_id.as_str());
+        self.overlay = None;
+        if same {
+            return;
+        }
+        self.model.clear_ting_data();
+        self.active_ting = Some(ting_id);
+        self.expanded.clear();
+        self.expanded.insert("/".to_owned());
+        self.selected_index = 0;
+        self.selected_path = "/".to_owned();
+        self.selected_id = None;
+        self.tree_scroll = 0;
+        self.focus = Focus::Tree;
+        self.canvas_target = NodeTarget::root();
+        self.canvas_view = CanvasView::Chat;
+        self.canvas_follow_at = None;
+        self.chat_scroll.reset();
+        self.file_scroll.reset();
+        self.model.chat.reset(self.canvas_target.chat_view_id());
+        self.model.file.reset(self.canvas_target.file_view_id());
+        self.composer.clear();
+        self.drafts.clear();
+        self.names_index.clear();
+        self.names_loading = false;
+        self.names_error = None;
+        self.names_ting = None;
+        self.pending_select = None;
+        self.notice = None;
+        self.tree_rows = self.model.flatten_tree(&self.expanded);
+        self.maybe_join_active_ting();
+        self.sync_views();
     }
 
     fn maybe_join_active_ting(&mut self) {
@@ -595,8 +772,25 @@ impl App {
         self.terminal_size = (w, h);
     }
 
-    pub fn on_paste(&mut self, text: &str) {
-        if self.is_too_small() || self.overlay.is_some() {
+    pub fn on_paste(&mut self, text: &str, now: Instant) {
+        if self.is_too_small() {
+            return;
+        }
+        if let Some(ref mut overlay) = self.overlay {
+            match overlay {
+                Overlay::QuickOpen(state) => {
+                    state.insert_str(text);
+                    state.selected = 0;
+                    state.clamp_selection(&self.names_index);
+                    Self::schedule_quick_open_search(state, now);
+                }
+                Overlay::Register(form) if !form.submitting => {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    form.active_mut().push_str(&clean);
+                    form.error = None;
+                }
+                _ => {}
+            }
             return;
         }
         if self.composer_active() {
@@ -616,11 +810,37 @@ impl App {
             return;
         }
 
-        // Overlay seam: Esc closes an open overlay.
-        if self.overlay.is_some() {
-            if key.code == KeyCode::Esc {
+        // F1 toggles Help anywhere (unless submitting registration).
+        if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+            if matches!(self.overlay, Some(Overlay::Help)) {
                 self.overlay = None;
+            } else if !matches!(self.overlay, Some(Overlay::Register(_))) {
+                self.overlay = Some(Overlay::Help);
             }
+            return;
+        }
+
+        // Modal overlays take priority over normal navigation.
+        if self.overlay.is_some() {
+            self.on_overlay_key(key, now);
+            return;
+        }
+
+        // Ctrl+P opens Quick open from anywhere.
+        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
+            self.open_quick_open();
+            return;
+        }
+
+        // Ctrl+T opens Ting picker from anywhere.
+        if key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::CONTROL {
+            self.open_ting_picker();
+            return;
+        }
+
+        // `?` outside the composer opens Help.
+        if key.code == KeyCode::Char('?') && !self.composer_active() {
+            self.overlay = Some(Overlay::Help);
             return;
         }
 
@@ -659,7 +879,7 @@ impl App {
             return;
         }
 
-        // Chat scroll keys work from the composer too (and from the tree in wide mode).
+        // Canvas scroll keys work from the composer too (and from the tree in wide mode).
         if self.handle_scroll_key(key) {
             return;
         }
@@ -670,41 +890,524 @@ impl App {
         }
     }
 
-    fn handle_scroll_key(&mut self, key: KeyEvent) -> bool {
-        let chat_visible =
-            self.canvas_view == CanvasView::Chat && (self.focus == Focus::Canvas || self.is_wide());
-        if !chat_visible {
+    pub fn on_mouse(&mut self, mouse: MouseEvent, now: Instant) -> bool {
+        if self.is_too_small() {
             return false;
         }
-        let page = self.chat_scroll.viewport_height.saturating_sub(2).max(1) as isize;
-        let half = (page / 2).max(1);
-
-        match (key.code, key.modifiers) {
-            (KeyCode::PageUp, KeyModifiers::NONE) => {
-                self.chat_scroll.scroll_lines(-page);
-                true
-            }
-            (KeyCode::PageDown, KeyModifiers::NONE) => {
-                self.chat_scroll.scroll_lines(page);
-                true
-            }
-            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                self.chat_scroll.scroll_lines(-half);
-                true
-            }
-            (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                self.chat_scroll.scroll_lines(half);
-                true
-            }
-            (KeyCode::Home, KeyModifiers::CONTROL) => {
-                self.chat_scroll.jump_top();
-                true
-            }
-            (KeyCode::End, KeyModifiers::CONTROL) => {
-                self.chat_scroll.jump_bottom();
-                true
-            }
+        let x = mouse.column;
+        let y = mouse.row;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.on_mouse_wheel(-3, x, y),
+            MouseEventKind::ScrollDown => self.on_mouse_wheel(3, x, y),
+            MouseEventKind::Down(MouseButton::Left) => self.on_mouse_left_click(x, y, now),
             _ => false,
+        }
+    }
+
+    fn on_mouse_wheel(&mut self, delta: isize, x: u16, y: u16) -> bool {
+        if let Some(ref mut overlay) = self.overlay {
+            match overlay {
+                Overlay::QuickOpen(state) => {
+                    let total = state.total_items(&self.names_index);
+                    if total == 0 {
+                        return false;
+                    }
+                    let step = if delta < 0 { -1isize } else { 1isize };
+                    state.selected =
+                        (state.selected as isize + step).clamp(0, (total - 1) as isize) as usize;
+                    return true;
+                }
+                Overlay::TingPicker(picker) => {
+                    let total = self.model.tings.len();
+                    if total == 0 {
+                        return false;
+                    }
+                    let step = if delta < 0 { -1isize } else { 1isize };
+                    picker.selected =
+                        (picker.selected as isize + step).clamp(0, (total - 1) as isize) as usize;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if rect_contains(self.layout.tree_area, x, y) {
+            let max_scroll = self
+                .tree_rows
+                .len()
+                .saturating_sub(self.tree_viewport_height.max(1));
+            let next = if delta < 0 {
+                self.tree_scroll.saturating_sub((-delta) as usize)
+            } else {
+                self.tree_scroll
+                    .saturating_add(delta as usize)
+                    .min(max_scroll)
+            };
+            if next != self.tree_scroll {
+                self.tree_scroll = next;
+                self.sync_views();
+                return true;
+            }
+            return false;
+        }
+
+        if rect_contains(self.layout.canvas_area, x, y) {
+            match self.canvas_view {
+                CanvasView::Chat => {
+                    self.chat_scroll.scroll_lines(delta);
+                    return true;
+                }
+                CanvasView::File => {
+                    let prev = self.file_scroll.scroll;
+                    self.file_scroll.scroll_by(delta);
+                    return self.file_scroll.scroll != prev;
+                }
+            }
+        }
+        false
+    }
+
+    fn on_mouse_left_click(&mut self, x: u16, y: u16, now: Instant) -> bool {
+        if self.overlay.is_some() {
+            for &(r, idx) in &self.layout.overlay_rows.clone() {
+                if rect_contains(r, x, y) {
+                    match self.overlay {
+                        Some(Overlay::QuickOpen(ref mut state)) => {
+                            state.selected = idx;
+                            let target = state.selected_target(&self.names_index);
+                            if let Some((id, path, kind)) = target {
+                                self.overlay = None;
+                                self.jump_to_target(id, path, kind);
+                            }
+                            return true;
+                        }
+                        Some(Overlay::TingPicker(ref mut picker)) => {
+                            picker.selected = idx;
+                            if let Some(ting) = self.model.tings.get(idx).cloned() {
+                                self.switch_ting(ting.id);
+                            }
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(area) = self.layout.overlay_area
+                && !rect_contains(area, x, y)
+            {
+                match self.overlay {
+                    Some(Overlay::Help) | Some(Overlay::QuickOpen(_)) => {
+                        self.overlay = None;
+                        return true;
+                    }
+                    Some(Overlay::TingPicker(_)) if self.active_ting.is_some() => {
+                        self.overlay = None;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        // View tabs in canvas header.
+        if let Some(r) = self.layout.chat_tab
+            && rect_contains(r, x, y)
+        {
+            self.set_canvas_view(CanvasView::Chat);
+            self.focus = Focus::Canvas;
+            return true;
+        }
+        if let Some(r) = self.layout.file_tab
+            && rect_contains(r, x, y)
+        {
+            self.set_canvas_view(CanvasView::File);
+            self.focus = Focus::Canvas;
+            return true;
+        }
+
+        // Tree clicks: select row, toggle folder marker, or open in narrow mode.
+        if rect_contains(self.layout.tree_area, x, y) {
+            self.focus = Focus::Tree;
+            let idx = self.tree_scroll + (y - self.layout.tree_area.y) as usize;
+            if let Some(TreeRow::Node {
+                path, kind, depth, ..
+            }) = self.tree_rows.get(idx).cloned()
+            {
+                let marker_x = self.layout.tree_area.x + 1 + (depth * 2) as u16;
+                let clicked_marker =
+                    kind == ResourceKind::Folder && x >= marker_x && x < marker_x + 2;
+                let was_selected = self.selected_index == idx;
+                self.pending_select = None;
+                self.select_index(idx, now);
+                if clicked_marker {
+                    if self.expanded.contains(&path) {
+                        self.expanded.remove(&path);
+                    } else {
+                        self.expanded.insert(path);
+                    }
+                    self.rebuild_tree_and_preserve_selection();
+                    self.sync_views();
+                } else if self.is_wide() {
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                } else if was_selected {
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                    self.focus = Focus::Canvas;
+                }
+            }
+            return true;
+        }
+
+        // Canvas click focuses the canvas pane.
+        if rect_contains(self.layout.canvas_area, x, y) {
+            self.focus = Focus::Canvas;
+            return true;
+        }
+        false
+    }
+
+    fn on_overlay_key(&mut self, key: KeyEvent, now: Instant) {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        match overlay {
+            Overlay::Help => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+                ) {
+                    self.overlay = None;
+                }
+            }
+            Overlay::TingPicker(_) => self.on_ting_picker_key(key),
+            Overlay::Register(_) => self.on_register_key(key),
+            Overlay::QuickOpen(_) => self.on_quick_open_key(key, now),
+        }
+    }
+
+    fn on_ting_picker_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::TingPicker(ref mut picker)) = self.overlay else {
+            return;
+        };
+        let count = self.model.tings.len();
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.overlay = None;
+            }
+            (KeyCode::Char('q'), KeyModifiers::NONE) => {
+                if self.active_ting.is_none() {
+                    self.quit = true;
+                } else {
+                    self.overlay = None;
+                }
+            }
+            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
+                if count > 0 {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+            }
+            (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
+                if count > 0 {
+                    picker.selected = (picker.selected + 1).min(count - 1);
+                }
+            }
+            (KeyCode::Home, KeyModifiers::NONE) => {
+                picker.selected = 0;
+            }
+            (KeyCode::End, KeyModifiers::NONE) => {
+                if count > 0 {
+                    picker.selected = count - 1;
+                }
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                if let Some(ting) = self.model.tings.get(picker.selected).cloned() {
+                    self.switch_ting(ting.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_register_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Register(ref mut form)) = self.overlay else {
+            return;
+        };
+        if form.submitting {
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                // Continue read-only for this run.
+                self.overlay = None;
+                self.identity = IdentityMode::Unregistered;
+                self.outbound.push(NetCommand::UseAnonymousLive);
+                self.notice = Some(Notice {
+                    text: "Unregistered identity · browsing read-only".to_owned(),
+                    is_error: false,
+                });
+                if self.active_ting.is_none()
+                    && let Some(sel) = self.requested_ting.clone()
+                {
+                    self.active_ting = Some(sel);
+                }
+                self.resolve_active_ting();
+                self.sync_views();
+            }
+            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down, _) => {
+                form.toggle_field();
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                let name = form.name.trim().to_owned();
+                if name.is_empty() {
+                    form.field = RegisterField::Name;
+                    form.error = Some("Name is required".to_owned());
+                    return;
+                }
+                let description = form.description.trim().to_owned();
+                form.submitting = true;
+                form.error = None;
+                self.outbound
+                    .push(NetCommand::RegisterIam { name, description });
+            }
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                form.active_mut().pop();
+                form.error = None;
+            }
+            (KeyCode::Char(c), m)
+                if !m.contains(KeyModifiers::CONTROL)
+                    && !m.contains(KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                form.active_mut().push(c);
+                form.error = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_quick_open_key(&mut self, key: KeyEvent, now: Instant) {
+        let Some(Overlay::QuickOpen(ref mut state)) = self.overlay else {
+            return;
+        };
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.overlay = None;
+            }
+            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                state.selected = state.selected.saturating_sub(1);
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                let total = state.total_items(&self.names_index);
+                if total > 0 {
+                    state.selected = (state.selected + 1).min(total - 1);
+                }
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                let target = state.selected_target(&self.names_index);
+                if let Some((id, path, kind)) = target {
+                    self.overlay = None;
+                    self.jump_to_target(id, path, kind);
+                }
+            }
+            (KeyCode::Left, KeyModifiers::NONE) => state.left(),
+            (KeyCode::Right, KeyModifiers::NONE) => state.right(),
+            (KeyCode::Home, KeyModifiers::NONE) => state.cursor = 0,
+            (KeyCode::End, KeyModifiers::NONE) => state.cursor = state.query.chars().count(),
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                if state.backspace() {
+                    state.selected = 0;
+                    state.clamp_selection(&self.names_index);
+                    Self::schedule_quick_open_search(state, now);
+                }
+            }
+            (KeyCode::Delete, KeyModifiers::NONE) => {
+                if state.delete() {
+                    state.selected = 0;
+                    state.clamp_selection(&self.names_index);
+                    Self::schedule_quick_open_search(state, now);
+                }
+            }
+            (KeyCode::Char(c), m)
+                if !m.contains(KeyModifiers::CONTROL)
+                    && !m.contains(KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                state.insert_char(c);
+                state.selected = 0;
+                state.clamp_selection(&self.names_index);
+                Self::schedule_quick_open_search(state, now);
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule_quick_open_search(state: &mut QuickOpenState, now: Instant) {
+        if state.query.trim().is_empty() {
+            state.search_debounce_at = None;
+            state.search_hits.clear();
+            state.search_error = None;
+            state.search_loading = false;
+            state.search_seq = state.search_seq.wrapping_add(1);
+        } else {
+            state.search_debounce_at = Some(now + SEARCH_DEBOUNCE);
+        }
+    }
+
+    pub fn open_quick_open(&mut self) {
+        if self.active_ting.is_none() {
+            return;
+        }
+        let mut state = QuickOpenState::default();
+        if let Some(ting_id) = self.active_ting.clone() {
+            if self.names_ting.as_deref() != Some(ting_id.as_str()) {
+                self.names_index.clear();
+                self.names_ting = Some(ting_id.clone());
+            }
+            // Seed with already-known tree nodes so Names responds immediately
+            // while the full `/**` listing streams in.
+            let mut seen: BTreeSet<String> =
+                self.names_index.iter().map(|e| e.path.clone()).collect();
+            if let Some(root) = &self.model.root
+                && seen.insert(root.path.clone())
+            {
+                self.names_index.push(NameEntry {
+                    id: root.id.clone(),
+                    path: root.path.clone(),
+                    kind: root.kind,
+                });
+            }
+            for listing in self.model.folders.values() {
+                for row in &listing.rows {
+                    if seen.insert(row.path.clone()) {
+                        self.names_index.push(NameEntry {
+                            id: row.id.clone(),
+                            path: row.path.clone(),
+                            kind: row.kind,
+                        });
+                    }
+                }
+            }
+            self.names_generation = self.names_generation.wrapping_add(1);
+            self.names_loading = true;
+            self.names_error = None;
+            self.outbound.push(NetCommand::LoadAllNames {
+                ting_id,
+                generation: self.names_generation,
+            });
+        }
+        state.clamp_selection(&self.names_index);
+        self.overlay = Some(Overlay::QuickOpen(state));
+    }
+
+    pub fn open_ting_picker(&mut self) {
+        let selected = self
+            .active_ting
+            .as_deref()
+            .and_then(|id| self.model.tings.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::TingPicker(TingPickerState { selected }));
+    }
+
+    fn jump_to_target(&mut self, id: String, path: String, kind: ResourceKind) {
+        self.canvas_follow_at = None;
+        // Expand root and every ancestor folder of `path`.
+        self.expanded.insert("/".to_owned());
+        let mut cur = path.as_str();
+        while cur != "/" {
+            cur = parent_path(cur);
+            self.expanded.insert(cur.to_owned());
+        }
+
+        let name = if path == "/" {
+            "/".to_owned()
+        } else {
+            path.rsplit('/').next().unwrap_or(&path).to_owned()
+        };
+        self.open_target_in_canvas(NodeTarget {
+            path: path.clone(),
+            id: Some(id.clone()),
+            kind,
+            name,
+        });
+        self.focus = Focus::Canvas;
+
+        // Try to select in the tree now; if parent folder hasn't loaded yet,
+        // remember `pending_select` so selection lands as soon as it arrives.
+        self.pending_select = Some((id, path));
+        self.rebuild_tree_and_preserve_selection();
+        self.sync_views();
+    }
+
+    fn handle_scroll_key(&mut self, key: KeyEvent) -> bool {
+        let canvas_visible = self.focus == Focus::Canvas || self.is_wide();
+        if !canvas_visible {
+            return false;
+        }
+        match self.canvas_view {
+            CanvasView::Chat => {
+                let page = self.chat_scroll.viewport_height.saturating_sub(2).max(1) as isize;
+                let half = (page / 2).max(1);
+                match (key.code, key.modifiers) {
+                    (KeyCode::PageUp, KeyModifiers::NONE) => {
+                        self.chat_scroll.scroll_lines(-page);
+                        true
+                    }
+                    (KeyCode::PageDown, KeyModifiers::NONE) => {
+                        self.chat_scroll.scroll_lines(page);
+                        true
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                        self.chat_scroll.scroll_lines(-half);
+                        true
+                    }
+                    (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                        self.chat_scroll.scroll_lines(half);
+                        true
+                    }
+                    (KeyCode::Home, KeyModifiers::CONTROL) => {
+                        self.chat_scroll.jump_top();
+                        true
+                    }
+                    (KeyCode::End, KeyModifiers::CONTROL) => {
+                        self.chat_scroll.jump_bottom();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            CanvasView::File => {
+                let page = self.file_scroll.viewport_height.saturating_sub(2).max(1) as isize;
+                let half = (page / 2).max(1);
+                match (key.code, key.modifiers) {
+                    (KeyCode::PageUp, KeyModifiers::NONE) => {
+                        self.file_scroll.scroll_by(-page);
+                        true
+                    }
+                    (KeyCode::PageDown, KeyModifiers::NONE) => {
+                        self.file_scroll.scroll_by(page);
+                        true
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                        self.file_scroll.scroll_by(-half);
+                        true
+                    }
+                    (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                        self.file_scroll.scroll_by(half);
+                        true
+                    }
+                    (KeyCode::Home, KeyModifiers::CONTROL) => {
+                        self.file_scroll.jump_top();
+                        true
+                    }
+                    (KeyCode::End, KeyModifiers::CONTROL) => {
+                        self.file_scroll.jump_bottom();
+                        true
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -716,6 +1419,9 @@ impl App {
             KeyCode::Char('q') => {
                 self.quit = true;
             }
+            KeyCode::Char('/') => {
+                self.open_quick_open();
+            }
             KeyCode::Char('[') => {
                 self.set_canvas_view(CanvasView::Chat);
             }
@@ -723,17 +1429,21 @@ impl App {
                 self.set_canvas_view(CanvasView::File);
             }
             KeyCode::Up | KeyCode::Char('k') => {
+                self.pending_select = None;
                 self.move_selection(-1, now);
             }
             KeyCode::Down | KeyCode::Char('j') => {
+                self.pending_select = None;
                 self.move_selection(1, now);
             }
             KeyCode::Home => {
+                self.pending_select = None;
                 if !self.tree_rows.is_empty() && self.selected_index != 0 {
                     self.select_index(0, now);
                 }
             }
             KeyCode::End => {
+                self.pending_select = None;
                 if let Some(last) = self.last_selectable_index()
                     && self.selected_index != last
                 {
@@ -741,12 +1451,15 @@ impl App {
                 }
             }
             KeyCode::Right | KeyCode::Char('l') => {
+                self.pending_select = None;
                 self.tree_expand_or_enter(now);
             }
             KeyCode::Left | KeyCode::Char('h') => {
+                self.pending_select = None;
                 self.tree_collapse_or_parent(now);
             }
             KeyCode::Enter => {
+                self.pending_select = None;
                 self.canvas_follow_at = None;
                 self.open_selected_in_canvas();
                 self.focus = Focus::Canvas;
@@ -757,19 +1470,31 @@ impl App {
 
     fn on_canvas_key(&mut self, key: KeyEvent) {
         if !self.composer_active() {
-            // Outside a text field: `[` / `]` switch views, j/k/arrows scroll.
+            // Outside a text field: `[` / `]` switch views, `/` opens Quick open
+            // in File view, j/k/arrows/Home/End scroll.
             match (key.code, key.modifiers) {
                 (KeyCode::Char('['), KeyModifiers::NONE) => self.set_canvas_view(CanvasView::Chat),
                 (KeyCode::Char(']'), KeyModifiers::NONE) => self.set_canvas_view(CanvasView::File),
-                (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE)
-                    if self.canvas_view == CanvasView::Chat =>
+                (KeyCode::Char('/'), KeyModifiers::NONE)
+                    if self.canvas_view == CanvasView::File =>
                 {
-                    self.chat_scroll.scroll_lines(-1);
+                    self.open_quick_open();
                 }
-                (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE)
-                    if self.canvas_view == CanvasView::Chat =>
-                {
-                    self.chat_scroll.scroll_lines(1);
+                (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => match self.canvas_view {
+                    CanvasView::Chat => self.chat_scroll.scroll_lines(-1),
+                    CanvasView::File => self.file_scroll.scroll_by(-1),
+                },
+                (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
+                    match self.canvas_view {
+                        CanvasView::Chat => self.chat_scroll.scroll_lines(1),
+                        CanvasView::File => self.file_scroll.scroll_by(1),
+                    }
+                }
+                (KeyCode::Home, KeyModifiers::NONE) if self.canvas_view == CanvasView::File => {
+                    self.file_scroll.jump_top();
+                }
+                (KeyCode::End, KeyModifiers::NONE) if self.canvas_view == CanvasView::File => {
+                    self.file_scroll.jump_bottom();
                 }
                 _ => {}
             }
@@ -830,10 +1555,9 @@ impl App {
     }
 
     fn default_view_for(kind: ResourceKind) -> CanvasView {
-        // Clean seam: task 2 flips `ResourceKind::File` to `CanvasView::File`
-        // once File view rendering lands.
         match kind {
-            ResourceKind::Folder | ResourceKind::File => CanvasView::Chat,
+            ResourceKind::Folder => CanvasView::Chat,
+            ResourceKind::File => CanvasView::File,
         }
     }
 
@@ -948,10 +1672,24 @@ impl App {
 
         let new_rows = self.model.flatten_tree(&self.expanded);
 
+        // 0. If a Quick open jump is waiting for a newly-expanded parent folder,
+        // land selection on it as soon as it appears.
+        let pending_hit = self.pending_select.as_ref().and_then(|(pid, ppath)| {
+            new_rows
+                .iter()
+                .position(|r| r.id() == Some(pid.as_str()) || r.path() == Some(ppath.as_str()))
+        });
+        if pending_hit.is_some() {
+            self.pending_select = None;
+        }
+
         // 1. Follow by stable resource ID (handles moves across loaded folders).
-        let found = prev_id
-            .as_deref()
-            .and_then(|id| new_rows.iter().position(|r| r.id() == Some(id)))
+        let found = pending_hit
+            .or_else(|| {
+                prev_id
+                    .as_deref()
+                    .and_then(|id| new_rows.iter().position(|r| r.id() == Some(id)))
+            })
             // 2. Otherwise stay on the same path.
             .or_else(|| {
                 new_rows
@@ -1012,6 +1750,7 @@ impl App {
             }
         } else if let Some(res) = self.model.find_resource_by_path(&self.canvas_target.path) {
             self.canvas_target.id = Some(res.id.clone());
+            self.model.file.view_id = self.canvas_target.file_view_id();
         }
     }
 
@@ -1026,19 +1765,24 @@ impl App {
         else {
             return false;
         };
-        let same = self.canvas_target.path == path && self.canvas_target.id == id;
+        self.open_target_in_canvas(NodeTarget {
+            path,
+            id,
+            kind,
+            name,
+        })
+    }
+
+    fn open_target_in_canvas(&mut self, target: NodeTarget) -> bool {
+        let same = self.canvas_target.path == target.path && self.canvas_target.id == target.id;
         if same {
             return false;
         }
         // Stash current node's draft.
         self.sync_active_draft();
 
-        self.canvas_target = NodeTarget {
-            path,
-            id,
-            kind,
-            name,
-        };
+        let kind = target.kind;
+        self.canvas_target = target;
         self.canvas_view = Self::default_view_for(kind);
 
         // Restore destination node's draft.
@@ -1055,6 +1799,12 @@ impl App {
         if self.model.chat.view_id != new_view_id {
             self.model.chat.reset(new_view_id);
             self.chat_scroll.reset();
+        }
+        // Reset file view state & scroll for the newly opened target.
+        let new_file_id = self.canvas_target.file_view_id();
+        if self.model.file.view_id != new_file_id {
+            self.model.file.reset(new_file_id);
+            self.file_scroll.reset();
         }
         self.notice = None;
         self.sync_views();
@@ -1239,20 +1989,25 @@ impl App {
         );
         views.insert(chat_id, messages_query(ting_id, to.as_deref(), None, 50));
 
-        // Seam for File view: only request `content` while File view is shown.
-        if self.canvas_view == CanvasView::File
-            && self.canvas_target.kind == ResourceKind::File
-            && let Some(rid) = &self.canvas_target.id
-        {
-            views.insert(
-                format!("{VIEW_FILE_PREFIX}{rid}"),
+        // File view: only request `content` while File view is shown.
+        if self.canvas_view == CanvasView::File && self.canvas_target.kind == ResourceKind::File {
+            let file_id = self.canvas_target.file_view_id();
+            let q = if let Some(rid) = &self.canvas_target.id {
                 json!({
                     "type": "resource",
                     "ting": ting_id,
                     "id": rid,
                     "include": ["content", "workflow", "messages"]
-                }),
-            );
+                })
+            } else {
+                json!({
+                    "type": "resource",
+                    "ting": ting_id,
+                    "path": self.canvas_target.path,
+                    "include": ["content", "workflow", "messages"]
+                })
+            };
+            views.insert(file_id, q);
         }
 
         views
@@ -1319,19 +2074,26 @@ impl App {
                 } else {
                     parts.push("Tab / Enter open");
                 }
-                parts.push("↑↓ move");
-                parts.push("←→ fold");
+                parts.push("Ctrl+P find");
+                parts.push("? help");
                 parts.push("q quit");
             }
             Focus::Canvas => {
                 parts.push("Esc tree");
-                if self.composer_active() {
-                    parts.push("Enter send");
-                    parts.push("Ctrl+J newline");
-                }
-                parts.push("Ctrl+U/D scroll");
-                if self.canvas_target.kind == ResourceKind::File {
-                    parts.push("Shift+←→ view");
+                if self.canvas_view == CanvasView::File {
+                    parts.push("↑↓ scroll");
+                    parts.push("[ chat");
+                    parts.push("/ find");
+                    parts.push("? help");
+                } else {
+                    if self.composer_active() {
+                        parts.push("Enter send");
+                        parts.push("Ctrl+J newline");
+                    }
+                    parts.push("Ctrl+U/D scroll");
+                    if self.canvas_target.kind == ResourceKind::File {
+                        parts.push("Shift+←→ view");
+                    }
                 }
             }
         }
@@ -1491,7 +2253,7 @@ mod tests {
 
         // Valid multiline send with paste (paste must NOT send).
         app.composer.clear();
-        app.on_paste("First line\n\nBody text");
+        app.on_paste("First line\n\nBody text", t0);
         assert!(app.drain_outbound().is_empty());
 
         app.on_key(key(KeyCode::Enter), t0);
@@ -1565,15 +2327,16 @@ mod tests {
         app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
         assert_eq!(app.canvas_view, CanvasView::Chat);
 
-        // Open `/README.md` (file), Shift+Right switches to File, Shift+Left back to Chat.
+        // Open `/README.md` (file): opens in File view by default; Shift+Left switches to Chat.
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Enter), t0);
         assert_eq!(app.canvas_target.path, "/README.md");
-        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
         assert_eq!(app.canvas_view, CanvasView::File);
         app.on_key(key_mod(KeyCode::Left, KeyModifiers::SHIFT), t0);
         assert_eq!(app.canvas_view, CanvasView::Chat);
+        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
+        assert_eq!(app.canvas_view, CanvasView::File);
     }
 
     #[test]
@@ -1594,5 +2357,304 @@ mod tests {
         app.composer.insert("line3");
         assert_eq!(app.composer.text, "line1\nline2\nline3");
         assert!(app.drain_outbound().is_empty());
+    }
+
+    #[test]
+    fn folder_eviction_drops_farthest_and_reloads_on_scroll_back() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        let mut root_items = Vec::new();
+        for i in 0..65 {
+            let path = format!("/d-{i:03}");
+            app.expanded.insert(path.clone());
+            root_items.push(json!({"id": format!("res-{i:03}"), "path": path, "kind": "folder"}));
+        }
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(1),
+            ting: Some("t-61tyx".into()),
+            changes: vec![
+                json!({"view": "root", "snapshot": [{"id": "res-root", "path": "/", "kind": "folder"}], "more": false}),
+                json!({"view": "folder:/", "snapshot": root_items, "more": false}),
+            ],
+            warnings: vec![],
+        });
+        app.tree_viewport_height = 10;
+        app.tree_scroll = 0;
+        let top_views = app.compute_views();
+        assert!(top_views.contains_key("folder:/d-000"));
+        assert!(!top_views.contains_key("folder:/d-064"));
+
+        // Scroll to the bottom: far top folders are evicted, bottom folders loaded.
+        app.tree_scroll = 56;
+        let bottom_views = app.compute_views();
+        assert!(!bottom_views.contains_key("folder:/d-000"));
+        assert!(bottom_views.contains_key("folder:/d-064"));
+
+        // Scrolling back to top re-subscribes `/d-000`.
+        app.tree_scroll = 0;
+        app.sync_views();
+        let cmds = app.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::SetViews(v) if v.contains_key("folder:/d-000")))
+        );
+    }
+
+    #[test]
+    fn file_view_live_update_preserves_scroll() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert_eq!(app.canvas_view, CanvasView::File);
+
+        let file_view_id = app.canvas_target.file_view_id();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(2),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": file_view_id,
+                "snapshot": [{
+                    "id": "res-readme",
+                    "path": "/README.md",
+                    "kind": "file",
+                    "format": "text",
+                    "storage": "inline",
+                    "content": (0..60).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n")
+                }],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        app.file_scroll.max_scroll = 40;
+        app.file_scroll.scroll = 15;
+
+        // Live content update must preserve scroll position.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(3),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": file_view_id,
+                "upsert": [{
+                    "id": "res-readme",
+                    "path": "/README.md",
+                    "kind": "file",
+                    "format": "text",
+                    "storage": "inline",
+                    "content": (0..65).map(|i| format!("Updated {i}")).collect::<Vec<_>>().join("\n")
+                }]
+            })],
+            warnings: vec![],
+        });
+        assert_eq!(app.file_scroll.scroll, 15);
+        assert!(
+            app.model
+                .file
+                .resource
+                .as_ref()
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .starts_with("Updated 0")
+        );
+    }
+
+    #[test]
+    fn quick_open_names_search_debounce_supersede_and_parent_expansion() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+
+        app.on_key(key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL), t0);
+        assert!(matches!(app.overlay, Some(Overlay::QuickOpen(_))));
+        let cmds = app.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::LoadAllNames { .. }))
+        );
+
+        // Deliver a deep unloaded path via NamesPage.
+        app.apply_net_event(NetEvent::NamesPage {
+            ting_id: "t-61tyx".into(),
+            generation: 1,
+            items: vec![
+                json!({"id": "res-api", "path": "/design/api", "kind": "folder"}),
+                json!({"id": "res-spec", "path": "/design/api/spec.md", "kind": "file"}),
+            ],
+            done: true,
+            error: None,
+        });
+
+        // Type `spec` -> debounced 200ms before sending Search.
+        for ch in "spec".chars() {
+            app.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        assert!(app.drain_outbound().is_empty());
+        assert!(!app.tick(t0 + Duration::from_millis(100)));
+        assert!(app.tick(t0 + Duration::from_millis(210)));
+        let search_cmds = app.drain_outbound();
+        assert_eq!(search_cmds.len(), 1);
+        let seq1 = match &search_cmds[0] {
+            NetCommand::Search { text, seq, .. } => {
+                assert_eq!(text, "spec");
+                *seq
+            }
+            other => panic!("expected Search, got {other:?}"),
+        };
+
+        // Typing another char and firing debounce supersedes seq1.
+        app.on_key(key(KeyCode::Char('x')), t0 + Duration::from_millis(220));
+        assert!(app.tick(t0 + Duration::from_millis(450)));
+        let _ = app.drain_outbound();
+
+        // Superseded response for seq1 is dropped!
+        app.apply_net_event(NetEvent::SearchResult {
+            seq: seq1,
+            result: Ok(vec![
+                json!({"id": "res-old", "path": "/old.md", "kind": "file", "excerpt": "stale"}),
+            ]),
+        });
+        if let Some(Overlay::QuickOpen(s)) = &app.overlay {
+            assert!(s.search_hits.is_empty());
+        } else {
+            panic!("expected QuickOpen");
+        }
+
+        // Backspace back to `spec` and press Enter to open `/design/api/spec.md`.
+        app.on_key(key(KeyCode::Backspace), t0 + Duration::from_millis(460));
+        app.on_key(key(KeyCode::Enter), t0 + Duration::from_millis(460));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.canvas_target.path, "/design/api/spec.md");
+        assert_eq!(app.canvas_view, CanvasView::File);
+        assert!(app.expanded.contains("/design"));
+        assert!(app.expanded.contains("/design/api"));
+        assert_eq!(app.focus, Focus::Canvas);
+    }
+
+    #[test]
+    fn registration_overlay_submit_and_esc_read_only() {
+        let t0 = Instant::now();
+        // Path 1: Esc continues read-only.
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        let _ = app.drain_outbound();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Unregistered));
+        assert!(matches!(app.overlay, Some(Overlay::Register(_))));
+        assert!(app.active_ting.is_none());
+
+        app.on_key(key(KeyCode::Esc), t0);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.identity, IdentityMode::Unregistered);
+        assert_eq!(app.active_ting.as_deref(), Some("t-61tyx"));
+        let cmds = app.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::UseAnonymousLive))
+        );
+
+        // Path 2: Empty name rejected, valid name submits and registers.
+        let mut app2 = App::new(true, Some("t-61tyx".into()));
+        let _ = app2.drain_outbound();
+        app2.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Unregistered));
+        app2.on_key(key(KeyCode::Enter), t0);
+        assert!(matches!(
+            &app2.overlay,
+            Some(Overlay::Register(f)) if f.error.is_some()
+        ));
+        for ch in "Simen".chars() {
+            app2.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        app2.on_key(key(KeyCode::Tab), t0);
+        for ch in "Reviewer".chars() {
+            app2.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        app2.on_key(key(KeyCode::Enter), t0);
+        let cmds = app2.drain_outbound();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            NetCommand::RegisterIam { name, description } if name == "Simen" && description == "Reviewer"
+        )));
+
+        app2.apply_net_event(NetEvent::IamRegistered(Ok((
+            "iam-9".into(),
+            "Simen".into(),
+        ))));
+        assert!(app2.overlay.is_none());
+        assert_eq!(
+            app2.identity,
+            IdentityMode::Registered {
+                actor_id: "iam-9".into(),
+                name: "Simen".into()
+            }
+        );
+        let cmds = app2.drain_outbound();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, NetCommand::ReloadIdentityLive))
+        );
+        assert!(cmds.iter().any(|c| matches!(c, NetCommand::StartLease)));
+    }
+
+    #[test]
+    fn ting_picker_auto_opens_for_multiple_tings_and_switches_on_ctrl_t() {
+        let mut app = App::new(false, None);
+        let t0 = Instant::now();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(1),
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [
+                    {"id": "t-1", "slug": "alpha", "title": "Alpha", "description": "First", "state": "live"},
+                    {"id": "t-2", "slug": "beta", "title": "Beta", "description": "Second", "state": "live"}
+                ],
+                "more": false
+            })],
+            warnings: vec![],
+        });
+        assert!(matches!(app.overlay, Some(Overlay::TingPicker(_))));
+        assert!(app.active_ting.is_none());
+
+        // Move down to beta and press Enter.
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.active_ting.as_deref(), Some("t-2"));
+
+        // Ctrl+T reopens picker with beta highlighted; move up to alpha and switch.
+        app.on_key(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL), t0);
+        assert!(matches!(app.overlay, Some(Overlay::TingPicker(ref p)) if p.selected == 1));
+        app.on_key(key(KeyCode::Up), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert_eq!(app.active_ting.as_deref(), Some("t-1"));
+    }
+
+    #[test]
+    fn help_toggle_and_question_mark_in_composer() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "iam-1".into(),
+            name: "Simen".into(),
+        }));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+
+        // `?` in tree opens Help; `Esc` closes.
+        app.on_key(key(KeyCode::Char('?')), t0);
+        assert_eq!(app.overlay, Some(Overlay::Help));
+        app.on_key(key(KeyCode::Esc), t0);
+        assert!(app.overlay.is_none());
+
+        // Enter composer on `/` -> `?` inserts into composer, `F1` opens Help.
+        app.on_key(key(KeyCode::Enter), t0);
+        assert!(app.composer_active());
+        app.on_key(key(KeyCode::Char('?')), t0);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.composer.text, "?");
+        app.on_key(key(KeyCode::F(1)), t0);
+        assert_eq!(app.overlay, Some(Overlay::Help));
+        app.on_key(key(KeyCode::F(1)), t0);
+        assert!(app.overlay.is_none());
     }
 }

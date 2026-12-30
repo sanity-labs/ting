@@ -33,8 +33,20 @@ pub enum NetCommand {
     /// Switch the live socket to anonymous mode (for read-only browsing when an
     /// identity has no registered IAM).
     UseAnonymousLive,
+    /// Reload newly provisioned identity keys on the live socket and reconnect.
+    ReloadIdentityLive,
+    /// Register an unregistered identity as `human` (`POST /v1/iam`).
+    RegisterIam { name: String, description: String },
     /// Join a ting (`PUT /v1/tings/<ting>/join` with `{}`).
     JoinTing { ting_id: String },
+    /// Page every resource path in a ting (`path: "/**"`) for Quick Open Names.
+    LoadAllNames { ting_id: String, generation: u64 },
+    /// Run Ting's own `search` query unchanged (`POST /v1/query`).
+    Search {
+        ting_id: String,
+        text: String,
+        seq: u64,
+    },
     /// Send a message (`POST /v1/tings/<ting>/messages`).
     SendMessage {
         ting_id: String,
@@ -107,6 +119,18 @@ pub enum NetEvent {
         view_id: String,
         result: Result<(Vec<Value>, bool), String>,
     },
+    IamRegistered(Result<(String, String), String>),
+    NamesPage {
+        ting_id: String,
+        generation: u64,
+        items: Vec<Value>,
+        done: bool,
+        error: Option<String>,
+    },
+    SearchResult {
+        seq: u64,
+        result: Result<Vec<Value>, String>,
+    },
     LeaseState(LeaseStatus),
     ServerWarning(String),
 }
@@ -114,13 +138,27 @@ pub enum NetEvent {
 enum LiveMsg {
     SetViews(BTreeMap<String, Value>),
     UseAnonymous,
+    ReloadIdentity,
     Shutdown,
 }
 
 enum ReqMsg {
     CheckStatus,
+    RegisterIam {
+        name: String,
+        description: String,
+    },
     JoinTing {
         ting_id: String,
+    },
+    LoadAllNames {
+        ting_id: String,
+        generation: u64,
+    },
+    Search {
+        ting_id: String,
+        text: String,
+        seq: u64,
     },
     SendMessage {
         ting_id: String,
@@ -201,7 +239,8 @@ impl NetHandle {
             NetCommand::StartLease => {
                 if !self.lease_started && self.lease_client.has_identity() {
                     self.lease_started = true;
-                    let client = self.lease_client.duplicate();
+                    let mut client = self.lease_client.duplicate();
+                    let _ = client.reload_keys();
                     let tx = self.event_tx.clone();
                     let stop = Arc::clone(&self.stop);
                     if let Ok(t) = thread::Builder::new()
@@ -216,8 +255,26 @@ impl NetHandle {
                 let _ = self.live_tx.send(LiveMsg::UseAnonymous);
                 let _ = self.req_tx.send(ReqMsg::UseAnonymous);
             }
+            NetCommand::ReloadIdentityLive => {
+                let _ = self.live_tx.send(LiveMsg::ReloadIdentity);
+            }
+            NetCommand::RegisterIam { name, description } => {
+                let _ = self.req_tx.send(ReqMsg::RegisterIam { name, description });
+            }
             NetCommand::JoinTing { ting_id } => {
                 let _ = self.req_tx.send(ReqMsg::JoinTing { ting_id });
+            }
+            NetCommand::LoadAllNames {
+                ting_id,
+                generation,
+            } => {
+                let _ = self.req_tx.send(ReqMsg::LoadAllNames {
+                    ting_id,
+                    generation,
+                });
+            }
+            NetCommand::Search { ting_id, text, seq } => {
+                let _ = self.req_tx.send(ReqMsg::Search { ting_id, text, seq });
             }
             NetCommand::SendMessage {
                 ting_id,
@@ -294,6 +351,9 @@ fn run_live(
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(LiveMsg::SetViews(v)) => desired_views = Some(v),
             Ok(LiveMsg::UseAnonymous) => client = client.duplicate_anonymous(),
+            Ok(LiveMsg::ReloadIdentity) => {
+                let _ = client.reload_keys();
+            }
             Ok(LiveMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -305,6 +365,9 @@ fn run_live(
             match msg {
                 LiveMsg::SetViews(v) => desired_views = Some(v),
                 LiveMsg::UseAnonymous => client = client.duplicate_anonymous(),
+                LiveMsg::ReloadIdentity => {
+                    let _ = client.reload_keys();
+                }
                 LiveMsg::Shutdown => return,
             }
         }
@@ -342,6 +405,10 @@ fn run_live(
                             }
                             LiveMsg::UseAnonymous => {
                                 client = client.duplicate_anonymous();
+                                reconnect_anon = true;
+                            }
+                            LiveMsg::ReloadIdentity => {
+                                let _ = client.reload_keys();
                                 reconnect_anon = true;
                             }
                             LiveMsg::Shutdown => {
@@ -563,6 +630,9 @@ fn sleep_or_control(
         match rx.recv_timeout(left.min(Duration::from_millis(100))) {
             Ok(LiveMsg::SetViews(v)) => *desired_views = Some(v),
             Ok(LiveMsg::UseAnonymous) => *client = client.duplicate_anonymous(),
+            Ok(LiveMsg::ReloadIdentity) => {
+                let _ = client.reload_keys();
+            }
             Ok(LiveMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return true,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -608,6 +678,33 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                 };
                 let _ = tx.send(NetEvent::StatusChecked(check));
             }
+            ReqMsg::RegisterIam { name, description } => {
+                let out = match client.provision_keys() {
+                    Err(e) => Err(format_anyhow_error(&e)),
+                    Ok(()) => {
+                        let mut body = json!({
+                            "kind": "human",
+                            "name": name,
+                        });
+                        if !description.trim().is_empty() {
+                            body["description"] = json!(description);
+                        }
+                        let res = client.call("POST", "iam", body);
+                        flush_warnings(&client, &tx);
+                        match res {
+                            Ok(v) => {
+                                let actor_id =
+                                    sanitize_inline(v["actor_id"].as_str().unwrap_or_default());
+                                let returned_name =
+                                    sanitize_inline(v["name"].as_str().unwrap_or(&name));
+                                Ok((actor_id, returned_name))
+                            }
+                            Err(e) => Err(format_anyhow_error(&e)),
+                        }
+                    }
+                };
+                let _ = tx.send(NetEvent::IamRegistered(out));
+            }
             ReqMsg::JoinTing { ting_id } => {
                 let res = client.call("PUT", &format!("tings/{ting_id}/join"), json!({}));
                 flush_warnings(&client, &tx);
@@ -616,6 +713,72 @@ fn run_requests(mut client: Client, rx: Receiver<ReqMsg>, tx: Sender<NetEvent>) 
                     ting_id,
                     result: out,
                 });
+            }
+            ReqMsg::LoadAllNames {
+                ting_id,
+                generation,
+            } => {
+                let mut start: Option<String> = None;
+                for _page in 0..20 {
+                    let mut q = json!({
+                        "type": "resources",
+                        "ting": ting_id,
+                        "path": "/**",
+                        "limit": 500
+                    });
+                    if let Some(ref s) = start {
+                        q["start"] = json!(s);
+                    }
+                    let res = client.call("POST", "query", q);
+                    flush_warnings(&client, &tx);
+                    match res {
+                        Ok(v) => {
+                            let items = v["items"].as_array().cloned().unwrap_or_default();
+                            let more = v["more"].as_bool().unwrap_or(false);
+                            let last_path = items
+                                .last()
+                                .and_then(|item| item["path"].as_str())
+                                .map(str::to_owned);
+                            let done = !more || last_path.is_none();
+                            let _ = tx.send(NetEvent::NamesPage {
+                                ting_id: ting_id.clone(),
+                                generation,
+                                items,
+                                done,
+                                error: None,
+                            });
+                            if done {
+                                break;
+                            }
+                            start = last_path;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(NetEvent::NamesPage {
+                                ting_id: ting_id.clone(),
+                                generation,
+                                items: vec![],
+                                done: true,
+                                error: Some(format_anyhow_error(&e)),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            ReqMsg::Search { ting_id, text, seq } => {
+                let q = json!({
+                    "type": "search",
+                    "ting": ting_id,
+                    "text": text,
+                    "limit": 20
+                });
+                let res = client.call("POST", "query", q);
+                flush_warnings(&client, &tx);
+                let out = match res {
+                    Ok(v) => Ok(v["items"].as_array().cloned().unwrap_or_default()),
+                    Err(e) => Err(format_anyhow_error(&e)),
+                };
+                let _ = tx.send(NetEvent::SearchResult { seq, result: out });
             }
             ReqMsg::SendMessage {
                 ting_id,

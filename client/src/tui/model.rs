@@ -12,7 +12,6 @@ pub const VIEW_WORKFLOWS: &str = "workflows";
 pub const VIEW_ROOT: &str = "root";
 pub const VIEW_FOLDER_PREFIX: &str = "folder:";
 pub const VIEW_CHAT_PREFIX: &str = "chat:";
-#[allow(dead_code)]
 pub const VIEW_FILE_PREFIX: &str = "file:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,8 +162,7 @@ pub struct ResourceRow {
     pub storage: Option<String>,
     pub owner: Option<String>,
     pub updated_ms: Option<i64>,
-    /// Populated by the File view (`include: ["content"]`); seam for File view.
-    #[allow(dead_code)]
+    /// Populated by the File view (`include: ["content"]`).
     pub content: Option<String>,
 }
 
@@ -175,6 +173,11 @@ impl ResourceRow {
         } else {
             self.path.rsplit('/').next().unwrap_or(&self.path)
         }
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        let lower = self.name().to_ascii_lowercase();
+        lower.ends_with(".md") || lower.ends_with(".markdown")
     }
 
     pub fn parse(v: &Value) -> Option<Self> {
@@ -368,14 +371,72 @@ impl ChatState {
     }
 }
 
-/// Clean seam for File view (implemented in the next task).
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct FileState {
     pub view_id: String,
     pub resource: Option<ResourceRow>,
     pub loaded: bool,
     pub error: Option<String>,
+}
+
+impl FileState {
+    pub fn reset(&mut self, view_id: String) {
+        self.view_id = view_id;
+        self.resource = None;
+        self.loaded = false;
+        self.error = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameEntry {
+    pub id: String,
+    pub path: String,
+    pub kind: ResourceKind,
+}
+
+impl NameEntry {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str()?);
+        let path = sanitize_inline(v["path"].as_str()?);
+        if id.is_empty() || path.is_empty() {
+            return None;
+        }
+        let kind = match v["kind"].as_str() {
+            Some("folder") => ResourceKind::Folder,
+            _ => ResourceKind::File,
+        };
+        Some(Self { id, path, kind })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub id: String,
+    pub path: String,
+    pub kind: ResourceKind,
+    pub excerpt: String,
+}
+
+impl SearchHit {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let id = sanitize_inline(v["id"].as_str()?);
+        let path = sanitize_inline(v["path"].as_str()?);
+        if id.is_empty() || path.is_empty() {
+            return None;
+        }
+        let kind = match v["kind"].as_str() {
+            Some("folder") => ResourceKind::Folder,
+            _ => ResourceKind::File,
+        };
+        let excerpt = sanitize_inline(v["excerpt"].as_str().unwrap_or_default());
+        Some(Self {
+            id,
+            path,
+            kind,
+            excerpt,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,7 +499,6 @@ pub struct Model {
     pub folder_workflow_counts: BTreeMap<String, usize>,
 
     pub chat: ChatState,
-    #[allow(dead_code)]
     pub file: FileState,
 }
 
@@ -452,7 +512,6 @@ pub struct BatchEffect {
 }
 
 impl Model {
-    #[allow(dead_code)]
     pub fn clear_ting_data(&mut self) {
         self.actors.clear();
         self.actors_loaded = false;
@@ -897,6 +956,70 @@ pub fn relative_target_label(folder_path: &str, msg: &MessageRow) -> Option<Stri
     }
 }
 
+/// Case-insensitive fuzzy path scorer. Returns higher scores for better matches
+/// (basename hits, segment-boundary starts, consecutive characters, shorter paths).
+pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if q.is_empty() {
+        return Some(-(path.len() as i32));
+    }
+    let target: Vec<char> = path.chars().flat_map(|c| c.to_lowercase()).collect();
+    let basename_start = path
+        .rfind('/')
+        .map(|byte_idx| path[..=byte_idx].chars().count())
+        .unwrap_or(0);
+
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+
+    for (ti, &ch) in target.iter().enumerate() {
+        if ch == q[qi] {
+            score += 10;
+            if ti >= basename_start {
+                score += 8;
+            }
+            if ti == 0 || matches!(target[ti - 1], '/' | '-' | '_' | '.') {
+                score += 12;
+            }
+            if prev_match.is_some_and(|p| p + 1 == ti) {
+                score += 15;
+            }
+            prev_match = Some(ti);
+            qi += 1;
+            if qi == q.len() {
+                break;
+            }
+        }
+    }
+    if qi < q.len() {
+        return None;
+    }
+    score -= target.len() as i32;
+    Some(score)
+}
+
+/// Format a byte count for human display (e.g. `128 KiB (131072 bytes)`).
+pub fn format_size(bytes: i64) -> String {
+    if bytes < 0 {
+        return "0 B".to_owned();
+    }
+    let b = bytes as u64;
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KiB ({b} B)", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB ({b} B)", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GiB ({b} B)", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1199,29 @@ mod tests {
             Some("/design/review.md")
         );
         assert_eq!(relative_target_label("/design/review.md", &m), None);
+    }
+
+    #[test]
+    fn fuzzy_score_ranks_basename_and_segment_matches_higher() {
+        assert!(fuzzy_score("rev", "/design/review.md").is_some());
+        assert!(fuzzy_score("zzz", "/design/review.md").is_none());
+        let direct = fuzzy_score("review", "/design/review.md").unwrap();
+        let scattered = fuzzy_score("review", "/r/e/v/i/e/w.txt").unwrap();
+        assert!(direct > scattered, "expected {direct} > {scattered}");
+        let empty = fuzzy_score("", "/a").unwrap();
+        let longer = fuzzy_score("", "/a/b/c").unwrap();
+        assert!(empty > longer);
+    }
+
+    #[test]
+    fn format_size_and_markdown_detection() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(2048), "2.0 KiB (2048 B)");
+        let md = ResourceRow::parse(&json!({"id": "res-1", "path": "/README.MD", "kind": "file"}))
+            .unwrap();
+        let txt = ResourceRow::parse(&json!({"id": "res-2", "path": "/notes.txt", "kind": "file"}))
+            .unwrap();
+        assert!(md.is_markdown());
+        assert!(!txt.is_markdown());
     }
 }

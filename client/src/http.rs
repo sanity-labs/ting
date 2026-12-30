@@ -219,6 +219,26 @@ impl Client {
     pub fn base(&self) -> &str {
         &self.base
     }
+    /// Ensure a local signing key exists for the configured identity selector.
+    pub fn provision_keys(&mut self) -> Result<()> {
+        let selector = if self.session.is_empty() {
+            &self.identity
+        } else {
+            &self.session
+        };
+        self.keys = keys::Keys::load(&self.base, selector, true)?.map(std::sync::Arc::new);
+        Ok(())
+    }
+    /// Reload an already-provisioned local signing key from disk.
+    pub fn reload_keys(&mut self) -> Result<()> {
+        let selector = if self.session.is_empty() {
+            &self.identity
+        } else {
+            &self.session
+        };
+        self.keys = keys::Keys::load(&self.base, selector, false)?.map(std::sync::Arc::new);
+        Ok(())
+    }
     /// Create an independent `Client` with its own HTTP agent and warning
     /// buffers, suitable for moving to a worker thread.
     pub fn duplicate(&self) -> Self {
