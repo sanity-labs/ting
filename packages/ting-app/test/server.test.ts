@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { Agent, request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import { after, before, describe, it } from "node:test";
 import type { TingClient } from "ting-core";
 import { createTingApp } from "ting-app/server";
@@ -178,29 +179,37 @@ describe("passkeys and sessions", () => {
     const ada = await register("Two Keys");
     const headers = { cookie: ada.cookie };
     const second = new SoftPasskey(site.origin);
-    const start = await post("/auth/passkeys/options", {}, headers);
+    const start = await post(as(ada, "/passkeys/options"), {}, headers);
     const answer = { ceremony: start.body.ceremony, response: second.create(start.body.options) };
-    assert.equal((await post("/auth/passkeys/verify", answer, headers)).body.passkeys.length, 2);
-    assert.equal((await login(second)).body.user.actor, ada.user.actor);
+    assert.equal((await post(as(ada, "/passkeys/verify"), answer, headers)).body.passkeys.length, 2);
+    const other = await login(second);
+    assert.equal(other.body.user.actor, ada.user.actor);
 
-    const [first] = JSON.parse((await get("/auth/passkeys", headers)).text).passkeys;
-    const removed = await post("/auth/passkeys/remove", { id: first.id }, headers);
+    const [first] = JSON.parse((await get(as(ada, "/passkeys"), headers)).text).passkeys;
+    const removed = await post(as(ada, "/passkeys/remove"), { id: first.id }, headers);
     assert.equal(removed.body.passkeys.length, 1);
-    const last = await post("/auth/passkeys/remove", { id: removed.body.passkeys[0].id }, headers);
+    // Removing a passkey logs out everywhere else, in case that device was lost.
+    assert.equal((await get(as(ada, "/v1/status"), { cookie: cookieOf(other.cookie) })).status, 401);
+    assert.equal((await get(as(ada, "/v1/status"), headers)).status, 200);
+    const last = await post(as(ada, "/passkeys/remove"), { id: removed.body.passkeys[0].id }, headers);
     assert.equal(last.body.error, "last_passkey");
     assert.equal((await login(ada.passkey)).body.error, "unknown_passkey");
   });
 
-  it("does not let one account finish another's request or remove its passkey", async () => {
+  it("does not let one account reach another's passkeys or finish its request", async () => {
     const ada = await register("Owner");
     const eve = await register("Intruder");
-    const start = await post("/auth/passkeys/options", {}, { cookie: ada.cookie });
+    const cookie = { cookie: eve.cookie };
+    assert.equal((await get(as(ada, "/passkeys"), cookie)).status, 401);
+    for (const path of ["/passkeys/options", "/passkeys/verify", "/passkeys/remove"]) {
+      assert.equal((await post(as(ada, path), {}, cookie)).status, 401, path);
+    }
+    const start = await post(as(ada, "/passkeys/options"), {}, { cookie: ada.cookie });
     const response = new SoftPasskey(site.origin).create(start.body.options);
     const answer = { ceremony: start.body.ceremony, response };
-    assert.equal((await post("/auth/passkeys/verify", answer, { cookie: eve.cookie })).status, 401);
-    const [key] = JSON.parse((await get("/auth/passkeys", { cookie: ada.cookie })).text).passkeys;
-    const removed = await post("/auth/passkeys/remove", { id: key.id }, { cookie: eve.cookie });
-    assert.equal(removed.status, 404);
+    assert.equal((await post(as(eve, "/passkeys/verify"), answer, cookie)).body.error, "passkey_rejected");
+    const [key] = JSON.parse((await get(as(ada, "/passkeys"), { cookie: ada.cookie })).text).passkeys;
+    assert.equal((await post(as(eve, "/passkeys/remove"), { id: key.id }, cookie)).status, 404);
   });
 
   it("finishes enrollment at the next login when ting was down", async () => {
@@ -345,6 +354,82 @@ describe("relay", () => {
       });
     }
     assert.equal((await get("/auth/session")).status, 200);
+  });
+});
+
+describe("hostile clients", () => {
+  const port = () => Number(new URL(site.origin).port);
+
+  it("survives reset upgrades and closes refused ones", async () => {
+    const upgrade = (path: string) =>
+      `GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`;
+    for (const path of ["/ting/nope", "/ting/as/x/v1/live"]) {
+      for (let i = 0; i < 40; i++) {
+        await new Promise<void>((done) => {
+          const raw = connect(port(), "127.0.0.1", () => {
+            raw.write(upgrade(path), () => raw.resetAndDestroy());
+          });
+          raw.on("error", () => {});
+          raw.on("close", () => done());
+        });
+      }
+      // This client never closes its own side.
+      await new Promise<void>((done, fail) => {
+        const raw = connect({ port: port(), host: "127.0.0.1", allowHalfOpen: true });
+        raw.write(upgrade(path));
+        raw.resume();
+        raw.on("end", () => done());
+        setTimeout(() => fail(new Error("still open")), 3_000).unref();
+      });
+    }
+    assert.equal((await get("/auth/session")).status, 200);
+  });
+
+  it("closes a socket that sends absurdly nested or oversized frames", async () => {
+    const ada = await register("Ada N");
+    for (const frame of ["[".repeat(20_000) + "]".repeat(20_000), JSON.stringify("x".repeat(200_000))]) {
+      for (const waitMs of [0, 200]) {
+        const open = socket(ada);
+        await new Promise((done) => open.ws.on("open", done));
+        await new Promise((done) => setTimeout(done, waitMs));
+        open.ws.send(frame);
+        setTimeout(() => open.ws.close(), 500).unref();
+        await open.closed;
+      }
+    }
+    assert.equal((await get(as(ada, "/v1/status"), { cookie: ada.cookie })).status, 200);
+  });
+
+  it("does not let a refused upload disturb the next request on the connection", async () => {
+    const pool = new Agent({ keepAlive: true, maxSockets: 1 });
+    const send = (method: string, path: string, body?: Buffer) =>
+      new Promise<number | undefined>((done, fail) => {
+        const req = httpRequest(`${site.origin}/ting${path}`, { method, agent: pool }, (res) => {
+          res.resume();
+          res.on("end", () => done(res.statusCode));
+        });
+        // The server may hang up while the refused body is still being sent.
+        req.on("error", (err) => (body ? done(undefined) : fail(err)));
+        req.end(body);
+      });
+    for (const size of [1_000, 300_000, 3_000_000]) {
+      await send("POST", "/auth/logout", Buffer.alloc(size));
+      const started = Date.now();
+      assert.equal(await send("GET", "/auth/session"), 200, `${size}`);
+      assert.ok(Date.now() - started < 1_000, `${size} was slow`);
+    }
+    pool.destroy();
+  });
+
+  it("refuses upgrades after closing instead of crashing", async () => {
+    const other = await startApp(daemon);
+    await other.app.close();
+    const ws = new WebSocket(`${other.origin.replace("http", "ws")}/ting/as/x/v1/live`, {
+      headers: { origin: other.origin, cookie: "ting=x" },
+    });
+    await new Promise((done) => ws.on("error", done));
+    assert.equal(other.errors.length, 1);
+    await other.stop();
   });
 });
 

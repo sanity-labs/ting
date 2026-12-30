@@ -74,27 +74,27 @@ export function createAuth(options: AuthOptions = {}): Auth {
 
   function signIn(user: User): User {
     if (closed) throw new TingError({ status: 0, code: "closed", message: "Auth is closed" });
-    let client: TingClient;
-    const ended = () => {
-      const now = store.state;
-      if (now.status !== "signed-in" || now.client !== client) return;
-      set({ status: "loading" });
-      // Another tab may have logged in as someone else.
-      void refresh();
-    };
-    client = createClient({
-      transport: watchSession(relayTransport({ url: `${base}/as/${user.id}` }), ended),
+    const client: TingClient = createClient({
+      transport: watchSession(relayTransport({ url: `${base}/as/${user.id}` }), () => ended(client)),
       onWarning: options.onWarning,
     });
     set({ status: "signed-in", user, client });
     return user;
   }
 
+  function ended(client: TingClient): void {
+    const now = store.state;
+    if (closed || now.status !== "signed-in" || now.client !== client) return;
+    set({ status: "loading" });
+    // Another tab may have logged in as someone else.
+    void refresh();
+  }
+
   async function refresh(): Promise<AuthState> {
     const started = version;
     let user: User | null;
     try {
-      ({ user } = await call<{ user: User | null }>("GET", "session"));
+      ({ user } = await call<{ user: User | null }>("GET", "auth/session"));
     } catch (error) {
       if (closed || version !== started || store.state.status === "signed-in") return store.state;
       return set({ status: "unavailable", error: error as TingError });
@@ -109,10 +109,11 @@ export function createAuth(options: AuthOptions = {}): Auth {
   }
 
   async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    const before = store.state;
     let response: Response;
     let result: unknown;
     try {
-      response = await fetch(`${base}/auth/${path}`, {
+      response = await fetch(`${base}/${path}`, {
         method,
         ...(body !== undefined
           ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } }
@@ -134,9 +135,7 @@ export function createAuth(options: AuthOptions = {}): Auth {
         code: failure.error,
         message: failure.message,
       });
-      if (error.code === "session_ended" && store.state.status === "signed-in") {
-        set({ status: "signed-out" });
-      }
+      if (error.code === "session_ended" && before.status === "signed-in") ended(before.client);
       throw error;
     }
     return result as T;
@@ -158,6 +157,14 @@ export function createAuth(options: AuthOptions = {}): Auth {
     return call<T>("POST", `${path}/verify`, { ceremony: start.ceremony, response });
   }
 
+  /** Names the person this tab shows, so the server refuses if someone else has logged in since. */
+  function mine(path: string): string {
+    if (store.state.status !== "signed-in") {
+      throw new TingError({ status: 401, code: "session_ended", message: "Log in to continue" });
+    }
+    return `as/${store.state.user.id}/${path}`;
+  }
+
   const create = (optionsJSON: never) => startRegistration({ optionsJSON });
 
   void refresh();
@@ -170,29 +177,29 @@ export function createAuth(options: AuthOptions = {}): Auth {
     refresh,
 
     async register({ name }) {
-      return signIn((await ceremony<{ user: User }>("register", { name }, create)).user);
+      return signIn((await ceremony<{ user: User }>("auth/register", { name }, create)).user);
     },
 
     async login() {
       const prompt = (optionsJSON: never) => startAuthentication({ optionsJSON });
-      return signIn((await ceremony<{ user: User }>("login", {}, prompt)).user);
+      return signIn((await ceremony<{ user: User }>("auth/login", {}, prompt)).user);
     },
 
     async logout() {
-      await call("POST", "logout", {});
+      await call("POST", "auth/logout", {});
       set({ status: "signed-out" });
     },
 
     async passkeys() {
-      return (await call<{ passkeys: PasskeyInfo[] }>("GET", "passkeys")).passkeys;
+      return (await call<{ passkeys: PasskeyInfo[] }>("GET", mine("passkeys"))).passkeys;
     },
 
     async addPasskey() {
-      return (await ceremony<{ passkeys: PasskeyInfo[] }>("passkeys", {}, create)).passkeys;
+      return (await ceremony<{ passkeys: PasskeyInfo[] }>(mine("passkeys"), {}, create)).passkeys;
     },
 
     async removePasskey(id) {
-      return (await call<{ passkeys: PasskeyInfo[] }>("POST", "passkeys/remove", { id })).passkeys;
+      return (await call<{ passkeys: PasskeyInfo[] }>("POST", mine("passkeys/remove"), { id })).passkeys;
     },
 
     close() {

@@ -41,6 +41,7 @@ WebSockets still need `upgrade`. Needs Node 22.13 or later. Run one process per 
   It must use HTTPS, except on `localhost`.
 - **Back up the database and the secret together.** They hold everyone's ting keys, and
   ting cannot replace a lost key.
+- Removing a passkey logs the person out everywhere else.
 - Someone who loses all their passkeys cannot get back in. Encourage a second one.
 
 ## Browser

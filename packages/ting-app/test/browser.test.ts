@@ -176,6 +176,26 @@ describe("in Chrome", () => {
     await until(() => status(first), (s) => s === "signed-out", "the first tab to log out");
   });
 
+  it("does not add a stale tab's passkey to whoever logged in since", async () => {
+    const page = await person();
+    await page.evaluate(() => window.auth.register({ name: "Stale Ada" }));
+    // A second Auth stands in for another tab. Neither has a live view, so the first is not told.
+    const result = await page.evaluate(async () => {
+      const other = window.app.createAuth();
+      await other.logout();
+      const bea = await other.register({ name: "Stale Bea" });
+      const code = await window.auth.addPasskey().then(() => "added", (err) => err.code as string);
+      return { code, bea: bea.id, keys: (await other.passkeys()).length };
+    });
+    assert.equal(result.code, "session_ended");
+    assert.equal(result.keys, 1);
+    await until(
+      () => page.evaluate(() => (window.auth.state as any).user?.id),
+      (id) => id === result.bea,
+      "the stale tab to catch up",
+    );
+  });
+
   it("explains a canceled prompt and a duplicate passkey, and stays usable", async () => {
     const page = await person();
     const code = (run: string) =>

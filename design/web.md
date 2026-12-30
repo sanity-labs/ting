@@ -55,7 +55,8 @@ people. `localhost` works for development.
 
 | Route | Purpose |
 | --- | --- |
-| `/ting/auth/*` | Register, log in, log out, add a passkey, read the current user |
+| `/ting/auth/*` | Register, log in, log out, read the current user |
+| `/ting/as/{account}/passkeys` | List, add and remove passkeys |
 | `/ting/as/{account}/v1/*` | Sign and forward allowed ting requests as the session's user |
 | `/ting/as/{account}/v1/live` | Relay one ting live socket for each browser socket |
 | `/ting/content` | Load file contents in batches |

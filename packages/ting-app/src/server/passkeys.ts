@@ -133,7 +133,9 @@ export class Passkeys {
       id: credential.id,
       publicKey: new Uint8Array(credential.publicKey),
       counter: credential.counter,
-      transports: (credential.transports ?? []).filter((t) => typeof t === "string"),
+      transports: Array.isArray(credential.transports)
+        ? credential.transports.filter((t) => typeof t === "string")
+        : [],
     };
   }
 

@@ -44,7 +44,7 @@ export interface TingApp {
   request(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
   /** For the server's `upgrade` event. Returns false for paths it does not own. */
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean;
-  /** Closes sockets, releases presence and closes the database. */
+  /** Closes sockets, releases presence and closes the database. Safe to call more than once. */
   close(): Promise<void>;
 }
 
@@ -64,7 +64,9 @@ export function createTingApp(options: TingAppOptions): TingApp {
   const presence = new Presence(options.presenceGraceMs ?? 5_000);
   const live = new LiveRelay(presence, onError);
   const transports = new Map<string, Transport>();
-  const accountRoute = /^\/as\/([^/]+)(\/v1\/.*)$/;
+  let closing: Promise<void> | undefined;
+  /** Everything done as a person names their account, so a stale tab cannot act as someone else. */
+  const accountRoute = /^\/as\/([^/]+)(\/.*)$/;
 
   function transportFor(account: Account): Transport {
     let transport = transports.get(account.id);
@@ -85,9 +87,9 @@ export function createTingApp(options: TingAppOptions): TingApp {
     return token === undefined ? undefined : db.session(token);
   }
 
-  function needSession(request: Request, account?: string): Session {
+  function needSession(request: Request, account: string): Session {
     const session = findSession(request.headers.get("cookie"));
-    if (session === undefined || (account !== undefined && session.account.id !== account)) {
+    if (session === undefined || session.account.id !== account) {
       throw new HttpError(401, "session_ended", "Log in to continue");
     }
     return session;
@@ -159,23 +161,31 @@ export function createTingApp(options: TingAppOptions): TingApp {
         if (session !== undefined) endSession(session);
         return json({}, 200, { "set-cookie": sessionCookie("", 0) });
       }
-      case "GET passkeys":
-        return json({ passkeys: listPasskeys(needSession(request).account) });
-      case "POST passkeys/options":
-        return json(await passkeys.addOptions(needSession(request).account));
-      case "POST passkeys/verify": {
-        const { account } = needSession(request);
+      default:
+        throw new HttpError(404, "not_found", "No such route");
+    }
+  }
+
+  async function managePasskeys(request: Request, session: Session, route: string): Promise<Response> {
+    const { account } = session;
+    switch (`${request.method} ${route}`) {
+      case "GET /passkeys":
+        return json({ passkeys: listPasskeys(account) });
+      case "POST /passkeys/options":
+        return json(await passkeys.addOptions(account));
+      case "POST /passkeys/verify": {
         const body = await readJson(request);
         await passkeys.verifyAdd(account, body.ceremony, body.response);
         return json({ passkeys: listPasskeys(account) });
       }
-      case "POST passkeys/remove": {
-        const { account } = needSession(request);
+      case "POST /passkeys/remove": {
         const result = db.removePasskey(account.id, String((await readJson(request)).id));
         if (result === "missing") throw new HttpError(404, "not_found", "No such passkey");
         if (result === "last") {
           throw new HttpError(409, "last_passkey", "Add another passkey before removing this one");
         }
+        // The passkey may have been on a lost device that is still logged in.
+        for (const hash of db.deleteOtherSessions(account.id, session.hash)) live.endSession(hash);
         return json({ passkeys: listPasskeys(account) });
       }
       default:
@@ -191,6 +201,14 @@ export function createTingApp(options: TingAppOptions): TingApp {
     }));
   }
 
+  /** The request's URL if it is under `basePath`. Uses the configured origin, since clients control Host. */
+  function ownUrl(req: IncomingMessage): URL | undefined {
+    // Checked first, because a malformed path such as `//` makes URL throw.
+    if (!(req.url ?? "").startsWith(`${base}/`)) return undefined;
+    const url = new URL(req.url as string, origin);
+    return url.pathname.startsWith(`${base}/`) ? url : undefined;
+  }
+
   function toUser(account: Account): User {
     return { id: account.id, name: account.name, actor: account.actor as string };
   }
@@ -204,10 +222,14 @@ export function createTingApp(options: TingAppOptions): TingApp {
       if (path.startsWith("/auth/")) return await auth(request, path.slice(6));
       const match = accountRoute.exec(path);
       if (match === null) throw new HttpError(404, "not_found", "No such route");
-      const session = needSession(request, match[1]);
+      const session = needSession(request, match[1] as string);
+      const route = match[2] as string;
+      if (!route.startsWith("/v1/")) return await managePasskeys(request, session, route);
       const transport = transportFor(session.account);
-      return await relayRequest(request, match[2] as string, url.search, transport, onError);
+      return await relayRequest(request, route, url.search, transport, onError);
     } catch (err) {
+      // The client hung up, so nobody will read this and nothing is wrong here.
+      if (request.signal.aborted) return new Response(null, { status: 499 });
       if (err instanceof HttpError) {
         return json({ error: err.code, message: err.message }, err.status);
       }
@@ -227,7 +249,8 @@ export function createTingApp(options: TingAppOptions): TingApp {
     },
 
     async request(req, res) {
-      if (!(req.url ?? "").startsWith(`${base}/`)) return false;
+      const url = ownUrl(req);
+      if (url === undefined) return false;
       const abort = new AbortController();
       res.on("close", () => abort.abort());
       const headers = new Headers();
@@ -240,8 +263,7 @@ export function createTingApp(options: TingAppOptions): TingApp {
       }
       const hasBody = req.method !== "GET" && req.method !== "HEAD";
       const response = await handle(
-        // The configured origin, not the Host header, which the client controls.
-        new Request(new URL(req.url as string, origin), {
+        new Request(url, {
           method: req.method,
           headers,
           signal: abort.signal,
@@ -249,7 +271,11 @@ export function createTingApp(options: TingAppOptions): TingApp {
         } as RequestInit),
       );
       if (response === null) return false;
-      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.writeHead(response.status, {
+        ...Object.fromEntries(response.headers),
+        // Unread upload data would otherwise be taken for this connection's next request.
+        ...(req.complete ? {} : { connection: "close" }),
+      });
       if (response.body === null) {
         res.end();
       } else {
@@ -259,27 +285,39 @@ export function createTingApp(options: TingAppOptions): TingApp {
     },
 
     upgrade(req, socket, head) {
-      // Checked first, because a malformed path such as `//` makes URL throw.
-      if (!(req.url ?? "").startsWith(`${base}/`)) return false;
-      const url = new URL(req.url as string, origin);
-      const match = accountRoute.exec(url.pathname.slice(base.length));
-      if (match?.[2] !== "/v1/live" || req.headers.origin !== origin) {
-        socket.end(`HTTP/1.1 ${match?.[2] === "/v1/live" ? "403 Forbidden" : "404 Not Found"}\r\nConnection: close\r\n\r\n`);
-        return true;
-      }
-      const session = findSession(req.headers.cookie);
-      if (session === undefined || session.account.id !== match[1]) {
-        live.refuse(req, socket, head);
-      } else {
-        live.accept(req, socket, head, session, transportFor(session.account));
+      const url = ownUrl(req);
+      if (url === undefined) return false;
+      // Node stops handling this socket's errors before the upgrade event.
+      const drop = () => socket.destroy();
+      socket.on("error", drop);
+      try {
+        const match = accountRoute.exec(url.pathname.slice(base.length));
+        const found = match?.[2] === "/v1/live";
+        if (!found || req.headers.origin !== origin) {
+          socket.once("finish", drop);
+          socket.end(`HTTP/1.1 ${found ? "403 Forbidden" : "404 Not Found"}\r\nConnection: close\r\n\r\n`);
+          return true;
+        }
+        const session = findSession(req.headers.cookie);
+        if (session === undefined || session.account.id !== match[1]) {
+          live.refuse(req, socket, head);
+        } else {
+          live.accept(req, socket, head, session, transportFor(session.account));
+        }
+      } catch (err) {
+        onError(err);
+        drop();
       }
       return true;
     },
 
-    async close() {
-      live.close();
-      await presence.close();
-      db.close();
+    close() {
+      closing ??= (async () => {
+        live.close();
+        await presence.close();
+        db.close();
+      })();
+      return closing;
     },
   };
 }

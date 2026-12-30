@@ -42,7 +42,8 @@ const RESPONSE_HEADERS = [
 ];
 
 const MAX_BODY = 32 * 1024 * 1024;
-const MAX_FRAME = 1024 * 1024;
+/** The same limit as ting, so an oversized frame fails here with a clear reason. */
+const MAX_FRAME = 128 * 1024;
 const MAX_WAITING_FRAMES = 64;
 const MAX_BUFFERED = 32 * 1024 * 1024;
 const PING_MS = 30_000;
@@ -176,16 +177,26 @@ export class LiveRelay {
       alive = false;
       ws.ping();
     }, PING_MS);
-    const expiry = setTimeout(
-      () => endSession(ws),
-      Math.min(session.expiresMs - Date.now(), MAX_TIMER_MS),
-    );
+    // Timers cannot run longer than 24 days. The ping covers sessions that do.
+    const remaining = session.expiresMs - Date.now();
+    const expiry = remaining < MAX_TIMER_MS ? setTimeout(() => endSession(ws), remaining) : undefined;
+
+    const forward = (up: LiveSocket, frame: unknown) => {
+      try {
+        if (up.readyState === "open") up.send(frame);
+      } catch {
+        // Node 22 can parse deeper nesting than it can write.
+        ws.close(1008, "Invalid frame");
+      }
+    };
 
     ws.on("pong", () => {
       alive = true;
     });
     ws.on("error", () => ws.terminate());
     ws.on("message", (data, binary) => {
+      // A closing socket still delivers frames, which may be from an ended session.
+      if (ws.readyState !== ws.OPEN) return;
       let frame: unknown;
       try {
         if (binary) throw new Error();
@@ -194,7 +205,7 @@ export class LiveRelay {
         return ws.close(1003, "Expected JSON text");
       }
       if (upstream !== undefined) {
-        if (upstream.readyState === "open") upstream.send(frame);
+        forward(upstream, frame);
       } else if (waiting.push(frame) > MAX_WAITING_FRAMES) {
         ws.close(1008, "Too many frames before connecting");
       }
@@ -220,7 +231,7 @@ export class LiveRelay {
           if (ws.bufferedAmount > MAX_BUFFERED) ws.terminate();
         });
         up.onClose(() => ws.close(1012, "Ting closed the connection"));
-        for (const frame of waiting.splice(0)) up.send(frame);
+        for (const frame of waiting.splice(0)) forward(up, frame);
       },
       (err: unknown) => {
         if (connecting.signal.aborted) return;
@@ -236,4 +247,6 @@ function endSession(ws: WebSocket): void {
   // The error frame is ting's own, so ting-core stops instead of reconnecting.
   ws.send(JSON.stringify({ error: "unauthorized", message: "The session has ended" }));
   ws.close(SESSION_ENDED, "session_ended");
+  // Browsers answer at once. Do not wait long for a client that does not.
+  setTimeout(() => ws.terminate(), 2_000).unref();
 }

@@ -198,6 +198,14 @@ export class Database {
     this.#db.prepare("DELETE FROM sessions WHERE hash=?").run(hash);
   }
 
+  /** Returns the hashes of the sessions it ended. */
+  deleteOtherSessions(account: string, keep: string): string[] {
+    const rows = this.#db
+      .prepare("DELETE FROM sessions WHERE account=? AND hash<>? RETURNING hash")
+      .all(account, keep) as Row[];
+    return rows.map((row) => row.hash as string);
+  }
+
   #transaction<T>(run: () => T): T {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
