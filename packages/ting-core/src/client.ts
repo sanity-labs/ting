@@ -1,0 +1,1209 @@
+import {
+  TingError,
+  abortError,
+  networkError,
+  parseErrorResponse,
+  withIdempotencyKey,
+} from "./error.js";
+import { normalizeHeaders, normalizeV1Path, randomId } from "./http.js";
+import type { TingRequest, Transport } from "./transport.js";
+import type {
+  Actor,
+  AddSubscriptionParams,
+  AddSubscriptionResult,
+  ArchiveTingResult,
+  CloseIdentityResult,
+  ConnectionLease,
+  CopyResourceParams,
+  CopyResult,
+  CreateTingParams,
+  CreateWorkflowParams,
+  CursorPage,
+  ExecParams,
+  ExecResult,
+  FeedDelivery,
+  FeedEvent,
+  FeedPollResult,
+  FeedReferenceView,
+  FeedSubscriptionsView,
+  FileVersion,
+  FileVersionsResult,
+  HistoryChangedResult,
+  HistoryCurrentResult,
+  HistoryDiffResult,
+  HistoryRangeParams,
+  HistoryShowParams,
+  HistoryShowResult,
+  HoldConnectionParams,
+  JoinParams,
+  LedgerEvent,
+  ListActorsParams,
+  ListFeedParams,
+  ListMessagesParams,
+  ListSubscriptionsParams,
+  ListTingsParams,
+  ListWorkflowsParams,
+  ListWorkflowsResult,
+  MeCloseParams,
+  MeGetParams,
+  MeStatus,
+  MeUpdateParams,
+  MessageDetail,
+  PollFeedParams,
+  QueryResult,
+  QueryRow,
+  RemoveSubscriptionResult,
+  ReplyMessageParams,
+  RequestOptions,
+  ResourceMeta,
+  RestoreResourceParams,
+  RestrictManifest,
+  RestrictedTokenResult,
+  SearchResourcesParams,
+  SearchResult,
+  SendMessageParams,
+  SendMessageResult,
+  SetFieldsOptions,
+  StartWorkflowParams,
+  StructureCreateParams,
+  StructureCreateResult,
+  StructureGetParams,
+  StructureGetResult,
+  StructureValidateResult,
+  SubscriptionItem,
+  Ting,
+  TingQuery,
+  UpdateTingParams,
+  UpdateWorkflowParams,
+  Workflow,
+  WriteOptions,
+} from "./types.js";
+
+const DEFAULT_RETRIES = 3;
+const DEFAULT_RETRY_DELAY_MS = 100;
+const DEFAULT_RENEW_INTERVAL_MS = 10_000;
+
+const RECEIPT_WRITE_RE =
+  /^\/v1\/tings\/[^/]+\/(?:messages|exec|copy|subscriptions|resources|transfers\/[^/]+\/commit)$/;
+
+export interface CreateClientOptions {
+  transport: Transport;
+  /** Max retries after a lost response or HTTP 503 for reads and receipt-backed writes. Default: 3. */
+  retries?: number;
+  /** Base delay in ms for exponential retry backoff. Default: 100. */
+  retryDelayMs?: number;
+}
+
+export interface RawRequestOptions extends WriteOptions {}
+
+export interface TingScope {
+  readonly ting: string;
+  join(params?: JoinParams, options?: RequestOptions): Promise<MeStatus>;
+  leave(options?: RequestOptions): Promise<MeStatus>;
+  exec(params: string | ExecParams, options?: WriteOptions): Promise<ExecResult>;
+  readonly resources: {
+    meta(target: string, options?: RequestOptions): Promise<ResourceMeta>;
+    setFields(
+      target: string,
+      fields: Record<string, string>,
+      options?: SetFieldsOptions,
+    ): Promise<ResourceMeta>;
+    search(params?: SearchResourcesParams, options?: RequestOptions): Promise<SearchResult>;
+    archive(target: string, options?: WriteOptions): Promise<ResourceMeta>;
+    restore(params: RestoreResourceParams, options?: WriteOptions): Promise<ResourceMeta>;
+    copy(params: CopyResourceParams, options?: WriteOptions): Promise<CopyResult>;
+  };
+  readonly messages: {
+    list(params?: ListMessagesParams, options?: RequestOptions): Promise<QueryResult<LedgerEvent>>;
+    get(id: string, options?: RequestOptions): Promise<MessageDetail>;
+    send(params: SendMessageParams, options?: WriteOptions): Promise<SendMessageResult>;
+    reply(params: ReplyMessageParams, options?: WriteOptions): Promise<SendMessageResult>;
+  };
+  readonly workflows: {
+    list(params?: ListWorkflowsParams, options?: RequestOptions): Promise<ListWorkflowsResult>;
+    get(id: string, options?: RequestOptions): Promise<Workflow>;
+    create(params: CreateWorkflowParams, options?: WriteOptions): Promise<Workflow>;
+    start(params: StartWorkflowParams, options?: WriteOptions): Promise<Workflow>;
+    claim(id: string, options?: WriteOptions): Promise<Workflow>;
+    update(id: string, params: UpdateWorkflowParams, options?: WriteOptions): Promise<Workflow>;
+  };
+  readonly subscriptions: {
+    list(
+      params?: ListSubscriptionsParams,
+      options?: RequestOptions,
+    ): Promise<CursorPage<SubscriptionItem>>;
+    add(params: AddSubscriptionParams, options?: WriteOptions): Promise<AddSubscriptionResult>;
+    remove(id: string, options?: WriteOptions): Promise<RemoveSubscriptionResult>;
+  };
+  readonly history: {
+    current(options?: RequestOptions): Promise<HistoryCurrentResult>;
+    changed(params: HistoryRangeParams, options?: RequestOptions): Promise<HistoryChangedResult>;
+    diff(params: HistoryRangeParams, options?: RequestOptions): Promise<HistoryDiffResult>;
+    show(params: HistoryShowParams, options?: RequestOptions): Promise<HistoryShowResult>;
+    versions(target: string, options?: RequestOptions): Promise<FileVersionsResult>;
+    versions(
+      target: string,
+      params: { revision: number },
+      options?: RequestOptions,
+    ): Promise<FileVersion>;
+  };
+  readonly structure: {
+    get(params?: StructureGetParams, options?: RequestOptions): Promise<StructureGetResult>;
+    validate(options?: RequestOptions): Promise<StructureValidateResult>;
+    create(
+      params: StructureCreateParams,
+      options?: WriteOptions,
+    ): Promise<StructureCreateResult>;
+  };
+}
+
+export interface TingClient {
+  readonly transport: Transport;
+  readonly me: {
+    get(options?: RequestOptions): Promise<MeStatus>;
+    get(params: MeGetParams, options?: RequestOptions): Promise<MeStatus>;
+    update(params: MeUpdateParams, options?: RequestOptions): Promise<MeStatus>;
+    close(params?: MeCloseParams, options?: RequestOptions): Promise<CloseIdentityResult>;
+  };
+  readonly tings: {
+    list(params?: ListTingsParams, options?: RequestOptions): Promise<CursorPage<Ting>>;
+    get(ting: string, options?: RequestOptions): Promise<Ting>;
+    create(params: CreateTingParams, options?: RequestOptions): Promise<Ting>;
+    update(ting: string, params: UpdateTingParams, options?: RequestOptions): Promise<Ting>;
+    archive(ting: string, options?: RequestOptions): Promise<ArchiveTingResult>;
+  };
+  readonly actors: {
+    list(params?: ListActorsParams, options?: RequestOptions): Promise<CursorPage<Actor>>;
+  };
+  readonly feed: {
+    list(params?: ListFeedParams, options?: RequestOptions): Promise<CursorPage<FeedEvent>>;
+    get(ordinal: number, options?: RequestOptions): Promise<FeedDelivery>;
+    get(
+      ordinal: number,
+      params: { view: "subscriptions" },
+      options?: RequestOptions,
+    ): Promise<FeedSubscriptionsView>;
+    get(
+      ordinal: number,
+      params: { view: "reference" },
+      options?: RequestOptions,
+    ): Promise<FeedReferenceView>;
+    get(
+      ordinal: number,
+      params?: { view?: "subscriptions" | "reference" },
+      options?: RequestOptions,
+    ): Promise<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>;
+    poll(params?: PollFeedParams, options?: RequestOptions): Promise<FeedPollResult | null>;
+  };
+  readonly connection: {
+    hold(params?: HoldConnectionParams, options?: RequestOptions): Promise<ConnectionLease>;
+  };
+  query<Q extends TingQuery>(
+    query: Q,
+    options?: RequestOptions,
+  ): Promise<QueryResult<QueryRow<Q>>>;
+  restrict(manifest: RestrictManifest, options?: RequestOptions): Promise<RestrictedTokenResult>;
+  request<T = unknown>(req: TingRequest, options?: RawRequestOptions): Promise<T>;
+  in(ting: string): TingScope;
+}
+
+function compactObject(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError(signal.reason));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function backoffDelay(baseMs: number, attempt: number): number {
+  const exp = baseMs * Math.pow(2, attempt);
+  const jitter = 0.5 + Math.random() * 0.5;
+  return Math.round(exp * jitter);
+}
+
+function isReceiptWriteRoute(method: string, path: string): boolean {
+  if (method !== "POST") return false;
+  const qIndex = path.indexOf("?");
+  const rawPath = qIndex === -1 ? path : path.slice(0, qIndex);
+  return RECEIPT_WRITE_RE.test(normalizeV1Path(rawPath));
+}
+
+function isReadRoute(method: string, path: string): boolean {
+  if (method === "GET" || method === "HEAD") return true;
+  if (method !== "POST") return false;
+  const qIndex = path.indexOf("?");
+  const rawPath = qIndex === -1 ? path : path.slice(0, qIndex);
+  return normalizeV1Path(rawPath) === "/v1/query";
+}
+
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment);
+}
+
+export function createClient(options: CreateClientOptions): TingClient {
+  const { transport } = options;
+  const maxRetries = Math.max(0, options.retries ?? DEFAULT_RETRIES);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+
+  async function execute<T>(
+    req: TingRequest,
+    policy: { retryable: boolean; idempotencyKey?: string },
+  ): Promise<T> {
+    const { retryable, idempotencyKey } = policy;
+    const signal = req.signal;
+
+    const headers = normalizeHeaders(
+      req.headers,
+      idempotencyKey !== undefined ? { "idempotency-key": idempotencyKey } : undefined,
+    );
+    const requestToSend: TingRequest =
+      Object.keys(headers).length > 0 ? { ...req, headers } : req;
+
+    for (let attempt = 0; ; attempt += 1) {
+      if (signal?.aborted) {
+        throw abortError(signal.reason, attempt > 0 ? idempotencyKey : undefined);
+      }
+
+      let response;
+      try {
+        response = await transport.request(requestToSend);
+      } catch (rawErr) {
+        let err: TingError;
+        if (rawErr instanceof TingError) {
+          err = rawErr;
+        } else if (signal?.aborted) {
+          err = abortError(signal.reason);
+        } else {
+          err = networkError(rawErr);
+        }
+
+        if (err.code === "aborted") {
+          throw idempotencyKey !== undefined ? withIdempotencyKey(err, idempotencyKey) : err;
+        }
+
+        if (err.code === "network" && retryable && attempt < maxRetries) {
+          try {
+            await sleep(backoffDelay(retryDelayMs, attempt), signal);
+          } catch (sleepErr) {
+            if (sleepErr instanceof TingError && idempotencyKey !== undefined) {
+              throw withIdempotencyKey(sleepErr, idempotencyKey);
+            }
+            throw sleepErr;
+          }
+          continue;
+        }
+
+        if (err.code === "network" && idempotencyKey !== undefined) {
+          throw withIdempotencyKey(err, idempotencyKey);
+        }
+        throw err;
+      }
+
+      if (response.status >= 200 && response.status < 300) {
+        return response.body as T;
+      }
+
+      const unknownOutcome = response.status === 503;
+      const err = parseErrorResponse(
+        response.status,
+        response.body,
+        unknownOutcome ? idempotencyKey : undefined,
+      );
+
+      if (unknownOutcome && retryable && attempt < maxRetries) {
+        try {
+          await sleep(backoffDelay(retryDelayMs, attempt), signal);
+        } catch (sleepErr) {
+          if (sleepErr instanceof TingError && idempotencyKey !== undefined) {
+            throw withIdempotencyKey(sleepErr, idempotencyKey);
+          }
+          throw sleepErr;
+        }
+        continue;
+      }
+
+      throw err;
+    }
+  }
+
+  function callRead<T>(req: Omit<TingRequest, "signal">, opts?: RequestOptions): Promise<T> {
+    return execute<T>({ ...req, signal: opts?.signal }, { retryable: true });
+  }
+
+  function callWrite<T>(req: Omit<TingRequest, "signal">, opts?: RequestOptions): Promise<T> {
+    return execute<T>({ ...req, signal: opts?.signal }, { retryable: false });
+  }
+
+  function callIdempotentWrite<T>(
+    req: Omit<TingRequest, "signal">,
+    opts?: WriteOptions,
+  ): Promise<T> {
+    const idempotencyKey = opts?.idempotencyKey ?? randomId();
+    return execute<T>(
+      { ...req, signal: opts?.signal },
+      { retryable: true, idempotencyKey },
+    );
+  }
+
+  async function holdConnection(
+    params: HoldConnectionParams = {},
+    opts?: RequestOptions,
+  ): Promise<ConnectionLease> {
+    const instance = params.instance ?? randomId();
+    const renewIntervalMs = params.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
+    const body = compactObject({
+      instance,
+      route: params.route,
+      tings: params.tings,
+      name: params.name,
+      description: params.description,
+      kind: params.kind,
+    });
+
+    const status = await callWrite<MeStatus>(
+      { method: "POST", path: "/connect", body },
+      opts,
+    );
+    const lease = status.lease;
+    if (typeof lease !== "string" || lease.length === 0) {
+      throw new TingError({
+        status: 500,
+        code: "invalid_response",
+        message: "Server did not return a connector lease",
+      });
+    }
+
+    let active = true;
+    let released = false;
+    let renewing = false;
+    let currentStatus = status;
+
+    const stopTimer = () => {
+      clearInterval(timer);
+      opts?.signal?.removeEventListener("abort", onSignalAbort);
+    };
+
+    const failLease = (err: TingError) => {
+      if (!active) return;
+      active = false;
+      stopTimer();
+      params.onLost?.(err);
+    };
+
+    const renewOnce = async () => {
+      if (!active || renewing) return;
+      renewing = true;
+      try {
+        // Renewal is idempotent (extends expiry for the same lease generation),
+        // so retry transient network/503 errors before giving up on the lease.
+        currentStatus = await callRead<MeStatus>({
+          method: "POST",
+          path: "/connection/renew",
+          body: {},
+          headers: { "x-ting-lease": lease },
+        });
+      } catch (err) {
+        if (!active) return;
+        const tingErr = err instanceof TingError ? err : networkError(err);
+        if (
+          tingErr.status === 401 ||
+          tingErr.status === 403 ||
+          tingErr.status === 409 ||
+          tingErr.status === 410
+        ) {
+          failLease(tingErr);
+        }
+      } finally {
+        renewing = false;
+      }
+    };
+
+    const release = async (releaseOpts?: RequestOptions): Promise<void> => {
+      if (released) return;
+      released = true;
+      const wasActive = active;
+      active = false;
+      stopTimer();
+      if (!wasActive) return;
+      try {
+        await callWrite<MeStatus>(
+          {
+            method: "DELETE",
+            path: "/connection",
+            headers: { "x-ting-lease": lease },
+          },
+          releaseOpts,
+        );
+      } catch (err) {
+        if (err instanceof TingError && err.code === "stale_lease") {
+          return;
+        }
+        throw err;
+      }
+    };
+
+    const onSignalAbort = () => {
+      void release().catch(() => {
+        // Best-effort release when caller's signal aborts.
+      });
+    };
+
+    const timer = setInterval(() => {
+      void renewOnce();
+    }, renewIntervalMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    if (opts?.signal !== undefined) {
+      if (opts.signal.aborted) {
+        onSignalAbort();
+      } else {
+        opts.signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+    }
+
+    const handle: ConnectionLease = {
+      get lease() {
+        return lease;
+      },
+      get instance() {
+        return instance;
+      },
+      get status() {
+        return currentStatus;
+      },
+      get active() {
+        return active;
+      },
+      release,
+    };
+
+    if (typeof Symbol.asyncDispose === "symbol") {
+      (handle as ConnectionLease & { [Symbol.asyncDispose]?: () => Promise<void> })[
+        Symbol.asyncDispose
+      ] = () => release();
+    }
+
+    return handle;
+  }
+
+  function scope(ting: string): TingScope {
+    const seg = encodeSegment(ting);
+    const basePath = `/tings/${seg}`;
+
+    function postResourceRead<T>(body: Record<string, unknown>, opts?: RequestOptions): Promise<T> {
+      return callRead<T>({ method: "POST", path: `${basePath}/resources`, body }, opts);
+    }
+
+    function postResourceWrite<T>(body: Record<string, unknown>, opts?: WriteOptions): Promise<T> {
+      return callIdempotentWrite<T>({ method: "POST", path: `${basePath}/resources`, body }, opts);
+    }
+
+    function versions(target: string, opts?: RequestOptions): Promise<FileVersionsResult>;
+    function versions(
+      target: string,
+      params: { revision: number },
+      opts?: RequestOptions,
+    ): Promise<FileVersion>;
+    function versions(
+      target: string,
+      paramsOrOpts?: { revision: number } | RequestOptions,
+      opts?: RequestOptions,
+    ): Promise<FileVersionsResult | FileVersion> {
+      if (
+        paramsOrOpts !== undefined &&
+        "revision" in paramsOrOpts &&
+        typeof paramsOrOpts.revision === "number"
+      ) {
+        return postResourceRead<FileVersion>(
+          { op: "history", target, revision: paramsOrOpts.revision },
+          opts,
+        );
+      }
+      return postResourceRead<FileVersionsResult>(
+        { op: "history", target },
+        paramsOrOpts as RequestOptions | undefined,
+      );
+    }
+
+    return {
+      ting,
+
+      join(params?: JoinParams, opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>(
+          {
+            method: "PUT",
+            path: `${basePath}/join`,
+            body: params !== undefined ? compactObject({ ...params }) : {},
+          },
+          opts,
+        );
+      },
+
+      leave(opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>({ method: "DELETE", path: `${basePath}/join` }, opts);
+      },
+
+      exec(params: string | ExecParams, opts?: WriteOptions): Promise<ExecResult> {
+        const execParams: ExecParams = typeof params === "string" ? { script: params } : params;
+        const body = compactObject({
+          script: execParams.script,
+          read_only: execParams.read_only,
+          message: execParams.message,
+        });
+        if (execParams.read_only === true) {
+          return callRead<ExecResult>({ method: "POST", path: `${basePath}/exec`, body }, opts);
+        }
+        return callIdempotentWrite<ExecResult>(
+          { method: "POST", path: `${basePath}/exec`, body },
+          opts,
+        );
+      },
+
+      resources: {
+        meta(target: string, opts?: RequestOptions): Promise<ResourceMeta> {
+          return postResourceRead<ResourceMeta>({ op: "meta", target }, opts);
+        },
+
+        setFields(
+          target: string,
+          fields: Record<string, string>,
+          opts?: SetFieldsOptions,
+        ): Promise<ResourceMeta> {
+          const set = Object.entries(fields).map(([key, value]) => `${key}=${value}`);
+          const body = compactObject({
+            op: "meta",
+            target,
+            set: set.length > 0 ? set : undefined,
+            owner: opts?.owner,
+          });
+          return postResourceWrite<ResourceMeta>(body, opts);
+        },
+
+        search(params: SearchResourcesParams = {}, opts?: RequestOptions): Promise<SearchResult> {
+          const body = compactObject({
+            op: "search",
+            text: params.text,
+            scope: params.scope,
+            ext: params.ext,
+            kind: params.kind,
+            owner: params.owner,
+            assigned_to: params.assigned_to,
+            subscribed_by: params.subscribed_by,
+            state: params.state,
+            updated_since: params.updated_since,
+            all: params.all,
+          });
+          return postResourceRead<SearchResult>(body, opts);
+        },
+
+        archive(target: string, opts?: WriteOptions): Promise<ResourceMeta> {
+          return postResourceWrite<ResourceMeta>({ op: "archive", target }, opts);
+        },
+
+        restore(params: RestoreResourceParams, opts?: WriteOptions): Promise<ResourceMeta> {
+          const body = compactObject({
+            op: "restore",
+            target: params.target,
+            revision: params.revision,
+            dest: params.dest,
+          });
+          return postResourceWrite<ResourceMeta>(body, opts);
+        },
+
+        copy(params: CopyResourceParams, opts?: WriteOptions): Promise<CopyResult> {
+          const body = compactObject({
+            source: params.source,
+            dest: params.dest,
+            recursive: params.recursive,
+            at: params.at,
+            message: params.message,
+          });
+          return callIdempotentWrite<CopyResult>(
+            { method: "POST", path: `${basePath}/copy`, body },
+            opts,
+          );
+        },
+      },
+
+      messages: {
+        list(
+          params: ListMessagesParams = {},
+          opts?: RequestOptions,
+        ): Promise<QueryResult<LedgerEvent>> {
+          return callRead<QueryResult<LedgerEvent>>(
+            {
+              method: "GET",
+              path: `${basePath}/messages`,
+              query: {
+                after: params.after,
+                before: params.before,
+                from: params.from,
+                to: params.to,
+                thread: params.thread,
+                search: params.search,
+                since: params.since,
+                until: params.until,
+                bodies: params.bodies,
+                limit: params.limit,
+              },
+            },
+            opts,
+          );
+        },
+
+        get(id: string, opts?: RequestOptions): Promise<MessageDetail> {
+          return callRead<MessageDetail>(
+            { method: "GET", path: `${basePath}/messages/${encodeSegment(id)}` },
+            opts,
+          );
+        },
+
+        send(params: SendMessageParams, opts?: WriteOptions): Promise<SendMessageResult> {
+          const body = compactObject({
+            to: params.to,
+            tldr: params.tldr,
+            body: params.body,
+          });
+          return callIdempotentWrite<SendMessageResult>(
+            { method: "POST", path: `${basePath}/messages`, body },
+            opts,
+          );
+        },
+
+        reply(params: ReplyMessageParams, opts?: WriteOptions): Promise<SendMessageResult> {
+          const replyTo = params.reply_to.includes(".")
+            ? params.reply_to
+            : `${ting}.${params.reply_to}`;
+          const body = compactObject({
+            reply_to: replyTo,
+            tldr: params.tldr,
+            body: params.body,
+          });
+          return callIdempotentWrite<SendMessageResult>(
+            { method: "POST", path: `${basePath}/messages`, body },
+            opts,
+          );
+        },
+      },
+
+      workflows: {
+        list(
+          params: ListWorkflowsParams = {},
+          opts?: RequestOptions,
+        ): Promise<ListWorkflowsResult> {
+          return postResourceRead<ListWorkflowsResult>(
+            {
+              op: "workflow",
+              query: compactObject({
+                kind: "list",
+                glob: params.glob,
+                all: params.all,
+                state: params.state,
+                assigned_to: params.assigned_to,
+                unassigned: params.unassigned,
+              }),
+            },
+            opts,
+          );
+        },
+
+        get(id: string, opts?: RequestOptions): Promise<Workflow> {
+          return postResourceRead<Workflow>(
+            { op: "workflow", query: { kind: "show", id } },
+            opts,
+          );
+        },
+
+        create(params: CreateWorkflowParams, opts?: WriteOptions): Promise<Workflow> {
+          return postResourceWrite<Workflow>(
+            {
+              op: "workflow",
+              query: compactObject({
+                kind: "create",
+                target: params.target,
+                content: params.content,
+                type: params.type,
+                description: params.description,
+                assign: params.assign,
+                state: params.state,
+                claim: params.claim,
+              }),
+            },
+            opts,
+          );
+        },
+
+        start(params: StartWorkflowParams, opts?: WriteOptions): Promise<Workflow> {
+          return postResourceWrite<Workflow>(
+            {
+              op: "workflow",
+              query: compactObject({
+                kind: "start",
+                target: params.target,
+                type: params.type,
+                description: params.description,
+                assign: params.assign,
+                state: params.state,
+                claim: params.claim,
+              }),
+            },
+            opts,
+          );
+        },
+
+        claim(id: string, opts?: WriteOptions): Promise<Workflow> {
+          return postResourceWrite<Workflow>(
+            { op: "workflow", query: { kind: "claim", id } },
+            opts,
+          );
+        },
+
+        update(
+          id: string,
+          params: UpdateWorkflowParams,
+          opts?: WriteOptions,
+        ): Promise<Workflow> {
+          return postResourceWrite<Workflow>(
+            {
+              op: "workflow",
+              query: compactObject({
+                kind: "update",
+                id,
+                assign: params.assign,
+                state: params.state,
+                description: params.description,
+              }),
+            },
+            opts,
+          );
+        },
+      },
+
+      subscriptions: {
+        list(
+          params: ListSubscriptionsParams = {},
+          opts?: RequestOptions,
+        ): Promise<CursorPage<SubscriptionItem>> {
+          return callRead<CursorPage<SubscriptionItem>>(
+            {
+              method: "GET",
+              path: "/feed/subscriptions",
+              query: {
+                ting,
+                matching: params.matching,
+                limit: params.limit,
+                cursor: params.cursor,
+              },
+            },
+            opts,
+          );
+        },
+
+        add(params: AddSubscriptionParams, opts?: WriteOptions): Promise<AddSubscriptionResult> {
+          const body = compactObject({
+            op: "subscribe",
+            target: params.target,
+            events: params.events,
+            because: params.because,
+          });
+          return callIdempotentWrite<AddSubscriptionResult>(
+            { method: "POST", path: `${basePath}/subscriptions`, body },
+            opts,
+          );
+        },
+
+        remove(id: string, opts?: WriteOptions): Promise<RemoveSubscriptionResult> {
+          return callIdempotentWrite<RemoveSubscriptionResult>(
+            {
+              method: "POST",
+              path: `${basePath}/subscriptions`,
+              body: { op: "unsubscribe", id },
+            },
+            opts,
+          );
+        },
+      },
+
+      history: {
+        current(opts?: RequestOptions): Promise<HistoryCurrentResult> {
+          return postResourceRead<HistoryCurrentResult>(
+            { op: "history", query: { kind: "current" } },
+            opts,
+          );
+        },
+
+        changed(
+          params: HistoryRangeParams,
+          opts?: RequestOptions,
+        ): Promise<HistoryChangedResult> {
+          return postResourceRead<HistoryChangedResult>(
+            {
+              op: "history",
+              query: compactObject({
+                kind: "changed",
+                glob: params.glob,
+                since: params.since,
+                until: params.until,
+              }),
+            },
+            opts,
+          );
+        },
+
+        diff(params: HistoryRangeParams, opts?: RequestOptions): Promise<HistoryDiffResult> {
+          return postResourceRead<HistoryDiffResult>(
+            {
+              op: "history",
+              query: compactObject({
+                kind: "diff",
+                glob: params.glob,
+                since: params.since,
+                until: params.until,
+              }),
+            },
+            opts,
+          );
+        },
+
+        show(params: HistoryShowParams, opts?: RequestOptions): Promise<HistoryShowResult> {
+          return postResourceRead<HistoryShowResult>(
+            {
+              op: "history",
+              query: { kind: "show", target: params.target, at: params.at },
+            },
+            opts,
+          );
+        },
+
+        versions,
+      },
+
+      structure: {
+        get(params?: StructureGetParams, opts?: RequestOptions): Promise<StructureGetResult> {
+          let body: Record<string, unknown>;
+          if (params === undefined) {
+            body = { op: "structure" };
+          } else if (typeof params === "string") {
+            body = { op: "structure", target: params };
+          } else if (params.type !== undefined) {
+            body = {
+              op: "structure",
+              query: compactObject({
+                kind: "type",
+                name: params.type,
+                schema: params.schema,
+              }),
+            };
+          } else if (params.template !== undefined) {
+            body = {
+              op: "structure",
+              query: { kind: "template", name: params.template },
+            };
+          } else if (params.templates !== undefined && params.templates !== false) {
+            body = {
+              op: "structure",
+              query: compactObject({
+                kind: "templates",
+                name: typeof params.templates === "string" ? params.templates : undefined,
+              }),
+            };
+          } else {
+            body = compactObject({
+              op: "structure",
+              target: params.target,
+              schema: params.schema,
+            });
+          }
+          return postResourceRead<StructureGetResult>(body, opts);
+        },
+
+        validate(opts?: RequestOptions): Promise<StructureValidateResult> {
+          return postResourceRead<StructureValidateResult>(
+            { op: "structure", query: { kind: "validate" } },
+            opts,
+          );
+        },
+
+        create(
+          params: StructureCreateParams,
+          opts?: WriteOptions,
+        ): Promise<StructureCreateResult> {
+          const parameters = Array.isArray(params.parameters)
+            ? params.parameters
+            : params.parameters !== undefined
+              ? Object.entries(params.parameters).map(([key, value]) => `${key}=${value}`)
+              : undefined;
+          const body = {
+            op: "structure",
+            query: compactObject({
+              kind: "create",
+              name: params.name,
+              target: params.target,
+              template: params.template,
+              dry_run: params.dry_run,
+              parameters,
+            }),
+          };
+          if (params.dry_run === true) {
+            return postResourceRead<StructureCreateResult>(body, opts);
+          }
+          return postResourceWrite<StructureCreateResult>(body, opts);
+        },
+      },
+    };
+  }
+
+  function meGet(opts?: RequestOptions): Promise<MeStatus>;
+  function meGet(params: MeGetParams, opts?: RequestOptions): Promise<MeStatus>;
+  function meGet(
+    paramsOrOpts?: MeGetParams | RequestOptions,
+    opts?: RequestOptions,
+  ): Promise<MeStatus> {
+    if (paramsOrOpts !== undefined && "view" in paramsOrOpts) {
+      return callRead<MeStatus>(
+        { method: "GET", path: "/status", query: { view: paramsOrOpts.view } },
+        opts,
+      );
+    }
+    return callRead<MeStatus>(
+      { method: "GET", path: "/status" },
+      paramsOrOpts as RequestOptions | undefined,
+    );
+  }
+
+  function feedGet(ordinal: number, opts?: RequestOptions): Promise<FeedDelivery>;
+  function feedGet(
+    ordinal: number,
+    params: { view: "subscriptions" },
+    opts?: RequestOptions,
+  ): Promise<FeedSubscriptionsView>;
+  function feedGet(
+    ordinal: number,
+    params: { view: "reference" },
+    opts?: RequestOptions,
+  ): Promise<FeedReferenceView>;
+  function feedGet(
+    ordinal: number,
+    params?: { view?: "subscriptions" | "reference" },
+    opts?: RequestOptions,
+  ): Promise<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>;
+  function feedGet(
+    ordinal: number,
+    paramsOrOpts?: { view?: "subscriptions" | "reference" } | RequestOptions,
+    opts?: RequestOptions,
+  ): Promise<FeedDelivery | FeedSubscriptionsView | FeedReferenceView> {
+    if (paramsOrOpts !== undefined && "view" in paramsOrOpts) {
+      return callRead<FeedDelivery | FeedSubscriptionsView | FeedReferenceView>(
+        {
+          method: "GET",
+          path: `/feed/${ordinal}`,
+          query: { view: paramsOrOpts.view },
+        },
+        opts,
+      );
+    }
+    return callRead<FeedDelivery>(
+      { method: "GET", path: `/feed/${ordinal}` },
+      paramsOrOpts as RequestOptions | undefined,
+    );
+  }
+
+  return {
+    transport,
+
+    me: {
+      get: meGet,
+
+      update(params: MeUpdateParams, opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>(
+          { method: "POST", path: "/iam", body: compactObject({ ...params }) },
+          opts,
+        );
+      },
+
+      close(params?: MeCloseParams, opts?: RequestOptions): Promise<CloseIdentityResult> {
+        return callWrite<CloseIdentityResult>(
+          {
+            method: "POST",
+            path: "/iam/close",
+            body: params !== undefined ? compactObject({ ...params }) : {},
+          },
+          opts,
+        );
+      },
+    },
+
+    tings: {
+      list(params: ListTingsParams = {}, opts?: RequestOptions): Promise<CursorPage<Ting>> {
+        return callRead<CursorPage<Ting>>(
+          {
+            method: "GET",
+            path: "/tings",
+            query: {
+              filter: params.filter,
+              limit: params.limit,
+              cursor: params.cursor,
+            },
+          },
+          opts,
+        );
+      },
+
+      get(ting: string, opts?: RequestOptions): Promise<Ting> {
+        return callRead<Ting>({ method: "GET", path: `/tings/${encodeSegment(ting)}` }, opts);
+      },
+
+      create(params: CreateTingParams, opts?: RequestOptions): Promise<Ting> {
+        return callWrite<Ting>(
+          { method: "POST", path: "/tings", body: compactObject({ ...params }) },
+          opts,
+        );
+      },
+
+      update(ting: string, params: UpdateTingParams, opts?: RequestOptions): Promise<Ting> {
+        return callWrite<Ting>(
+          {
+            method: "PATCH",
+            path: `/tings/${encodeSegment(ting)}`,
+            body: compactObject({ ...params }),
+          },
+          opts,
+        );
+      },
+
+      archive(ting: string, opts?: RequestOptions): Promise<ArchiveTingResult> {
+        return callWrite<ArchiveTingResult>(
+          { method: "POST", path: `/tings/${encodeSegment(ting)}/archive`, body: {} },
+          opts,
+        );
+      },
+    },
+
+    actors: {
+      list(params: ListActorsParams = {}, opts?: RequestOptions): Promise<CursorPage<Actor>> {
+        return callRead<CursorPage<Actor>>(
+          {
+            method: "GET",
+            path: "/actors",
+            query: {
+              ting: params.ting,
+              filter: params.filter,
+              id: params.id,
+              limit: params.limit,
+              cursor: params.cursor,
+            },
+          },
+          opts,
+        );
+      },
+    },
+
+    feed: {
+      list(params: ListFeedParams = {}, opts?: RequestOptions): Promise<CursorPage<FeedEvent>> {
+        return callRead<CursorPage<FeedEvent>>(
+          {
+            method: "GET",
+            path: "/feed",
+            query: {
+              ting: params.ting,
+              from: params.from,
+              to: params.to,
+              thread: params.thread,
+              search: params.search,
+              since: params.since,
+              after: params.after,
+              before: params.before,
+              limit: params.limit,
+              cursor: params.cursor,
+            },
+          },
+          opts,
+        );
+      },
+
+      get: feedGet,
+
+      poll(params: PollFeedParams = {}, opts?: RequestOptions): Promise<FeedPollResult | null> {
+        return callRead<FeedPollResult | null>(
+          {
+            method: "GET",
+            path: "/feed/poll",
+            query: {
+              after: params.after,
+              ting: params.ting,
+              limit: params.limit,
+              wait: params.wait,
+            },
+          },
+          opts,
+        );
+      },
+    },
+
+    connection: {
+      hold: holdConnection,
+    },
+
+    query<Q extends TingQuery>(
+      query: Q,
+      opts?: RequestOptions,
+    ): Promise<QueryResult<QueryRow<Q>>> {
+      return callRead<QueryResult<QueryRow<Q>>>(
+        { method: "POST", path: "/query", body: query },
+        opts,
+      );
+    },
+
+    restrict(
+      manifest: RestrictManifest,
+      opts?: RequestOptions,
+    ): Promise<RestrictedTokenResult> {
+      return callWrite<RestrictedTokenResult>(
+        { method: "POST", path: "/tokens/restrict", body: compactObject({ ...manifest }) },
+        opts,
+      );
+    },
+
+    request<T = unknown>(req: TingRequest, opts?: RawRequestOptions): Promise<T> {
+      const mergedSignal = req.signal ?? opts?.signal;
+      const existingHeaders = normalizeHeaders(req.headers);
+      const idempotencyKey = opts?.idempotencyKey ?? existingHeaders["idempotency-key"];
+
+      if (isReadRoute(req.method, req.path)) {
+        return execute<T>({ ...req, signal: mergedSignal }, { retryable: true });
+      }
+      if (idempotencyKey !== undefined && isReceiptWriteRoute(req.method, req.path)) {
+        return execute<T>(
+          { ...req, signal: mergedSignal },
+          { retryable: true, idempotencyKey },
+        );
+      }
+      return execute<T>(
+        { ...req, signal: mergedSignal },
+        { retryable: false, idempotencyKey },
+      );
+    },
+
+    in: scope,
+  };
+}
