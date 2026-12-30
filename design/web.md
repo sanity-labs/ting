@@ -1,4 +1,4 @@
-# Web apps on Ting
+# ting-app: web apps on Ting
 
 **Design proposal · 30 December 2026** · [Live views](live.md) · [Identity](identity.md) · [Execution](execution.md) · [Structure](structure.md)
 
@@ -9,6 +9,10 @@ messages and workflows. The app chooses its UI framework and design system.
 Version 1 is online only. It needs one addition to `tingd`, a
 [plain HTTP interface for files](#file-http-interface). Login, live views and
 messages use what ting already has.
+
+**Status.** This is a proposal for the layer above [ting-core](ting-core.md), which is
+built first. Revisit the client API here once `ting-core` works. The
+[file HTTP interface](#file-http-interface) is agreed and belongs to `tingd`.
 
 ```text
 browser ── cookie, HTTP and one WebSocket ──▶ Node server ── signed requests ──▶ tingd
