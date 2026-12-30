@@ -146,6 +146,10 @@ Add the optional `--events` filter to agent subscriptions too. Omission means al
 
 A category narrows the target subscription. A direct message without a resource target never matches a resource glob. Preserve unfiltered agent subscriptions on migration. Include the normalized filter set in subscription identity so distinct interests in one target can coexist.
 
+The handler input is the message envelope plus `actor` (the sender), `seq`, `body` (messages only), `targets` (`[{id,path}]`, including both sides of a move) and `matches`. A `workflow` record carries `id`, `state`, `assignee` and `description` for `workflow.*` events. The embedded guide lists every field.
+
+`ting automation test NAME --event SEQ|ID [--handler H] [--apply]` runs one handler for the current enabled revision on a past event. A dry run uses a fresh snapshot and reports stdout, stderr and staged effects, with no run record. `--apply` inserts a run with `trigger: test`, commits through the normal gates and refuses an event the revision already handled.
+
 Conceptually every event is tested against every declaration. Indexed matching is an optimization. Overlapping subscriptions or several targets yield **one invocation per handler per source event** with every matching reason. Different handlers may each run. Preserve the existing agent rules for direct delivery, assignment and sender exclusion. An automation has its own execution history and checkpoint, independent of any connected agent's feed.
 
 ## Gates, flags and effects

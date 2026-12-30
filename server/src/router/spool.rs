@@ -12,6 +12,25 @@ fn message(db: &Connection, ting: &str, seq: i64, id: &str) -> Result<messages::
     });
     Ok(event)
 }
+// Say why an owner received a message nobody addressed to them. The rule row
+// keeps the target that qualified at publication.
+fn owner_rule(db: &Connection, seq: i64, owner: &str, v: &mut Value) -> Result<()> {
+    let rule: Option<String> = db
+        .prepare_cached("SELECT rule FROM event_recipients WHERE event_seq=?1 AND actor_id=?2")?
+        .query_row(params![seq, owner], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let path = rule
+        .as_deref()
+        .and_then(|r| r.strip_prefix("owner:"))
+        .filter(|p| !p.is_empty());
+    v["rule"] = json!("owner");
+    v["because"] = json!(match path {
+        Some(p) => format!("you own {p} (system rule)"),
+        None => "you own the target (system rule)".to_owned(),
+    });
+    Ok(())
+}
 fn append(db: &Connection, event: &messages::Event, ids: &str) -> Result<()> {
     let v = &event.value;
     db.prepare_cached(
@@ -36,7 +55,7 @@ WITH interests AS (
     SELECT id,target,glob,filters,max(?2,start_seq) AS lo,min(?3+1,coalesce(end_seq,?3+1)) AS hi
     FROM subscriptions WHERE actor=?1 AND ?5 AND (end_seq IS NULL OR end_seq>?2) AND start_seq<?3
 ), eligible(seq,subscription,filters) AS (
-    SELECT event_seq,NULL,'' FROM event_recipients
+    SELECT event_seq,CASE WHEN rule LIKE 'owner%' THEN 'own' END,'' FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
     SELECT t.seq,w.workflow,'' FROM responsibilities w CROSS JOIN event_targets t
@@ -56,7 +75,7 @@ WITH interests AS (
 SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
 FROM eligible CROSS JOIN events USING(seq)
 WHERE (?5 OR resource_id IS NULL) AND (filters='' OR ting_accepts(filters,type))
-    AND (subscription IS NULL OR subscription GLOB 'wf-*' OR (actor_id!=?1 AND created_ms>=?4))
+    AND (subscription IS NULL OR subscription='own' OR (actor_id!=?1 AND (subscription GLOB 'wf-*' OR created_ms>=?4)))
 GROUP BY seq ORDER BY seq LIMIT 128";
 
 #[derive(Clone, Copy)]
@@ -115,10 +134,23 @@ pub(crate) fn route(
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
-                posts.push((
-                    message(log, ting, seq, &row.get::<_, String>(1)?)?,
-                    row.get::<_, String>(2)?,
-                ));
+                let mut event = message(log, ting, seq, &row.get::<_, String>(1)?)?;
+                let mut ids = row.get::<_, String>(2)?;
+                if ids.contains("\"own\"") {
+                    // An owner copy that no subscription or assignment also
+                    // matched is attributed to the owner rule. Otherwise the
+                    // other reason wins and the copy is delivered once.
+                    let mut all: Vec<String> = serde_json::from_str(&ids).unwrap_or_default();
+                    all.retain(|id| id != "own");
+                    // Only a matching subscription outranks the owner rule;
+                    // workflow responsibility does not remove the explanation.
+                    if all.iter().all(|id| id.starts_with("wf-")) {
+                        owner_rule(log, seq, who, &mut event.value)?;
+                        all.push("own".into());
+                    }
+                    ids = json!(all).to_string();
+                }
+                posts.push((event, ids));
                 scanned += 1;
                 if scanned == 128 {
                     end = seq;

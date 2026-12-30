@@ -95,7 +95,55 @@ pub fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std:
         }
         result.push(arg);
     }
-    result
+    hoist_host(result)
+}
+
+// structure and history reject their own options next to a subcommand, so a
+// host --in written before the subcommand moves to the end of the line.
+fn hoist_host(mut v: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    // (is --in, argument count) for a host option
+    let width = |s: &str| {
+        let n = if s.contains('=') { 1 } else { 2 };
+        match s.split('=').next().unwrap() {
+            "--in" => Some((true, n)),
+            "--identity" | "--harness" | "--session" => Some((false, n)),
+            _ => None,
+        }
+    };
+    let word = |v: &[std::ffi::OsString], mut i: usize| {
+        while i < v.len() {
+            let s = v[i].to_str().unwrap_or("");
+            match width(s) {
+                Some((_, n)) => i += n,
+                None if s.starts_with('-') => i += 1,
+                None => return i,
+            }
+        }
+        i
+    };
+    let command = word(&v, 1);
+    if !matches!(
+        v.get(command).and_then(|s| s.to_str()),
+        Some("structure" | "history")
+    ) {
+        return v;
+    }
+    let mut i = command + 1;
+    while i < v.len() {
+        let s = v[i].to_str().unwrap_or("");
+        match width(s) {
+            Some((true, n)) => {
+                let moved: Vec<_> = v.drain(i..(i + n).min(v.len())).collect();
+                let at = v.iter().position(|a| a == "--").unwrap_or(v.len());
+                v.splice(at..at, moved);
+                break;
+            }
+            Some((_, n)) => i += n,
+            None if s.starts_with('-') => i += 1,
+            None => break,
+        }
+    }
+    v
 }
 
 use std::{collections::BTreeMap, fmt::Write};

@@ -118,7 +118,7 @@ pub struct Visibility {
 pub enum List {
     /// Find actor IDs for direct messages
     Actors {
-        /// Ting roster, active in the last seven days by default
+        /// Only members of this ting. Active in the last seven days by default
         #[arg(long = "in")]
         ting: Option<String>,
         /// Only actors with a live connector
@@ -127,7 +127,7 @@ pub enum List {
         /// Only actors with no activity in the last seven days
         #[arg(long, conflicts_with = "all")]
         inactive: bool,
-        /// Include inactive ting members
+        /// Include inactive and closed actors
         #[arg(long)]
         all: bool,
     },
@@ -274,6 +274,9 @@ pub enum Cmd {
         /// Copy directories recursively
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Create missing parent folders of an uploaded destination, like mkdir -p
+        #[arg(short = 'p', long)]
+        parents: bool,
         /// Read the ting source at this historical version
         #[arg(long)]
         at: Option<i64>,
@@ -334,6 +337,9 @@ pub enum Cmd {
         /// Route notifications to a harness or stream JSON lines
         #[arg(long, default_value = "auto", value_parser = ["auto","stdout","claude","codex","opencode","spinor"])]
         deliver: String,
+        /// With --deliver stdout, include each message body in its JSON line
+        #[arg(long)]
+        bodies: bool,
     },
     /// Add a ting to saved joins without restarting
     Join {
@@ -380,6 +386,9 @@ pub enum Cmd {
     },
     /// Browse ting correspondence including direct messages (ting skill messages)
     Messages {
+        /// Read one message instead, like ting read. Qualified (t-12345.msg-123456789abc) or with --in
+        #[arg(conflicts_with_all = ["from", "to", "thread", "search", "since", "until", "before", "after", "bodies"])]
+        reference: Option<String>,
         /// Ting slug or ID (or TING_IN, or the only joined ting)
         #[arg(long = "in")]
         ting: Option<String>,
@@ -416,23 +425,29 @@ pub enum Cmd {
     },
     /// Send a DM, post to a resource or reply in a thread
     #[command(
-        after_help = "ting send --in t-12345 --to iam-7h2k9 --tldr 'Ready?'\nting send --to /reports --tldr 'Results' < report.md\nting send --reply 42 --tldr 'Done'\nSee ting skill send for routing and retries."
+        override_usage = "ting send [--in TING] --to TARGET... --tldr TEXT [--body TEXT]\n       ting send [--in TING] --reply REFERENCE --tldr TEXT [--body TEXT]",
+        after_help = "ting send --in t-12345 --to iam-7h2k9 --tldr 'Ready?'\nting send --to /reports --tldr 'Results' < report.md\nting send --reply 42 --tldr 'Done'\nValues may start with -. Pipe long or multi-line bodies on stdin.\nSee ting skill send for routing and retries."
     )]
     Send {
         /// Ting slug or ID. Defaults to target ting, TING_IN or sole join
-        #[arg(long = "in", conflicts_with = "reply")]
+        #[arg(long = "in")]
         ting: Option<String>,
         /// Actor, file, folder or stable resource ID. Repeat for multiple targets
         #[arg(long, value_name = "TARGET", required_unless_present = "reply")]
         to: Vec<String>,
         /// Feed ordinal or qualified message. Keeps the thread and its resources
-        #[arg(long, conflicts_with = "to", value_name = "REFERENCE")]
+        #[arg(
+            long,
+            visible_alias = "reply-to",
+            conflicts_with = "to",
+            value_name = "REFERENCE"
+        )]
         reply: Option<String>,
         /// Pushed summary. Aim for 512 characters, maximum 1024
-        #[arg(long, value_name = "TEXT")]
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         tldr: String,
         /// Optional detail for read. Defaults to redirected UTF-8 stdin
-        #[arg(long, value_name = "TEXT")]
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         body: Option<String>,
         /// Reuse only to retry an identical send
         #[arg(long, value_name = "KEY")]
@@ -510,6 +525,54 @@ mod tests {
         }
     }
     #[test]
+    fn send_accepts_in_with_reply_and_hyphen_values() {
+        for args in [
+            "send --in t-12345 --reply 1 --tldr ok",
+            "send --in t-12345 --reply-to 1 --tldr ok",
+            "send --to /a --tldr -x",
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("ting").chain(args.split(' ')));
+            assert!(parsed.is_ok(), "{args}");
+        }
+        let cli = Cli::try_parse_from([
+            "ting", "send", "--to", "/a", "--tldr", "x", "--body", "- item",
+        ])
+        .unwrap();
+        let Cmd::Send { body, .. } = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(body.as_deref(), Some("- item"));
+    }
+    #[test]
+    fn host_selector_may_precede_structure_and_history_subcommands() {
+        for args in [
+            "structure --in t-12345 type feedback",
+            "history --in t-12345 changed /a --since 1",
+            "history --in t-12345 current",
+            "structure type feedback --in t-12345",
+            "history changed /a --since 1 --in t-12345",
+            "history --in t-12345 /a",
+        ] {
+            let argv = ting_skills::structure::arguments(
+                std::iter::once("ting")
+                    .chain(args.split(' '))
+                    .map(std::ffi::OsString::from),
+            );
+            let matches = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|e| panic!("{args}: {e}"));
+            let mut leaf = &matches;
+            while let Some((_, child)) = leaf.subcommand() {
+                leaf = child;
+            }
+            assert_eq!(
+                leaf.get_one::<String>("host_ting").map(String::as_str),
+                Some("t-12345"),
+                "{args}"
+            );
+        }
+    }
+    #[test]
     fn reject_invalid_combinations_before_connecting() {
         for args in [
             "history",
@@ -540,7 +603,6 @@ mod tests {
             "feed --before 1 poll",
             "feed unsubscribe",
             "feed show 1 --in t-12345",
-            "send --in t-12345 --reply 1 --tldr bad",
             "list --archived actors",
             "list --all --archived",
             "create ting --title old",

@@ -139,6 +139,7 @@ pub(in crate::tree) struct Job {
     epoch: i64,
     root: i64,
     depth: i64,
+    pub(super) test: bool,
 }
 
 pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
@@ -220,6 +221,7 @@ fn dispatch(db: &Connection) -> Result<Step> {
                     epoch: r.get(9)?,
                     root: r.get(10)?,
                     depth: r.get(11)?,
+                    test: false,
                 })
             },
         )
@@ -518,4 +520,134 @@ pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -
         }
     }
     Ok(json!({"eligible":count,"submitted":if apply{count}else{0},"pauses":ranges}))
+}
+
+// Run one handler on a past event. The default is a dry run in a fresh
+// snapshot. --apply records a run like any other and commits its effects.
+pub(super) fn test(
+    app: &App,
+    ting: &str,
+    name: &str,
+    event: &str,
+    handler: Option<&str>,
+    apply: bool,
+) -> Result {
+    let job = app.workers.run(ting, |db| {
+        let seq: Option<i64> = match event.parse::<i64>() {
+            Ok(n) => db.query_row("SELECT seq FROM events WHERE seq=?", [n], |r| r.get(0)),
+            Err(_) => db.query_row("SELECT seq FROM events WHERE id=?", [event], |r| r.get(0)),
+        }
+        .optional()?;
+        let seq = seq.ok_or_else(|| invalid("Unknown event. Pass a ledger sequence or an event ID"))?;
+        let (epoch, running) = engine(db)?;
+        if apply && !running {
+            return Err(conflict("Start the engine before applying a test"));
+        }
+        let found: Option<(i64, String, i64, String, String)> = db
+            .query_row(
+                "SELECT seq,resource,revision,grants,actor FROM definitions
+                 WHERE name=? AND end_seq IS NULL AND enabled",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((definition, resource, revision, grants, actor)) = found else {
+            return Err(invalid(format!(
+                "No enabled automation named {name}. Run ting automation enable {name} first"
+            )));
+        };
+        let handlers = strings(
+            db,
+            "SELECT DISTINCT handler FROM hooks WHERE definition=? ORDER BY handler",
+            [definition],
+        )?;
+        let handler = match handler {
+            Some(h) if handlers.iter().any(|x| x == h) => h.to_owned(),
+            Some(h) => {
+                return Err(invalid(format!(
+                    "{name} has no handler {h}. Handlers: {}",
+                    handlers.join(", ")
+                )));
+            }
+            None if handlers.len() == 1 => handlers[0].clone(),
+            None => {
+                return Err(invalid(format!(
+                    "Choose a handler with --handler: {}",
+                    handlers.join(", ")
+                )));
+            }
+        };
+        let job = Job {
+            id: if apply { id("run-", 16) } else { id("test-", 16) },
+            source: seq,
+            definition,
+            name: name.into(),
+            handler,
+            resource,
+            grants: serde_json::from_str(&grants).unwrap_or_default(),
+            actor,
+            attempt: 1,
+            epoch,
+            root: seq,
+            depth: 1,
+            test: true,
+        };
+        if !job.current(db)? {
+            return Err(conflict(&format!(
+                "{name} was edited after it was enabled. Run ting automation enable {name} first"
+            )));
+        }
+        if apply {
+            if let Some(old) = db
+                .query_row(
+                    "SELECT id FROM runs WHERE source=? AND resource=? AND revision=? AND handler=?",
+                    params![seq, job.resource, revision, job.handler],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Err(conflict(&format!(
+                    "Revision {revision} already handled this event (run {old}). Edit the handler and enable the new revision, or drop --apply for a dry run"
+                )));
+            }
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status='running')",
+                [&job.resource],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(conflict("Another run of this automation is in progress. Retry"));
+            }
+            db.execute(
+                "INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status,attempt,started)
+                 VALUES(?,?,?,?,?,?,?,?,1,'running',1,?)",
+                params![job.id, seq, definition, job.resource, revision, job.handler, epoch, seq, now()],
+            )?;
+            inspect::log(db, &job.id, "start", &format!("test {event}"))?;
+        }
+        Ok(job)
+    })?;
+    if apply {
+        runtime::execute(app, ting, &job)?;
+        let (status, outcome): (String, Option<String>) = app.workers.run(ting, |db| {
+            Ok(db.query_row(
+                "SELECT status,outcome FROM runs WHERE id=?",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        return Ok(
+            json!({"name":name,"handler":job.handler,"event":event,"run":job.id,
+            "trigger":"test","status":status,"outcome":outcome,"committed":status=="succeeded"}),
+        );
+    }
+    let mut data = json!({});
+    let mut base = 0;
+    let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut base);
+    let mut v = json!({"name":name,"handler":job.handler,"event":event,"seq":job.source,
+        "committed":false,"stdout":data["stdout"],"stderr":data["stderr"],
+        "effects":data["effects"],"warnings":data["warnings"]});
+    if let Err(e) = outcome {
+        v["error"] = json!(e.2);
+    }
+    Ok(v)
 }
