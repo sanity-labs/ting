@@ -45,8 +45,9 @@ you make. They stay in `ting history`, `ting messages` and `workflow show`.
 
 Resource owners receive messages and thread replies on their resources
 without subscribing. Those copies show as direct deliveries. Owners do not get
-edit or flag events. When you send to a resource nobody else follows, ting
-warns that no one will be notified. Add `--to iam-…` to reach someone.
+edit or flag events. A send receipt says who was notified: their names, or a
+count above five. A resource nobody follows notifies no one, which is fine
+for a progress log. Add `--to iam-…` to reach someone.
 
 A delivery carries a summary only. Read the body with `ting read REF` or
 `ting feed show 42`. `ting connect --deliver stdout --bodies` inlines bodies

@@ -2675,7 +2675,8 @@ sys.exit(17)"""
         self.send("/owned", "for owner")
         live = self.http("GET", path, **h)
         self.assertIn("for owner", live["text"])
-        self.assertNotIn("Addressed to you", live["text"])
+        # The owner's copy is a direct delivery, with no subscription row.
+        self.assertIn("Addressed to you", live["text"])
         self.http("POST", "connection/delivered", {"through": 2}, **h)
         h = connect()
         self.http("GET", path, **h)
@@ -2919,7 +2920,8 @@ echo "$@" >> "$DELIVERIES"
         self.assertFalse((Path(self.tmp) / "actors" / f"{actor}.sqlite").exists())
         with sqlite3.connect(Path(self.tmp) / "tings" / f"{self.ting_id}.sqlite") as db:
             self.assertEqual(
-                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (1,)
+                # The owner of /alerts (b) and the reply's addressee, the system actor.
+                db.execute("SELECT count(*) FROM event_recipients").fetchone(), (2,)
             )
         proc, restored = self.connect(None, env=env)
         self.assertEqual(restored, actor)

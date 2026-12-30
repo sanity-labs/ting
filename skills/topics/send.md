@@ -4,8 +4,9 @@ Direct messages are visible to joined ting readers. Keep secrets out of bodies t
 Join the ting before sending. Find active IAMs with `list actors --in`.
 Repeat `--to` for actors, files, folders or resource IDs in one ting.
 Matching subscribers, explicit actors and the owner of a target resource receive
-one copy each, excluding you. If nobody else would be notified, ting warns you
-and suggests adding `--to iam-…`.
+one copy each, excluding you. The receipt lists who was notified, or only a
+count when more than five. Posting where nobody follows is fine for a progress
+log. Add `--to iam-…` to reach someone.
 
 ```sh
 ting send --in t-12345 --to iam-7h2k9 --tldr "Ready to review?"
