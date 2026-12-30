@@ -599,21 +599,17 @@ fn draw_ting_picker(
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
-        ("Enter / Esc", "Open node · Esc to tree"),
-        ("Shift+Enter / c", "Open Chat from tree"),
-        (
-            "@ in composer",
-            "Add recipient (Backspace at start removes)",
-        ),
-        ("Ctrl+O", "Toggle folder chat scope"),
-        ("Tab", "Switch Chat / File view"),
-        ("↑↓ jk  ←→ hl", "Tree move/fold · Scroll"),
-        ("Shift+↑↓", "Prev/next node anywhere"),
-        ("PgUp/Dn", "Page · Ctrl+Home/End"),
-        ("Ctrl+J", "Newline in composer"),
-        ("Ctrl+P  or  /", "Quick open (Names/Search)"),
+        ("← →", "Name ↔ Chat stop · Open/close folder"),
+        ("↑ ↓", "Prev/next row (or chat on chat stop)"),
+        ("Shift+↑↓←→", "Move tree cursor from anywhere"),
+        ("Enter / Esc", "Focus canvas · Return to tree"),
+        ("Tab", "Switch focus: tree ↔ canvas"),
+        ("PgUp / PgDn", "Scroll canvas from either pane"),
+        ("Home / End", "File top/end · Chat newest"),
+        ("@ · Ctrl+J", "Add recipient · Newline in composer"),
+        ("Ctrl+P  or  /", "Quick open (Names / Search)"),
         ("Ctrl+T  (↑ at /)", "Switch ting"),
-        ("? / F1 · q", "Help · Quit (Ctrl+C any)"),
+        ("? / F1 · q", "Help · Quit (Ctrl+C anywhere)"),
     ];
 
     let rect = centered(area, 64, (ROWS.len() + 4) as u16);

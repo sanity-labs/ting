@@ -25,7 +25,7 @@ pub fn draw_canvas(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
         app.model
             .folder_workflow_counts
             .get(&app.canvas_target.path)
-            .copied()
+            .map(|r| r.total())
             .unwrap_or(0)
     } else {
         0
@@ -54,9 +54,10 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
     let row0 = Rect::new(area.x, area.y, area.width, 1);
     let avail = area.width as usize;
 
-    // Right side: `Chat   File` for files, `Chat` for folders.
+    // Right side: `File   Chat` for files (matching left/right stops in the
+    // tree), `Chat` for folders.
     let is_file = app.canvas_target.kind == ResourceKind::File;
-    let tabs_w = if is_file { 11 } else { 4 }; // "Chat   File" vs "Chat"
+    let tabs_w = if is_file { 11 } else { 4 }; // "File   Chat" vs "Chat"
     let path_budget = avail.saturating_sub(tabs_w + 4);
     let path_shown = truncate(&app.canvas_target.path, path_budget);
     let path_w = width(&path_shown);
@@ -71,22 +72,10 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
         spans.push(Span::styled(" ".repeat(gap), bg_fill(palette.canvas)));
     }
 
-    let chat_x = area.x + (1 + path_w + gap) as u16;
-    if chat_x + 4 <= area.x + area.width {
-        app.layout.chat_tab = Some(Rect::new(chat_x, area.y, 4, 1));
-    }
-
-    let chat_style = if app.canvas_view == CanvasView::Chat {
-        bold_on(palette.peak, palette.panel)
-    } else {
-        on(palette.muted, palette.canvas)
-    };
-    spans.push(Span::styled("Chat", chat_style));
+    let mut cur_x = area.x + (1 + path_w + gap) as u16;
     if is_file {
-        spans.push(Span::styled("   ", bg_fill(palette.canvas)));
-        let file_x = chat_x + 7;
-        if file_x + 4 <= area.x + area.width {
-            app.layout.file_tab = Some(Rect::new(file_x, area.y, 4, 1));
+        if cur_x + 4 <= area.x + area.width {
+            app.layout.file_tab = Some(Rect::new(cur_x, area.y, 4, 1));
         }
         let file_style = if app.canvas_view == CanvasView::File {
             bold_on(palette.peak, palette.panel)
@@ -94,7 +83,19 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
             on(palette.muted, palette.canvas)
         };
         spans.push(Span::styled("File", file_style));
+        spans.push(Span::styled("   ", bg_fill(palette.canvas)));
+        cur_x += 7;
     }
+
+    if cur_x + 4 <= area.x + area.width {
+        app.layout.chat_tab = Some(Rect::new(cur_x, area.y, 4, 1));
+    }
+    let chat_style = if app.canvas_view == CanvasView::Chat {
+        bold_on(palette.peak, palette.panel)
+    } else {
+        on(palette.muted, palette.canvas)
+    };
+    spans.push(Span::styled("Chat", chat_style));
     spans.push(Span::styled(" ", bg_fill(palette.canvas)));
     frame.render_widget(Paragraph::new(Line::from(spans)), row0);
 
@@ -131,7 +132,7 @@ fn draw_canvas_header(frame: &mut Frame, area: Rect, app: &mut App, palette: &Pa
             .model
             .folder_workflow_counts
             .get(&app.canvas_target.path)
-            .copied()
+            .map(|r| r.total())
             .unwrap_or(0);
         if count > 0 {
             let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -162,12 +163,6 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     } else {
         1
     };
-    let is_folder = app.canvas_target.kind == ResourceKind::Folder;
-    let scope_h: u16 = if is_folder && area.height >= composer_rows + 4 {
-        1
-    } else {
-        0
-    };
     let to_preview_h: u16 = if app.can_send()
         && !app.active_recipients.is_empty()
         && area.height >= composer_rows + 3
@@ -181,14 +176,11 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     {
         let count = app.mention_candidates(&picker.filter).len();
         let wanted = (count.clamp(1, 6)) as u16;
-        wanted.min(
-            area.height
-                .saturating_sub(composer_rows + scope_h + to_preview_h + 2),
-        )
+        wanted.min(area.height.saturating_sub(composer_rows + to_preview_h + 2))
     } else {
         0
     };
-    let use_half_pad = area.height >= composer_rows + scope_h + to_preview_h + picker_h + 4;
+    let use_half_pad = area.height >= composer_rows + to_preview_h + picker_h + 4;
     let panel_h = if use_half_pad {
         composer_rows + 2
     } else {
@@ -197,7 +189,6 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(scope_h),
             Constraint::Min(1),
             Constraint::Length(picker_h),
             Constraint::Length(to_preview_h),
@@ -205,24 +196,21 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
         ])
         .split(area);
 
-    if scope_h > 0 {
-        draw_folder_scope_line(frame, chunks[0], app, palette);
-    }
-    draw_message_stream(frame, chunks[1], app, palette);
+    draw_message_stream(frame, chunks[0], app, palette);
     if picker_h > 0 {
-        draw_mention_picker(frame, chunks[2], app, palette);
+        draw_mention_picker(frame, chunks[1], app, palette);
     }
     if to_preview_h > 0 {
-        draw_recipient_preview(frame, chunks[3], app, palette);
+        draw_recipient_preview(frame, chunks[2], app, palette);
     }
     if use_half_pad {
         let half_style = on(palette.panel, palette.canvas);
-        let top_row = Rect::new(chunks[4].x, chunks[4].y, chunks[4].width, 1);
-        let inner = Rect::new(chunks[4].x, chunks[4].y + 1, chunks[4].width, composer_rows);
+        let top_row = Rect::new(chunks[3].x, chunks[3].y, chunks[3].width, 1);
+        let inner = Rect::new(chunks[3].x, chunks[3].y + 1, chunks[3].width, composer_rows);
         let bot_row = Rect::new(
-            chunks[4].x,
-            chunks[4].y + 1 + composer_rows,
-            chunks[4].width,
+            chunks[3].x,
+            chunks[3].y + 1 + composer_rows,
+            chunks[3].width,
             1,
         );
         frame.render_widget(
@@ -241,7 +229,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
             bot_row,
         );
     } else {
-        draw_composer(frame, chunks[4], app, palette);
+        draw_composer(frame, chunks[3], app, palette);
     }
 }
 
@@ -285,18 +273,7 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 
     if app.model.chat.messages.is_empty() {
-        let empty = if app.canvas_target.kind == ResourceKind::Folder
-            && !app.current_chat_include_below()
-        {
-            if app.canvas_target.path == "/" {
-                " No messages yet. Press Ctrl+O to include everything in the ting."
-            } else {
-                " No messages yet. Press Ctrl+O to include everything below."
-            }
-        } else {
-            " No messages yet."
-        };
-        let msg = truncate(empty, area.width as usize);
+        let msg = truncate(" No messages yet.", area.width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 msg,
@@ -377,28 +354,39 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
                 msg_offset += 1;
             }
 
-            let addressed_to_me = app
-                .own_actor_id()
-                .is_some_and(|me| msg.to.iter().any(|t| t == me));
+            let own_id = app.own_actor_id();
+            let is_own = own_id.is_some_and(|me| msg.sender == me);
             let sender = msg.display_sender(&app.model.actors);
-            let lead = if addressed_to_me {
-                Span::styled("▎", on(palette.accent, palette.canvas))
+            let sender_color = if is_own {
+                palette.self_sender
             } else {
-                Span::styled(" ", bg_fill(palette.canvas))
+                palette.accent
             };
             let mut hspans = vec![
-                lead,
-                Span::styled(sender.to_owned(), bold_on(palette.accent, palette.canvas)),
-                Span::styled(format!("  {clock}"), on(palette.muted, palette.canvas)),
+                Span::styled(" ", bg_fill(palette.canvas)),
+                Span::styled(sender.to_owned(), bold_on(sender_color, palette.canvas)),
             ];
             if !msg.to.is_empty() {
-                let recipients: Vec<&str> =
-                    msg.to.iter().map(|id| app.model.actor_name(id)).collect();
+                let recipients: Vec<&str> = msg
+                    .to
+                    .iter()
+                    .map(|id| {
+                        if own_id == Some(id.as_str()) {
+                            "you"
+                        } else {
+                            app.model.actor_name(id)
+                        }
+                    })
+                    .collect();
                 hspans.push(Span::styled(
-                    format!("  → {}", recipients.join(", ")),
+                    format!(" → {}", recipients.join(", ")),
                     on(palette.soft, palette.canvas),
                 ));
             }
+            hspans.push(Span::styled(
+                format!("  {clock}"),
+                on(palette.muted, palette.canvas),
+            ));
             if let Some(rel) = &rel_target {
                 hspans.push(Span::styled(
                     format!("  {rel}"),
@@ -495,10 +483,6 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
         0
     } else {
         let mut base_top = match app.chat_scroll.jump.take() {
-            Some(ScrollJump::Top) => {
-                app.chat_scroll.follow_bottom = false;
-                0
-            }
             Some(ScrollJump::Bottom) => {
                 app.chat_scroll.follow_bottom = true;
                 app.chat_scroll.has_new_below = false;
@@ -566,45 +550,55 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 }
 
-fn draw_folder_scope_line(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let text = if app.canvas_target.path == "/" {
-        if app.current_chat_include_below() {
-            " Everything in ting · Ctrl+O root only"
-        } else {
-            " Root only · Ctrl+O include everything in ting"
-        }
-    } else if app.current_chat_include_below() {
-        " This folder and everything below · Ctrl+O this folder only"
-    } else {
-        " This folder only · Ctrl+O include everything below"
-    };
-    let shown = truncate(text, area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            shown,
-            on(palette.dim, palette.canvas),
-        ))),
-        area,
-    );
-}
-
 fn draw_recipient_preview(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let max_w = area.width as usize;
     let names: Vec<String> = app
         .active_recipients
         .iter()
         .map(|r| app.recipient_label(r))
         .collect();
-    let base = format!(" To {} · {}", app.canvas_target.path, names.join(", "));
+    let prefix = format!(" To {} · ", app.canvas_target.path);
     let hint = " · Backspace at start removes";
-    let label = if base.len() + hint.len() <= area.width as usize {
-        format!("{base}{hint}")
+    let full = format!("{prefix}{}", names.join(", "));
+    let label = if width(&full) + width(hint) <= max_w {
+        format!("{full}{hint}")
+    } else if width(&full) <= max_w {
+        full
     } else {
-        base
+        // Fit as many recipient names as possible and show ` +N` for the rest.
+        let mut shown = prefix.clone();
+        let mut fitted = 0usize;
+        for (i, name) in names.iter().enumerate() {
+            let remaining = names.len() - (i + 1);
+            let sep = if i == 0 { "" } else { ", " };
+            let suffix = if remaining > 0 {
+                format!(" +{remaining}")
+            } else {
+                String::new()
+            };
+            let candidate = format!("{shown}{sep}{name}{suffix}");
+            if width(&candidate) <= max_w {
+                shown.push_str(sep);
+                shown.push_str(name);
+                fitted += 1;
+            } else {
+                break;
+            }
+        }
+        let omitted = names.len().saturating_sub(fitted);
+        if omitted > 0 {
+            if fitted == 0 {
+                truncate(&format!("{prefix}+{omitted}"), max_w)
+            } else {
+                format!("{shown} +{omitted}")
+            }
+        } else {
+            truncate(&shown, max_w)
+        }
     };
-    let shown = truncate(&label, area.width as usize);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            shown,
+            label,
             on(palette.soft, palette.canvas),
         ))),
         area,

@@ -357,8 +357,8 @@ fn narrow_80x24_and_50x16_flip_between_tree_and_canvas_in_both_themes() {
                 "{w}x{h} file canvas should show loading after 1s:\n{file_text_delayed}"
             );
 
-            // Switch to Chat view via `Tab` -> shows node-specific composer placeholder.
-            app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), t0);
+            // Switch to Chat view via `Right` -> shows node-specific composer placeholder.
+            app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), t0);
             assert_eq!(app.canvas_view, CanvasView::Chat);
             let buf_canvas = render(&mut app, &palette, w, h);
             crate::tui::theme::assert_rgb_buffer(&buf_canvas);
@@ -471,9 +471,9 @@ fn scrolled_up_chat_shows_scroll_badge_and_new_indicator() {
         "expected `↓ new` badge:\n{new_text}"
     );
 
-    // Ctrl+End jumps back to bottom and clears `↓ new`.
+    // End (and Home) jump back to bottom and clear `↓ new`.
     app.on_key(
-        KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
         t0 + Duration::from_millis(10),
     );
     let buf_bot = render(&mut app, &palette, 120, 20);

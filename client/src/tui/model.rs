@@ -23,8 +23,38 @@ pub enum ResourceKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageCount {
     pub count: i64,
+    /// For folders, distinct visible messages at or below the folder (all
+    /// visible messages in the ting for `/`).
+    pub total: Option<i64>,
     pub latest_ms: Option<i64>,
     pub seq: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowRollup {
+    pub in_progress: usize,
+    pub pending: usize,
+}
+
+impl WorkflowRollup {
+    pub fn total(self) -> usize {
+        self.in_progress + self.pending
+    }
+
+    pub fn push(&mut self, wf: &WorkflowRow) {
+        if wf.is_in_progress() {
+            self.in_progress += 1;
+        } else {
+            self.pending += 1;
+        }
+    }
+
+    pub fn with_own(mut self, own: Option<&WorkflowRow>) -> Self {
+        if let Some(wf) = own {
+            self.push(wf);
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +228,7 @@ impl ResourceRow {
         };
         let messages = MessageCount {
             count: v["messages"]["count"].as_i64().unwrap_or(0),
+            total: v["messages"]["total"].as_i64(),
             latest_ms: v["messages"]["latest_ms"].as_i64(),
             seq: v["messages"]["seq"].as_i64(),
         };
@@ -459,8 +490,9 @@ pub enum TreeRow {
         depth: usize,
         expanded: bool,
         messages: i64,
+        messages_total: Option<i64>,
         workflow: Option<Box<WorkflowRow>>,
-        workflow_rollup: usize,
+        workflow_rollup: WorkflowRollup,
     },
     More {
         parent: String,
@@ -478,6 +510,27 @@ impl TreeRow {
         match self {
             Self::Node { path, .. } => Some(path),
             Self::More { .. } | Self::Error { .. } => None,
+        }
+    }
+
+    /// Message count shown on this row: own count for files and open folders,
+    /// subtree total for closed folders.
+    pub fn display_messages(&self) -> i64 {
+        match self {
+            Self::Node {
+                kind,
+                expanded,
+                messages,
+                messages_total,
+                ..
+            } => {
+                if *kind == ResourceKind::Folder && !*expanded {
+                    messages_total.unwrap_or(*messages)
+                } else {
+                    *messages
+                }
+            }
+            Self::More { .. } | Self::Error { .. } => 0,
         }
     }
 
@@ -506,7 +559,7 @@ pub struct Model {
 
     pub workflows: Vec<WorkflowRow>,
     pub workflows_error: Option<String>,
-    pub folder_workflow_counts: BTreeMap<String, usize>,
+    pub folder_workflow_counts: BTreeMap<String, WorkflowRollup>,
 
     pub chat: ChatState,
     pub file: FileState,
@@ -715,20 +768,20 @@ impl Model {
     }
 
     pub fn recompute_workflow_rollups(&mut self) {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<String, WorkflowRollup> = BTreeMap::new();
         for wf in &self.workflows {
             if wf.path.is_empty() || wf.path == "/" {
                 continue;
             }
-            // Count strictly below each folder; a folder's own workflow is
-            // drawn separately on its row.
-            *counts.entry("/".to_owned()).or_insert(0) += 1;
+            // Count strictly below each folder; closed folders combine this
+            // with their own workflow via `with_own`.
+            counts.entry("/".to_owned()).or_default().push(wf);
             let mut cur = wf.path.as_str();
             while let Some((dir, _)) = cur.rsplit_once('/') {
                 if dir.is_empty() {
                     break;
                 }
-                *counts.entry(dir.to_owned()).or_insert(0) += 1;
+                counts.entry(dir.to_owned()).or_default().push(wf);
                 cur = dir;
             }
         }
@@ -738,9 +791,14 @@ impl Model {
     pub fn flatten_tree(&self, expanded: &BTreeSet<String>) -> Vec<TreeRow> {
         let mut out = Vec::new();
         let root_expanded = expanded.contains("/");
-        let (root_id, root_msgs, root_wf) = match &self.root {
-            Some(r) => (Some(r.id.clone()), r.messages.count, r.workflow.clone()),
-            None => (None, 0, None),
+        let (root_id, root_msgs, root_total, root_wf) = match &self.root {
+            Some(r) => (
+                Some(r.id.clone()),
+                r.messages.count,
+                r.messages.total,
+                r.workflow.clone(),
+            ),
+            None => (None, 0, None, None),
         };
         out.push(TreeRow::Node {
             id: root_id,
@@ -750,8 +808,13 @@ impl Model {
             depth: 0,
             expanded: root_expanded,
             messages: root_msgs,
+            messages_total: root_total,
             workflow: root_wf.map(Box::new),
-            workflow_rollup: self.folder_workflow_counts.get("/").copied().unwrap_or(0),
+            workflow_rollup: self
+                .folder_workflow_counts
+                .get("/")
+                .copied()
+                .unwrap_or_default(),
         });
         if root_expanded {
             self.push_children("/", 1, expanded, &mut out);
@@ -790,9 +853,9 @@ impl Model {
                 self.folder_workflow_counts
                     .get(&row.path)
                     .copied()
-                    .unwrap_or(0)
+                    .unwrap_or_default()
             } else {
-                0
+                WorkflowRollup::default()
             };
             out.push(TreeRow::Node {
                 id: Some(row.id.clone()),
@@ -802,6 +865,7 @@ impl Model {
                 depth,
                 expanded: is_exp,
                 messages: row.messages.count,
+                messages_total: row.messages.total,
                 workflow: row.workflow.clone().map(Box::new),
                 workflow_rollup: rollup,
             });
@@ -1172,10 +1236,31 @@ mod tests {
             "more": false
         }]);
         model.apply_changes(wfs.as_array().unwrap(), "");
-        assert_eq!(model.folder_workflow_counts.get("/"), Some(&3));
-        assert_eq!(model.folder_workflow_counts.get("/design"), Some(&2));
-        assert_eq!(model.folder_workflow_counts.get("/design/api"), Some(&1));
-        assert_eq!(model.folder_workflow_counts.get("/tasks"), Some(&1));
+        assert_eq!(
+            model.folder_workflow_counts.get("/").map(|r| r.total()),
+            Some(3)
+        );
+        assert_eq!(
+            model
+                .folder_workflow_counts
+                .get("/design")
+                .map(|r| r.total()),
+            Some(2)
+        );
+        assert_eq!(
+            model
+                .folder_workflow_counts
+                .get("/design/api")
+                .map(|r| r.total()),
+            Some(1)
+        );
+        assert_eq!(
+            model
+                .folder_workflow_counts
+                .get("/tasks")
+                .map(|r| r.total()),
+            Some(1)
+        );
     }
 
     #[test]

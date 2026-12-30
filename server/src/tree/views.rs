@@ -195,9 +195,32 @@ impl Tree {
             );
         }
         if include.contains(&Include::Messages) {
-            row["messages"]=self.db.prepare_cached("SELECT count(*),max(e.created_ms),max(e.seq) FROM event_targets t JOIN events e USING(seq)
+            let mut messages = self.db.prepare_cached("SELECT count(*),max(e.created_ms),max(e.seq) FROM event_targets t JOIN events e USING(seq)
                 WHERE t.resource=?1 AND e.type='message' AND (?2 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?2)))")?
                 .query_row(params![n.id,self.senders()],|r|Ok(json!({"count":r.get::<_,i64>(0)?,"latest_ms":r.get::<_,Option<i64>>(1)?,"seq":r.get::<_,Option<i64>>(2)?})))?;
+            if n.dir() {
+                let total: i64 = if p == "/" {
+                    self.db
+                        .prepare_cached(
+                            "SELECT count(*) FROM events e
+                            WHERE e.type='message' AND (?1 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?1)))",
+                        )?
+                        .query_row(params![self.senders()], |r| r.get(0))?
+                } else {
+                    let lo = format!("{p}/");
+                    let hi = format!("{p}0");
+                    self.db
+                        .prepare_cached(
+                            "SELECT count(DISTINCT t.seq) FROM event_targets t JOIN events e USING(seq)
+                            WHERE (t.path=?1 OR (t.path>=?2 AND t.path<?3))
+                              AND e.type='message'
+                              AND (?4 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?4)))",
+                        )?
+                        .query_row(params![p, lo, hi, self.senders()], |r| r.get(0))?
+                };
+                messages["total"] = json!(total);
+            }
+            row["messages"] = messages;
         }
         Ok(row)
     }

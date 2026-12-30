@@ -25,6 +25,7 @@ pub struct Palette {
     pub selection_text: Rgb,
     pub selection_muted: Rgb,
     pub accent: Rgb,
+    pub self_sender: Rgb,
     pub head: Rgb,
 }
 
@@ -50,6 +51,7 @@ impl Palette {
             selection_text: (22, 22, 28),
             selection_muted: (70, 70, 84),
             accent: (164, 142, 250),
+            self_sender: (244, 146, 78),
             head: (255, 255, 255),
         }
     }
@@ -75,6 +77,7 @@ impl Palette {
             selection_text: (250, 250, 252),
             selection_muted: (226, 226, 238),
             accent: (92, 62, 184),
+            self_sender: (192, 82, 16),
             head: (32, 24, 61),
         }
     }

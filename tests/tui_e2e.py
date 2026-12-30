@@ -347,21 +347,21 @@ class TuiE2E(unittest.TestCase):
         tui.send("\r")
         tui.wait_for("Check examples")
 
-        # Switch to Chat view with Tab and back to File view with Tab.
-        tui.send("\t")
+        # Switch to Chat stop with Right and back to File stop with Left.
+        tui.send("\x1b[C")
         tui.wait_for("No messages yet.")
-        tui.send("\t")
+        tui.send("\x1b[D")
         tui.wait_for("Check examples")
 
         # Open Help with `?` and close with Esc.
         tui.send("?")
         tui.wait_for("Keys")
         tui.send("\x1b")
-        tui.wait_absent("Toggle this help")
+        tui.wait_absent("Name ↔ Chat stop")
 
         # Esc back to tree, `q` quits cleanly.
         tui.send("\x1b")
-        tui.wait_for("q quit")
+        tui.wait_for("←→ stop/fold")
         tui.send("q")
         self.assertEqual(tui.wait_exit(), 0)
 
@@ -443,8 +443,8 @@ class TuiE2E(unittest.TestCase):
 
         # Switch back to root chat to observe live incoming message + reconnect.
         tui.send("\x1b")  # return to tree
-        tui.wait_for("q quit")
-        tui.send("\x1b[H")  # Home -> root `/`
+        tui.wait_for("←→ stop/fold")
+        tui.send("\x1b[D")  # Left -> parent `/`
         tui.drain(0.1)
         tui.send("\r")
         tui.wait_for("Hello from ting tui")

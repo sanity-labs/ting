@@ -7,8 +7,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::tui::app::{App, Focus};
-use crate::tui::model::{ResourceKind, TreeRow};
+use crate::tui::app::{App, CursorStop, Focus};
+use crate::tui::model::{ResourceKind, TreeRow, WorkflowRollup};
 use crate::tui::text::{truncate, width};
 use crate::tui::theme::*;
 
@@ -79,26 +79,29 @@ fn render_row(
             ])
         }
         TreeRow::Node {
-            path,
             name,
             kind,
             depth,
             expanded,
-            messages,
             workflow,
             workflow_rollup,
             ..
         } => {
+            let active_tree = tree_focused && !app.header_selected;
+            let on_chat_stop = selected && app.cursor_stop == CursorStop::Chat;
+            let on_name_stop = selected && app.cursor_stop == CursorStop::Name;
+            let row_bg = if on_name_stop { bg } else { palette.canvas };
+
             // Left prefix: selection marker + depth indent + folder chevron / leaf spacing.
-            let marker = if selected { "›" } else { " " };
-            let marker_style = if selected {
-                if tree_focused {
-                    bold_on(palette.accent, bg)
+            let marker = if on_name_stop { "›" } else { " " };
+            let marker_style = if on_name_stop {
+                if active_tree {
+                    bold_on(palette.accent, row_bg)
                 } else {
-                    on(palette.muted, bg)
+                    on(palette.muted, row_bg)
                 }
             } else {
-                bg_fill(bg)
+                bg_fill(row_bg)
             };
 
             let indent = "  ".repeat(*depth);
@@ -113,78 +116,82 @@ fn render_row(
                 ResourceKind::File => "  ",
             };
 
-            // Right badges: optional message count (`✉ N`) and workflow (`◐` / `○` / `◐ N`).
-            let mut right_spans: Vec<(String, Style)> = Vec::new();
-            let mut right_w = 0usize;
-
-            let active_tree = tree_focused && !app.header_selected;
-            if *messages > 0 {
-                let s = format!("✉ {messages}");
-                right_w += width(&s);
-                let st = if !active_tree {
-                    on(palette.dim, bg)
+            // Right badge: message count (`✉ N`), or faint empty `✉` only while
+            // the cursor is on this row's chat stop with 0 messages.
+            let display_msgs = row.display_messages();
+            let chat_badge: Option<(String, Style)> = if display_msgs > 0 {
+                let s = if on_chat_stop {
+                    format!("›✉ {display_msgs}")
+                } else {
+                    format!("✉ {display_msgs}")
+                };
+                let st = if on_chat_stop {
+                    let chat_bg = if active_tree {
+                        palette.panel_hi
+                    } else {
+                        palette.selection_muted
+                    };
+                    if active_tree {
+                        bold_on(palette.peak, chat_bg)
+                    } else {
+                        on(palette.soft, chat_bg)
+                    }
+                } else if !active_tree {
+                    on(palette.dim, row_bg)
                 } else if selected {
-                    on(palette.soft, bg)
+                    on(palette.soft, row_bg)
                 } else {
-                    on(palette.muted, bg)
+                    on(palette.muted, row_bg)
                 };
-                right_spans.push((s, st));
-            }
-
-            if let Some(wf) = workflow {
-                if !right_spans.is_empty() {
-                    right_spans.push(("  ".to_owned(), bg_fill(bg)));
-                    right_w += 2;
-                }
-                let s = wf.glyph().to_owned();
-                right_w += width(&s);
-                let col = if !active_tree {
-                    palette.dim
-                } else if wf.is_in_progress() {
-                    palette.warn
+                Some((s, st))
+            } else if on_chat_stop {
+                let chat_bg = if active_tree {
+                    palette.panel_hi
                 } else {
+                    palette.selection_muted
+                };
+                let fg = if active_tree {
                     palette.muted
-                };
-                right_spans.push((s, on(col, bg)));
-            }
-            if *kind == ResourceKind::Folder && *workflow_rollup > 0 {
-                if !right_spans.is_empty() {
-                    right_spans.push(("  ".to_owned(), bg_fill(bg)));
-                    right_w += 2;
-                }
-                let has_active = folder_has_in_progress(app, path);
-                let wf_glyph = if has_active { "◐" } else { "○" };
-                let s = format!("{wf_glyph} {workflow_rollup} wf");
-                right_w += width(&s);
-                let col = if !active_tree {
-                    palette.dim
-                } else if has_active {
-                    palette.warn
                 } else {
-                    palette.muted
+                    palette.dim
                 };
-                right_spans.push((s, on(col, bg)));
-            }
+                Some(("›✉".to_owned(), on(fg, chat_bg)))
+            } else {
+                None
+            };
 
+            let right_w = chat_badge.as_ref().map_or(0, |(s, _)| width(s));
             let prefix_w = 1 + indent.len() + width(glyph);
-            // Reserve 1 trailing space and at least 1 space before badges if any exist.
+            // Reserve 1 trailing space and at least 1 space before the chat badge.
             let right_total = if right_w > 0 { right_w + 2 } else { 1 };
             let name_budget = max_w.saturating_sub(prefix_w + right_total).max(1);
             let shown_name = truncate(name, name_budget);
             let shown_name_w = width(&shown_name);
 
+            // Workflow markers sit right after the name, only if space remains
+            // so they never hide the name or the message count.
+            let wf_summary = if *kind == ResourceKind::Folder && !*expanded {
+                workflow_rollup.with_own(workflow.as_deref())
+            } else {
+                WorkflowRollup::default().with_own(workflow.as_deref())
+            };
+            let wf_avail = max_w.saturating_sub(prefix_w + shown_name_w + right_total);
+            let wf_spans =
+                format_workflow_markers(wf_summary, wf_avail, active_tree, *palette, row_bg);
+            let wf_w: usize = wf_spans.iter().map(|s| width(&s.content)).sum();
+
             let name_style = if !active_tree {
                 if selected {
-                    on(palette.soft, bg)
+                    on(palette.soft, row_bg)
                 } else {
-                    on(palette.dim, bg)
+                    on(palette.dim, row_bg)
                 }
-            } else if selected {
-                bold_on(palette.peak, bg)
-            } else if *kind == ResourceKind::Folder {
-                on(palette.text, bg)
+            } else if on_name_stop {
+                bold_on(palette.peak, row_bg)
+            } else if on_chat_stop || *kind == ResourceKind::Folder {
+                on(palette.text, row_bg)
             } else {
-                on(palette.soft, bg)
+                on(palette.soft, row_bg)
             };
 
             let glyph_col = if active_tree {
@@ -195,38 +202,71 @@ fn render_row(
 
             let mut spans = vec![
                 Span::styled(marker, marker_style),
-                Span::styled(indent, bg_fill(bg)),
-                Span::styled(glyph, on(glyph_col, bg)),
+                Span::styled(indent, bg_fill(row_bg)),
+                Span::styled(glyph, on(glyph_col, row_bg)),
                 Span::styled(shown_name, name_style),
             ];
+            spans.extend(wf_spans);
 
-            let used_left = prefix_w + shown_name_w;
+            let used_left = prefix_w + shown_name_w + wf_w;
             let gap = max_w.saturating_sub(used_left + right_w + 1);
             if gap > 0 {
-                spans.push(Span::styled(" ".repeat(gap), bg_fill(bg)));
+                spans.push(Span::styled(" ".repeat(gap), bg_fill(row_bg)));
             }
-            for (s, st) in right_spans {
+            if let Some((s, st)) = chat_badge {
                 spans.push(Span::styled(s, st));
             }
             if used_left + gap + right_w < max_w {
-                spans.push(Span::styled(" ", bg_fill(bg)));
+                spans.push(Span::styled(" ", bg_fill(row_bg)));
             }
             Line::from(spans)
         }
     }
 }
 
-fn folder_has_in_progress(app: &App, folder: &str) -> bool {
-    if folder == "/" {
-        return app
-            .model
-            .workflows
-            .iter()
-            .any(|w| w.is_in_progress() && w.path != "/" && w.path.starts_with('/'));
+/// Build workflow marker spans (` ◐◐○`, in progress first, at most 5 then `…`)
+/// that fit strictly within `avail` columns (including the leading space).
+fn format_workflow_markers(
+    rollup: WorkflowRollup,
+    avail: usize,
+    active_tree: bool,
+    palette: Palette,
+    bg: Rgb,
+) -> Vec<Span<'static>> {
+    let total = rollup.total();
+    if total == 0 || avail < 2 {
+        return Vec::new();
     }
-    let prefix = format!("{folder}/");
-    app.model
-        .workflows
-        .iter()
-        .any(|w| w.is_in_progress() && w.path.starts_with(&prefix))
+    let max_glyphs = (avail - 1).min(5);
+    let need_ellipsis = total > 5 && avail > 6;
+    let shown = total.min(max_glyphs);
+    let shown_ip = rollup.in_progress.min(shown);
+    let shown_pend = shown.saturating_sub(shown_ip);
+
+    let mut out = vec![Span::styled(" ", bg_fill(bg))];
+    if shown_ip > 0 {
+        let col = if active_tree {
+            palette.warn
+        } else {
+            palette.dim
+        };
+        out.push(Span::styled("◐".repeat(shown_ip), on(col, bg)));
+    }
+    if shown_pend > 0 {
+        let col = if active_tree {
+            palette.muted
+        } else {
+            palette.dim
+        };
+        out.push(Span::styled("○".repeat(shown_pend), on(col, bg)));
+    }
+    if need_ellipsis {
+        let col = if active_tree {
+            palette.muted
+        } else {
+            palette.dim
+        };
+        out.push(Span::styled("…", on(col, bg)));
+    }
+    out
 }

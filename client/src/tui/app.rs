@@ -41,6 +41,20 @@ pub enum CanvasView {
     File,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStop {
+    Name,
+    Chat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityMode {
     Anonymous,
@@ -108,7 +122,6 @@ impl NodeTarget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollJump {
-    Top,
     Bottom,
 }
 
@@ -155,12 +168,6 @@ impl ChatScroll {
         }
         self.jump = None;
         self.pending_delta = self.pending_delta.saturating_add(delta);
-    }
-
-    pub fn jump_top(&mut self) {
-        self.follow_bottom = false;
-        self.pending_delta = 0;
-        self.jump = Some(ScrollJump::Top);
     }
 
     pub fn jump_bottom(&mut self) {
@@ -269,9 +276,10 @@ pub struct App {
 
     pub focus: Focus,
     pub header_selected: bool,
+    pub cursor_stop: CursorStop,
+    pub pending_first_chat_in: Option<String>,
     pub canvas_target: NodeTarget,
     pub canvas_view: CanvasView,
-    pub preferred_view: CanvasView,
     pub canvas_follow_at: Option<Instant>,
     pub chat_scroll: ChatScroll,
     pub file_scroll: FileScroll,
@@ -286,7 +294,6 @@ pub struct App {
     pub active_recipients: Vec<Recipient>,
     pub mention_picker: Option<MentionPicker>,
     pub dismissed_mention_start: Option<usize>,
-    pub folder_scope_below: BTreeSet<(String, String)>,
     pub drafts: HashMap<(String, String), Draft>,
     pub notice: Option<Notice>,
     pub overlay: Option<Overlay>,
@@ -343,9 +350,10 @@ impl App {
             tree_viewport_height: 20,
             focus: Focus::Tree,
             header_selected: false,
+            cursor_stop: CursorStop::Name,
+            pending_first_chat_in: None,
             canvas_target: NodeTarget::root(),
             canvas_view: CanvasView::Chat,
-            preferred_view: CanvasView::File,
             canvas_follow_at: None,
             chat_scroll: ChatScroll::default(),
             file_scroll: FileScroll::default(),
@@ -359,7 +367,6 @@ impl App {
             active_recipients: Vec::new(),
             mention_picker: None,
             dismissed_mention_start: None,
-            folder_scope_below: BTreeSet::new(),
             drafts: HashMap::new(),
             notice: None,
             overlay: None,
@@ -1222,35 +1229,25 @@ impl App {
             return;
         }
 
-        // Ctrl+O toggles folder chat scope (this folder only / include everything below).
-        if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
-            if self.canvas_target.kind == ResourceKind::Folder
-                && self.canvas_view == CanvasView::Chat
-            {
-                self.toggle_folder_chat_scope(now);
-            }
-            return;
-        }
-
         // `?` outside the composer opens Help.
         if key.code == KeyCode::Char('?') && !self.composer_active() {
             self.overlay = Some(Overlay::Help);
             return;
         }
 
-        // Global Shift+Up / Shift+Down step through visible tree rows from
-        // anywhere (including canvas and composer), keeping focus and preferred view.
+        // Global Shift+arrows move the tree cursor from anywhere (including
+        // while typing), keeping focus where it is.
         if key.modifiers == KeyModifiers::SHIFT {
-            match key.code {
-                KeyCode::Up => {
-                    self.step_tree_from_anywhere(-1, now);
-                    return;
-                }
-                KeyCode::Down => {
-                    self.step_tree_from_anywhere(1, now);
-                    return;
-                }
-                _ => {}
+            let dir = match key.code {
+                KeyCode::Up => Some(CursorDir::Up),
+                KeyCode::Down => Some(CursorDir::Down),
+                KeyCode::Left => Some(CursorDir::Left),
+                KeyCode::Right => Some(CursorDir::Right),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.move_tree_cursor(dir, now, true);
+                return;
             }
         }
 
@@ -1269,9 +1266,19 @@ impl App {
             }
         }
 
-        // Tab switches Chat / File for the current node from either pane.
+        // Tab switches focus between tree and canvas.
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            self.toggle_canvas_view();
+            match self.focus {
+                Focus::Tree => {
+                    self.header_selected = false;
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                    self.focus = Focus::Canvas;
+                }
+                Focus::Canvas => {
+                    self.focus = Focus::Tree;
+                }
+            }
             return;
         }
 
@@ -1283,14 +1290,14 @@ impl App {
             return;
         }
 
-        // Canvas scroll keys work from the composer too (and from the tree in wide mode).
+        // Canvas scroll keys (PgUp/PgDn/Home/End) act on the canvas from either pane.
         if self.handle_scroll_key(key) {
             return;
         }
 
         match self.focus {
             Focus::Tree => self.on_tree_key(key, now),
-            Focus::Canvas => self.on_canvas_key(key),
+            Focus::Canvas => self.on_canvas_key(key, now),
         }
     }
 
@@ -1753,6 +1760,8 @@ impl App {
         if !canvas_visible {
             return false;
         }
+        // When the composer has text, Home/End edit the line instead of scrolling.
+        let editing_text = self.composer_active() && !self.composer.text.is_empty();
         match self.canvas_view {
             CanvasView::Chat => {
                 let page = self.chat_scroll.viewport_height.saturating_sub(2).max(1) as isize;
@@ -1765,11 +1774,7 @@ impl App {
                         self.chat_scroll.scroll_lines(page);
                         true
                     }
-                    (KeyCode::Home, KeyModifiers::CONTROL) => {
-                        self.chat_scroll.jump_top();
-                        true
-                    }
-                    (KeyCode::End, KeyModifiers::CONTROL) => {
+                    (KeyCode::Home | KeyCode::End, KeyModifiers::NONE) if !editing_text => {
                         self.chat_scroll.jump_bottom();
                         true
                     }
@@ -1787,11 +1792,11 @@ impl App {
                         self.file_scroll.scroll_by(page);
                         true
                     }
-                    (KeyCode::Home, KeyModifiers::CONTROL) => {
+                    (KeyCode::Home, KeyModifiers::NONE) => {
                         self.file_scroll.jump_top();
                         true
                     }
-                    (KeyCode::End, KeyModifiers::CONTROL) => {
+                    (KeyCode::End, KeyModifiers::NONE) => {
                         self.file_scroll.jump_bottom();
                         true
                     }
@@ -1812,7 +1817,7 @@ impl App {
                     self.header_selected = false;
                     self.open_quick_open();
                 }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Esc => {
+                KeyCode::Down | KeyCode::Esc => {
                     self.header_selected = false;
                 }
                 KeyCode::Enter => {
@@ -1830,85 +1835,51 @@ impl App {
             (KeyCode::Char('/'), _) => {
                 self.open_quick_open();
             }
-            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
-                self.pending_select = None;
-                if self.selected_index == 0 {
-                    self.header_selected = true;
-                } else {
-                    self.move_selection(-1, now);
-                }
+            (KeyCode::Up, KeyModifiers::NONE) => {
+                self.move_tree_cursor(CursorDir::Up, now, false);
             }
-            (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
-                self.pending_select = None;
-                self.move_selection(1, now);
+            (KeyCode::Down, KeyModifiers::NONE) => {
+                self.move_tree_cursor(CursorDir::Down, now, false);
             }
-            (KeyCode::Home, KeyModifiers::NONE) => {
-                self.pending_select = None;
-                if !self.tree_rows.is_empty() && self.selected_index != 0 {
-                    self.select_index(0, now);
-                }
+            (KeyCode::Right, KeyModifiers::NONE) => {
+                self.move_tree_cursor(CursorDir::Right, now, false);
             }
-            (KeyCode::End, KeyModifiers::NONE) => {
-                self.pending_select = None;
-                if let Some(last) = self.last_selectable_index()
-                    && self.selected_index != last
-                {
-                    self.select_index(last, now);
-                }
-            }
-            (KeyCode::Right | KeyCode::Char('l'), KeyModifiers::NONE) => {
-                self.pending_select = None;
-                self.tree_expand_or_enter(now);
-            }
-            (KeyCode::Left | KeyCode::Char('h'), KeyModifiers::NONE) => {
-                self.pending_select = None;
-                self.tree_collapse_or_parent(now);
-            }
-            (KeyCode::Enter, KeyModifiers::SHIFT) | (KeyCode::Char('c'), KeyModifiers::NONE) => {
-                self.pending_select = None;
-                self.canvas_follow_at = None;
-                self.preferred_view = CanvasView::Chat;
-                self.open_selected_in_canvas_with_view(Some(CanvasView::Chat));
-                self.focus = Focus::Canvas;
+            (KeyCode::Left, KeyModifiers::NONE) => {
+                self.move_tree_cursor(CursorDir::Left, now, false);
             }
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 self.pending_select = None;
                 self.canvas_follow_at = None;
                 self.open_selected_in_canvas();
-                if self.canvas_target.kind == ResourceKind::File {
-                    self.preferred_view = self.canvas_view;
-                }
                 self.focus = Focus::Canvas;
             }
             _ => {}
         }
     }
 
-    fn on_canvas_key(&mut self, key: KeyEvent) {
+    fn on_canvas_key(&mut self, key: KeyEvent, now: Instant) {
         if !self.composer_active() {
             // Outside a text field: `/` opens Quick open in File view,
-            // j/k/arrows/Home/End scroll.
+            // Up/Down scroll, Left/Right move the tree cursor.
             match (key.code, key.modifiers) {
                 (KeyCode::Char('/'), KeyModifiers::NONE)
                     if self.canvas_view == CanvasView::File =>
                 {
                     self.open_quick_open();
                 }
-                (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => match self.canvas_view {
+                (KeyCode::Up, KeyModifiers::NONE) => match self.canvas_view {
                     CanvasView::Chat => self.chat_scroll.scroll_lines(-1),
                     CanvasView::File => self.file_scroll.scroll_by(-1),
                 },
-                (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
-                    match self.canvas_view {
-                        CanvasView::Chat => self.chat_scroll.scroll_lines(1),
-                        CanvasView::File => self.file_scroll.scroll_by(1),
-                    }
+                (KeyCode::Down, KeyModifiers::NONE) => match self.canvas_view {
+                    CanvasView::Chat => self.chat_scroll.scroll_lines(1),
+                    CanvasView::File => self.file_scroll.scroll_by(1),
+                },
+                (KeyCode::Left, KeyModifiers::NONE) => {
+                    self.move_tree_cursor(CursorDir::Left, now, true);
                 }
-                (KeyCode::Home, KeyModifiers::NONE) if self.canvas_view == CanvasView::File => {
-                    self.file_scroll.jump_top();
-                }
-                (KeyCode::End, KeyModifiers::NONE) if self.canvas_view == CanvasView::File => {
-                    self.file_scroll.jump_bottom();
+                (KeyCode::Right, KeyModifiers::NONE) => {
+                    self.move_tree_cursor(CursorDir::Right, now, true);
                 }
                 _ => {}
             }
@@ -1978,12 +1949,20 @@ impl App {
                 }
             }
             (KeyCode::Left, KeyModifiers::NONE) => {
-                self.composer.left();
-                self.update_mention_picker();
+                if self.composer.text.is_empty() {
+                    self.move_tree_cursor(CursorDir::Left, now, true);
+                } else {
+                    self.composer.left();
+                    self.update_mention_picker();
+                }
             }
             (KeyCode::Right, KeyModifiers::NONE) => {
-                self.composer.right();
-                self.update_mention_picker();
+                if self.composer.text.is_empty() {
+                    self.move_tree_cursor(CursorDir::Right, now, true);
+                } else {
+                    self.composer.right();
+                    self.update_mention_picker();
+                }
             }
             (KeyCode::Home, KeyModifiers::NONE) => {
                 self.composer.home();
@@ -2015,79 +1994,204 @@ impl App {
         }
     }
 
-    fn toggle_canvas_view(&mut self) {
-        if self.focus == Focus::Tree {
-            self.header_selected = false;
-            self.canvas_follow_at = None;
-            self.open_selected_in_canvas();
-        }
-        if self.canvas_target.kind == ResourceKind::Folder {
-            // Folders have no File view.
-            return;
-        }
-        let next = match self.canvas_view {
-            CanvasView::Chat => CanvasView::File,
-            CanvasView::File => CanvasView::Chat,
-        };
-        self.canvas_view = next;
-        self.preferred_view = next;
-        self.sync_views();
-    }
-
     fn set_canvas_view(&mut self, view: CanvasView) {
         if view == CanvasView::File && self.canvas_target.kind == ResourceKind::Folder {
             return;
         }
+        self.cursor_stop = match view {
+            CanvasView::Chat => CursorStop::Chat,
+            CanvasView::File => CursorStop::Name,
+        };
         if self.canvas_view != view {
             self.canvas_view = view;
-            self.preferred_view = view;
             self.sync_views();
-        }
-    }
-
-    fn step_tree_from_anywhere(&mut self, delta: isize, now: Instant) {
-        self.header_selected = false;
-        self.pending_select = None;
-        self.canvas_follow_at = None;
-        self.move_selection(delta, now);
-        // Cancel the 150 ms follow debounce and open immediately using `preferred_view`.
-        self.canvas_follow_at = None;
-        let view = self.preferred_view;
-        self.open_selected_in_canvas_with_view(Some(view));
-    }
-
-    fn default_view_for(kind: ResourceKind) -> CanvasView {
-        match kind {
-            ResourceKind::Folder => CanvasView::Chat,
-            ResourceKind::File => CanvasView::File,
         }
     }
 
     // ── Tree navigation & selection stability ────────────────────────────────
 
-    fn last_selectable_index(&self) -> Option<usize> {
-        self.tree_rows
-            .iter()
-            .rposition(|r| matches!(r, TreeRow::Node { .. }))
-    }
+    /// Single code path for all tree cursor movement: plain arrows in the tree,
+    /// Shift+arrows from anywhere, and Left/Right from File or an empty composer.
+    /// When `immediate` is true (or when focus is on the canvas), the canvas
+    /// updates immediately without waiting for the 150 ms follow debounce.
+    fn move_tree_cursor(&mut self, dir: CursorDir, now: Instant, immediate: bool) {
+        self.pending_select = None;
+        self.pending_first_chat_in = None;
+        let instant_canvas = immediate || self.focus == Focus::Canvas;
 
-    fn move_selection(&mut self, delta: isize, now: Instant) {
-        if self.tree_rows.is_empty() {
+        if self.header_selected {
+            if dir == CursorDir::Down {
+                self.header_selected = false;
+                self.cursor_stop = CursorStop::Name;
+                if instant_canvas {
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                }
+            }
             return;
         }
-        let len = self.tree_rows.len();
-        let mut idx = self.selected_index;
-        loop {
-            let next = idx as isize + delta;
-            if next < 0 || next as usize >= len {
-                return;
+
+        let Some(TreeRow::Node {
+            path,
+            kind,
+            depth,
+            expanded,
+            messages,
+            ..
+        }) = self.tree_rows.get(self.selected_index).cloned()
+        else {
+            return;
+        };
+
+        match dir {
+            CursorDir::Up => match self.cursor_stop {
+                CursorStop::Name => {
+                    if self.selected_index == 0 {
+                        if self.focus == Focus::Tree && !immediate {
+                            self.header_selected = true;
+                        }
+                    } else if let Some(prev) = self.prev_node_index(self.selected_index) {
+                        self.select_index(prev, now);
+                        if instant_canvas {
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        }
+                    }
+                }
+                CursorStop::Chat => {
+                    if let Some(prev) = self.prev_chat_index(self.selected_index) {
+                        self.select_index(prev, now);
+                        if instant_canvas {
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        }
+                    }
+                }
+            },
+            CursorDir::Down => match self.cursor_stop {
+                CursorStop::Name => {
+                    if let Some(next) = self.next_node_index(self.selected_index) {
+                        self.select_index(next, now);
+                        if instant_canvas {
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        }
+                    }
+                }
+                CursorStop::Chat => {
+                    if let Some(next) = self.next_chat_index(self.selected_index) {
+                        self.select_index(next, now);
+                        if instant_canvas {
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        }
+                    }
+                }
+            },
+            CursorDir::Right => match self.cursor_stop {
+                CursorStop::Name => {
+                    if kind == ResourceKind::Folder && !expanded {
+                        self.expanded.insert(path.clone());
+                        self.rebuild_tree_and_preserve_selection();
+                        self.refresh_folder_chat_scope(&path, now);
+                        self.sync_views();
+                    } else {
+                        self.cursor_stop = CursorStop::Chat;
+                        self.canvas_follow_at = None;
+                        self.open_selected_in_canvas();
+                    }
+                }
+                CursorStop::Chat => {
+                    if kind == ResourceKind::Folder && !expanded {
+                        self.expanded.insert(path.clone());
+                        self.rebuild_tree_and_preserve_selection();
+                        if messages > 0 {
+                            // Folder's own chat marker comes first if it has messages of its own.
+                            self.refresh_folder_chat_scope(&path, now);
+                            self.sync_views();
+                        } else if let Some(child_idx) =
+                            self.first_chat_descendant(self.selected_index, depth)
+                        {
+                            self.select_index(child_idx, now);
+                            self.canvas_follow_at = None;
+                            self.open_selected_in_canvas();
+                        } else {
+                            if !self.model.folders.contains_key(&path) {
+                                self.pending_first_chat_in = Some(path.clone());
+                            }
+                            self.refresh_folder_chat_scope(&path, now);
+                            self.sync_views();
+                        }
+                    }
+                }
+            },
+            CursorDir::Left => match self.cursor_stop {
+                CursorStop::Chat => {
+                    self.cursor_stop = CursorStop::Name;
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                }
+                CursorStop::Name => {
+                    if kind == ResourceKind::Folder && expanded {
+                        self.expanded.remove(&path);
+                        self.rebuild_tree_and_preserve_selection();
+                        self.refresh_folder_chat_scope(&path, now);
+                        self.sync_views();
+                    } else if path != "/" {
+                        let parent = parent_path(&path).to_owned();
+                        if let Some(pidx) = self
+                            .tree_rows
+                            .iter()
+                            .position(|r| r.path() == Some(&parent))
+                        {
+                            self.select_index(pidx, now);
+                            if instant_canvas {
+                                self.canvas_follow_at = None;
+                                self.open_selected_in_canvas();
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn prev_node_index(&self, from: usize) -> Option<usize> {
+        (0..from)
+            .rev()
+            .find(|&i| matches!(self.tree_rows[i], TreeRow::Node { .. }))
+    }
+
+    fn next_node_index(&self, from: usize) -> Option<usize> {
+        ((from + 1)..self.tree_rows.len())
+            .find(|&i| matches!(self.tree_rows[i], TreeRow::Node { .. }))
+    }
+
+    fn prev_chat_index(&self, from: usize) -> Option<usize> {
+        (0..from)
+            .rev()
+            .find(|&i| self.tree_rows[i].display_messages() > 0)
+    }
+
+    fn next_chat_index(&self, from: usize) -> Option<usize> {
+        ((from + 1)..self.tree_rows.len()).find(|&i| self.tree_rows[i].display_messages() > 0)
+    }
+
+    fn first_chat_descendant(&self, folder_idx: usize, folder_depth: usize) -> Option<usize> {
+        for (i, row) in self.tree_rows.iter().enumerate().skip(folder_idx + 1) {
+            let row_depth = match row {
+                TreeRow::Node { depth, .. }
+                | TreeRow::More { depth, .. }
+                | TreeRow::Error { depth, .. } => *depth,
+            };
+            if row_depth <= folder_depth {
+                break;
             }
-            idx = next as usize;
-            if matches!(self.tree_rows[idx], TreeRow::Node { .. }) {
-                self.select_index(idx, now);
-                return;
+            if row.display_messages() > 0 {
+                return Some(i);
             }
         }
+        None
     }
 
     fn select_index(&mut self, idx: usize, now: Instant) {
@@ -2102,59 +2206,6 @@ impl App {
             self.canvas_follow_at = Some(now + CANVAS_FOLLOW_DELAY);
         }
         self.sync_views();
-    }
-
-    fn tree_expand_or_enter(&mut self, now: Instant) {
-        let Some(TreeRow::Node {
-            path,
-            kind,
-            expanded,
-            ..
-        }) = self.tree_rows.get(self.selected_index).cloned()
-        else {
-            return;
-        };
-        if kind != ResourceKind::Folder {
-            return;
-        }
-        if !expanded {
-            self.expanded.insert(path);
-            self.rebuild_tree_and_preserve_selection();
-            self.sync_views();
-        } else if let Some(next) = self.tree_rows.get(self.selected_index + 1)
-            && let TreeRow::Node {
-                path: child_path, ..
-            } = next
-            && parent_path(child_path) == path
-        {
-            self.select_index(self.selected_index + 1, now);
-        }
-    }
-
-    fn tree_collapse_or_parent(&mut self, now: Instant) {
-        let Some(TreeRow::Node {
-            path,
-            kind,
-            expanded,
-            ..
-        }) = self.tree_rows.get(self.selected_index).cloned()
-        else {
-            return;
-        };
-        if kind == ResourceKind::Folder && expanded {
-            self.expanded.remove(&path);
-            self.rebuild_tree_and_preserve_selection();
-            self.sync_views();
-        } else if path != "/" {
-            let parent = parent_path(&path).to_owned();
-            if let Some(pidx) = self
-                .tree_rows
-                .iter()
-                .position(|r| r.path() == Some(&parent))
-            {
-                self.select_index(pidx, now);
-            }
-        }
     }
 
     pub fn ensure_selected_visible(&mut self) {
@@ -2353,7 +2404,10 @@ impl App {
         let desired_view = match (target.kind, view_override) {
             (ResourceKind::Folder, _) => CanvasView::Chat,
             (ResourceKind::File, Some(v)) => v,
-            (ResourceKind::File, None) => Self::default_view_for(target.kind),
+            (ResourceKind::File, None) => match self.cursor_stop {
+                CursorStop::Name => CanvasView::File,
+                CursorStop::Chat => CanvasView::Chat,
+            },
         };
         let same = self.canvas_target.path == target.path && self.canvas_target.id == target.id;
         if same {
@@ -2573,14 +2627,8 @@ impl App {
     }
 
     pub fn current_chat_include_below(&self) -> bool {
-        if self.canvas_target.kind != ResourceKind::Folder {
-            return false;
-        }
-        let Some(tid) = self.active_ting.as_ref() else {
-            return false;
-        };
-        self.folder_scope_below
-            .contains(&(tid.clone(), self.canvas_target.path.clone()))
+        self.canvas_target.kind == ResourceKind::Folder
+            && !self.expanded.contains(&self.canvas_target.path)
     }
 
     pub fn current_chat_view_id(&self) -> String {
@@ -2588,22 +2636,22 @@ impl App {
             .chat_view_id_for_scope(self.current_chat_include_below())
     }
 
-    pub fn toggle_folder_chat_scope(&mut self, now: Instant) {
-        if self.canvas_target.kind != ResourceKind::Folder {
+    /// When a folder is expanded or collapsed while it is the active canvas
+    /// target, its chat view switches between `:self` (open) and `:below` (closed).
+    fn refresh_folder_chat_scope(&mut self, folder_path: &str, now: Instant) {
+        if self.canvas_target.kind != ResourceKind::Folder || self.canvas_target.path != folder_path
+        {
             return;
         }
         let Some(tid) = self.active_ting.clone() else {
             return;
         };
+        let new_view_id = self.current_chat_view_id();
+        if self.model.chat.view_id == new_view_id {
+            return;
+        }
         self.stash_current_views(now);
         self.prune_caches(now);
-
-        let key = (tid.clone(), self.canvas_target.path.clone());
-        if !self.folder_scope_below.remove(&key) {
-            self.folder_scope_below.insert(key);
-        }
-
-        let new_view_id = self.current_chat_view_id();
         self.older_retry_at = None;
         if let Some(c) = self
             .chat_cache
@@ -2620,7 +2668,6 @@ impl App {
             self.chat_loading_since = Some(now);
             self.chat_loading_shown = false;
         }
-        self.sync_views();
     }
 
     pub fn mention_candidates(&self, filter: &str) -> Vec<&crate::tui::model::ActorRow> {
@@ -3069,38 +3116,26 @@ impl App {
                 parts.push("Enter switch ting");
                 parts.push("↓ tree");
                 parts.push("? help");
-                parts.push("q quit");
             }
             Focus::Tree => {
-                parts.push("Enter open");
-                parts.push("c chat");
-                if self.is_wide() {
-                    parts.push("Tab view");
-                }
+                parts.push("←→ stop/fold");
+                parts.push("Enter focus");
                 parts.push("Ctrl+P find");
                 parts.push("? help");
-                parts.push("q quit");
+            }
+            Focus::Canvas if self.canvas_view == CanvasView::File => {
+                parts.push("Esc tree");
+                parts.push("→ chat");
+                parts.push("/ find");
+                parts.push("? help");
             }
             Focus::Canvas => {
                 parts.push("Esc tree");
-                if self.canvas_view == CanvasView::File {
-                    parts.push("↑↓ scroll");
-                    parts.push("Tab chat");
-                    parts.push("Shift+↑↓ node");
-                    parts.push("/ find");
-                    parts.push("? help");
-                } else {
-                    if self.composer_active() {
-                        parts.push("Enter send");
-                        parts.push("@ recipient");
-                        parts.push("Ctrl+J newline");
-                    }
-                    parts.push("↑↓ scroll");
-                    if self.canvas_target.kind == ResourceKind::File {
-                        parts.push("Tab file");
-                    }
-                    parts.push("Shift+↑↓ node");
+                if self.composer_active() {
+                    parts.push("Enter send");
+                    parts.push("@ recipient");
                 }
+                parts.push("F1 help");
             }
         }
         parts.join(" · ")
@@ -3337,64 +3372,328 @@ mod tests {
         seed_tree(&mut app);
         let t0 = Instant::now();
 
-        // On `/` (folder), Tab does not switch to File view.
-        app.on_key(key(KeyCode::Tab), t0);
+        // On `/` (folder), both stops show Chat.
         assert_eq!(app.canvas_view, CanvasView::Chat);
+        app.on_key(key(KeyCode::Right), t0);
+        assert_eq!(app.cursor_stop, CursorStop::Chat);
+        assert_eq!(app.canvas_view, CanvasView::Chat);
+        app.on_key(key(KeyCode::Left), t0);
+        assert_eq!(app.cursor_stop, CursorStop::Name);
 
-        // Open `/README.md` (file): opens in File view by default; Tab toggles Chat / File.
+        // Open `/README.md` (file): Name stop = File; Right moves to Chat stop = Chat; Left returns to File.
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Enter), t0);
         assert_eq!(app.canvas_target.path, "/README.md");
         assert_eq!(app.canvas_view, CanvasView::File);
-        app.on_key(key(KeyCode::Tab), t0);
+        app.on_key(key(KeyCode::Right), t0);
         assert_eq!(app.canvas_view, CanvasView::Chat);
-        app.on_key(key(KeyCode::Tab), t0);
+        app.on_key(key(KeyCode::Left), t0);
         assert_eq!(app.canvas_view, CanvasView::File);
     }
 
     #[test]
-    fn new_navigation_keys_header_select_and_preferred_view() {
-        let mut app = App::new(false, Some("t-61tyx".into()));
-        seed_tree(&mut app);
-        let t0 = Instant::now();
+    fn one_cursor_transitions_table() {
+        // Tree layout:
+        //   /            (folder, open, own=0, total=5)
+        //   /design      (folder, closed, own=0, total=3)
+        //     /design/a.md (file, own=0)
+        //     /design/b.md (file, own=3)
+        //   /notes       (folder, closed, own=2, total=2)
+        //     /notes/n.md  (file, own=0)
+        //   /README.md   (file, own=2)
+        //   /empty.md    (file, own=0)
+        fn make_app() -> App {
+            let mut app = App::new(false, Some("t-61tyx".into()));
+            app.terminal_size = (120, 40);
+            let changes = vec![
+                serde_json::json!({
+                    "view": "root",
+                    "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":5}}]
+                }),
+                serde_json::json!({
+                    "view": "folder:/",
+                    "snapshot": [
+                        {"id":"res-design","path":"/design","kind":"folder","messages":{"count":0,"total":3}},
+                        {"id":"res-notes","path":"/notes","kind":"folder","messages":{"count":2,"total":2}},
+                        {"id":"res-readme","path":"/README.md","kind":"file","messages":{"count":2}},
+                        {"id":"res-empty","path":"/empty.md","kind":"file","messages":{"count":0}}
+                    ]
+                }),
+                serde_json::json!({
+                    "view": "folder:/design",
+                    "snapshot": [
+                        {"id":"res-a","path":"/design/a.md","kind":"file","messages":{"count":0}},
+                        {"id":"res-b","path":"/design/b.md","kind":"file","messages":{"count":3}}
+                    ]
+                }),
+                serde_json::json!({
+                    "view": "folder:/notes",
+                    "snapshot": [
+                        {"id":"res-n","path":"/notes/n.md","kind":"file","messages":{"count":0}}
+                    ]
+                }),
+            ];
+            app.model.apply_changes(&changes, "");
+            app.rebuild_tree_and_preserve_selection();
+            app
+        }
 
-        // Moving Up from root `/` selects the ting header; Enter opens Ting picker; Down returns to root.
-        assert_eq!(app.selected_index, 0);
-        assert!(!app.header_selected);
-        app.on_key(key(KeyCode::Up), t0);
-        assert!(app.header_selected);
-        app.on_key(key(KeyCode::Down), t0);
-        assert!(!app.header_selected);
-        app.on_key(key(KeyCode::Up), t0);
-        app.on_key(key(KeyCode::Enter), t0);
-        assert!(matches!(app.overlay, Some(Overlay::TingPicker(_))));
-        app.on_key(key(KeyCode::Esc), t0);
-        assert!(app.overlay.is_none());
+        struct Case {
+            name: &'static str,
+            start_path: &'static str,
+            start_stop: CursorStop,
+            start_expanded: &'static [&'static str],
+            dir: KeyCode,
+            want_path: &'static str,
+            want_stop: CursorStop,
+            want_expanded: &'static [&'static str],
+            want_view: CanvasView,
+        }
 
-        // `c` in the tree on `/README.md` opens Chat directly and sets preferred_view = Chat.
-        app.on_key(key(KeyCode::Down), t0);
-        app.on_key(key(KeyCode::Down), t0);
-        assert_eq!(app.selected_path, "/README.md");
-        app.on_key(key(KeyCode::Char('c')), t0);
-        assert_eq!(app.focus, Focus::Canvas);
-        assert_eq!(app.canvas_target.path, "/README.md");
-        assert_eq!(app.canvas_view, CanvasView::Chat);
-        assert_eq!(app.preferred_view, CanvasView::Chat);
+        let cases = [
+            Case {
+                name: "Right on closed folder name opens it",
+                start_path: "/design",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/"],
+                dir: KeyCode::Right,
+                want_path: "/design",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Left on open folder name closes it (reverse of Right)",
+                start_path: "/design",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/", "/design"],
+                dir: KeyCode::Left,
+                want_path: "/design",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Right on open folder name moves to its chat marker",
+                start_path: "/design",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/", "/design"],
+                dir: KeyCode::Right,
+                want_path: "/design",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Left on folder chat marker returns to name",
+                start_path: "/design",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/", "/design"],
+                dir: KeyCode::Left,
+                want_path: "/design",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Right on file name moves to its chat marker (File -> Chat)",
+                start_path: "/README.md",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/"],
+                dir: KeyCode::Right,
+                want_path: "/README.md",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Left on file chat marker returns to name (Chat -> File)",
+                start_path: "/README.md",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/"],
+                dir: KeyCode::Left,
+                want_path: "/README.md",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/"],
+                want_view: CanvasView::File,
+            },
+            Case {
+                name: "Left on file name moves to parent folder name",
+                start_path: "/design/b.md",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/", "/design"],
+                dir: KeyCode::Left,
+                want_path: "/design",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Right on closed folder chat marker (own=0) opens and jumps to first chat inside",
+                start_path: "/design",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/"],
+                dir: KeyCode::Right,
+                want_path: "/design/b.md",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Right on closed folder chat marker (own>0) opens and stays on folder own chat",
+                start_path: "/notes",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/"],
+                dir: KeyCode::Right,
+                want_path: "/notes",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/", "/notes"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Down on names moves to next visible row",
+                start_path: "/design",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/"],
+                dir: KeyCode::Down,
+                want_path: "/notes",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Up on names moves to previous visible row",
+                start_path: "/README.md",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/"],
+                dir: KeyCode::Up,
+                want_path: "/notes",
+                want_stop: CursorStop::Name,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Down on chat markers skips rows without messages",
+                start_path: "/design/b.md",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/", "/design"],
+                dir: KeyCode::Down,
+                want_path: "/notes",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/", "/design"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Down on chat markers stays put at last row with messages",
+                start_path: "/README.md",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/"],
+                dir: KeyCode::Down,
+                want_path: "/README.md",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Up on chat markers skips rows without messages and stays put at top",
+                start_path: "/design",
+                start_stop: CursorStop::Chat,
+                start_expanded: &["/"],
+                dir: KeyCode::Up,
+                want_path: "/design",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+            Case {
+                name: "Right on zero-message file name reaches empty chat stop",
+                start_path: "/empty.md",
+                start_stop: CursorStop::Name,
+                start_expanded: &["/"],
+                dir: KeyCode::Right,
+                want_path: "/empty.md",
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/"],
+                want_view: CanvasView::Chat,
+            },
+        ];
 
-        // Switch to File with Tab, then Shift+Up to `/design` (folder -> Chat) and Shift+Down back to `/README.md` (remembers File!).
-        app.on_key(key(KeyCode::Tab), t0);
-        assert_eq!(app.canvas_view, CanvasView::File);
-        assert_eq!(app.preferred_view, CanvasView::File);
-        app.on_key(key_mod(KeyCode::Up, KeyModifiers::SHIFT), t0);
-        assert_eq!(app.focus, Focus::Canvas);
-        assert_eq!(app.canvas_target.path, "/design");
-        assert_eq!(app.canvas_view, CanvasView::Chat);
-        assert_eq!(app.preferred_view, CanvasView::File);
-        app.on_key(key_mod(KeyCode::Down, KeyModifiers::SHIFT), t0);
-        assert_eq!(app.focus, Focus::Canvas);
-        assert_eq!(app.canvas_target.path, "/README.md");
-        assert_eq!(app.canvas_view, CanvasView::File);
+        let modes = [
+            (Focus::Tree, KeyModifiers::NONE),
+            (Focus::Tree, KeyModifiers::SHIFT),
+            (Focus::Canvas, KeyModifiers::SHIFT),
+        ];
+
+        for (focus, mods) in modes {
+            for c in &cases {
+                let mut app = make_app();
+                app.expanded = c.start_expanded.iter().map(|s| (*s).to_owned()).collect();
+                app.rebuild_tree_and_preserve_selection();
+                let idx = app
+                    .tree_rows
+                    .iter()
+                    .position(|r| r.path() == Some(c.start_path))
+                    .unwrap_or_else(|| panic!("{}: start_path {} not found", c.name, c.start_path));
+                let t0 = Instant::now();
+                app.cursor_stop = c.start_stop;
+                app.select_index(idx, t0);
+                app.canvas_follow_at = None;
+                app.open_selected_in_canvas();
+                app.focus = focus;
+                // Re-seed closed subfolder listings that `retain_folders` pruned during setup.
+                let sub_changes = vec![
+                    serde_json::json!({
+                        "view": "folder:/design",
+                        "snapshot": [
+                            {"id":"res-a","path":"/design/a.md","kind":"file","messages":{"count":0}},
+                            {"id":"res-b","path":"/design/b.md","kind":"file","messages":{"count":3}}
+                        ]
+                    }),
+                    serde_json::json!({
+                        "view": "folder:/notes",
+                        "snapshot": [
+                            {"id":"res-n","path":"/notes/n.md","kind":"file","messages":{"count":0}}
+                        ]
+                    }),
+                ];
+                app.model.apply_changes(&sub_changes, "");
+
+                app.on_key(key_mod(c.dir, mods), t0);
+                // Flush follow debounce if in Tree focus with plain arrows.
+                if let Some(at) = app.canvas_follow_at {
+                    app.tick(at + Duration::from_millis(1));
+                }
+
+                assert_eq!(
+                    app.focus, focus,
+                    "{} ({focus:?}, {mods:?}): focus changed",
+                    c.name
+                );
+                assert_eq!(
+                    app.selected_path, c.want_path,
+                    "{} ({focus:?}, {mods:?}): path",
+                    c.name
+                );
+                assert_eq!(
+                    app.cursor_stop, c.want_stop,
+                    "{} ({focus:?}, {mods:?}): stop",
+                    c.name
+                );
+                assert_eq!(
+                    app.canvas_view, c.want_view,
+                    "{} ({focus:?}, {mods:?}): view",
+                    c.name
+                );
+                let want_exp: BTreeSet<String> =
+                    c.want_expanded.iter().map(|s| (*s).to_owned()).collect();
+                assert_eq!(
+                    app.expanded, want_exp,
+                    "{} ({focus:?}, {mods:?}): expanded",
+                    c.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -3481,32 +3780,32 @@ mod tests {
     }
 
     #[test]
-    fn folder_chat_scope_toggles_with_ctrl_o_and_remembers_per_folder() {
+    fn folder_chat_scope_follows_open_and_closed_state() {
         let mut app = App::new(false, Some("t-61tyx".into()));
         seed_tree(&mut app);
         let t0 = Instant::now();
 
-        // Root `/` starts in self-only scope (`to = "/"`).
+        // Root `/` starts open -> own messages only (`chat:root:self`).
         assert!(!app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:root:self");
 
-        // Ctrl+O switches `/` to include everything in the ting.
-        app.on_key(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL), t0);
+        // Closing `/` switches it to all messages in the ting (`chat:root:below`).
+        app.on_key(key(KeyCode::Left), t0);
         assert!(app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:root:below");
 
-        // Moving to `/design` starts in self-only scope, while `/` remembers `below`.
+        // Opening `/` returns to own messages only.
+        app.on_key(key(KeyCode::Right), t0);
+        assert!(!app.current_chat_include_below());
+        assert_eq!(app.current_chat_view_id(), "chat:root:self");
+        seed_tree(&mut app);
+
+        // `/design` starts closed -> includes everything below (`chat:dir:/design:below`).
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Enter), t0);
         assert_eq!(app.canvas_target.path, "/design");
-        assert!(!app.current_chat_include_below());
-        assert_eq!(app.current_chat_view_id(), "chat:dir:/design:self");
-
-        // Returning to `/` restores `below`.
-        app.on_key(key(KeyCode::Esc), t0);
-        app.on_key(key(KeyCode::Up), t0);
-        app.on_key(key(KeyCode::Enter), t0);
         assert!(app.current_chat_include_below());
+        assert_eq!(app.current_chat_view_id(), "chat:dir:/design:below");
     }
 
     #[test]
@@ -4383,6 +4682,8 @@ mod tests {
             })],
             warnings: vec![],
         });
+        app.expanded.insert("/fold".into());
+        app.rebuild_tree_and_preserve_selection();
         app.selected_index = 1; // `/fold`
         assert!(app.open_selected_in_canvas());
         assert_eq!(app.canvas_target.id.as_deref(), Some("res-old"));

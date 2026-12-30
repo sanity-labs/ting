@@ -90,7 +90,11 @@ each view and can combine tings in one map.
 ```
 
 The first ting yields one batch. The team roster arrives separately from
-the registry. An empty conversation still gets a frontier.
+the registry. An empty conversation still gets a frontier. When `include`
+requests `"messages"`, every resource row includes `messages.count` for
+messages addressed to that resource itself; folder rows also include
+`messages.total` for distinct visible messages at or below the folder (and
+every visible message in the ting for `/`).
 
 ```json
 {"generation":1,"ting":"t-12345","changes":[

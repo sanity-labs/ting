@@ -47,48 +47,66 @@ The root is the first row and stands for the whole ting. Moving up from the
 root row selects the ting name in the top header; Enter there opens the ting
 list and Down returns to the root.
 
-Each row shows its name, its own message count (`✉ 12`, hidden at zero) and its
-active workflow as a glyph: `○` pending, `◐` in progress. A folder shows how
-many active workflows lie below it in a form clearly distinct from message
-counts (`◐ 5 wf`), including while collapsed. The message count covers the node
-itself, which is what the server reports.
+There is **one cursor** in the tree, and no separate view state. Every tree row
+has two stops: its **name** on the left and its **chat marker** on the right.
+The cursor's stop decides what the canvas shows: the name of a file shows
+**File**, and a chat marker shows **Chat**. A folder has no file, so it shows
+**Chat** on both stops. Workflow markers are never stops.
+
+- `→`: on a closed folder's name, opens it. On an open folder's name or a
+  file's name, moves to its chat marker. On a closed folder's chat marker,
+  opens it and moves to the first chat inside in tree order (that folder's own
+  chat marker comes first if it has messages of its own).
+- `←`: on a chat marker, moves to that row's name. On an open folder's name,
+  closes it. Otherwise moves to the parent row's name. `→` and `←` are each
+  other's reverse.
+- `↑` / `↓` on names: previous / next visible row (`↑` from `/` selects the
+  ting name in the header).
+- `↑` / `↓` on chat markers: previous / next visible row that has messages,
+  skipping rows without messages; stay put at the ends. A row without messages
+  can still be reached with `→` from its name to start a conversation; a faint
+  empty chat marker appears there only while the cursor is on that row.
+
+An **open** folder shows only its own messages and its own workflow. A
+**closed** folder rolls up everything at or below it: its message count is the
+distinct message count at or below it (matching what its closed chat lists,
+and at `/` including direct messages too), and its workflow markers show one
+glyph per active workflow below it (`tasks ◐◐○`, in progress first, at most
+five and then `…`). Workflow markers sit right after the name (`review.md ◐`)
+with no count or `wf` text, and never hide the name or message count on narrow
+screens.
 
 New rows, moves and removals appear as they happen without moving the selection.
 If the selected node disappears, select its nearest surviving neighbour or
 parent. A selected node that moves is followed by its resource ID when its new
 parent is loaded.
 
-With both panes visible, the canvas follows the selection after about 150 ms, so
+With both panes visible, the canvas follows the cursor after about 150 ms, so
 holding an arrow key does not open a view per row.
 
 ### Canvas
 
-The header shows the path and the two view names, with the current one
-highlighted. A node with an active workflow always has a second line with the
-state, assignee (or `unassigned`) and description; a folder with active
+The header shows the path and the two view names in left-to-right order:
+**File** first, then **Chat**, matching the two stops in the tree. Folders show
+only **Chat**. A node with an active workflow has a second line with the state,
+assignee (or `unassigned`) and description; a closed folder with active
 workflows below it states that in words (for example `2 active workflows below`).
-Files open in File view and folders in Chat. Folders have no File view.
-Switching views with Tab updates the preferred view; stepping across tree rows
-with Shift+↑/↓ keeps focus and the preferred view (a folder shows Chat without
-forgetting that File was preferred).
 
 **Chat** on a file shows messages addressed to it, by resource ID so they
-survive moves. Chat on a folder shows only messages addressed to that folder
-itself (matching the message count in the tree; at `/` that means messages
-addressed to `/`). Pressing `Ctrl+O` toggles including everything below the
-folder (at `/` that is every message in the ting, including direct ones), with
-relative path labels as before. The choice is remembered per folder while the
-TUI runs, and scroll positions and cached content are kept separate per scope.
-A quiet line in folder chat states the current scope and `Ctrl+O` (and the
-empty state offers it too); files have no such line. Sending always goes to
-the folder itself in both scopes.
+survive moves. Chat on an **open** folder shows only messages addressed to that
+folder itself (matching its tree count). Chat on a **closed** folder shows all
+messages at or below it, labelled with relative paths (and at a closed root `/`,
+every message in the ting including direct ones). Sending always goes to the
+folder itself.
 
 A message shows the sender, the local time, the TLDR and the body as Markdown.
-Name direct recipients, and make messages addressed to you stand out calmly.
-Consecutive messages from one sender within five minutes share a header. A
-reply names what it answers. Show a date line between days. Load older messages
-when scrolling near the top. New messages never move what is being read.
-Scrolled back, show `↓`, and `↓ new` once something arrives.
+Direct recipients are named in words in the header (`Bea → you`, `Luca → Bea`),
+with no side bar. Your own messages show your name in orange, distinct from
+other senders and from warnings, readable in both themes. Consecutive messages
+from one sender within five minutes share a header. A reply names what it
+answers. Show a date line between days. Load older messages when scrolling near
+the top. New messages never move what is being read. Scrolled back, show `↓`,
+and `↓ new` once something arrives.
 
 **File** renders Markdown files as Markdown and other text literally with line
 numbers. It updates live and keeps its scroll position. Binary files and text
@@ -96,13 +114,17 @@ above the 64 KiB inline limit show their kind, size, owner and update time.
 
 ### Composer
 
-Sender names render in the palette's accent signal colour so they stand apart from message text, distinct from links, code, warnings and errors. Leave one empty line between the last message and the composer when the chat is scrolled to the bottom.
+In Chat, focus in the canvas always means the composer, so you can just type;
+moving to a file and back keeps this true. Sender names render in the palette's
+accent signal colour (and your own name in orange) so they stand apart from
+message text. Leave one empty line between the last message and the composer
+when the chat is scrolled to the bottom.
 
 The composer sits in its own filled panel with half-cell top and bottom padding
 (as in Spinor), visually separated from the bottom hint line. It belongs to the
 selected node, and so does its draft. Its placeholder names the destination.
-Enter sends. Shift+Enter, Ctrl+J and Alt+Enter insert a newline (`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`). Paste never
-sends.
+Enter sends. Shift+Enter, Ctrl+J and Alt+Enter insert a newline (`Ctrl+J` is
+the fallback where the terminal cannot report `Shift+Enter`). Paste never sends.
 
 The first line becomes the TLDR and any remaining text the body, as in a Git
 commit. If the first line exceeds 1,024 characters, keep the draft and say so.
@@ -113,20 +135,21 @@ ting's actors above it, filtered as you type, online first, showing name,
 online state and description (excluding yourself and closed actors, and
 distinguishing actors with the same name). `↑`/`↓` choose, `Enter` or `Tab`
 adds that actor to the recipient line above the composer (for example
-`To /release · Bea, Mira`) and removes the typed `@query` from the draft —
-nothing about the recipient is inserted into the message text. `Esc` closes
-the picker and leaves what was typed as literal text; typing a space or a
-non-matching query closes it automatically, and once closed for an `@word` it
-does not reopen for that word. `@` inside a word (such as an email address)
-and pasted text never open the picker. The recipient line is the only source
-of explicit recipients alongside the current node; editing text never changes
-recipients, `Backspace` at the very start of the text removes the last
-recipient, and choosing someone already listed changes nothing. Recipients
-belong to the draft and survive switching nodes, switching tings and failed
-sends; if a recipient closed in the meantime, keep the draft and say who.
+`To /release · Bea, Mira`, with `+N` when names do not fit) and removes the
+typed `@query` from the draft — nothing about the recipient is inserted into
+the message text. `Esc` closes the picker and leaves what was typed as literal
+text; typing a space or a non-matching query closes it automatically, and once
+closed for an `@word` it does not reopen for that word. `@` inside a word (such
+as an email address) and pasted text never open the picker. The recipient line
+is the only source of explicit recipients alongside the current node; editing
+text never changes recipients, `Backspace` at the very start of the text removes
+the last recipient, and choosing someone already listed changes nothing.
+Recipients belong to the draft and survive switching nodes, switching tings and
+failed sends; if a recipient closed in the meantime, keep the draft and say who.
 
 Clear the draft only after the server accepts the message. On failure keep it
-and show the reason. A retry of the same text reuses its idempotency key.
+and show the reason. A retry of the same text and recipients reuses its
+idempotency key.
 
 Without an identity, replace the composer with one line:
 `Read-only · set TING_IDENTITY to join`.
@@ -135,27 +158,19 @@ Without an identity, replace the composer with one line:
 
 | Key | Action |
 | --- | --- |
-| Enter | Tree: open the node and move to the canvas (File for files, Chat for folders). Header: open the ting list. Composer: send |
-| Shift+Enter, or c in the tree | Tree: open the node in Chat and move to the canvas |
-| Esc | Close an overlay, otherwise return to the tree |
-| Tab | Switch Chat / File for the current node from either pane |
-| ↑ ↓, j k | Tree: move (↑ from `/` selects the ting header). Canvas: scroll. Composer: move between draft lines, then scroll Chat at the first or last line |
-| Shift+↑ / Shift+↓ | Select the previous / next visible tree row from anywhere, keeping focus and preferred view |
-| → l / ← h | Tree: expand or enter the first child / collapse or go to the parent |
-| Ctrl+O | Folder chat: toggle this folder only / include everything below |
-| Ctrl+P, or / in the tree or file view | Quick open |
-| PgUp PgDn | Scroll the canvas |
-| Home End | Tree and file view: first and last. Composer: line start and end |
-| Ctrl+Home Ctrl+End | Chat: oldest loaded and newest |
-| Ctrl+T | Switch ting |
-| ? outside text fields, F1 anywhere | Help |
-| q in the tree, Ctrl+C anywhere | Quit |
+| `↑ ↓ ← →` | Tree: move the cursor (name ↔ chat stop, expand/collapse, jump between chats). File: `↑↓` scroll, `←→` move cursor. Empty composer: `↑↓` scroll chat, `←→` move cursor. Non-empty composer: edit text |
+| `Shift+↑ ↓ ← →` | Move the tree cursor from anywhere (including while typing), keeping focus |
+| `Enter` / `Esc` | Focus canvas / return to tree (Header: open ting list; Composer: send) |
+| `Tab` | Switch focus between tree and canvas |
+| `PgUp` `PgDn` | Scroll the canvas from either pane |
+| `Home` `End` | File: top / bottom. Chat: newest message. Non-empty composer: line start / end |
+| `Ctrl+P`, or `/` in tree/file | Quick open |
+| `Ctrl+T` | Switch ting |
+| `?` outside text, `F1` anywhere | Help |
+| `q` in tree, `Ctrl+C` anywhere | Quit |
 
-Letters are only shortcuts outside a text field. Ctrl+U and Ctrl+D belong to
-the text field, not canvas scrolling.
-
-The wheel scrolls what is under the pointer. Clicking selects a tree row, toggles
-a folder marker, picks a view name or focuses a pane.
+The wheel scrolls what is under the pointer. Clicking selects a tree row (name
+or chat stop), toggles a folder marker, picks a view name or focuses a pane.
 
 ## Quick open
 
