@@ -43,6 +43,63 @@ fn identity_dir(base: &str) -> Result<PathBuf> {
         .join(hash(&format!("{base}\ndefault"))))
 }
 
+fn draft_path(key: &str) -> Option<PathBuf> {
+    let ok = !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
+    ok.then(|| {
+        directory()
+            .ok()
+            .map(|d| d.join("drafts").join(format!("{key}.txt")))
+    })
+    .flatten()
+}
+/// Keep the body of a failed send so a retry with its request ID can reuse it.
+pub fn save_draft(key: &str, body: &str) {
+    let Some(path) = draft_path(key) else { return };
+    let dir = path.parent().unwrap();
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    // Drop drafts older than a week.
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 7 * 86400);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            let _ = f.write_all(body.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = fs::write(&path, body);
+}
+pub fn load_draft(key: &str) -> Option<String> {
+    fs::read_to_string(draft_path(key)?).ok()
+}
+pub fn remove_draft(key: &str) {
+    if let Some(path) = draft_path(key) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -231,6 +231,32 @@ impl Client {
         )?;
         Ok(client)
     }
+    /// Check that the server answers and accepts the token, without involving
+    /// any actor. A restricted token can always list the tings it may see.
+    pub fn probe(&self) -> Result<()> {
+        let result = self
+            .http
+            .request("GET", &format!("{}/v1/tings", self.base))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .query("limit", "1")
+            .timeout(Duration::from_secs(10))
+            .call();
+        match self.response(result) {
+            Ok(_) => Ok(()),
+            // Authenticated but not allowed to list: the token itself works.
+            Err(e)
+                if e.downcast_ref::<HttpError>()
+                    .is_some_and(|h| h.code != 401 && h.code < 500) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Whether any identity selector (harness, session or explicit) was found.
+    pub fn has_selector(&self) -> bool {
+        !self.identity.is_empty() || !self.session.is_empty()
+    }
     pub fn base(&self) -> &str {
         &self.base
     }

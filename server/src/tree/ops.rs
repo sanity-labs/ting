@@ -66,6 +66,18 @@ impl Tree {
                 .and_then(|mut q| q.query_row(params![self.ting, a], |r| r.get::<_, bool>(0)))
                 .unwrap_or(false)
     }
+    /// A new DM needs a live actor with a current join. Leaving ends eligibility.
+    pub(super) fn require_member(&self, reg: &Connection, a: &str) -> Result<()> {
+        if a == self.actor {
+            return Ok(());
+        }
+        policy::require(self.policy.users.allows(a))?;
+        identity::live(reg, a)?;
+        if !self.current_member(reg, a) {
+            return Err(invalid(format!("{a} is not a member of this ting")));
+        }
+        Ok(())
+    }
     pub(super) fn check_actor(&self, reg: &Connection, a: &str) -> Result<()> {
         if a == self.actor {
             return Ok(());

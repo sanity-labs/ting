@@ -387,7 +387,7 @@ pub enum Cmd {
     /// Browse ting correspondence including direct messages (ting skill messages)
     Messages {
         /// Read one message instead, like ting read. Qualified (t-12345.msg-123456789abc) or with --in
-        #[arg(conflicts_with_all = ["from", "to", "thread", "search", "since", "until", "before", "after"])]
+        #[arg(conflicts_with_all = ["from", "to", "thread", "search", "since", "until", "before", "after", "bodies"])]
         reference: Option<String>,
         /// Ting slug or ID (or TING_IN, or the only joined ting)
         #[arg(long = "in")]

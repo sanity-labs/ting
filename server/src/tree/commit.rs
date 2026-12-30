@@ -352,14 +352,9 @@ impl Tree {
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
                         // A joined member is reachable at once and the message waits
-                        // in its feed. Non-members and closed actors are refused.
-                        self.check_actor(reg, actor).map_err(|e| {
-                            if e.1 == "invalid_input" {
-                                invalid(format!("{actor} is not a member of this ting"))
-                            } else {
-                                e
-                            }
-                        })?;
+                        // in its feed. Non-members, including actors who left,
+                        // and closed actors are refused.
+                        self.require_member(reg, actor)?;
                         tx.prepare_cached(
                             "INSERT INTO event_recipients(event_seq,actor_id) VALUES(?,?)",
                         )?

@@ -147,6 +147,15 @@ fn attribution(v: &Value) -> String {
     ting_skills::actor(text(&v["actor_id"]), v["name"].as_str())
 }
 fn status(v: &Value) -> String {
+    let (identity, tings) = status_parts(v);
+    format!("{identity}{tings}")
+}
+/// Joined tings first, then who we are: the order `ting status` reports.
+fn status_report(v: &Value) -> String {
+    let (identity, tings) = status_parts(v);
+    format!("{}\n{identity}", tings.trim_start_matches('\n'))
+}
+fn status_parts(v: &Value) -> (String, String) {
     // The state is the live connector, not membership of a ting.
     let connector = if v["connected"] == true {
         "running"
@@ -190,32 +199,33 @@ fn status(v: &Value) -> String {
             )
         }
     }
+    let mut t = String::new();
     if let Some(items) = v["joined"].as_array().filter(|a| !a.is_empty()) {
         for item in items {
-            s += &format!("\nJoined       {}  {}", handle(item), safe(&item["title"]));
+            t += &format!("\nJoined       {}  {}", handle(item), safe(&item["title"]));
             if item["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
-                s += &format!(
+                t += &format!(
                     "\nWelcome      {}",
                     ting_skills::escape(&item["welcome"].to_string())
                 )
             }
             if let Some(value) = item.get("tasks") {
                 match value.as_array() {
-                    None => s += "\nTasks unavailable",
-                    Some(rows) if rows.is_empty() => s += "\nNo tasks assigned",
+                    None => t += "\nTasks unavailable",
+                    Some(rows) if rows.is_empty() => t += "\nNo tasks assigned",
                     Some(rows) => {
-                        s += "\nTasks";
+                        t += "\nTasks";
                         for row in rows {
-                            s += &ting_skills::task_line(row);
+                            t += &ting_skills::task_line(row);
                         }
                     }
                 }
             }
         }
     } else {
-        s += "\nNo tings joined · ting list"
+        t += "\nNo tings joined · ting list"
     }
-    s
+    (s, t)
 }
 fn display(v: &Value) {
     if v.is_null() {
@@ -410,6 +420,15 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let delete = |path: &str| client.call("DELETE", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
+            if !client.has_selector() {
+                return Err(http::HttpError {
+                    code: 404,
+                    kind: "no_identity".into(),
+                    details: Value::Null,
+                    msg: "No identity selected".into(),
+                }
+                .into());
+            }
             let row = get(&format!("feed/{n}?view=reference")).map_err(|e| {
                 if e.downcast_ref::<http::HttpError>()
                     .is_some_and(|h| h.code == 404)
@@ -582,32 +601,65 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             Ok(out)
         }
         Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
-        Cmd::Status => match get("status") {
-            // Reaching the identity check proves the server is up and the token works.
-            Err(e)
-                if e.downcast_ref::<http::HttpError>()
-                    .is_some_and(|h| h.kind == "no_identity") =>
-            {
-                let guidance = detection.explain();
-                let guidance = guidance.strip_prefix("Error: ").unwrap_or(&guidance);
-                if cli.json {
-                    println!(
-                        "{}",
-                        json!({"server":{"url":client.base(),"reachable":true},
-                            "token":{"valid":true},"identity":null,
-                            "no_identity":guidance,"harness_detection":detection.json()})
-                    );
-                } else {
-                    println!(
-                        "Server       {} reachable\nToken        accepted\nIdentity     none yet",
-                        client.base()
-                    );
-                    eprintln!("{guidance}");
+        Cmd::Status => {
+            // (a) the server and (b) the token first, independent of any actor.
+            if let Err(e) = client.probe() {
+                let rejected = e
+                    .downcast_ref::<http::HttpError>()
+                    .is_some_and(|h| h.code == 401);
+                if rejected {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            json!({"server":{"url":client.base(),"reachable":true},
+                                "token":{"valid":false}})
+                        )
+                    } else {
+                        println!(
+                            "Server       {} reachable\nToken        rejected",
+                            client.base()
+                        )
+                    }
                 }
-                return Ok(());
+                return Err(e);
             }
-            other => other,
-        },
+            match get("status") {
+                Err(e) => {
+                    let h = e.downcast_ref::<http::HttpError>();
+                    let Some(h) = h else { return Err(e) };
+                    let none = h.kind == "no_identity";
+                    let guidance = detection.explain();
+                    let guidance = guidance.strip_prefix("Error: ").unwrap_or(&guidance);
+                    let why = if none {
+                        guidance.to_owned()
+                    } else {
+                        format!(
+                            "Identity unavailable: HTTP {} {}: {}",
+                            h.code, h.kind, h.msg
+                        )
+                    };
+                    if cli.json {
+                        println!(
+                            "{}",
+                            json!({"server":{"url":client.base(),"reachable":true},
+                                "token":{"valid":true},"joined":null,"identity":null,
+                                "no_identity":none.then_some(guidance),
+                                "identity_error":(!none).then(|| json!({"code":h.code,"kind":h.kind,"message":h.msg})),
+                                "harness_detection":detection.json()})
+                        );
+                    } else {
+                        println!(
+                            "Server       {} reachable\nToken        accepted\nTings        unknown without an identity\nIdentity     {}",
+                            client.base(),
+                            if none { "none yet" } else { "unavailable" }
+                        );
+                        eprintln!("{why}");
+                    }
+                    return Ok(());
+                }
+                ok => ok,
+            }
+        }
         Cmd::Iam {
             action: Some(IdentityAction::Close { reason }),
             ..
@@ -683,33 +735,57 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 b["to"] = json!(to);
                 ting_path(&id)?
             };
-            if let Some(body) = body_input(body)? {
-                b["body"] = json!(body)
-            }
+            let retry = request_id.is_some();
             let key = request_id.unwrap_or_else(key);
             part(&key)?;
-            client
-                .send(&format!("{target}/messages"), b, &key)
-                .map_err(|e| {
-                    let Some(h) = e.downcast_ref::<http::HttpError>() else {
-                        return e;
-                    };
-                    // Identity and structure errors keep their own rendering.
-                    if h.kind == "no_identity" || h.kind == "structure" {
-                        return e;
+            let mut text = body_input(body)?;
+            // A retry with the same request ID reuses the body kept from the failed attempt.
+            if text.is_none() && retry {
+                text = keys::load_draft(&key);
+            }
+            if let Some(body) = &text {
+                b["body"] = json!(body)
+            }
+            let sent = client.send(&format!("{target}/messages"), b, &key);
+            match &sent {
+                Ok(_) => keys::remove_draft(&key),
+                Err(e) => {
+                    let skip = e
+                        .downcast_ref::<http::HttpError>()
+                        .is_some_and(|h| h.kind == "no_identity" || h.kind == "structure");
+                    if !skip && let Some(body) = &text {
+                        keys::save_draft(&key, body)
                     }
-                    let hint = if h.msg.contains("is not a member of this ting") {
-                        " Find tings you share with ting list actors --in <TING>."
-                    } else {
-                        ""
-                    };
-                    anyhow::anyhow!(
-                        "Not sent (HTTP {} {}): {}.{hint} Fix the command and rerun with --request-id {key} to reuse the stored message.",
-                        h.code,
-                        h.kind,
-                        h.msg.trim_end_matches('.')
-                    )
-                })
+                }
+            }
+            sent.map_err(|e| {
+                let kept = if text.is_some() {
+                    " The body is kept and reused if you omit --body and stdin."
+                } else {
+                    ""
+                };
+                match e.downcast_ref::<http::HttpError>() {
+                    // Identity and structure errors keep their own rendering.
+                    Some(h) if h.kind == "no_identity" || h.kind == "structure" => e,
+                    Some(h) if h.code < 500 => {
+                        let hint = if h.msg.contains("is not a member of this ting") {
+                            " Find tings you share with ting list actors --in <TING>."
+                        } else {
+                            ""
+                        };
+                        anyhow::anyhow!(
+                            "Not sent (HTTP {} {}): {}.{hint} Fix the command and rerun with --request-id {key}.{kept}",
+                            h.code,
+                            h.kind,
+                            h.msg.trim_end_matches('.')
+                        )
+                    }
+                    // A server error or a lost connection: the message may have been committed.
+                    _ => anyhow::anyhow!(
+                        "Outcome unknown: {e:#}. The message may have been sent. Rerun the same command with --request-id {key} to retry safely.{kept}"
+                    ),
+                }
+            })
         }
         Cmd::Messages {
             reference,
@@ -739,6 +815,14 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                     )
                 };
                 let (ting_id, mid) = qualified(&full)?;
+                if let Some(chosen) = &ting {
+                    ensure!(
+                        chosen == ting_id
+                            || resources::canonical(&client, checked_ting(chosen)?)?
+                                == resources::canonical(&client, ting_id)?,
+                        "--in {chosen} does not match the ting of the reference ({ting_id})"
+                    );
+                }
                 break 'messages get(&format!("{}/events/{mid}", ting_path(ting_id)?));
             }
             let named = to.as_deref().and_then(qualifier);
@@ -874,9 +958,12 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         println!("{out}")
     } else {
         if is_status && out["server"].is_object() {
-            println!("Server       {} reachable, token accepted", client.base());
-        }
-        if identity {
+            println!(
+                "Server       {} reachable\nToken        accepted\n{}",
+                client.base(),
+                status_report(&out)
+            );
+        } else if identity {
             if out["protected"] == false {
                 eprintln!("Legacy identity. No signing key is registered.");
             }

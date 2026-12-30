@@ -155,11 +155,15 @@ fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::P
     auth::user(reg, req)?;
     let p = req.access(reg, Some(a))?;
     let joined = sessions::joined(reg, a)?.iter().any(|s| s == ting);
-    // Say so when the only thing missing is a join. A credential that does not
-    // cover the ting keeps the plain permission error.
-    let covered = matches!(req.auth.policy.tings, policy::Selector::Subscribed)
-        || req.auth.policy.tings.allows(ting);
-    if !joined && covered && sessions::target(reg, ting, true).is_ok() {
+    // Say so only when joining is actionable: the credential names this ting
+    // and may manage joins. A "subscribed" grant covers existing joins only, so
+    // it gets the plain error and learns nothing about other tings.
+    let policy = &req.auth.policy;
+    if !joined
+        && policy.tings.allows(ting)
+        && policy.manage.subscriptions
+        && sessions::target(reg, ting, true).is_ok()
+    {
         return Err(Error(
             403,
             "forbidden",

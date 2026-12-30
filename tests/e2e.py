@@ -1201,6 +1201,89 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("$bogus", out)
         self.assertIn("$other", out)
 
+    def test_retry_reuses_the_body_of_a_failed_send(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        p = self.text_call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "big",
+                           "--request-id", "retry-1", actor="a", data="the long body")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--request-id retry-1", p.stderr)
+        self.assertIn("kept and reused", p.stderr)
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "big",
+                           "--request-id", "retry-1", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ref = json.loads(self.text_call("--json", "messages", "--in", self.ting_id, "--bodies", actor="a").stdout)["items"][-1]
+        self.assertEqual(ref["body"], "the long body")
+        # A new send does not pick up a stale draft.
+        p = self.text_call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "other", actor="a", data="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_recently_left_actor_gets_no_new_dm(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.activate("b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "ok", actor="a")
+        self.call("leave", self.ting_id, actor="b")
+        err = self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "gone", actor="a",
+                        error="not a member of this ting")
+        self.assertIn("--request-id", err)
+
+    def test_join_hint_does_not_leak_through_a_subscribed_grant(self):
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Hidden", "--slug", "hidden")["id"]
+        sub = self.restrict(identity="codex:a", tings="subscribed", actions=["message.send"], users="*")
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a",
+                        env={"TING_TOKEN": sub}, error="403")
+        self.assertNotIn("You have not joined", err)
+        missing = self.call("send", "--in", "t-zzzzz", "--to", "/x", "--tldr", "x", actor="a",
+                            env={"TING_TOKEN": sub}, error="403")
+        self.assertNotIn("You have not joined", missing)
+
+    def test_status_reports_available_sections_for_any_valid_token(self):
+        empty = self.restrict()
+        p = self.text_call("status", env={"TING_TOKEN": empty})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("reachable", p.stdout)
+        self.assertIn("Token        accepted", p.stdout)
+        self.assertIn("Identity     unavailable", p.stdout)
+        shown = json.loads(self.text_call("--json", "status", env={"TING_TOKEN": empty}).stdout)
+        self.assertTrue(shown["token"]["valid"])
+        self.assertIsNone(shown["identity"])
+        self.assertEqual(shown["identity_error"]["code"], 403)
+        p = self.text_call("--json", "status", env={"TING_TOKEN": "bad"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(json.loads(p.stdout)["token"]["valid"])
+        # Joined tings come before the identity in the text report.
+        self.call("join", self.ting_id, actor="a")
+        out = self.text_call("status", actor="a").stdout
+        self.assertLess(out.index("Joined"), out.index("Connector"))
+        self.assertLess(out.index("Token"), out.index("Joined"))
+
+    def test_iam_name_is_fixed_once_created(self):
+        made = self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
+        self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
+        err = self.call("iam", "--name", "Second", env={"TING_IDENTITY": "agent:fixed"}, error="Names are fixed")
+        self.assertIn(made["actor_id"], err)
+        edited = self.call("iam", "--description", "Does things", env={"TING_IDENTITY": "agent:fixed"})
+        self.assertEqual(self.call("status", env={"TING_IDENTITY": "agent:fixed"})["name"], "First")
+        self.assertEqual(edited["description"], "Does things")
+        # Harness identities are the same.
+        self.call("join", self.ting_id, actor="h")
+        self.call("iam", "--name", "Harness", actor="h", error="Names are fixed")
+
+    def test_ordinal_and_messages_scope_errors_keep_their_meaning(self):
+        p = self.text_call("send", "--reply", "1", "--tldr", "x")
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("does not exist", p.stderr)
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Other", "--slug", "other2")["id"]
+        self.call("join", other, actor="a")
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        ref = self.send("/doc", "hello")["reference"]
+        p = self.text_call("messages", "--in", other, ref, actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("does not match", p.stderr)
+
     def test_selector_free_join_and_connect_are_refused_by_the_server(self):
         self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
         self.http("POST", "connect", {"instance": "x"}, code=404)
@@ -1972,7 +2055,8 @@ PY""")
         self.assertNotEqual(successor, b)
         self.assertEqual(self.call("feed", actor="b")["items"], [])
         self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
-        self.call("status", actor="b", env=old, error="identity_closed")
+        self.assertEqual(
+            self.call("status", actor="b", env=old)["identity_error"]["kind"], "identity_closed")
         self.assertEqual(self.call("iam", "close", "--reason", "ignored", actor="b", env=old), receipt)
         self.assertEqual(self.call("status", actor="b")["actor_id"], successor)
         self.send(b, error="identity_closed")
@@ -2044,7 +2128,7 @@ PY""")
         # A registered identity shows the connector line and the server line.
         self.call("join", self.ting_id, actor="a")
         p = self.text("status", actor="a")
-        self.assertIn("reachable, token accepted", p.stdout)
+        self.assertIn("Token        accepted", p.stdout)
         self.assertIn("Connector    none", p.stdout)
         self.assertNotIn("Disconnected", p.stdout)
 
@@ -2243,13 +2327,14 @@ PY""")
         self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(key.read_bytes()), 64)
         foreign = {"TING_CONFIG_DIR": str(Path(self.tmp)/"foreign")}
-        self.call("status", actor="a", env=foreign, error="identity_proof")
+        self.assertEqual(
+            self.call("status", actor="a", env=foreign)["identity_error"]["kind"], "identity_proof")
         self.call("join", self.ting_id, actor="a", env=foreign, error="identity_proof")
         self.call("iam", "close", actor="a", env=foreign, error="identity_proof")
         other = self.call("token", "mint", "--label", "reissued")["token"]
         self.assertEqual(self.call("status", actor="a", env={"TING_TOKEN": other})["actor_id"], ids[0])
         path = "/v1/iam"
-        body = '{"name":"Luca"}'
+        body = '{"description":"Luca"}'
         headers = {"X-Ting-Identity":"codex:a","Authorization":"Bearer "+self.env["TING_TOKEN"]}
         signed = self.signed("POST", path, headers, body)
 
@@ -2274,7 +2359,7 @@ PY""")
         # A still-fresh proof can be admitted once by each daemon process.
         self.assertEqual(post(signed), 200)
         self.assertEqual(post(signed), 403)
-        self.assertEqual(self.call("iam", actor="a")["name"], "Luca")
+        self.assertEqual(self.call("iam", actor="a")["description"], "Luca")
 
     def downgrade_registry(self, db, version):
         # Recreate the selector constraints shared by pre-identity versions.
@@ -2371,9 +2456,9 @@ PY""")
         self.call("join", self.ting_id, "--identity", identity)
         self.assertEqual(self.call("status", env=env)["joined"][0]["id"], self.ting_id)
         self.call("leave", self.ting_id, env=env, error="403")
-        self.call("iam", "--name", "New", "--identity", identity)
+        self.call("iam", "--description", "New", "--identity", identity)
         self.http("GET", "status", token=token, code=409)
-        self.assertEqual(self.call("iam", "--identity", identity)["name"], "New")
+        self.assertEqual(self.call("iam", "--identity", identity)["description"], "New")
         legacy = {"X-Ting-Harness": "codex", "X-Ting-External": "legacy"}
         old = self.http("PUT", f"tings/{self.ting_id}/join", {}, **legacy)
         self.assertEqual(
@@ -2479,7 +2564,7 @@ PY""")
         )
         self.call("send", "--to", visible, "--tldr", "allowed", env=no_users)
         self.call("send", "--in", u, "--to", a, "--tldr", "denied", env=no_users, error="403")
-        self.call("iam", "--name", "Renamed", actor="a")
+        self.call("iam", "--description", "Renamed", actor="a")
         self.assertEqual(
             [x["id"] for x in self.call("list", "actors", env=no_users)["items"]], [b]
         )
@@ -2693,8 +2778,9 @@ sys.exit(17)"""
         self.connect("c")
         self.assertEqual(len(self.call("feed", "--in", u, actor="c")["items"]), 3)
         self.call("leave", u, actor="b")
-        self.send(b, "away")
+        self.send(b, "away", error="not a member of this ting")
         self.call("join", u, actor="b")
+        self.send(b, "away")
         self.assertEqual(json.loads(line(listener.stdout))["tldr"], "away")
         self.call("archive", u)
         self.assertEqual(self.call("status", actor="a")["joined"], [])
