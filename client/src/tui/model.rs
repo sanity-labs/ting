@@ -28,6 +28,7 @@ pub struct MessageCount {
     pub total: Option<i64>,
     pub latest_ms: Option<i64>,
     pub seq: Option<i64>,
+    pub subtree_sig: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +232,7 @@ impl ResourceRow {
             total: v["messages"]["total"].as_i64(),
             latest_ms: v["messages"]["latest_ms"].as_i64(),
             seq: v["messages"]["seq"].as_i64(),
+            subtree_sig: v["messages"]["subtree_sig"].as_str().map(ToOwned::to_owned),
         };
         let workflow = v.get("workflow").and_then(WorkflowRow::parse);
         Some(Self {
@@ -313,8 +315,10 @@ impl MessageRow {
             .flatten()
             .filter_map(|r| {
                 let rid = sanitize_inline(r["id"].as_str()?);
-                let raw_ref = r["reference"].as_str()?;
-                let path = raw_ref.split_once(':').map(|(_, p)| p).unwrap_or(raw_ref);
+                let path = r["current_path"].as_str().or_else(|| {
+                    let raw_ref = r["reference"].as_str()?;
+                    Some(raw_ref.split_once(':').map(|(_, p)| p).unwrap_or(raw_ref))
+                })?;
                 Some(MessageResource {
                     id: rid,
                     path: sanitize_inline(path),
@@ -365,6 +369,8 @@ pub struct ChatState {
     pub loading_older: bool,
     pub loaded: bool,
     pub error: Option<String>,
+    pub subtree_sig: Option<String>,
+    pub replace_on_next_snapshot: bool,
 }
 
 impl ChatState {
@@ -376,6 +382,8 @@ impl ChatState {
         self.loading_older = false;
         self.loaded = false;
         self.error = None;
+        self.subtree_sig = None;
+        self.replace_on_next_snapshot = false;
     }
 
     pub fn oldest_seq(&self) -> Option<i64> {
@@ -738,7 +746,16 @@ impl Model {
             let newly_appended = prev_max_seq
                 .map(|max_old| rows.iter().filter(|m| m.seq > max_old).count())
                 .unwrap_or(0);
-            if rows.is_empty() || !snapshot_more {
+            if self.chat.replace_on_next_snapshot {
+                // A move or deletion changed this folder's subtree membership;
+                // discard any previously loaded older history so moved-out
+                // messages below the snapshot window cannot linger.
+                self.chat.replace_on_next_snapshot = false;
+                self.chat.messages.clear();
+                self.chat.merge_rows(rows);
+                self.chat.more_older = snapshot_more;
+                effect.chat_appended += newly_appended;
+            } else if rows.is_empty() || !snapshot_more {
                 // Snapshot covers the entire history of this view; replace authoritatively.
                 self.chat.messages.clear();
                 self.chat.merge_rows(rows);

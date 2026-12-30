@@ -199,19 +199,19 @@ impl Tree {
                 WHERE t.resource=?1 AND e.type='message' AND (?2 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?2)))")?
                 .query_row(params![n.id,self.senders()],|r|Ok(json!({"count":r.get::<_,i64>(0)?,"latest_ms":r.get::<_,Option<i64>>(1)?,"seq":r.get::<_,Option<i64>>(2)?})))?;
             if n.dir() {
-                let total: i64 = if p == "/" {
+                let (total, max_seq, sum_seq): (i64, i64, i64) = if p == "/" {
                     self.db
                         .prepare_cached(
-                            "SELECT count(*) FROM events e
+                            "SELECT count(*), coalesce(max(e.seq), 0), coalesce(sum(e.seq), 0) FROM events e
                             WHERE e.type='message' AND (?1 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?1)))",
                         )?
-                        .query_row(params![self.senders()], |r| r.get(0))?
+                        .query_row(params![self.senders()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 } else {
                     let lo = format!("{p}/");
                     let hi = format!("{p}0");
                     self.db
                         .prepare_cached(
-                            "SELECT count(DISTINCT t.seq)
+                            "SELECT count(DISTINCT t.seq), coalesce(max(t.seq), 0), coalesce(sum(DISTINCT t.seq), 0)
                             FROM resources r
                             JOIN event_targets t ON t.resource = r.id
                             JOIN events e ON e.seq = t.seq
@@ -219,9 +219,12 @@ impl Tree {
                               AND e.type='message'
                               AND (?4 IS NULL OR e.actor_id IN (SELECT value FROM json_each(?4)))",
                         )?
-                        .query_row(params![p, lo, hi, self.senders()], |r| r.get(0))?
+                        .query_row(params![p, lo, hi, self.senders()], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?
                 };
                 messages["total"] = json!(total);
+                messages["subtree_sig"] = json!(format!("{total}:{max_seq}:{sum_seq}"));
             }
             row["messages"] = messages;
         }
@@ -391,6 +394,20 @@ impl Tree {
             )?;
             let mut v = event.value;
             v["seq"] = json!(row.get::<_, i64>(0)?);
+            if let Some(res) = v["resources"].as_array_mut() {
+                let mut cur_path = self
+                    .db
+                    .prepare_cached("SELECT path FROM resources WHERE id=?")?;
+                for r in res.iter_mut() {
+                    if let Some(rid) = r["id"].as_str()
+                        && let Some(p) = cur_path
+                            .query_row([rid], |row| row.get::<_, String>(0))
+                            .optional()?
+                    {
+                        r["current_path"] = json!(p);
+                    }
+                }
+            }
             if s.bodies {
                 v["body"] = messages::body(&self.db, event.body_id)?;
             }

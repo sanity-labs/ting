@@ -829,8 +829,19 @@ impl App {
                 if effect.chat_appended > 0 && !self.chat_scroll.follow_bottom {
                     self.chat_scroll.has_new_below = true;
                 }
-                if effect.chat_snapshot && self.chat_scroll.follow_bottom {
-                    self.chat_scroll.has_new_below = false;
+                if effect.chat_snapshot {
+                    if self.chat_scroll.follow_bottom {
+                        self.chat_scroll.has_new_below = false;
+                    }
+                    if self.canvas_target.kind == ResourceKind::Folder
+                        && self.canvas_target.path != "/"
+                        && self.current_chat_include_below()
+                        && self.model.chat.subtree_sig.is_none()
+                        && let Some(row) =
+                            self.model.find_resource_by_path(&self.canvas_target.path)
+                    {
+                        self.model.chat.subtree_sig = row.messages.subtree_sig.clone();
+                    }
                 }
                 self.sync_views();
             }
@@ -2689,26 +2700,30 @@ impl App {
                 let Some(row) = model.find_resource_by_path(path) else {
                     return false;
                 };
-                let total = row.messages.total.unwrap_or(row.messages.count).max(0) as usize;
-                let count_matches = cached.chat.more_older || cached.chat.messages.len() == total;
-                let latest_matches =
-                    cached.chat.messages.last().map(|m| m.created_ms) == row.messages.latest_ms;
-                count_matches && latest_matches
+                cached.chat.subtree_sig == row.messages.subtree_sig
             });
         }
         if self.canvas_target.kind == ResourceKind::Folder
             && self.canvas_target.path != "/"
             && self.current_chat_include_below()
             && self.model.chat.loaded
-            && let Some(row) = self.model.find_resource_by_path(&self.canvas_target.path)
+            && let Some(new_sig) = self
+                .model
+                .find_resource_by_path(&self.canvas_target.path)
+                .map(|row| row.messages.subtree_sig.clone())
+            && self.model.chat.subtree_sig != new_sig
         {
-            let total = row.messages.total.unwrap_or(row.messages.count).max(0) as usize;
-            let loaded_len = self.model.chat.messages.len();
-            let count_mismatch =
-                total < loaded_len || (!self.model.chat.more_older && total != loaded_len);
-            let latest_mismatch =
-                self.model.chat.messages.last().map(|m| m.created_ms) != row.messages.latest_ms;
-            if count_mismatch || latest_mismatch {
+            self.model.chat.subtree_sig = new_sig.clone();
+            let local_sig = {
+                let n = self.model.chat.messages.len();
+                let max_s = self.model.chat.messages.last().map(|m| m.seq).unwrap_or(0);
+                let sum_s: i64 = self.model.chat.messages.iter().map(|m| m.seq).sum();
+                format!("{n}:{max_s}:{sum_s}")
+            };
+            let already_matches =
+                !self.model.chat.more_older && new_sig.as_deref() == Some(local_sig.as_str());
+            if !already_matches {
+                self.model.chat.replace_on_next_snapshot = true;
                 self.chat_refresh_nonce = self.chat_refresh_nonce.wrapping_add(1);
             }
         }
@@ -5125,13 +5140,13 @@ mod tests {
             vec![
                 json!({
                     "view": "root",
-                    "snapshot": [{"id": "res-root", "path": "/", "kind": "folder", "messages": {"count": 0, "total": 2}}]
+                    "snapshot": [{"id": "res-root", "path": "/", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:20:30"}}]
                 }),
                 json!({
                     "view": "folder:/",
                     "snapshot": [
-                        {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "latest_ms": 20_000}},
-                        {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                        {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:20:30"}},
+                        {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "subtree_sig": "1:15:15"}}
                     ]
                 }),
             ],
@@ -5152,7 +5167,7 @@ mod tests {
                 "sender": "iam-a",
                 "created_ms": seq * 1000,
                 "tldr": tldr,
-                "resources": [{"id": format!("res-{seq}"), "reference": format!("t-1:{path}")}]
+                "resources": [{"id": format!("res-{seq}"), "reference": format!("t-1:{path}"), "current_path": path}]
             })
         };
         let gen1 = app.views_generation;
@@ -5171,15 +5186,15 @@ mod tests {
         app.chat_scroll.follow_bottom = false;
         app.chat_scroll.anchor = Some((10, 2));
 
-        // 1. Move a file WITH a message (seq 15) INTO closed /mv: count 2 -> 3.
+        // 1. Move a file WITH a message (seq 15) INTO closed /mv: subtree_sig changes.
         app.drain_outbound();
         app.apply_net_event(batch(
             gen1,
             vec![json!({
                 "view": "folder:/",
                 "snapshot": [
-                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 3, "latest_ms": 20_000}},
-                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0}}
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 3, "subtree_sig": "3:20:45"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0, "subtree_sig": "0:0:0"}}
                 ]
             })],
         ));
@@ -5210,15 +5225,17 @@ mod tests {
         assert!(!app.chat_scroll.follow_bottom);
         assert_eq!(app.chat_scroll.anchor, Some((10, 2)));
 
-        // 2. Move that file BACK OUT while /mv chat is open: count 3 -> 2.
+        // 2. Move out an older message even when more_older == true (e.g. > 50 msgs loaded):
+        //    replace_on_next_snapshot must discard older loaded rows too.
+        app.model.chat.more_older = true;
         app.drain_outbound();
         app.apply_net_event(batch(
             gen2,
             vec![json!({
                 "view": "folder:/",
                 "snapshot": [
-                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "latest_ms": 20_000}},
-                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:20:30"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "subtree_sig": "1:15:15"}}
                 ]
             })],
         ));
@@ -5232,8 +5249,8 @@ mod tests {
             gen3,
             vec![json!({
                 "view": app.live_chat_view_id(),
-                "snapshot": [msg(10, "m1", "/mv/x.md"), msg(20, "m2", "/mv/y.md")],
-                "more": false,
+                "snapshot": [msg(20, "m2", "/mv/y.md")],
+                "more": true,
                 "through": 20
             })],
         ));
@@ -5244,13 +5261,13 @@ mod tests {
                 .iter()
                 .map(|m| m.seq)
                 .collect::<Vec<_>>(),
-            vec![10, 20]
+            vec![20]
         );
         assert!(!app.chat_scroll.follow_bottom);
         assert_eq!(app.chat_scroll.anchor, Some((10, 2)));
 
-        // 3. Navigate away (caching /mv's chat), then delete a file in /mv (count 2 -> 1),
-        //    then verify cached entry was invalidated.
+        // 3. Navigate away (caching /mv's chat). An UNRELATED change in /other
+        //    must NOT evict /mv from chat_cache (reading position preserved).
         app.on_key(key(KeyCode::Down), now);
         app.open_selected_in_canvas();
         assert!(
@@ -5263,8 +5280,25 @@ mod tests {
             vec![json!({
                 "view": "folder:/",
                 "snapshot": [
-                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 10_000}},
-                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 1, "latest_ms": 15_000}}
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:20:30"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:25:40"}}
+                ]
+            })],
+        ));
+        assert!(
+            app.chat_cache
+                .contains_key(&("t-1".into(), "chat:dir:/mv:below".into()))
+        );
+
+        // 4. Delete a file inside /mv while away (subtree_sig changes):
+        //    cached entry for /mv must be invalidated.
+        app.apply_net_event(batch(
+            gen4,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 1, "subtree_sig": "1:10:10"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 2, "subtree_sig": "2:25:40"}}
                 ]
             })],
         ));

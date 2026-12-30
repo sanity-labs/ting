@@ -604,11 +604,17 @@ class TuiE2E(unittest.TestCase):
             "subtree": True,
         })["items"]
         self.assertEqual(len(two_msgs), 4)
+        current_by_tldr = {
+            m["tldr"]: [r.get("current_path") for r in m["resources"]] for m in two_msgs
+        }
+        self.assertEqual(current_by_tldr["msg-a1"], ["/two/a.md"])
+        self.assertEqual(current_by_tldr["msg-sub"], ["/two/sub"])
+        # Historical reference remains unchanged for event-log fidelity.
         refs_by_tldr = {
             m["tldr"]: [r["reference"] for r in m["resources"]] for m in two_msgs
         }
-        self.assertEqual(refs_by_tldr["msg-a1"], [f"{self.ting_id}:/two/a.md"])
-        self.assertEqual(refs_by_tldr["msg-sub"], [f"{self.ting_id}:/two/sub"])
+        self.assertEqual(refs_by_tldr["msg-a1"], [f"{self.ting_id}:/one/a.md"])
+        self.assertEqual(refs_by_tldr["msg-sub"], [f"{self.ting_id}:/one/sub"])
 
         sub_msgs = query({
             "type": "messages",

@@ -119,20 +119,9 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             let seq:i64=r.get(8)?;
             // A move records its destination before its source. Preserve that
             // order for stable subscriptions while sorting posts by resource.
-            // For other events (such as messages), prefer the resource's current
-            // path when it still exists so moved targets point to their new home.
-            let target_sql = if value["type"].as_str() == Some("resource.moved") {
-                "SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid"
-            } else {
-                "SELECT t.resource,COALESCE(r.path,t.path) FROM event_targets t \
-                 LEFT JOIN resources r ON r.id=t.resource WHERE t.seq=? ORDER BY t.resource,t.rowid"
-            };
-            let targets = db
-                .prepare_cached(target_sql)?
-                .query_map([seq], |t| {
-                    Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{ting_id}:{}",t.get::<_,String>(1)?)}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
+            .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{ting_id}:{}",t.get::<_,String>(1)?)})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
                 value["workflow"]=db.prepare_cached("SELECT id,state FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?})))?;

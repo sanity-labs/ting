@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::App;
 use crate::tui::markdown;
 use crate::tui::model::{ResourceRow, format_size};
-use crate::tui::text::{truncate, width, wrap};
+use crate::tui::text::{truncate, width, wrap_literal};
 use crate::tui::theme::*;
 
 pub fn draw_file(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
@@ -171,8 +171,7 @@ fn render_numbered_text(content: &str, area_w: usize, palette: &Palette) -> Vec<
 
     let mut out = Vec::with_capacity(raw_lines.len());
     for (idx, raw) in raw_lines.iter().enumerate() {
-        let expanded = raw.replace('\t', "    ");
-        let wrapped = wrap(&expanded, body_w);
+        let wrapped = wrap_literal(raw, body_w);
         for (wi, seg) in wrapped.into_iter().enumerate() {
             let gutter = if wi == 0 {
                 format!(" {:>num_w$} │ ", idx + 1)

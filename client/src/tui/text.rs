@@ -18,12 +18,25 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
     for para in text.split('\n') {
         let mut line = String::new();
         let mut w = 0;
-        for word in para.split(' ') {
-            let ww = width(word);
-            if w > 0 && w + 1 + ww <= max {
+        let leading_spaces = para.bytes().take_while(|&b| b == b' ').count();
+        let rest = &para[leading_spaces..];
+        if leading_spaces > 0 {
+            let keep = leading_spaces.min(max);
+            for _ in 0..keep {
                 line.push(' ');
+            }
+            w = keep;
+        }
+        for (wi, word) in rest.split(' ').enumerate() {
+            let ww = width(word);
+            let need_space = w > 0 && (wi > 0 || leading_spaces == 0);
+            let sep = usize::from(need_space);
+            if w > 0 && w + sep + ww <= max {
+                if need_space {
+                    line.push(' ');
+                }
                 line.push_str(word);
-                w += 1 + ww;
+                w += sep + ww;
                 continue;
             }
             if w > 0 {
@@ -44,6 +57,73 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
                     w += gw;
                 }
             }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Expand `\t` to spaces aligned to `tab_width`-column tab stops.
+pub fn expand_tabs(s: &str, tab_width: usize) -> String {
+    let tw = tab_width.max(1);
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0;
+    for g in s.graphemes(true) {
+        if g == "\n" {
+            out.push('\n');
+            col = 0;
+        } else if g == "\t" {
+            let spaces = tw - (col % tw);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push_str(g);
+            col += width(g);
+        }
+    }
+    out
+}
+
+/// Wrap literal text (code, YAML, plain files) to `max` display columns while
+/// preserving every space and expanding tabs to 4-column tab stops.
+/// Long lines break on grapheme boundaries without dropping characters.
+/// Indented non-blank lines repeat their leading indentation on continuation
+/// lines, capped at `max / 3` so narrow panes stay readable.
+pub fn wrap_literal(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let expanded = expand_tabs(raw, 4);
+        if expanded.is_empty() || width(&expanded) <= max {
+            out.push(expanded);
+            continue;
+        }
+        let indent_cols = expanded.bytes().take_while(|&b| b == b' ').count();
+        let is_all_spaces = indent_cols == expanded.len();
+        let cont_indent = if is_all_spaces || indent_cols == 0 {
+            0
+        } else {
+            indent_cols.min(max / 3)
+        };
+        let mut line = String::new();
+        let mut w = 0;
+        for g in expanded.graphemes(true) {
+            let gw = width(g);
+            if w > 0 && w + gw > max {
+                out.push(std::mem::take(&mut line));
+                if cont_indent > 0 {
+                    for _ in 0..cont_indent {
+                        line.push(' ');
+                    }
+                    w = cont_indent;
+                } else {
+                    w = 0;
+                }
+            }
+            line.push_str(g);
+            w += gw;
         }
         out.push(line);
     }
@@ -231,5 +311,39 @@ mod tests {
             sanitize_multiline("a\r\n\x1b[1mb\x1b[0m\n\tc\x07"),
             "a\nb\n\tc"
         );
+    }
+
+    #[test]
+    fn expand_tabs_aligns_to_stops() {
+        assert_eq!(expand_tabs("\tx", 4), "    x");
+        assert_eq!(expand_tabs("a\tx", 4), "a   x");
+        assert_eq!(expand_tabs("ab\tx", 4), "ab  x");
+        assert_eq!(expand_tabs("abcd\tx", 4), "abcd    x");
+        assert_eq!(expand_tabs("a\tb\n\tc", 4), "a   b\n    c");
+    }
+
+    #[test]
+    fn wrap_literal_preserves_spaces_tabs_and_indents() {
+        // YAML / Python indentation preserved exactly
+        assert_eq!(
+            wrap_literal("stages:\n  - name: canary\n    weight: 10", 40),
+            vec!["stages:", "  - name: canary", "    weight: 10"]
+        );
+        // Tabs aligned to 4-column stops
+        assert_eq!(
+            wrap_literal("if x:\n\treturn 1", 40),
+            vec!["if x:", "    return 1"]
+        );
+        // Repeated inner spaces and trailing spaces preserved
+        assert_eq!(wrap_literal("  a   b  ", 40), vec!["  a   b  "]);
+        // Line made only of spaces breaks cleanly without losing spaces
+        let spaces = wrap_literal("          ", 4);
+        assert_eq!(spaces, vec!["    ", "    ", "  "]);
+        // Indent wider than pane never loops and loses no characters
+        let deep = wrap_literal("          xy", 6);
+        assert_eq!(deep, vec!["      ", "      ", "  xy"]);
+        // Long indented line repeats capped continuation indent
+        let wrapped = wrap_literal("    abcdefghij", 10);
+        assert_eq!(wrapped, vec!["    abcdef", "   ghij"]);
     }
 }

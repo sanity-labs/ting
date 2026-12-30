@@ -871,3 +871,79 @@ fn two_pane_mutes_tree_when_canvas_has_focus_and_restores_when_tree_focused() {
         "unselected tree rows should mute to palette.dim when canvas has focus"
     );
 }
+
+#[test]
+fn literal_file_view_preserves_yaml_python_and_tab_indentation() {
+    use crate::tui::app::CanvasView;
+    use crate::tui::model::{ResourceKind, ResourceRow};
+
+    let mut app = seeded_app(true);
+    let palette = Palette::dark();
+
+    // 1. Indented YAML
+    app.canvas_target.path = "/release/rollout.yaml".into();
+    app.canvas_target.kind = ResourceKind::File;
+    app.canvas_view = CanvasView::File;
+    app.model.file.loaded = true;
+    app.model.file.error = None;
+    app.model.file.resource = Some(
+        ResourceRow::parse(&json!({
+            "id": "res-yaml",
+            "path": "/release/rollout.yaml",
+            "kind": "file",
+            "format": "text",
+            "storage": "inline",
+            "mime": "text/yaml",
+            "bytes": 64,
+            "content": "stages:\n  - name: canary\n    weight: 10\n      nested: true\n"
+        }))
+        .unwrap(),
+    );
+    let yaml_buf = render(&mut app, &palette, 120, 40);
+    let yaml_text = lines_of(&yaml_buf).join("\n");
+    assert!(
+        yaml_text.contains(" 1 │ stages:"),
+        "missing line 1:\n{yaml_text}"
+    );
+    assert!(
+        yaml_text.contains(" 2 │   - name: canary"),
+        "missing 2-space YAML indent:\n{yaml_text}"
+    );
+    assert!(
+        yaml_text.contains(" 3 │     weight: 10"),
+        "missing 4-space YAML indent:\n{yaml_text}"
+    );
+    assert!(
+        yaml_text.contains(" 4 │       nested: true"),
+        "missing 6-space YAML indent:\n{yaml_text}"
+    );
+
+    // 2. Indented Python + tabs aligned to 4-column stops
+    app.model.file.resource = Some(
+        ResourceRow::parse(&json!({
+            "id": "res-py",
+            "path": "/script.py",
+            "kind": "file",
+            "format": "text",
+            "storage": "inline",
+            "mime": "text/x-python",
+            "bytes": 64,
+            "content": "def f(x):\n    if x:\n\t\treturn x  # ok\na\tb\n"
+        }))
+        .unwrap(),
+    );
+    let py_buf = render(&mut app, &palette, 120, 40);
+    let py_text = lines_of(&py_buf).join("\n");
+    assert!(
+        py_text.contains(" 2 │     if x:"),
+        "missing 4-space Python indent:\n{py_text}"
+    );
+    assert!(
+        py_text.contains(" 3 │         return x  # ok"),
+        "missing 2-tab (8-space) indent + inner spaces:\n{py_text}"
+    );
+    assert!(
+        py_text.contains(" 4 │ a   b"),
+        "tab after 'a' should align to 4-column stop (3 spaces):\n{py_text}"
+    );
+}
