@@ -6,7 +6,9 @@ A headless TypeScript library for real-time web apps that use a ting as their
 backend. People in the browser and agents using the CLI work on the same files,
 messages and workflows. The app chooses its UI framework and design system.
 
-Version 1 is online only and runs against an unmodified `tingd`.
+Version 1 is online only. It needs one addition to `tingd`, a
+[plain HTTP interface for files](#file-http-interface). Login, live views and
+messages use what ting already has.
 
 ```text
 browser ── cookie, HTTP and one WebSocket ──▶ Node server ── signed requests ──▶ tingd
@@ -64,6 +66,57 @@ people. `localhost` works for development.
 The handler accepts standard `Request` objects, with a small adapter for Node's
 HTTP and WebSocket upgrade. The app can mount it beside its own framework.
 
+## File HTTP interface
+
+Add conventional file routes to `tingd`. `exec` stays as it is for scripts and
+for changes that combine edits with messages or workflows. Messages already have
+`POST /v1/tings/{ting}/messages`.
+
+| Route under `/v1/tings/{ting}` | Operation |
+| --- | --- |
+| `GET /files/{path}` | Return the file's bytes. `If-None-Match` can return 304. |
+| `PUT /files/{path}` | Create or replace a file with the request body |
+| `DELETE /files/{path}` | Delete a file |
+| `POST /files` | Apply several changes in one commit |
+
+```http
+PUT /v1/tings/t-12345/files/todos/a1.json
+If-Match: "df20119d…"
+
+{"title":"Check the log","done":true}
+```
+
+- The `ETag` is the quoted `blake3` hash that live rows already carry.
+- `If-Match` requires that content. `If-None-Match: *` on a `PUT` requires that
+  the path is free. A `PUT` with neither overwrites. A failed condition returns
+  412 with the current hash and revision.
+- A write returns the commit `version` with each file's path, resource ID,
+  revision and hash. An overwrite keeps the resource ID. A write that changes
+  nothing commits nothing.
+- `PUT` creates missing parent folders where the structure permits them.
+- Permissions, structure validation, events, history and idempotency keys work as
+  they do for `exec`. A race during the commit still returns 409.
+- Request bodies share the existing 8 MiB staging limit. Larger files use
+  [transfers](large-files.md). Folders are listed with queries.
+
+A batch can also check a file that it only read. `null` means the path must be free.
+
+```json
+{"message":"Finish the review","changes":[
+  {"op":"put","path":"/todos/a1.json","content":"{…}","if_match":"df20119d…"},
+  {"op":"put","path":"/todos/b2.json","content":"{…}","if_match":null},
+  {"op":"check","path":"/settings.json","if_match":"c11df74d…"},
+  {"op":"delete","path":"/todos/c3.json"}
+]}
+```
+
+The handlers stage changes in the same tree that `exec` uses and share its commit
+path. Two parts of the request layer need work. It currently parses bodies as JSON,
+so these routes need raw bodies and responses. `If-Match` and `If-None-Match` must
+join the optional headers covered by the [request signature](identity.md#wire-format),
+in the server, the Rust client and the Node test client. Otherwise a proxy could
+remove a condition without detection.
+
 ## Collections and content
 
 A collection maps a path pattern to a schema. Each record is one JSON file.
@@ -92,7 +145,8 @@ a `blake3` hash, so the client keeps a content cache keyed by hash.
 4. A file can change between the row and the fetch. Read the hash together with
    the content and cache under that returned hash. The next live frame brings
    the row up to date.
-5. Saving a record puts its bytes in the cache, so its author never refetches it.
+5. A write returns the new hash. Cache the saved bytes under it, so the author
+   never refetches them.
 
 Hashes never go out of date, so entries need only a size limit. The Node server
 keeps a second cache shared by its users. Look up content by ting, resource and
@@ -114,18 +168,17 @@ so that ting rejects invalid writes from everyone.
 A mutation is a synchronous function from current records to changes.
 
 1. Run it against local state and show the result at once.
-2. Send all its changes as one `exec`, with an idempotency key. Guard each record
-   it read with the hash it saw. Without that guard a request that starts after
-   someone else's edit would overwrite it without a conflict.
-3. On a conflict, load current content, run the function again and resend. Give
+2. Send all its changes as one `POST /files`, with an idempotency key. Set
+   `if_match` on each record it read, so a stale edit fails instead of
+   overwriting someone else's change.
+3. On a 412 or 409, load current content, run the function again and resend. Give
    up after three attempts, roll back and reject the promise.
 4. Keep the local change on top of live data until each affected row reaches the
    `version` in the receipt, or its removal arrives. A receipt without a version
    made no change and settles at once.
 5. After a lost response, retry with the same idempotency key and token.
 
-Generate the script in one place, with every path and value quoted. `client.exec`
-is available for anything the collection API does not cover.
+`client.exec` is available for anything the collection API does not cover.
 
 ## Other state
 
@@ -172,6 +225,8 @@ when these checks pass against a real `tingd`.
   changes survive.
 - A change to one of 300 records fetches one content entry.
 - Stop and restart `tingd`. The client recovers without a reload or a missed change.
+- A file write with an old hash returns 412 and changes nothing. A batch with one
+  failed condition commits none of its changes.
 - A forged identity header and a request from another origin are both rejected.
 
 ## Measurements
@@ -188,6 +243,6 @@ Medians cover 9 runs, or 100 for the write and live update.
 | Load 300 records with 16 parallel queries | 28.9 ms |
 | Load 300 records with one `exec` | 5.4 ms |
 
-Start with parallel queries. Each returns the content with its hash from one
-snapshot, needs no output parsing and avoids the `exec` output limit. Passkeys,
+Load content with parallel queries. Each returns the content with its hash from
+one snapshot. The write was measured through `exec`. The file routes, passkeys,
 the Node relay, presence leases and lists above 300 rows are not yet tested.
