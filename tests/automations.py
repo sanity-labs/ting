@@ -331,6 +331,32 @@ def ping(e):
             self.assertFalse(out.stdout.startswith("{"), out.stdout)
         self.assertTrue(self.text_call("--json", "automation", "status", actor="a").stdout.startswith("{"))
 
+    def test_automation_handlers_read_content_fields_and_workflows(self):
+        self.automation_setup()
+        self.shell("echo hello >/doc; echo 0 >/trigger")
+        self.call("meta", "/doc", "--set", "title=Spec", actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        task = self.call("workflow", "start", "/doc", "--assign", b,
+                         "--description", "Write it", actor="a")["id"]
+        self.install(
+            f"""from ting import resource, workflow
+@subscribe("/trigger", events="resource")
+def check(e):
+    print("content=" + open("/doc").read().strip())
+    print("title=" + resource("/doc").fields.title)
+    w = workflow.get("{task}")
+    print("wf=" + w.state + "/" + w.assignee + "/" + w.description + "/" + w.path)
+    print("missing=" + str(workflow.get("wf-none0000")))"""
+        )
+        self.shell("echo 1 >/trigger")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", row)
+        out = self.automation("test", name="check", event=str(row["seq"]))
+        self.assertIn("content=hello", out["stdout"])
+        self.assertIn("title=Spec", out["stdout"])
+        self.assertIn(f"/{b}/Write it//doc", out["stdout"])
+        self.assertIn("missing=None", out["stdout"])
+
     def test_automation_loop_stop_and_agent_alert(self):
         self.automation_setup()
         self.call("join", self.ting_id, actor="b")

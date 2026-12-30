@@ -46,8 +46,30 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 "content_revision": n.content_rev,
                 "flags": flags,
                 "approved": approved,
-                "archived": n.meta["archived"]==true
+                "archived": n.meta["archived"]==true,
+                "fields": n.meta["fields"]
             })))
+        }
+        "_ting_workflow" => {
+            let id = string(0)?;
+            let row: Option<(String, String, Option<String>, Option<String>, String)> = tree
+                .db
+                .prepare_cached(
+                    "SELECT id,state,assignee,description,resource FROM workflow_versions
+                     WHERE id=? AND next_seq IS NULL",
+                )?
+                .query_row([id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            Ok(match row {
+                None => Obj::none(),
+                Some((id, state, assignee, description, resource)) => {
+                    let path = Tree::live(&tree.db, &resource).ok();
+                    object(&json!({"id":id,"state":state,"assignee":assignee,
+                        "description":description,"path":path}))
+                }
+            })
         }
         "_ting_send" => {
             let body = string(2)?;
