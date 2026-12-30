@@ -53,13 +53,15 @@ The cursor's stop decides what the canvas shows: the name of a file shows
 **File**, and a chat marker shows **Chat**. A folder has no file, so it shows
 **Chat** on both stops. Workflow markers are never stops.
 
-- `→`: on a closed folder's name, opens it. On an open folder's name or a
-  file's name, moves to its chat marker. On a closed folder's chat marker,
-  opens it and moves to the first chat inside in tree order (that folder's own
-  chat marker comes first if it has messages of its own).
-- `←`: on a chat marker, moves to that row's name. On an open folder's name,
-  closes it. Otherwise moves to the parent row's name. `→` and `←` are each
-  other's reverse.
+- `→`: on any name, moves to that row's chat marker. Otherwise nothing. Plain
+  arrows never open or close a folder.
+- `←`: on a chat marker, moves to that row's name. On a name, moves to the
+  parent folder's name. Otherwise nothing.
+- `Shift+→` / `Shift+←`: open / close the current row's folder from tree,
+  canvas or composer (including while typing), keeping focus, row and stop. Do
+  nothing on files or when already in that state.
+- `Enter`: on a folder's name, toggles it open/closed. On a file's name,
+  focuses the file pane. On any chat marker, focuses the composer.
 - `↑` / `↓` on names: previous / next visible row (`↑` from `/` selects the
   ting name in the header).
 - `↑` / `↓` on chat markers: previous / next visible row that has messages,
@@ -120,11 +122,14 @@ accent signal colour (and your own name in orange) so they stand apart from
 message text. Leave one empty line between the last message and the composer
 when the chat is scrolled to the bottom.
 
-The composer sits in its own filled panel with half-cell top and bottom padding
-(as in Spinor), visually separated from the bottom hint line. It belongs to the
-selected node, and so does its draft. Its placeholder names the destination.
-Enter sends. Shift+Enter, Ctrl+J and Alt+Enter insert a newline (`Ctrl+J` is
-the fallback where the terminal cannot report `Shift+Enter`). Paste never sends.
+The composer is an inset rectangle filled with the panel background, with a
+full-height left accent bar (`▎`) and one row of panel padding above and below
+(matching Spinor's geometry), visually separated from the bottom hint line. It
+belongs to the selected node, and so does its draft. Its placeholder names the
+destination. Enter sends. Shift+Enter, Ctrl+J and Alt+Enter insert a newline
+(`Ctrl+J` is the fallback where the terminal cannot report `Shift+Enter`).
+`Cmd+Backspace` (or `Ctrl+U`) deletes from the cursor to the start of the
+current line. Paste never sends.
 
 The first line becomes the TLDR and any remaining text the body, as in a Git
 commit. If the first line exceeds 1,024 characters, keep the draft and say so.
@@ -134,18 +139,21 @@ Typing `@` at the start of a word in the composer opens a small list of the
 ting's actors above it, filtered as you type, online first, showing name,
 online state and description (excluding yourself and closed actors, and
 distinguishing actors with the same name). `↑`/`↓` choose, `Enter` or `Tab`
-adds that actor to the recipient line above the composer (for example
-`To /release · Bea, Mira`, with `+N` when names do not fit) and removes the
-typed `@query` from the draft — nothing about the recipient is inserted into
-the message text. `Esc` closes the picker and leaves what was typed as literal
-text; typing a space or a non-matching query closes it automatically, and once
-closed for an `@word` it does not reopen for that word. `@` inside a word (such
-as an email address) and pasted text never open the picker. The recipient line
-is the only source of explicit recipients alongside the current node; editing
-text never changes recipients, `Backspace` at the very start of the text removes
-the last recipient, and choosing someone already listed changes nothing.
-Recipients belong to the draft and survive switching nodes, switching tings and
-failed sends; if a recipient closed in the meantime, keep the draft and say who.
+replaces the typed `@query` with an inline atomic recipient token: the actor's
+display name without `@`, rendered in the same colour as that person's name in
+chat, followed by a space. The message's `to` list is the current node plus the
+actors whose tokens are in the text; the name is sent as ordinary text with no
+`@` or markup. Tokens are atomic: `Backspace` after one, `Delete` before one,
+or any word/line deletion touching it removes the whole token, and the cursor
+steps over it; when a person's last token goes, they are no longer addressed.
+Identity is by actor ID, not by name. Typing or pasting the same name by hand
+is plain, uncoloured text and addresses nobody. `Esc` closes the picker and
+leaves what was typed as literal text; typing a space or a non-matching query
+closes it automatically, and once closed for an `@word` it does not reopen for
+that word. `@` inside a word (such as an email address) and pasted text never
+open the picker. Inline tokens belong to the draft and survive switching nodes,
+switching tings and failed sends; if a recipient closed in the meantime, keep
+the draft and say who.
 
 Clear the draft only after the server accepts the message. On failure keep it
 and show the reason. A retry of the same text and recipients reuses its
@@ -158,10 +166,12 @@ Without an identity, replace the composer with one line:
 
 | Key | Action |
 | --- | --- |
-| `↑ ↓ ← →` | Tree: move the cursor (name ↔ chat stop, expand/collapse, jump between chats). File: `↑↓` scroll, `←→` move cursor. Empty composer: `↑↓` scroll chat, `←→` move cursor. Non-empty composer: edit text |
-| `Shift+↑ ↓ ← →` | Move the tree cursor from anywhere (including while typing), keeping focus |
-| `Enter` / `Esc` | Focus canvas / return to tree (Header: open ting list; Composer: send) |
-| `Tab` | Switch focus between tree and canvas |
+| `↑ ↓ ← →` | Tree: navigate (name ↔ chat stop, `←` from name to parent; never toggles folders). File: `↑↓` scroll, `←→` move between stops. Empty composer: `↑↓` scroll chat, `←→` move between stops. Non-empty composer: edit text |
+| `Shift+↑ ↓` | Move the tree cursor up/down from anywhere (including while typing), keeping focus |
+| `Shift+← →` | Close / open the current row's folder from anywhere (including while typing), keeping focus, row and stop |
+| `Enter` / `Esc` | Tree: toggle folder name, or focus file / composer (Header: open ting list; Composer: send) / `Esc`: return to tree |
+| `Tab` / `Shift+Tab` | `Tab`: switch focus between tree and canvas. `Shift+Tab`: return to tree from file or composer |
+| `Cmd+Backspace` / `Ctrl+U` | Composer: delete from cursor to start of current line |
 | `PgUp` `PgDn` | Scroll the canvas from either pane |
 | `Home` `End` | File: top / bottom. Chat: newest message. Non-empty composer: line start / end |
 | `Ctrl+P`, or `/` in tree/file | Quick open |

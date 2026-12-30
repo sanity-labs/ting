@@ -13,6 +13,26 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::tui::theme::*;
 
+pub type StyledRow = Vec<(String, bool)>;
+
+/// An inline atomic recipient token in the composer draft.
+///
+/// Offsets are character indices in `Composer::text` (`start < end`).
+/// Identity is by `actor_id`, never by display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientToken {
+    pub start: usize,
+    pub end: usize,
+    pub actor_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    text: String,
+    tokens: Vec<RecipientToken>,
+    cursor: (usize, usize),
+}
+
 struct Cache {
     revision: u64,
     width: usize,
@@ -23,6 +43,9 @@ struct Cache {
 pub struct Composer {
     palette: Box<Palette>,
     pub text: String,
+    tokens: Vec<RecipientToken>,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
     area: Box<TextArea<'static>>,
     revision: u64,
     cache: RefCell<Option<Cache>>,
@@ -35,6 +58,9 @@ impl Default for Composer {
         Self {
             palette: Box::new(Palette::dark()),
             text: String::new(),
+            tokens: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             area: Box::new(area),
             revision: 0,
             cache: RefCell::new(None),
@@ -54,24 +80,109 @@ impl Composer {
         self.text.trim().is_empty()
     }
 
+    pub fn tokens(&self) -> &[RecipientToken] {
+        &self.tokens
+    }
+
+    /// Unique actor IDs currently referenced by inline tokens, in order of appearance.
+    pub fn recipient_actor_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tok in &self.tokens {
+            if !out.contains(&tok.actor_id) {
+                out.push(tok.actor_id.clone());
+            }
+        }
+        out
+    }
+
     pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.area.cancel_selection();
         self.area.clear();
         self.area.move_cursor(CursorMove::Jump(0, 0));
         self.sync();
     }
 
-    /// Replace the draft, cursor at the end.
+    /// Replace the draft (with no tokens), cursor at the end.
+    #[cfg(test)]
     pub fn set(&mut self, s: &str) {
+        self.set_with_tokens(s, Vec::new());
+    }
+
+    /// Replace the draft and its inline recipient tokens, cursor at the end.
+    pub fn set_with_tokens(&mut self, s: &str, tokens: Vec<RecipientToken>) {
+        self.tokens = tokens;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.load_text_raw(s);
+        let end_row = self.line_count().saturating_sub(1);
+        let end_col = self.line_at(end_row).chars().count();
+        self.jump(end_row, end_col);
+        self.sync();
+    }
+
+    fn load_text_raw(&mut self, s: &str) {
         self.area.cancel_selection();
         self.area.clear();
         self.area.move_cursor(CursorMove::Jump(0, 0));
         self.area.insert_str(s);
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(Snapshot {
+            text: self.text.clone(),
+            tokens: self.tokens.clone(),
+            cursor: self.cursor(),
+        });
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(Snapshot {
+            text: self.text.clone(),
+            tokens: self.tokens.clone(),
+            cursor: self.cursor(),
+        });
+        self.tokens = prev.tokens;
+        self.load_text_raw(&prev.text);
+        self.jump(prev.cursor.0, prev.cursor.1);
         self.sync();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(Snapshot {
+            text: self.text.clone(),
+            tokens: self.tokens.clone(),
+            cursor: self.cursor(),
+        });
+        self.tokens = next.tokens;
+        self.load_text_raw(&next.text);
+        self.jump(next.cursor.0, next.cursor.1);
+        self.sync();
+        true
     }
 
     pub fn insert(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let pos = self.cursor_char_offset();
+        let added = s.chars().count();
         self.area.insert_str(s);
+        self.shift_tokens_after_insert(pos, added);
         self.sync();
     }
 
@@ -81,15 +192,100 @@ impl Composer {
     }
 
     pub fn insert_newline(&mut self) {
+        self.push_undo();
+        let pos = self.cursor_char_offset();
         self.area.insert_newline();
+        self.shift_tokens_after_insert(pos, 1);
         self.sync();
+    }
+
+    /// Replace byte range `start_byte..end_byte` (e.g. `@query`) with an atomic
+    /// recipient token for `actor_id` displaying `display_name` followed by a
+    /// trailing space, placing the cursor after the space.
+    pub fn insert_recipient_token(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        actor_id: String,
+        display_name: &str,
+    ) {
+        if start_byte > end_byte || end_byte > self.text.len() {
+            return;
+        }
+        self.push_undo();
+        let start_char = self.text[..start_byte].chars().count();
+        let end_char = self.text[..end_byte].chars().count();
+        let name_chars = display_name.chars().count();
+        let replacement = format!("{display_name} ");
+        let rep_chars = name_chars + 1;
+
+        let mut updated = String::with_capacity(self.text.len() + replacement.len());
+        updated.push_str(&self.text[..start_byte]);
+        updated.push_str(&replacement);
+        let new_cursor_char = start_char + rep_chars;
+        updated.push_str(&self.text[end_byte..]);
+
+        // Remove any token overlapping the replaced range and shift later ones.
+        let delta = rep_chars as isize - (end_char - start_char) as isize;
+        self.tokens
+            .retain(|t| t.end <= start_char || t.start >= end_char);
+        for t in &mut self.tokens {
+            if t.start >= end_char {
+                t.start = (t.start as isize + delta) as usize;
+                t.end = (t.end as isize + delta) as usize;
+            }
+        }
+        if name_chars > 0 {
+            self.tokens.push(RecipientToken {
+                start: start_char,
+                end: start_char + name_chars,
+                actor_id,
+            });
+            self.tokens.sort_by_key(|t| t.start);
+        }
+
+        self.load_text_raw(&updated);
+        let (row, col) = row_col_of(&updated, new_cursor_char);
+        self.jump(row, col);
+        self.sync();
+    }
+
+    /// Delete from the cursor to the start of the current line (`Cmd+Backspace` / `Ctrl+U`).
+    /// Any recipient token touched by the deletion is removed completely.
+    pub fn delete_to_line_start(&mut self) {
+        let (row, col) = self.cursor();
+        if col == 0 {
+            return;
+        }
+        let line_start = char_offset_of(&self.text, row, 0);
+        let cursor_pos = line_start + col;
+        self.delete_char_range(line_start, cursor_pos);
     }
 
     /// Delegate a key to the widget's key map. Plain Backspace/Delete/Left/Right
     /// are handled by the grapheme-safe methods below instead.
     pub fn input(&mut self, k: KeyEvent) -> bool {
+        let prev_text = self.text.clone();
+        let prev_tokens = self.tokens.clone();
+        let prev_cursor = self.cursor();
         let modified = self.area.input(k);
-        self.sync();
+        if modified {
+            let new_text = self.area.lines().join("\n");
+            self.undo_stack.push(Snapshot {
+                text: prev_text.clone(),
+                tokens: prev_tokens,
+                cursor: prev_cursor,
+            });
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+            self.reconcile_tokens_after_edit(&prev_text, &new_text);
+            self.sync();
+        } else {
+            self.snap_cursor_out_of_token(0);
+            self.touch();
+        }
         modified
     }
 
@@ -100,47 +296,79 @@ impl Composer {
 
     pub fn backspace(&mut self) {
         if self.area.is_selecting() {
+            let prev_text = self.text.clone();
+            self.push_undo();
             self.area.cut();
+            let new_text = self.area.lines().join("\n");
+            self.reconcile_tokens_after_edit(&prev_text, &new_text);
             self.sync();
+            return;
+        }
+        let pos = self.cursor_char_offset();
+        if pos == 0 {
+            return;
+        }
+        if let Some(tok) = self.tokens.iter().find(|t| t.end == pos).cloned() {
+            self.delete_char_range(tok.start, tok.end);
             return;
         }
         let (row, col) = self.cursor();
         if col == 0 {
-            if row > 0 {
-                self.area.delete_newline();
-                self.sync();
-            }
+            self.delete_char_range(pos - 1, pos);
             return;
         }
-        let start = grapheme_start(&self.line_at(row), col);
-        self.jump(row, start);
-        self.area.delete_str(col - start);
-        self.sync();
+        let start_col = grapheme_start(&self.line_at(row), col);
+        let start_pos = pos - (col - start_col);
+        self.delete_char_range(start_pos, pos);
     }
 
     pub fn delete(&mut self) {
         if self.area.is_selecting() {
+            let prev_text = self.text.clone();
+            self.push_undo();
             self.area.cut();
+            let new_text = self.area.lines().join("\n");
+            self.reconcile_tokens_after_edit(&prev_text, &new_text);
             self.sync();
+            return;
+        }
+        let pos = self.cursor_char_offset();
+        let total = self.text.chars().count();
+        if pos >= total {
+            return;
+        }
+        if let Some(tok) = self.tokens.iter().find(|t| t.start == pos).cloned() {
+            self.delete_char_range(tok.start, tok.end);
             return;
         }
         let (row, col) = self.cursor();
         let line = self.line_at(row);
         if col >= line.chars().count() {
-            if row + 1 < self.line_count() {
-                self.area.delete_next_char();
-                self.sync();
-            }
+            self.delete_char_range(pos, pos + 1);
             return;
         }
-        let end = grapheme_end(&line, col);
-        self.jump(row, col);
-        self.area.delete_str(end - col);
-        self.sync();
+        let end_col = grapheme_end(&line, col);
+        let end_pos = pos + (end_col - col);
+        self.delete_char_range(pos, end_pos);
     }
 
     pub fn left(&mut self) {
         self.area.cancel_selection();
+        let pos = self.cursor_char_offset();
+        if pos == 0 {
+            return;
+        }
+        if let Some(tok) = self
+            .tokens
+            .iter()
+            .find(|t| pos > t.start && pos <= t.end)
+            .cloned()
+        {
+            let (r, c) = row_col_of(&self.text, tok.start);
+            self.jump(r, c);
+            self.touch();
+            return;
+        }
         let (row, col) = self.cursor();
         if col == 0 {
             if row > 0 {
@@ -152,11 +380,24 @@ impl Composer {
         }
         let start = grapheme_start(&self.line_at(row), col);
         self.jump(row, start);
+        self.snap_cursor_out_of_token(-1);
         self.touch();
     }
 
     pub fn right(&mut self) {
         self.area.cancel_selection();
+        let pos = self.cursor_char_offset();
+        if let Some(tok) = self
+            .tokens
+            .iter()
+            .find(|t| pos >= t.start && pos < t.end)
+            .cloned()
+        {
+            let (r, c) = row_col_of(&self.text, tok.end);
+            self.jump(r, c);
+            self.touch();
+            return;
+        }
         let (row, col) = self.cursor();
         let line = self.line_at(row);
         let chars = line.chars().count();
@@ -169,6 +410,7 @@ impl Composer {
         }
         let end = grapheme_end(&line, col);
         self.jump(row, end);
+        self.snap_cursor_out_of_token(1);
         self.touch();
     }
 
@@ -202,31 +444,6 @@ impl Composer {
         self.text.len()
     }
 
-    /// Replace byte range `start..end` in `self.text` with `replacement` and place
-    /// the cursor immediately after the inserted text.
-    pub fn replace_byte_range(&mut self, start: usize, end: usize, replacement: &str) {
-        if start > end || end > self.text.len() {
-            return;
-        }
-        let mut updated = String::with_capacity(self.text.len() + replacement.len());
-        updated.push_str(&self.text[..start]);
-        updated.push_str(replacement);
-        let new_cursor_byte = updated.len();
-        updated.push_str(&self.text[end..]);
-        self.set(&updated);
-        // Move cursor to `new_cursor_byte`.
-        let prefix = &updated[..new_cursor_byte];
-        let target_row = prefix.matches('\n').count();
-        let target_col = prefix
-            .rsplit('\n')
-            .next()
-            .map(|l| l.chars().count())
-            .unwrap_or(0);
-        self.area
-            .move_cursor(CursorMove::Jump(target_row as u16, target_col as u16));
-        self.touch();
-    }
-
     /// Move cursor up/down between draft lines. Returns `true` if the cursor
     /// actually changed lines, or `false` if it was already on the first/last line.
     pub fn vertical(&mut self, down: bool) -> bool {
@@ -239,9 +456,217 @@ impl Composer {
         });
         let moved = self.area.cursor().0 != before;
         if moved {
+            self.snap_cursor_out_of_token(0);
             self.touch();
         }
         moved
+    }
+
+    pub fn cursor_char_offset(&self) -> usize {
+        let (row, col) = self.cursor();
+        char_offset_of(&self.text, row, col)
+    }
+
+    fn delete_char_range(&mut self, mut start: usize, mut end: usize) {
+        if start >= end {
+            return;
+        }
+        // Expand to remove any touched recipient token completely.
+        for tok in &self.tokens {
+            if tok.start < end && tok.end > start {
+                start = start.min(tok.start);
+                end = end.max(tok.end);
+            }
+        }
+        self.push_undo();
+        let chars: Vec<char> = self.text.chars().collect();
+        let end = end.min(chars.len());
+        let start = start.min(end);
+        let removed = end - start;
+        let mut updated = String::with_capacity(self.text.len());
+        for &c in &chars[..start] {
+            updated.push(c);
+        }
+        for &c in &chars[end..] {
+            updated.push(c);
+        }
+        self.tokens.retain(|t| t.end <= start || t.start >= end);
+        for t in &mut self.tokens {
+            if t.start >= end {
+                t.start -= removed;
+                t.end -= removed;
+            }
+        }
+        self.load_text_raw(&updated);
+        let (r, c) = row_col_of(&updated, start);
+        self.jump(r, c);
+        self.sync();
+    }
+
+    fn shift_tokens_after_insert(&mut self, pos: usize, added: usize) {
+        if added == 0 {
+            return;
+        }
+        // Any token strictly containing `pos` is invalidated; tokens at or after `pos` shift.
+        self.tokens.retain(|t| !(pos > t.start && pos < t.end));
+        for t in &mut self.tokens {
+            if t.start >= pos {
+                t.start += added;
+                t.end += added;
+            }
+        }
+    }
+
+    fn reconcile_tokens_after_edit(&mut self, old_text: &str, new_text: &str) {
+        if old_text == new_text || self.tokens.is_empty() {
+            return;
+        }
+        let old_chars: Vec<char> = old_text.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        let mut prefix = 0usize;
+        while prefix < old_chars.len()
+            && prefix < new_chars.len()
+            && old_chars[prefix] == new_chars[prefix]
+        {
+            prefix += 1;
+        }
+        let mut old_hi = old_chars.len();
+        let mut new_hi = new_chars.len();
+        while old_hi > prefix && new_hi > prefix && old_chars[old_hi - 1] == new_chars[new_hi - 1] {
+            old_hi -= 1;
+            new_hi -= 1;
+        }
+        // Check if any token was partially or fully touched by `[prefix, old_hi)`.
+        let mut extra_start = prefix;
+        let mut extra_end = old_hi;
+        let mut touched_any = false;
+        for tok in &self.tokens {
+            let overlaps = if prefix == old_hi {
+                // Pure insertion: only invalidates if strictly inside a token.
+                prefix > tok.start && prefix < tok.end
+            } else {
+                tok.start < old_hi && tok.end > prefix
+            };
+            if overlaps {
+                touched_any = true;
+                extra_start = extra_start.min(tok.start);
+                extra_end = extra_end.max(tok.end);
+            }
+        }
+        if touched_any && (extra_start < prefix || extra_end > old_hi) {
+            // Remove the remaining fragments of touched tokens from `new_text`.
+            let left_trim = prefix - extra_start;
+            let right_trim = extra_end - old_hi;
+            let cut_lo = prefix - left_trim;
+            let cut_hi = (new_hi + right_trim).min(new_chars.len());
+            let mut cleaned = String::with_capacity(new_text.len());
+            for &c in &new_chars[..cut_lo] {
+                cleaned.push(c);
+            }
+            for &c in &new_chars[cut_hi..] {
+                cleaned.push(c);
+            }
+            let delta = cut_lo as isize - extra_end as isize;
+            self.tokens
+                .retain(|t| t.end <= extra_start || t.start >= extra_end);
+            for t in &mut self.tokens {
+                if t.start >= extra_end {
+                    t.start = (t.start as isize + delta) as usize;
+                    t.end = (t.end as isize + delta) as usize;
+                }
+            }
+            self.load_text_raw(&cleaned);
+            let (r, c) = row_col_of(&cleaned, cut_lo);
+            self.jump(r, c);
+            return;
+        }
+        let delta = new_hi as isize - old_hi as isize;
+        self.tokens.retain(|t| {
+            if prefix == old_hi {
+                !(prefix > t.start && prefix < t.end)
+            } else {
+                t.end <= prefix || t.start >= old_hi
+            }
+        });
+        for t in &mut self.tokens {
+            if t.start >= old_hi {
+                t.start = (t.start as isize + delta) as usize;
+                t.end = (t.end as isize + delta) as usize;
+            }
+        }
+    }
+
+    /// If the cursor landed strictly inside a token, snap it to a boundary.
+    /// `dir < 0` snaps left, `dir > 0` snaps right, `0` snaps to the nearer edge.
+    fn snap_cursor_out_of_token(&mut self, dir: i8) {
+        let pos = self.cursor_char_offset();
+        if let Some(tok) = self
+            .tokens
+            .iter()
+            .find(|t| pos > t.start && pos < t.end)
+            .cloned()
+        {
+            let target = if dir < 0 {
+                tok.start
+            } else if dir > 0 {
+                tok.end
+            } else if pos - tok.start <= tok.end - pos {
+                tok.start
+            } else {
+                tok.end
+            };
+            let (r, c) = row_col_of(&self.text, target);
+            self.jump(r, c);
+        }
+    }
+
+    /// Visual wrapped rows split into `(text, is_recipient_token)` runs, plus cursor `(row, col)`.
+    pub fn wrapped_styled_rows(&self, width: usize) -> (Vec<StyledRow>, (usize, usize)) {
+        let (rows, cursor) = self.computed(width.max(1));
+        if self.tokens.is_empty() {
+            let styled = rows
+                .into_iter()
+                .map(|r| {
+                    if r.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(r, false)]
+                    }
+                })
+                .collect();
+            return (styled, cursor);
+        }
+        let text_chars: Vec<char> = self.text.chars().collect();
+        let mut idx = 0usize;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.is_empty() {
+                if idx < text_chars.len() && text_chars[idx] == '\n' {
+                    idx += 1;
+                }
+                out.push(Vec::new());
+                continue;
+            }
+            let mut spans: Vec<(String, bool)> = Vec::new();
+            for ch in row.chars() {
+                while idx < text_chars.len() && text_chars[idx] != ch {
+                    idx += 1;
+                }
+                let is_tok = self.tokens.iter().any(|t| idx >= t.start && idx < t.end);
+                if let Some((last_s, last_tok)) = spans.last_mut()
+                    && *last_tok == is_tok
+                {
+                    last_s.push(ch);
+                } else {
+                    spans.push((ch.to_string(), is_tok));
+                }
+                if idx < text_chars.len() {
+                    idx += 1;
+                }
+            }
+            out.push(spans);
+        }
+        (out, cursor)
     }
 
     #[allow(dead_code)]
@@ -388,6 +813,35 @@ fn grapheme_end(line: &str, col: usize) -> usize {
     start
 }
 
+fn char_offset_of(text: &str, row: usize, col: usize) -> usize {
+    let mut offset = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        if i == row {
+            return offset + col.min(line.chars().count());
+        }
+        offset += line.chars().count() + 1;
+    }
+    text.chars().count()
+}
+
+fn row_col_of(text: &str, char_offset: usize) -> (usize, usize) {
+    let mut remaining = char_offset;
+    for (row, line) in text.split('\n').enumerate() {
+        let len = line.chars().count();
+        if remaining <= len {
+            return (row, remaining);
+        }
+        remaining = remaining.saturating_sub(len + 1);
+    }
+    let last_row = text.matches('\n').count();
+    let last_col = text
+        .rsplit('\n')
+        .next()
+        .map(|l| l.chars().count())
+        .unwrap_or(0);
+    (last_row, last_col)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +868,93 @@ mod tests {
         let (lines, cursor) = c.layout(4);
         assert_eq!(lines, ["日本", "語", "テキ"]);
         assert_eq!(cursor, (2, 4));
+    }
+
+    #[test]
+    fn cmd_backspace_deletes_to_line_start_and_removes_touched_tokens() {
+        let mut c = Composer::default();
+        c.insert("hello ");
+        let pos = c.text.len();
+        c.insert_recipient_token(pos, pos, "iam-bea".into(), "Bea");
+        c.insert("world");
+        assert_eq!(c.text, "hello Bea world");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea"]);
+
+        // Cmd+Backspace / Ctrl+U from end of line removes whole line and token.
+        c.delete_to_line_start();
+        assert_eq!(c.text, "");
+        assert!(c.recipient_actor_ids().is_empty());
+
+        // Undo restores both text and token!
+        assert!(c.undo());
+        assert_eq!(c.text, "hello Bea world");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea"]);
+
+        // Multi-line: Cmd+Backspace only clears current line, keeping line 1's token.
+        c.insert_newline();
+        c.insert("second line");
+        c.delete_to_line_start();
+        assert_eq!(c.text, "hello Bea world\n");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea"]);
+    }
+
+    #[test]
+    fn inline_recipient_tokens_are_atomic_and_identity_is_by_actor_id() {
+        let mut c = Composer::default();
+        c.insert("hi ");
+        let p1 = c.text.len();
+        c.insert_recipient_token(p1, p1, "iam-bea-1".into(), "Bea");
+        let p2 = c.text.len();
+        c.insert_recipient_token(p2, p2, "iam-bea-2".into(), "Bea");
+        assert_eq!(c.text, "hi Bea Bea ");
+        // Two actors with the same display name both stay addressed by actor_id.
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea-1", "iam-bea-2"]);
+
+        // Backspace removes the trailing space, then next Backspace removes the whole second token.
+        c.backspace();
+        assert_eq!(c.text, "hi Bea Bea");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea-1", "iam-bea-2"]);
+        c.backspace();
+        assert_eq!(c.text, "hi Bea ");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea-1"]);
+
+        // Left steps over the space, then steps over the entire first token in one step.
+        c.left();
+        assert_eq!(c.cursor_char_offset(), 6); // right after "Bea"
+        c.left();
+        assert_eq!(c.cursor_char_offset(), 3); // right before "Bea"
+
+        // Delete before the token removes the entire token atomically.
+        c.delete();
+        assert_eq!(c.text, "hi  ");
+        assert!(c.recipient_actor_ids().is_empty());
+
+        // Undo brings back the token and actor_id; redo removes it again.
+        assert!(c.undo());
+        assert_eq!(c.text, "hi Bea ");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-bea-1"]);
+        assert!(c.redo());
+        assert_eq!(c.text, "hi  ");
+        assert!(c.recipient_actor_ids().is_empty());
+    }
+
+    #[test]
+    fn inline_tokens_wrap_with_wide_chars_and_plain_name_addresses_nobody() {
+        let mut c = Composer::default();
+        c.insert("Bea "); // typed by hand: plain text, no token
+        assert!(c.recipient_actor_ids().is_empty());
+        let p = c.text.len();
+        c.insert_recipient_token(p, p, "iam-wide".into(), "花子");
+        c.insert("please check");
+        let (rows, _) = c.wrapped_styled_rows(10);
+        let token_text: String = rows
+            .iter()
+            .flatten()
+            .filter(|(_, is_tok)| *is_tok)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(token_text, "花子");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-wide"]);
     }
 
     #[test]

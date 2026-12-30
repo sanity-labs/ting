@@ -391,8 +391,8 @@ class TuiE2E(unittest.TestCase):
         self.assertEqual(ada["kind"], "human")
         self.assertTrue(ada["connected"])
 
-        # Enter canvas on `/` and send a message from the TUI.
-        tui.send("\r")
+        # Focus canvas on `/` with Tab and send a message from the TUI.
+        tui.send("\t")
         tui.send("Hello from ting tui")
         tui.send("\r")
         tui.wait_for("Hello from ting tui")
@@ -404,21 +404,20 @@ class TuiE2E(unittest.TestCase):
             f"sent message not found in {msgs}",
         )
 
-        # Add Luca via the @ recipient picker and verify Luca receives it in his feed
-        # with NO `@Luca` in the message text.
+        # Add Luca via the @ recipient picker (inline token, no `@` or `To` line)
+        # and verify Luca receives it in his feed.
         tui.send("@Lu")
         tui.wait_for("Luca")
         tui.send("\t")
-        tui.wait_for("To / · Luca")
         tui.send("please check")
         tui.send("\r")
         # Wait for the composer to clear (placeholder returns), confirming the send succeeded.
         tui.wait_for("Message release-review")
-        tui.wait_for("please check")
+        tui.wait_for("Luca please check")
         feed = self.call("feed", "poll", "--wait", "0", identity="seed:luca")
         self.assertTrue(
             any(
-                ev.get("tldr") == "please check"
+                ev.get("tldr") == "Luca please check"
                 for ev in (feed or {}).get("events", [])
             ),
             f"direct message not found in Luca's feed (or contained @Luca): {feed}",

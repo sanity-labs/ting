@@ -161,32 +161,26 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
         return;
     }
 
-    let inner_w = area.width.saturating_sub(4).max(1) as usize;
+    let margin: u16 = if area.width >= 30 { 1 } else { 0 };
+    let panel_w = area.width.saturating_sub(margin * 2);
+    let inner_w = panel_w.saturating_sub(4).max(1) as usize;
     let composer_rows = if app.can_send() {
         let (lines, _) = app.composer.layout(inner_w);
         lines.len().clamp(1, MAX_COMPOSER_ROWS) as u16
     } else {
         1
     };
-    let to_preview_h: u16 = if app.can_send()
-        && !app.active_recipients.is_empty()
-        && area.height >= composer_rows + 3
-    {
-        1
-    } else {
-        0
-    };
     let picker_h: u16 = if app.composer_active()
         && let Some(ref picker) = app.mention_picker
     {
         let count = app.mention_candidates(&picker.filter).len();
         let wanted = (count.clamp(1, 6)) as u16;
-        wanted.min(area.height.saturating_sub(composer_rows + to_preview_h + 2))
+        wanted.min(area.height.saturating_sub(composer_rows + 2))
     } else {
         0
     };
-    let use_half_pad = area.height >= composer_rows + to_preview_h + picker_h + 4;
-    let panel_h = if use_half_pad {
+    let use_pad = area.height >= composer_rows + picker_h + 4;
+    let panel_h = if use_pad {
         composer_rows + 2
     } else {
         composer_rows
@@ -196,7 +190,6 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
         .constraints([
             Constraint::Min(1),
             Constraint::Length(picker_h),
-            Constraint::Length(to_preview_h),
             Constraint::Length(panel_h),
         ])
         .split(area);
@@ -205,37 +198,8 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     if picker_h > 0 {
         draw_mention_picker(frame, chunks[1], app, palette);
     }
-    if to_preview_h > 0 {
-        draw_recipient_preview(frame, chunks[2], app, palette);
-    }
-    if use_half_pad {
-        let half_style = on(palette.panel, palette.canvas);
-        let top_row = Rect::new(chunks[3].x, chunks[3].y, chunks[3].width, 1);
-        let inner = Rect::new(chunks[3].x, chunks[3].y + 1, chunks[3].width, composer_rows);
-        let bot_row = Rect::new(
-            chunks[3].x,
-            chunks[3].y + 1 + composer_rows,
-            chunks[3].width,
-            1,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "▄".repeat(top_row.width as usize),
-                half_style,
-            ))),
-            top_row,
-        );
-        draw_composer(frame, inner, app, palette);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "▀".repeat(bot_row.width as usize),
-                half_style,
-            ))),
-            bot_row,
-        );
-    } else {
-        draw_composer(frame, chunks[3], app, palette);
-    }
+    let panel_rect = Rect::new(chunks[2].x + margin, chunks[2].y, panel_w, chunks[2].height);
+    draw_composer(frame, panel_rect, use_pad, app, palette);
 }
 
 struct StreamLine {
@@ -571,61 +535,6 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 }
 
-fn draw_recipient_preview(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let max_w = area.width as usize;
-    let names: Vec<String> = app
-        .active_recipients
-        .iter()
-        .map(|r| app.recipient_label(r))
-        .collect();
-    let prefix = format!(" To {} · ", app.canvas_target.path);
-    let hint = " · Backspace at start removes";
-    let full = format!("{prefix}{}", names.join(", "));
-    let label = if width(&full) + width(hint) <= max_w {
-        format!("{full}{hint}")
-    } else if width(&full) <= max_w {
-        full
-    } else {
-        // Fit as many recipient names as possible and show ` +N` for the rest.
-        let mut shown = prefix.clone();
-        let mut fitted = 0usize;
-        for (i, name) in names.iter().enumerate() {
-            let remaining = names.len() - (i + 1);
-            let sep = if i == 0 { "" } else { ", " };
-            let suffix = if remaining > 0 {
-                format!(" +{remaining}")
-            } else {
-                String::new()
-            };
-            let candidate = format!("{shown}{sep}{name}{suffix}");
-            if width(&candidate) <= max_w {
-                shown.push_str(sep);
-                shown.push_str(name);
-                fitted += 1;
-            } else {
-                break;
-            }
-        }
-        let omitted = names.len().saturating_sub(fitted);
-        if omitted > 0 {
-            if fitted == 0 {
-                truncate(&format!("{prefix}+{omitted}"), max_w)
-            } else {
-                format!("{shown} +{omitted}")
-            }
-        } else {
-            truncate(&shown, max_w)
-        }
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            label,
-            on(palette.soft, palette.canvas),
-        ))),
-        area,
-    );
-}
-
 fn draw_mention_picker(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let Some(ref picker) = app.mention_picker else {
         return;
@@ -695,38 +604,58 @@ fn draw_mention_picker(frame: &mut Frame, area: Rect, app: &App, palette: &Palet
     }
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+fn draw_composer(frame: &mut Frame, area: Rect, padded: bool, app: &App, palette: &Palette) {
     if area.width < 4 || area.height == 0 {
         return;
     }
     let bg = palette.panel;
     frame.render_widget(Block::default().style(on(palette.text, bg)), area);
 
-    if !app.can_send() {
-        let msg = match &app.identity {
-            IdentityMode::Checking => " Connecting…",
-            _ if app.has_identity => " Read-only · not registered",
-            _ => " Read-only · set TING_IDENTITY to join",
-        };
-        let shown = truncate(msg, area.width as usize);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(shown, on(palette.muted, bg)))),
-            area,
-        );
-        return;
-    }
-
     let active = app.composer_active();
-    let bar_color = if active {
+    let bar_color = if active && app.can_send() {
         palette.accent
     } else {
         palette.muted
     };
-    let inner_w = area.width.saturating_sub(4).max(1) as usize;
-    let (rows, (cur_row, cur_col)) = app.composer.layout(inner_w);
-    let visible_h = area.height as usize;
 
-    // Keep the cursor row inside the visible slice when the draft exceeds 6 rows.
+    // Full-height left accent bar (`▎`) down the left edge of the inset panel,
+    // matching Spinor's composer geometry.
+    let buf = frame.buffer_mut();
+    for y in area.y..area.bottom() {
+        if let Some(cell) = buf.cell_mut((area.x, y)) {
+            cell.set_char('▎').set_fg(col(bar_color)).set_bg(col(bg));
+        }
+    }
+
+    let body_y = if padded && area.height >= 3 {
+        area.y + 1
+    } else {
+        area.y
+    };
+    let visible_h = if padded && area.height >= 3 {
+        (area.height - 2) as usize
+    } else {
+        area.height as usize
+    };
+    let text_x = area.x + 2;
+    let inner_w = area.width.saturating_sub(4).max(1) as usize;
+
+    if !app.can_send() {
+        let msg = match &app.identity {
+            IdentityMode::Checking => "Connecting…",
+            _ if app.has_identity => "Read-only · not registered",
+            _ => "Read-only · set TING_IDENTITY to join",
+        };
+        let shown = truncate(msg, inner_w);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(shown, on(palette.muted, bg)))),
+            Rect::new(text_x, body_y, inner_w as u16, 1),
+        );
+        return;
+    }
+
+    let (rows, (cur_row, cur_col)) = app.composer.wrapped_styled_rows(inner_w);
+    // Keep the cursor row inside the visible slice when the draft exceeds MAX_COMPOSER_ROWS.
     let scroll_row = if cur_row >= visible_h {
         cur_row + 1 - visible_h
     } else {
@@ -735,28 +664,34 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 
     if app.composer.text.is_empty() {
         let placeholder = truncate(&app.composer_placeholder(), inner_w);
-        let line = Line::from(vec![
-            Span::styled(" ▎ ", on(bar_color, bg)),
-            Span::styled(placeholder, on(palette.muted, bg)),
-        ]);
         frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(area.x, area.y, area.width, 1),
+            Paragraph::new(Line::from(Span::styled(placeholder, on(palette.muted, bg)))),
+            Rect::new(text_x, body_y, inner_w as u16, 1),
         );
         if active {
-            frame.set_cursor_position(Position::new(area.x + 3, area.y));
+            frame.set_cursor_position(Position::new(text_x, body_y));
         }
         return;
     }
 
     for i in 0..visible_h {
-        let r = Rect::new(area.x, area.y + i as u16, area.width, 1);
-        let text = rows.get(scroll_row + i).map(String::as_str).unwrap_or("");
-        let line = Line::from(vec![
-            Span::styled(" ▎ ", on(bar_color, bg)),
-            Span::styled(text.to_owned(), on(palette.text, bg)),
-        ]);
-        frame.render_widget(Paragraph::new(line), r);
+        let r = Rect::new(text_x, body_y + i as u16, inner_w as u16, 1);
+        let spans: Vec<Span<'static>> = rows
+            .get(scroll_row + i)
+            .map(|segs| {
+                segs.iter()
+                    .map(|(text, is_tok)| {
+                        let fg = if *is_tok {
+                            palette.accent
+                        } else {
+                            palette.text
+                        };
+                        Span::styled(text.clone(), on(fg, bg))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        frame.render_widget(Paragraph::new(Line::from(spans)), r);
     }
 
     if active {
@@ -764,7 +699,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
             .saturating_sub(scroll_row)
             .min(visible_h.saturating_sub(1));
         let vx = (cur_col as u16).min(inner_w as u16);
-        frame.set_cursor_position(Position::new(area.x + 3 + vx, area.y + vy as u16));
+        frame.set_cursor_position(Position::new(text_x + vx, body_y + vy as u16));
     }
 }
 

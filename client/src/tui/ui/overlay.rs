@@ -599,14 +599,15 @@ fn draw_ting_picker(
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     const ROWS: &[(&str, &str)] = &[
-        ("← →", "File ↔ Chat · Open/close folder"),
+        ("← →", "Name ↔ Chat · Parent folder"),
         ("↑ ↓", "Prev/next row (or next chat)"),
-        ("Shift+↑↓←→", "Move tree cursor from anywhere"),
-        ("Enter / Esc", "Focus canvas · Return to tree"),
-        ("Tab", "Switch focus: tree ↔ canvas"),
+        ("Shift+↑ ↓", "Move tree cursor from anywhere"),
+        ("Shift+← →", "Close / open folder from anywhere"),
+        ("Enter / Esc", "Toggle folder or focus · Back to tree"),
+        ("Tab / Shift+Tab", "Switch focus · Return to tree"),
         ("PgUp / PgDn", "Scroll canvas from either pane"),
         ("Home / End", "File top/end · Chat newest"),
-        ("@ · Ctrl+J", "Add recipient · Newline in composer"),
+        ("@ · Ctrl+J · ^U", "Mention · Newline · Delete line start"),
         ("Ctrl+P  or  /", "Quick open (Names / Search)"),
         ("Ctrl+T  (↑ at /)", "Switch ting"),
         ("? / F1 · q", "Help · Quit (Ctrl+C anywhere)"),

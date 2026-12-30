@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{Value, json};
 
-use crate::tui::composer::Composer;
+use crate::tui::composer::{Composer, RecipientToken};
 use crate::tui::model::{
     Model, NameEntry, ResourceKind, SearchHit, TingRow, TreeRow, VIEW_ACTORS, VIEW_CHAT_PREFIX,
     VIEW_FILE_PREFIX, VIEW_FOLDER_PREFIX, VIEW_ROOT, VIEW_TINGS, VIEW_WORKFLOWS, chat_to_filter,
@@ -180,12 +180,6 @@ impl ChatScroll {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Recipient {
-    pub actor_id: String,
-    pub display_name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionPicker {
     pub trigger_start: usize,
     pub filter: String,
@@ -195,7 +189,7 @@ pub struct MentionPicker {
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub text: String,
-    pub recipients: Vec<Recipient>,
+    pub tokens: Vec<RecipientToken>,
     /// `(text_that_was_sent, to_list, idempotency_key)` so retries of identical
     /// text and recipients reuse the same idempotency key.
     pub pending_key: Option<(String, Vec<String>, String)>,
@@ -277,7 +271,7 @@ pub struct App {
     pub focus: Focus,
     pub header_selected: bool,
     pub cursor_stop: CursorStop,
-    pub pending_first_chat_in: Option<String>,
+
     pub canvas_target: NodeTarget,
     pub canvas_view: CanvasView,
     pub canvas_follow_at: Option<Instant>,
@@ -291,7 +285,6 @@ pub struct App {
     pub file_loading_shown: bool,
 
     pub composer: Composer,
-    pub active_recipients: Vec<Recipient>,
     pub mention_picker: Option<MentionPicker>,
     pub dismissed_mention_start: Option<usize>,
     pub drafts: HashMap<(String, String), Draft>,
@@ -351,7 +344,7 @@ impl App {
             focus: Focus::Tree,
             header_selected: false,
             cursor_stop: CursorStop::Name,
-            pending_first_chat_in: None,
+
             canvas_target: NodeTarget::root(),
             canvas_view: CanvasView::Chat,
             canvas_follow_at: None,
@@ -364,7 +357,6 @@ impl App {
             chat_loading_shown: false,
             file_loading_shown: false,
             composer,
-            active_recipients: Vec::new(),
             mention_picker: None,
             dismissed_mention_start: None,
             drafts: HashMap::new(),
@@ -807,22 +799,6 @@ impl App {
                 if effect.tree_changed {
                     self.rebuild_tree_and_preserve_selection();
                     self.reconcile_closed_folder_chats();
-                    if let Some(folder_path) = self.pending_first_chat_in.clone()
-                        && self.model.folders.contains_key(&folder_path)
-                    {
-                        self.pending_first_chat_in = None;
-                        if self.cursor_stop == CursorStop::Chat
-                            && self.selected_path == folder_path
-                            && let Some(TreeRow::Node { depth, .. }) =
-                                self.tree_rows.get(self.selected_index)
-                            && let Some(child_idx) =
-                                self.first_chat_descendant(self.selected_index, *depth)
-                        {
-                            self.select_index(child_idx, Instant::now());
-                            self.canvas_follow_at = None;
-                            self.open_selected_in_canvas();
-                        }
-                    }
                 }
                 if effect.chat_appended > 0 && !self.chat_scroll.follow_bottom {
                     self.chat_scroll.has_new_below = true;
@@ -892,7 +868,6 @@ impl App {
                         if is_current {
                             if self.composer.text == sent_text {
                                 self.composer.clear();
-                                self.active_recipients.clear();
                                 self.mention_picker = None;
                                 self.dismissed_mention_start = None;
                             }
@@ -903,7 +878,7 @@ impl App {
                             d.pending_key = None;
                             if d.text == sent_text {
                                 d.text.clear();
-                                d.recipients.clear();
+                                d.tokens.clear();
                             }
                         }
                         if self
@@ -920,7 +895,7 @@ impl App {
                             .drafts
                             .get(&full_key)
                             .map(|d| {
-                                d.recipients
+                                d.tokens
                                     .iter()
                                     .filter(|m| {
                                         reason.contains(&m.actor_id)
@@ -930,7 +905,19 @@ impl App {
                                                 .get(&m.actor_id)
                                                 .is_some_and(|a| a.closed_ms.is_some())
                                     })
-                                    .map(|m| m.display_name.clone())
+                                    .map(|m| {
+                                        self.model
+                                            .actors
+                                            .get(&m.actor_id)
+                                            .map(|a| a.name.clone())
+                                            .unwrap_or_else(|| {
+                                                d.text
+                                                    .chars()
+                                                    .skip(m.start)
+                                                    .take(m.end.saturating_sub(m.start))
+                                                    .collect()
+                                            })
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -1264,7 +1251,6 @@ impl App {
         }
 
         // Any key cancels a pending jump into a loading folder's first chat.
-        self.pending_first_chat_in = None;
 
         // Modal overlays take priority over normal navigation.
         if self.overlay.is_some() {
@@ -1290,20 +1276,38 @@ impl App {
             return;
         }
 
-        // Global Shift+arrows move the tree cursor from anywhere (including
+        // Global Shift+Up/Down move the tree cursor from anywhere (including
         // while typing), keeping focus where it is.
+        // Global Shift+Right/Left open/close the current row's folder from
+        // anywhere (including while typing), keeping focus, row and stop.
         if key.modifiers == KeyModifiers::SHIFT {
-            let dir = match key.code {
-                KeyCode::Up => Some(CursorDir::Up),
-                KeyCode::Down => Some(CursorDir::Down),
-                KeyCode::Left => Some(CursorDir::Left),
-                KeyCode::Right => Some(CursorDir::Right),
-                _ => None,
-            };
-            if let Some(dir) = dir {
-                self.move_tree_cursor(dir, now, true);
-                return;
+            match key.code {
+                KeyCode::Up => {
+                    self.move_tree_cursor(CursorDir::Up, now, true);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.move_tree_cursor(CursorDir::Down, now, true);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.set_current_folder_expanded(true, now);
+                    return;
+                }
+                KeyCode::Left => {
+                    self.set_current_folder_expanded(false, now);
+                    return;
+                }
+                _ => {}
             }
+        }
+
+        // Shift+Tab always returns focus to the tree; in the tree it does nothing.
+        if key.code == KeyCode::BackTab {
+            if self.focus == Focus::Canvas {
+                self.focus = Focus::Tree;
+            }
+            return;
         }
 
         // When the composer's @-mention picker is open, Tab inserts the mention
@@ -1904,9 +1908,19 @@ impl App {
             }
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 self.pending_select = None;
-                self.canvas_follow_at = None;
-                self.open_selected_in_canvas();
-                self.focus = Focus::Canvas;
+                if self.cursor_stop == CursorStop::Name
+                    && let Some(TreeRow::Node {
+                        kind: ResourceKind::Folder,
+                        expanded,
+                        ..
+                    }) = self.tree_rows.get(self.selected_index).cloned()
+                {
+                    self.set_current_folder_expanded(!expanded, now);
+                } else {
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
+                    self.focus = Focus::Canvas;
+                }
             }
             _ => {}
         }
@@ -2027,15 +2041,35 @@ impl App {
                 self.composer.end();
                 self.update_mention_picker();
             }
-            (KeyCode::Backspace, KeyModifiers::NONE) => {
-                if self.composer.cursor_byte_offset() == 0 && !self.active_recipients.is_empty() {
-                    self.active_recipients.pop();
-                    self.sync_active_draft();
-                    self.clear_transient_notice();
-                } else {
-                    self.composer.backspace();
+            (KeyCode::Backspace, m) if m.contains(KeyModifiers::SUPER) => {
+                self.composer.delete_to_line_start();
+                self.after_composer_edit();
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                self.composer.delete_to_line_start();
+                self.after_composer_edit();
+            }
+            (KeyCode::Char('z'), m) if m == KeyModifiers::CONTROL || m == KeyModifiers::SUPER => {
+                if self.composer.undo() {
                     self.after_composer_edit();
                 }
+            }
+            (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
+                if self.composer.redo() {
+                    self.after_composer_edit();
+                }
+            }
+            (KeyCode::Char('z'), m)
+                if m == (KeyModifiers::SUPER | KeyModifiers::SHIFT)
+                    || m == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+            {
+                if self.composer.redo() {
+                    self.after_composer_edit();
+                }
+            }
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                self.composer.backspace();
+                self.after_composer_edit();
             }
             (KeyCode::Delete, KeyModifiers::NONE) => {
                 self.composer.delete();
@@ -2071,7 +2105,7 @@ impl App {
     /// updates immediately without waiting for the 150 ms follow debounce.
     fn move_tree_cursor(&mut self, dir: CursorDir, now: Instant, immediate: bool) {
         self.pending_select = None;
-        self.pending_first_chat_in = None;
+
         let instant_canvas = immediate || self.focus == Focus::Canvas;
 
         if self.header_selected {
@@ -2086,14 +2120,7 @@ impl App {
             return;
         }
 
-        let Some(TreeRow::Node {
-            path,
-            kind,
-            depth,
-            expanded,
-            messages,
-            ..
-        }) = self.tree_rows.get(self.selected_index).cloned()
+        let Some(TreeRow::Node { path, .. }) = self.tree_rows.get(self.selected_index).cloned()
         else {
             return;
         };
@@ -2143,43 +2170,13 @@ impl App {
                     }
                 }
             },
-            CursorDir::Right => match self.cursor_stop {
-                CursorStop::Name => {
-                    if kind == ResourceKind::Folder && !expanded {
-                        self.expanded.insert(path.clone());
-                        self.rebuild_tree_and_preserve_selection();
-                        self.refresh_folder_chat_scope(&path, now);
-                        self.sync_views();
-                    } else {
-                        self.cursor_stop = CursorStop::Chat;
-                        self.canvas_follow_at = None;
-                        self.open_selected_in_canvas();
-                    }
+            CursorDir::Right => {
+                if self.cursor_stop == CursorStop::Name {
+                    self.cursor_stop = CursorStop::Chat;
+                    self.canvas_follow_at = None;
+                    self.open_selected_in_canvas();
                 }
-                CursorStop::Chat => {
-                    if kind == ResourceKind::Folder && !expanded {
-                        self.expanded.insert(path.clone());
-                        self.rebuild_tree_and_preserve_selection();
-                        if messages > 0 {
-                            // Folder's own chat marker comes first if it has messages of its own.
-                            self.refresh_folder_chat_scope(&path, now);
-                            self.sync_views();
-                        } else if let Some(child_idx) =
-                            self.first_chat_descendant(self.selected_index, depth)
-                        {
-                            self.select_index(child_idx, now);
-                            self.canvas_follow_at = None;
-                            self.open_selected_in_canvas();
-                        } else {
-                            if !self.model.folders.contains_key(&path) {
-                                self.pending_first_chat_in = Some(path.clone());
-                            }
-                            self.refresh_folder_chat_scope(&path, now);
-                            self.sync_views();
-                        }
-                    }
-                }
-            },
+            }
             CursorDir::Left => match self.cursor_stop {
                 CursorStop::Chat => {
                     self.cursor_stop = CursorStop::Name;
@@ -2187,12 +2184,7 @@ impl App {
                     self.open_selected_in_canvas();
                 }
                 CursorStop::Name => {
-                    if kind == ResourceKind::Folder && expanded {
-                        self.expanded.remove(&path);
-                        self.rebuild_tree_and_preserve_selection();
-                        self.refresh_folder_chat_scope(&path, now);
-                        self.sync_views();
-                    } else if path != "/" {
+                    if path != "/" {
                         let parent = parent_path(&path).to_owned();
                         if let Some(pidx) = self
                             .tree_rows
@@ -2209,6 +2201,35 @@ impl App {
                 }
             },
         }
+    }
+
+    /// Open (`expand = true`) or close (`expand = false`) the current row's
+    /// folder, keeping focus, row and stop unchanged. Does nothing on files or
+    /// when the folder is already in the requested state.
+    fn set_current_folder_expanded(&mut self, expand: bool, now: Instant) {
+        if self.header_selected {
+            return;
+        }
+        let Some(TreeRow::Node {
+            path,
+            kind: ResourceKind::Folder,
+            expanded,
+            ..
+        }) = self.tree_rows.get(self.selected_index).cloned()
+        else {
+            return;
+        };
+        if expanded == expand {
+            return;
+        }
+        if expand {
+            self.expanded.insert(path.clone());
+        } else {
+            self.expanded.remove(&path);
+        }
+        self.rebuild_tree_and_preserve_selection();
+        self.refresh_folder_chat_scope(&path, now);
+        self.sync_views();
     }
 
     fn prev_node_index(&self, from: usize) -> Option<usize> {
@@ -2230,23 +2251,6 @@ impl App {
 
     fn next_chat_index(&self, from: usize) -> Option<usize> {
         ((from + 1)..self.tree_rows.len()).find(|&i| self.tree_rows[i].display_messages() > 0)
-    }
-
-    fn first_chat_descendant(&self, folder_idx: usize, folder_depth: usize) -> Option<usize> {
-        for (i, row) in self.tree_rows.iter().enumerate().skip(folder_idx + 1) {
-            let row_depth = match row {
-                TreeRow::Node { depth, .. }
-                | TreeRow::More { depth, .. }
-                | TreeRow::Error { depth, .. } => *depth,
-            };
-            if row_depth <= folder_depth {
-                break;
-            }
-            if row.display_messages() > 0 {
-                return Some(i);
-            }
-        }
-        None
     }
 
     fn select_index(&mut self, idx: usize, now: Instant) {
@@ -2789,22 +2793,6 @@ impl App {
             > 1
     }
 
-    pub fn recipient_label(&self, r: &Recipient) -> String {
-        let same_name = self.has_duplicate_actor_name(&r.display_name)
-            || self
-                .active_recipients
-                .iter()
-                .filter(|other| other.display_name.eq_ignore_ascii_case(&r.display_name))
-                .count()
-                > 1;
-        if same_name {
-            let short: String = r.actor_id.chars().take(7).collect();
-            format!("{} ({short})", r.display_name)
-        } else {
-            r.display_name.clone()
-        }
-    }
-
     fn after_composer_edit(&mut self) {
         self.update_mention_picker();
         self.sync_active_draft();
@@ -2864,19 +2852,9 @@ impl App {
             return;
         };
         let cursor = self.composer.cursor_byte_offset();
-        // Remove the typed `@query` from the draft; nothing about the recipient enters the text.
+        // Replace `@query` with an atomic inline recipient token (display name + space).
         self.composer
-            .replace_byte_range(picker.trigger_start, cursor, "");
-        if !self
-            .active_recipients
-            .iter()
-            .any(|r| r.actor_id == actor.id)
-        {
-            self.active_recipients.push(Recipient {
-                actor_id: actor.id,
-                display_name: actor.name,
-            });
-        }
+            .insert_recipient_token(picker.trigger_start, cursor, actor.id, &actor.name);
         self.mention_picker = None;
         self.dismissed_mention_start = None;
         self.sync_active_draft();
@@ -2884,13 +2862,12 @@ impl App {
     }
 
     fn load_active_draft(&mut self) {
-        let (draft_text, recipients) = self
+        let (draft_text, tokens) = self
             .current_draft_key()
             .and_then(|k| self.drafts.get(&k))
-            .map(|d| (d.text.clone(), d.recipients.clone()))
+            .map(|d| (d.text.clone(), d.tokens.clone()))
             .unwrap_or_default();
-        self.composer.set(&draft_text);
-        self.active_recipients = recipients;
+        self.composer.set_with_tokens(&draft_text, tokens);
         self.mention_picker = None;
         self.dismissed_mention_start = None;
     }
@@ -2899,10 +2876,10 @@ impl App {
         let Some(key) = self.current_draft_key() else {
             return;
         };
-        if self.composer.text.is_empty() && self.active_recipients.is_empty() {
+        if self.composer.text.is_empty() && self.composer.tokens().is_empty() {
             if let Some(d) = self.drafts.get_mut(&key) {
                 d.text.clear();
-                d.recipients.clear();
+                d.tokens.clear();
                 if !d.sending {
                     d.pending_key = None;
                 }
@@ -2910,7 +2887,7 @@ impl App {
         } else {
             let entry = self.drafts.entry(key).or_default();
             entry.text = self.composer.text.clone();
-            entry.recipients = self.active_recipients.clone();
+            entry.tokens = self.composer.tokens().to_vec();
         }
     }
 
@@ -2960,9 +2937,9 @@ impl App {
                 .unwrap_or_else(|| self.canvas_target.path.clone())
         };
         let mut to = vec![primary_to];
-        for r in &self.active_recipients {
-            if !to.iter().any(|existing| existing == &r.actor_id) {
-                to.push(r.actor_id.clone());
+        for actor_id in self.composer.recipient_actor_ids() {
+            if !to.iter().any(|existing| existing == &actor_id) {
+                to.push(actor_id);
             }
         }
 
@@ -2975,7 +2952,7 @@ impl App {
             return;
         }
         entry.text = raw.clone();
-        entry.recipients = self.active_recipients.clone();
+        entry.tokens = self.composer.tokens().to_vec();
         // Reuse the idempotency key only when both text and full `to` list match.
         let idempotency_key = match &entry.pending_key {
             Some((prev_text, prev_to, key)) if *prev_text == raw && *prev_to == to => key.clone(),
@@ -3219,12 +3196,16 @@ impl App {
                 );
                 if on_file {
                     parts.push("←→ file/chat");
+                    if self.cursor_stop == CursorStop::Name {
+                        parts.push("Enter read");
+                    } else {
+                        parts.push("Enter write");
+                    }
+                } else if self.cursor_stop == CursorStop::Name {
+                    parts.push("Shift+←→ open/close");
+                    parts.push("Enter toggle");
                 } else {
-                    parts.push("←→ open/close");
-                }
-                if on_file && self.cursor_stop == CursorStop::Name {
-                    parts.push("Enter read");
-                } else {
+                    parts.push("←→ name/chat");
                     parts.push("Enter write");
                 }
                 parts.push("Ctrl+P find");
@@ -3327,13 +3308,12 @@ mod tests {
         assert!(app.tick(t0 + Duration::from_millis(160)));
         assert_eq!(app.canvas_target.path, "/design");
 
-        // Right expands /design
-        app.on_key(key(KeyCode::Right), t0);
+        // Shift+Right expands /design; Shift+Left collapses it.
+        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
         assert!(app.expanded.contains("/design"));
-        // Left collapses /design
-        app.on_key(key(KeyCode::Left), t0);
+        app.on_key(key_mod(KeyCode::Left, KeyModifiers::SHIFT), t0);
         assert!(!app.expanded.contains("/design"));
-        // Left again goes to parent `/`
+        // Plain Left on a name goes to parent `/`.
         app.on_key(key(KeyCode::Left), t0);
         assert_eq!(app.selected_path, "/");
     }
@@ -3394,7 +3374,7 @@ mod tests {
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
-        app.on_key(key(KeyCode::Enter), t0);
+        app.on_key(key(KeyCode::Tab), t0);
         assert_eq!(app.focus, Focus::Canvas);
 
         // Overlong first line rejected, draft kept.
@@ -3560,25 +3540,25 @@ mod tests {
 
         let cases = [
             Case {
-                name: "Right on closed folder name opens it",
+                name: "Right on closed folder name moves to chat marker without opening",
                 start_path: "/design",
                 start_stop: CursorStop::Name,
                 start_expanded: &["/"],
                 dir: KeyCode::Right,
                 want_path: "/design",
-                want_stop: CursorStop::Name,
-                want_expanded: &["/", "/design"],
+                want_stop: CursorStop::Chat,
+                want_expanded: &["/"],
                 want_view: CanvasView::Chat,
             },
             Case {
-                name: "Left on open folder name closes it (reverse of Right)",
+                name: "Left on open folder name moves to parent without closing",
                 start_path: "/design",
                 start_stop: CursorStop::Name,
                 start_expanded: &["/", "/design"],
                 dir: KeyCode::Left,
-                want_path: "/design",
+                want_path: "/",
                 want_stop: CursorStop::Name,
-                want_expanded: &["/"],
+                want_expanded: &["/", "/design"],
                 want_view: CanvasView::Chat,
             },
             Case {
@@ -3637,25 +3617,14 @@ mod tests {
                 want_view: CanvasView::Chat,
             },
             Case {
-                name: "Right on closed folder chat marker (own=0) opens and jumps to first chat inside",
+                name: "Right on closed folder chat marker does nothing",
                 start_path: "/design",
                 start_stop: CursorStop::Chat,
                 start_expanded: &["/"],
                 dir: KeyCode::Right,
-                want_path: "/design/b.md",
+                want_path: "/design",
                 want_stop: CursorStop::Chat,
-                want_expanded: &["/", "/design"],
-                want_view: CanvasView::Chat,
-            },
-            Case {
-                name: "Right on closed folder chat marker (own>0) opens and stays on folder own chat",
-                start_path: "/notes",
-                start_stop: CursorStop::Chat,
-                start_expanded: &["/"],
-                dir: KeyCode::Right,
-                want_path: "/notes",
-                want_stop: CursorStop::Chat,
-                want_expanded: &["/", "/notes"],
+                want_expanded: &["/"],
                 want_view: CanvasView::Chat,
             },
             Case {
@@ -3734,6 +3703,10 @@ mod tests {
 
         for (focus, mods) in modes {
             for c in &cases {
+                // Shift+Left/Right toggle folders instead of moving stops.
+                if mods == KeyModifiers::SHIFT && matches!(c.dir, KeyCode::Left | KeyCode::Right) {
+                    continue;
+                }
                 let mut app = make_app();
                 app.expanded = c.start_expanded.iter().map(|s| (*s).to_owned()).collect();
                 app.rebuild_tree_and_preserve_selection();
@@ -3887,114 +3860,6 @@ mod tests {
     }
 
     #[test]
-    fn right_on_closed_folder_chat_jumps_when_children_arrive_late() {
-        let t0 = Instant::now();
-
-        // Case A: closed `/src` (own=0, total=2) not yet loaded; Right on chat marker
-        // opens it and jumps to `/src/b.md` when `folder:/src` arrives later.
-        let mut app = App::new(false, Some("t-61tyx".into()));
-        app.active_ting = Some("t-61tyx".into());
-        app.terminal_size = (120, 40);
-        app.sync_views();
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![
-                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":2}}]}),
-                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":2}}]}),
-            ],
-            warnings: vec![],
-        });
-        app.on_key(key(KeyCode::Down), t0); // `/src` Name
-        app.cursor_stop = CursorStop::Chat;
-        app.on_key(key(KeyCode::Right), t0); // opens `/src`, sets pending_first_chat_in
-        assert!(app.expanded.contains("/src"));
-        assert_eq!(app.pending_first_chat_in.as_deref(), Some("/src"));
-        assert_eq!(app.selected_path, "/src");
-
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![json!({
-                "view": "folder:/src",
-                "snapshot": [
-                    {"id":"res-a","path":"/src/a.md","kind":"file","messages":{"count":0}},
-                    {"id":"res-b","path":"/src/b.md","kind":"file","messages":{"count":2}}
-                ]
-            })],
-            warnings: vec![],
-        });
-        assert_eq!(app.selected_path, "/src/b.md");
-        assert_eq!(app.cursor_stop, CursorStop::Chat);
-        assert_eq!(app.canvas_target.path, "/src/b.md");
-        assert!(app.pending_first_chat_in.is_none());
-
-        // Case B: folder has no direct file chats, only a closed subfolder with messages.
-        let mut app = App::new(false, Some("t-61tyx".into()));
-        app.active_ting = Some("t-61tyx".into());
-        app.terminal_size = (120, 40);
-        app.sync_views();
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![
-                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":3}}]}),
-                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":3}}]}),
-            ],
-            warnings: vec![],
-        });
-        app.on_key(key(KeyCode::Down), t0);
-        app.cursor_stop = CursorStop::Chat;
-        app.on_key(key(KeyCode::Right), t0);
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![json!({
-                "view": "folder:/src",
-                "snapshot": [
-                    {"id":"res-sub","path":"/src/sub","kind":"folder","messages":{"count":0,"total":3}},
-                    {"id":"res-empty","path":"/src/empty.md","kind":"file","messages":{"count":0}}
-                ]
-            })],
-            warnings: vec![],
-        });
-        assert_eq!(app.selected_path, "/src/sub");
-        assert_eq!(app.cursor_stop, CursorStop::Chat);
-
-        // Case C: pressing a key while waiting cancels the pending jump.
-        let mut app = App::new(false, Some("t-61tyx".into()));
-        app.active_ting = Some("t-61tyx".into());
-        app.terminal_size = (120, 40);
-        app.sync_views();
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![
-                json!({"view": "root", "snapshot": [{"id":"res-root","path":"/","kind":"folder","messages":{"count":0,"total":2}}]}),
-                json!({"view": "folder:/", "snapshot": [{"id":"res-src","path":"/src","kind":"folder","messages":{"count":0,"total":2}}]}),
-            ],
-            warnings: vec![],
-        });
-        app.on_key(key(KeyCode::Down), t0);
-        app.cursor_stop = CursorStop::Chat;
-        app.on_key(key(KeyCode::Right), t0);
-        assert_eq!(app.pending_first_chat_in.as_deref(), Some("/src"));
-        app.on_key(key(KeyCode::Left), t0); // user moves back to Name while waiting
-        assert!(app.pending_first_chat_in.is_none());
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![json!({
-                "view": "folder:/src",
-                "snapshot": [{"id":"res-b","path":"/src/b.md","kind":"file","messages":{"count":2}}]
-            })],
-            warnings: vec![],
-        });
-        assert_eq!(app.selected_path, "/src");
-        assert_eq!(app.cursor_stop, CursorStop::Name);
-    }
-
-    #[test]
     fn folder_chat_scope_follows_open_and_closed_state() {
         let mut app = App::new(false, Some("t-61tyx".into()));
         seed_tree(&mut app);
@@ -4004,128 +3869,154 @@ mod tests {
         assert!(!app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:root:self");
 
-        // Closing `/` switches it to all messages in the ting (`chat:root:below`).
-        app.on_key(key(KeyCode::Left), t0);
+        // Closing `/` with Shift+Left switches it to all messages in the ting (`chat:root:below`).
+        app.on_key(key_mod(KeyCode::Left, KeyModifiers::SHIFT), t0);
         assert!(app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:root:below");
 
-        // Opening `/` returns to own messages only.
-        app.on_key(key(KeyCode::Right), t0);
+        // Opening `/` with Shift+Right returns to own messages only.
+        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
         assert!(!app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:root:self");
         seed_tree(&mut app);
 
         // `/design` starts closed -> includes everything below (`chat:dir:/design:below`).
         app.on_key(key(KeyCode::Down), t0);
-        app.on_key(key(KeyCode::Enter), t0);
+        app.on_key(key(KeyCode::Tab), t0);
         assert_eq!(app.canvas_target.path, "/design");
         assert!(app.current_chat_include_below());
         assert_eq!(app.current_chat_view_id(), "chat:dir:/design:below");
     }
 
     #[test]
-    fn recipient_picker_adds_removes_and_sends_without_inserting_at_name_in_text() {
+    fn folder_keys_and_shift_tab_table() {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
-            actor_id: "i-self".into(),
+            actor_id: "iam-1".into(),
             name: "Simen".into(),
         }));
         seed_tree(&mut app);
-        app.joined_tings.insert("t-61tyx".into());
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: None,
-            ting: Some("t-61tyx".into()),
-            changes: vec![json!({
-                "view": "actors",
-                "snapshot": [
-                    {"id": "i-self", "name": "Simen", "kind": "human", "connected": true},
-                    {"id": "i-bea", "name": "Bea", "kind": "human", "connected": true, "description": "Release lead"},
-                    {"id": "i-mira", "name": "Mira", "kind": "agent", "connected": true, "description": "Reviewer"},
-                    {"id": "i-closed", "name": "Old", "kind": "human", "connected": false, "closed_ms": 12345}
-                ]
-            })],
-            warnings: vec![],
-        });
         let t0 = Instant::now();
-        app.focus = Focus::Canvas;
 
-        // Type `@B` -> picker opens with Bea only (self and closed excluded).
-        app.on_key(key(KeyCode::Char('@')), t0);
-        app.on_key(key(KeyCode::Char('B')), t0);
-        let picker = app.mention_picker.as_ref().expect("picker open");
-        let cands = app.mention_candidates(&picker.filter);
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].id, "i-bea");
+        // Select closed /design on Name stop.
+        app.on_key(key(KeyCode::Down), t0);
+        assert_eq!(app.selected_path, "/design");
+        assert_eq!(app.cursor_stop, CursorStop::Name);
+        assert!(!app.expanded.contains("/design"));
 
-        // Tab removes `@B` from the draft and adds Bea to recipients (no `@Bea` in text).
-        app.on_key(key(KeyCode::Tab), t0);
-        assert!(app.mention_picker.is_none());
-        assert_eq!(app.composer.text, "");
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.active_recipients[0].actor_id, "i-bea");
-
-        // Choosing Bea again changes nothing (no duplicate).
-        app.on_key(key(KeyCode::Char('@')), t0);
-        app.on_key(key(KeyCode::Char('B')), t0);
+        // Enter on folder Name toggles it open (keeps Tree focus).
         app.on_key(key(KeyCode::Enter), t0);
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.composer.text, "");
+        assert!(app.expanded.contains("/design"));
+        assert_eq!(app.focus, Focus::Tree);
 
-        // Add Mira too, then type body text; editing text never changes recipients.
-        app.on_key(key(KeyCode::Char('@')), t0);
-        app.on_key(key(KeyCode::Char('M')), t0);
+        // Enter again toggles it closed.
         app.on_key(key(KeyCode::Enter), t0);
-        assert_eq!(app.active_recipients.len(), 2);
-        for ch in "please check".chars() {
-            app.on_key(key(KeyCode::Char(ch)), t0);
-        }
-        assert_eq!(app.composer.text, "please check");
-        assert_eq!(app.active_recipients.len(), 2);
+        assert!(!app.expanded.contains("/design"));
+        assert_eq!(app.focus, Focus::Tree);
 
-        // Backspace at the very start of the text removes the last recipient (Mira).
-        app.on_key(key(KeyCode::Home), t0);
-        app.on_key(key(KeyCode::Backspace), t0);
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.active_recipients[0].actor_id, "i-bea");
-        assert_eq!(app.composer.text, "please check");
-
-        // Send -> `to` holds `["/", "i-bea"]`, `tldr` is `"please check"` (no `@Name`), `body` is None.
-        app.outbound.clear();
+        // Right moves to Chat marker without opening; Enter on Chat marker focuses composer.
+        app.on_key(key(KeyCode::Right), t0);
+        assert_eq!(app.cursor_stop, CursorStop::Chat);
+        assert!(!app.expanded.contains("/design"));
         app.on_key(key(KeyCode::Enter), t0);
-        let sent = app.outbound.iter().find_map(|c| match c {
-            NetCommand::SendMessage { to, tldr, body, .. } => {
-                Some((to.clone(), tldr.clone(), body.clone()))
-            }
-            _ => None,
-        });
-        assert_eq!(
-            sent,
-            Some((
-                vec!["/".to_owned(), "i-bea".to_owned()],
-                "please check".to_owned(),
-                None
-            ))
-        );
+        assert_eq!(app.focus, Focus::Canvas);
+        assert!(app.composer_active());
 
-        // Failed send keeps draft and recipients.
-        app.apply_net_event(NetEvent::SendResult {
-            ting_id: "t-61tyx".into(),
-            draft_key: "/".into(),
-            sent_text: app.composer.text.clone(),
-            result: Err("actor i-bea is closed".into()),
-        });
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.composer.text, "please check");
+        // With text in composer, Shift+Right opens folder and Shift+Left closes it,
+        // keeping focus, row, stop and text intact.
+        app.composer.insert("draft");
+        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
+        assert!(app.expanded.contains("/design"));
+        assert_eq!(app.focus, Focus::Canvas);
+        assert_eq!(app.selected_path, "/design");
+        assert_eq!(app.cursor_stop, CursorStop::Chat);
+        assert_eq!(app.composer.text, "draft");
 
-        // Successful send clears both text and recipients.
-        app.apply_net_event(NetEvent::SendResult {
-            ting_id: "t-61tyx".into(),
-            draft_key: "/".into(),
-            sent_text: app.composer.text.clone(),
+        app.on_key(key_mod(KeyCode::Left, KeyModifiers::SHIFT), t0);
+        assert!(!app.expanded.contains("/design"));
+        assert_eq!(app.focus, Focus::Canvas);
+        assert_eq!(app.composer.text, "draft");
+
+        // Shift+Tab always returns to Tree; in Tree it does nothing.
+        app.on_key(key(KeyCode::BackTab), t0);
+        assert_eq!(app.focus, Focus::Tree);
+        app.on_key(key(KeyCode::BackTab), t0);
+        assert_eq!(app.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn recipient_picker_inserts_inline_token_and_sends_actor_in_to() {
+        let mut app = App::new(true, Some("t-1".into()));
+        let t0 = Instant::now();
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "i-me".into(),
+            name: "Me".into(),
+        }));
+        app.apply_net_event(NetEvent::JoinedTing {
+            ting_id: "t-1".into(),
             result: Ok(()),
         });
-        assert!(app.active_recipients.is_empty());
-        assert!(app.composer.text.is_empty());
+        app.apply_net_event(NetEvent::LiveConnected);
+        let gen0 = app.views_generation;
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(gen0),
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [{"id": "t-1", "name": "Demo", "role": "member", "state": "open"}]
+            })],
+            warnings: Vec::new(),
+        });
+        let gen1 = app.views_generation;
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(gen1),
+            ting: Some("t-1".into()),
+            changes: vec![
+                json!({
+                    "view": "root",
+                    "snapshot": [{"id": "r-root", "path": "/", "kind": "folder", "messages": {"count": 0, "total": 0}}]
+                }),
+                json!({
+                    "view": "actors",
+                    "snapshot": [
+                        {"id": "i-me", "name": "Me", "kind": "human", "connected": true},
+                        {"id": "i-bea", "name": "Bea", "kind": "agent", "connected": true},
+                        {"id": "i-mira", "name": "Mira", "kind": "agent", "connected": false}
+                    ]
+                }),
+            ],
+            warnings: Vec::new(),
+        });
+        app.focus = Focus::Canvas;
+        app.canvas_view = CanvasView::Chat;
+        app.open_selected_in_canvas();
+
+        // Type `@Be` and pick Bea via Tab.
+        for ch in ['@', 'B', 'e'] {
+            app.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        assert!(app.mention_picker.is_some());
+        app.on_key(key(KeyCode::Tab), t0);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.composer.text, "Bea ");
+        assert_eq!(app.composer.recipient_actor_ids(), vec!["i-bea"]);
+
+        // Type message body and send.
+        for ch in "check this".chars() {
+            app.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        app.drain_outbound();
+        app.on_key(key(KeyCode::Enter), t0);
+        let cmds = app.drain_outbound();
+        let sent = cmds
+            .iter()
+            .find_map(|c| match c {
+                NetCommand::SendMessage { to, tldr, .. } => Some((to.clone(), tldr.clone())),
+                _ => None,
+            })
+            .expect("expected SendMessage");
+        assert_eq!(sent.0, vec!["/", "i-bea"]);
+        assert_eq!(sent.1, "Bea check this");
     }
 
     #[test]
@@ -4137,7 +4028,7 @@ mod tests {
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
-        app.on_key(key(KeyCode::Enter), t0);
+        app.on_key(key(KeyCode::Tab), t0);
 
         app.composer.insert("line1");
         app.on_key(key_mod(KeyCode::Char('j'), KeyModifiers::CONTROL), t0);
@@ -4436,8 +4327,8 @@ mod tests {
         app.on_key(key(KeyCode::Esc), t0);
         assert!(app.overlay.is_none());
 
-        // Enter composer on `/` -> `?` inserts into composer, `F1` opens Help.
-        app.on_key(key(KeyCode::Enter), t0);
+        // Focus composer on `/` -> `?` inserts into composer, `F1` opens Help.
+        app.on_key(key(KeyCode::Tab), t0);
         assert!(app.composer_active());
         app.on_key(key(KeyCode::Char('?')), t0);
         assert!(app.overlay.is_none());
@@ -4718,7 +4609,7 @@ mod tests {
         let t0 = Instant::now();
         app.on_key(key(KeyCode::Down), t0);
         assert_eq!(app.selected_path, "/design");
-        app.on_key(key(KeyCode::Right), t0);
+        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
         let design_gen = app.view_opened_gen["folder:/design"];
         assert!(design_gen > root_gen);
 
@@ -4970,56 +4861,6 @@ mod tests {
     }
 
     #[test]
-    fn recipients_without_text_survive_node_and_ting_switches() {
-        let mut app = App::new(true, Some("t-61tyx".into()));
-        let now = Instant::now();
-        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
-            actor_id: "iam-me".into(),
-            name: "Ada".into(),
-        }));
-        seed_tree(&mut app);
-        app.joined_tings.insert("t-61tyx".into());
-        app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(app.views_generation),
-            ting: Some("t-61tyx".into()),
-            changes: vec![json!({
-                "view": "actors",
-                "snapshot": [
-                    {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true, "active": true, "description": "Dev"}
-                ]
-            })],
-            warnings: vec![],
-        });
-        app.focus = Focus::Canvas;
-        app.canvas_view = CanvasView::Chat;
-
-        // Pick Bea without typing any text.
-        app.on_key(key(KeyCode::Char('@')), now);
-        app.on_key(key(KeyCode::Enter), now);
-        assert!(app.composer.text.is_empty());
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
-
-        // Switch to another node and back -> recipient must still be there.
-        app.selected_index = 1;
-        assert!(app.open_selected_in_canvas());
-        assert!(app.active_recipients.is_empty());
-        app.selected_index = 0;
-        assert!(app.open_selected_in_canvas());
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
-
-        // Switch to another ting and back -> recipient must still be there.
-        app.active_ting = Some("t-other".into());
-        app.load_active_draft();
-        assert!(app.active_recipients.is_empty());
-        app.active_ting = Some("t-61tyx".into());
-        app.load_active_draft();
-        assert_eq!(app.active_recipients.len(), 1);
-        assert_eq!(app.active_recipients[0].actor_id, "iam-bea");
-    }
-
-    #[test]
     fn changing_recipients_after_failed_send_rotates_idempotency_key() {
         let mut app = App::new(true, Some("t-61tyx".into()));
         let now = Instant::now();
@@ -5087,10 +4928,8 @@ mod tests {
             sent_text: "same text".into(),
             result: Err("connection reset".into()),
         });
-        app.active_recipients.push(Recipient {
-            actor_id: "iam-bea".into(),
-            display_name: "Bea".into(),
-        });
+        app.composer
+            .insert_recipient_token(0, 0, "iam-bea".into(), "Bea");
         app.on_key(key(KeyCode::Enter), now);
         let key3 = app
             .drain_outbound()

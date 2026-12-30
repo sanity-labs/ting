@@ -786,15 +786,38 @@ fn chat_leaves_blank_line_before_composer_and_renders_sender_in_accent() {
     let buf = render(&mut app, &palette, 120, 40);
     let lines = lines_of(&buf);
 
-    // Find the composer top half-cell padding row (`▄`) and the last message line.
-    let composer_top = lines
-        .iter()
-        .position(|l| l.contains('▄'))
-        .expect("composer half-cell top padding missing");
-    assert!(composer_top >= 2);
-    // The row immediately above the composer's top half-cell padding in the canvas area must be blank.
+    // Find the composer inset rectangle's top row (`▎` bar at canvas_x + 1, no `▄`/`▀` rows).
     let canvas_x = app.layout.canvas_area.x;
     let canvas_w = app.layout.canvas_area.width;
+    let bar_x = canvas_x + 1;
+    let composer_top = (0..40u16)
+        .find(|&y| buf.cell((bar_x, y)).unwrap().symbol() == "▎")
+        .expect("composer left accent bar missing") as usize;
+    assert!(composer_top >= 2);
+    assert!(
+        !lines.iter().any(|l| l.contains('▄') || l.contains('▀')),
+        "composer should be a clean inset rectangle without ▄/▀ half-block rows"
+    );
+    // Full-height left accent bar on all 3 rows of the single-line composer (top pad, body, bottom pad).
+    use crate::tui::theme::col;
+    for dy in 0..3u16 {
+        let cell = buf.cell((bar_x, composer_top as u16 + dy)).unwrap();
+        assert_eq!(cell.symbol(), "▎");
+        assert_eq!(cell.fg, col(palette.accent));
+        assert_eq!(cell.bg, col(palette.panel));
+    }
+    // Left/right 1-column inset margin stays on plain canvas background.
+    assert_eq!(
+        buf.cell((canvas_x, composer_top as u16)).unwrap().bg,
+        col(palette.canvas)
+    );
+    assert_eq!(
+        buf.cell((canvas_x + canvas_w - 1, composer_top as u16))
+            .unwrap()
+            .bg,
+        col(palette.canvas)
+    );
+    // The row immediately above the composer in the canvas area must be blank.
     let row_above: String = (canvas_x..canvas_x + canvas_w)
         .map(|x| buf.cell((x, (composer_top - 1) as u16)).unwrap().symbol())
         .collect();
