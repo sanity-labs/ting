@@ -10,9 +10,11 @@ Version 1 is online only. It needs one addition to `tingd`, a
 [plain HTTP interface for files](#file-http-interface). Login, live views and
 messages use what ting already has.
 
-**Status.** This is a proposal for the layer above [ting-core](ting-core.md), which is
-built first. Revisit the client API here once `ting-core` works. The
-[file HTTP interface](#file-http-interface) is agreed and belongs to `tingd`.
+**Status.** [Login](#login) and the [Node server](#node-server) are built in
+[`packages/ting-app`](../packages/ting-app/README.md), except `/ting/content`. The rest is a
+proposal. The next layer is headless controllers for a file tree, a chat and a file
+viewer. The first app is a navigator for a ting. Nothing in the package depends on a UI
+framework.
 
 ```text
 browser ── cookie, HTTP and one WebSocket ──▶ Node server ── signed requests ──▶ tingd
@@ -54,13 +56,16 @@ people. `localhost` works for development.
 | Route | Purpose |
 | --- | --- |
 | `/ting/auth/*` | Register, log in, log out, add a passkey, read the current user |
-| `/ting/v1/*` | Sign and forward allowed ting requests as the session's user |
-| `/ting/v1/live` | Relay one ting live socket for each browser socket |
+| `/ting/as/{account}/v1/*` | Sign and forward allowed ting requests as the session's user |
+| `/ting/as/{account}/v1/live` | Relay one ting live socket for each browser socket |
 | `/ting/content` | Load file contents in batches |
 
 - Discard any ting credential, identity, key or signature header sent by the
   browser. Forward an explicit list of routes. Leave out token, admin and
   identity closure routes.
+- Require the account in the path to match the session. A tab left open from
+  before someone else logged in must not act as the new user.
+- Report a server token that ting refuses as a server fault, never as a logout.
 - Check `Origin` on every write and WebSocket upgrade. The cookie alone would
   let another site run `exec` as the user.
 - Close a session's sockets on logout or expiry.
@@ -224,7 +229,7 @@ signals between browsers without involving ting.
 
 ## Package
 
-Keep one package in this repository at `packages/web`, so a protocol change and
+Keep one package in this repository at `packages/ting-app`, so a protocol change and
 its client change land together.
 
 | Entry | Contents |

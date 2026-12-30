@@ -1,0 +1,42 @@
+{
+  "name": "ting-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless building blocks for real-time web apps on Ting",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "typecheck": "pnpm --filter ting-core run build && pnpm --filter ting-core run build:test && tsc -p tsconfig.json && tsc -p tsconfig.test.json --noEmit",
+    "test": "pnpm --filter ting-core run build && pnpm --filter ting-core run build:test && pnpm run build && pnpm run build:test && node --test --test-timeout=120000 dist-test/*.test.js"
+  },
+  "dependencies": {
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1",
+    "ting-core": "workspace:*",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.25.12",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.9.3"
+  }
+}
