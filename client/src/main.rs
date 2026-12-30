@@ -615,7 +615,18 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 ting_path(ting_id)?
             } else {
                 let refs = to.iter().filter_map(|s| qualifier(s));
-                let id = resources::select(&client, ting.as_deref().into_iter().chain(refs))?;
+                let id = resources::select(&client, ting.as_deref().into_iter().chain(refs))
+                    .map_err(|e| {
+                        if e.to_string().starts_with("No tings joined")
+                            && to.iter().any(|t| t.starts_with("iam-"))
+                        {
+                            anyhow::anyhow!(
+                                "Direct messages travel within a ting you share with the recipient. Join one (ting list, then ting join <TING>) and pass --in <TING>."
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
                 b["to"] = json!(to);
                 ting_path(&id)?
             };
@@ -626,8 +637,19 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             part(&key)?;
             client
                 .send(&format!("{target}/messages"), b, &key)
-                .with_context(|| {
-                    format!("Send failed. Retry the same message with --request-id {key}")
+                .map_err(|e| {
+                    let not_member = e.downcast_ref::<http::HttpError>().is_some_and(|h| {
+                        h.code == 422 && h.msg.contains("not an active ting member")
+                    });
+                    if not_member {
+                        e.context(
+                            "Send failed. Find tings you share with ting list actors --in <TING>.",
+                        )
+                    } else {
+                        e.context(format!(
+                            "Send failed. Retry the same message with --request-id {key}"
+                        ))
+                    }
                 })
         }
         Cmd::Messages {

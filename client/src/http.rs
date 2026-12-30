@@ -484,7 +484,7 @@ pub struct HttpError {
     pub code: u16,
     pub kind: String,
     pub details: Value,
-    msg: String,
+    pub msg: String,
 }
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

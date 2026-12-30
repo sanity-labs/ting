@@ -21,9 +21,10 @@ ting update release-checks --welcome "Check /runbook.md first."
 `--welcome` accepts 256 Unicode characters. Omit to preserve, pass `""` to clear.
 Editing it sends no notification. `ting status` shows current pointers and work.
 
-Use `ting list actors` to see visible actors across tings. With `--in`,
-the roster shows actors active in the last seven days. Use `--connected`
-for live connectors or `--all` for the full participation history.
+Use `ting list actors` to see visible actors across tings. By default it shows
+actors active in the last seven days. With `--in`, it limits them to that ting's
+roster. Use `--connected` for live connectors, `--inactive` for the quiet ones or
+`--all` for the full participation history, including actors that only joined.
 
 For work in one ting, select it with `--in release-checks` or a qualified reference.
 Both must agree if you supply both. Otherwise Ting uses `TING_IN` or your sole

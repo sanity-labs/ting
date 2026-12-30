@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import re
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -1666,6 +1667,177 @@ PY""")
         self.call("iam", "close", "--identity", first["identity"])
         _, third = self.connect(None, env={"TING_IDENTITY": first["identity"]})
         self.assertNotIn(third, [first["actor_id"], second["actor_id"]])
+
+    def text(self, *args, actor=None, data="", env=None):
+        """Run ting in text mode. Returns the finished process."""
+        settings = self.env.copy()
+        if actor:
+            settings["CODEX_THREAD_ID"] = actor
+        settings.update(env or {})
+        return subprocess.run(
+            [BIN / "ting", *args], env=settings, input=data, text=True,
+            capture_output=True, timeout=8, check=False,
+        )
+
+    def test_identity_guidance(self):
+        p = self.text("status")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("export TING_IDENTITY", p.stderr)
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("HTTP 404", p.stderr)
+        self.assertNotIn("SPINOR_SESSION_ID is not", p.stderr)
+        p = self.text("status", env={"SPINOR_SCRATCH": "x"})
+        self.assertIn("SPINOR_SESSION_ID is not", p.stderr)
+        self.assertIn("too old", p.stderr)
+        p = self.text("status", env={"TING_IDENTITY": "agent:ghost"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("identity from TING_IDENTITY is not registered", p.stderr)
+        self.assertIn("no_identity", p.stderr)
+        self.assertNotIn("agent:ghost", p.stderr)
+        self.assertNotIn("HTTP 404", p.stderr)
+        # The wire contract is unchanged.
+        self.call("status", error="no_identity")
+
+    def test_remint_warning_and_export_hint(self):
+        first = self.text("join", self.ting_id)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("export TING_IDENTITY=ses-", first.stderr)
+        identity = re.search(r"TING_IDENTITY=(ses-\w+)", first.stderr).group(1)
+        self.assertNotIn("Warning: this shell has no TING_IDENTITY", first.stderr)
+        second = self.text("join", self.ting_id)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("was created here", second.stderr)
+        self.assertIn(identity, second.stderr)
+        again = self.text("status", env={"TING_IDENTITY": identity})
+        self.assertEqual(again.returncode, 0, again.stderr)
+        # Joined output stays on stdout, the confirmation comes first.
+        self.assertTrue(first.stdout.startswith("Joined "), first.stdout)
+
+    def test_actor_list_hides_never_active(self):
+        env = {"TING_IDENTITY": "agent:quiet"}
+        self.call("iam", "--name", "Quiet Owl", env=env)
+        listed = self.text("list", "actors")
+        self.assertNotIn("Quiet Owl", listed.stdout)
+        self.assertIn("Showing active actors", listed.stderr)
+        self.assertIn("--all includes", listed.stderr)
+        self.assertIn("No actors match", listed.stderr)
+        everyone = self.text("list", "actors", "--all")
+        self.assertIn("Quiet Owl", everyone.stdout)
+        self.assertIn("last active never", everyone.stdout)
+        self.assertNotIn(" ms", everyone.stdout)
+
+    def test_harness_detection_reported(self):
+        spinor = {"SPINOR_SESSION_ID": "x"}
+        self.call("join", self.ting_id, env=spinor)
+        status = self.call("status", env=spinor)
+        detection = status["harness_detection"]
+        self.assertEqual(detection["present"], ["SPINOR_SESSION_ID"])
+        self.assertIn("SPINOR_MESSAGING_SOCKET", detection["delivery_missing"])
+        self.call("join", self.ting_id, actor="a")
+        text = self.text("status", actor="a")
+        self.assertIn("Harness      CODEX_THREAD_ID", text.stdout)
+        self.call("join", self.ting_id, env={"TING_IDENTITY": "agent:x"})
+        text = self.text("status", env={"TING_IDENTITY": "agent:x", "SPINOR_SESSION_ID": "x"})
+        self.assertIn("Native delivery unavailable: SPINOR_MESSAGING_SOCKET", text.stdout + text.stderr)
+        p = self.text("connect", "--deliver", "spinor", env={"TING_IDENTITY": "agent:x"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("SPINOR_SESSION_ID", p.stderr)
+        self.assertIn("older Spinor", p.stderr)
+        p = self.text("--harness", "spinor", "status", env={"TING_IDENTITY": "agent:x"})
+        self.assertIn("--harness spinor was selected but SPINOR_SESSION_ID is not set", p.stderr)
+
+    def test_text_output_defaults(self):
+        listed = self.text("list", "--archived")
+        self.assertEqual(listed.stdout, "")
+        self.assertIn("No tings. Create one with ting create", listed.stderr)
+        made = self.text("create", "--title", "Second", "--slug", "second")
+        self.assertRegex(made.stderr, r"Created ting t-\w+ \(slug second\)\. Join it with ting join second")
+        row = self.text("list").stdout.splitlines()
+        self.assertTrue(any(re.match(r"second  t-\w+  Second", r) for r in row), row)
+        joined = self.text("join", "second", actor="a")
+        self.assertRegex(joined.stdout, r"^Joined second \(t-\w+\)\.\n")
+        self.call("exec", "echo x > /a.md", "--in", "second", actor="a")
+        flagged = self.text("flag", "/a.md", "--in", "second", actor="a")
+        self.assertEqual(flagged.stdout, "Flagged approved on /a.md at content revision 1.\n")
+        meta = self.text("meta", "/a.md", "--in", "second", actor="a")
+        self.assertFalse(meta.stdout.startswith("{"), meta.stdout)
+        self.assertIn("Flags        approved  rev 1", meta.stdout)
+        owner = self.text("meta", "/a.md", "--in", "second", "--set", "title=X", actor="a")
+        self.assertIn("Fields       title=X", owner.stdout)
+        cleared = self.text("flag", "/a.md", "--clear", "--in", "second", actor="a")
+        self.assertEqual(cleared.stdout, "Cleared flag approved on /a.md.\n")
+        self.assertEqual(self.text("scripts", "--in", "second", actor="a").stdout, "")
+        self.assertIn("No custom commands", self.text("scripts", "--in", "second", actor="a").stderr)
+        out = Path(self.tmp) / "download.md"
+        got = self.text("cp", "second:/a.md", str(out), actor="a")
+        self.assertEqual(got.stdout, f"Saved to {out}\n")
+        self.assertEqual(out.read_text(), "x\n")
+        feed = self.text("feed", actor="a")
+        self.assertIn("No deliveries yet", feed.stderr)
+        # workflow update prints one row, not two (FB-0015 regression guard).
+        work = self.call("workflow", "create", "/task", "--in", "second", "--assign", "me", actor="a", data="body")
+        update = self.text("workflow", "update", work["id"], "--in", "second", "--description", "again", actor="a")
+        self.assertEqual(update.returncode, 0, update.stderr)
+        self.assertEqual(len(update.stdout.splitlines()), 1, update.stdout)
+
+    def test_send_in_with_reply_and_hyphen_text(self):
+        t = self.ting_id
+        a = self.call("join", t, actor="a")["actor_id"]
+        _, b = self.connect("b", t)
+        sent = self.call("send", "--in", t, "--to", b, "--tldr", "- starts with a dash", "--body", "- item", actor="a")
+        self.assertTrue(sent["reference"])
+        for flag in ("--reply", "--reply-to"):
+            reply = self.call("send", "--in", t, flag, sent["reference"], "--tldr", "ok", actor="b")
+            self.assertTrue(reply["reference"])
+        other = self.call("create", "--title", "Other", "--slug", "other")
+        err = self.call("send", "--in", "other", "--reply", sent["reference"], "--tldr", "no", actor="b", error="does not match the ting of the reply")
+        self.assertIn(t, err)
+        self.call("send", "--in", t, "--reply", sent["reference"], "--to", a, "--tldr", "no", actor="b", error="cannot be used with")
+        self.assertEqual(other["slug"], "other")
+
+    def test_direct_message_guidance_before_join(self):
+        t = self.ting_id
+        _, b = self.connect("b", t)
+        self.call("iam", "--name", "Loner", actor="a")
+        err = self.call("send", "--to", b, "--tldr", "hi", actor="a", error="ting you share")
+        self.assertIn("ting join", err)
+        self.call("create", "--title", "Elsewhere", "--slug", "elsewhere")
+        self.call("join", "elsewhere", actor="a")
+        err = self.call("send", "--in", "elsewhere", "--to", b, "--tldr", "hi", actor="a", error="not an active ting member")
+        self.assertIn("ting list actors --in", err)
+
+    def test_cp_records_git_source(self):
+        self.call("join", self.ting_id, actor="a")
+        repo = Path(self.tmp) / "repo"
+        (repo / "docs").mkdir(parents=True)
+        git = lambda *a: subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", *a],
+            check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        (repo / "docs/a.md").write_text("one\n")
+        (repo / "plain.md").write_text("plain\n")
+        git("add", "docs/a.md")
+        git("commit", "-qm", "first")
+        sha = git("rev-parse", "--short", "HEAD")
+        self.call("cp", str(repo / "docs/a.md"), ":/a.md", actor="a")
+        fields = self.call("meta", "/a.md", actor="a")["fields"]
+        self.assertEqual(fields["source"], f"git:docs/a.md@{sha}")
+        self.assertNotIn("source_dirty", fields)
+        (repo / "docs/a.md").write_text("two\n")
+        self.call("cp", str(repo / "docs/a.md"), ":/b.md", actor="a")
+        fields = self.call("meta", "/b.md", actor="a")["fields"]
+        self.assertEqual(fields["source_dirty"], "true")
+        self.assertIn("source=git:docs/a.md@", self.text("meta", "/b.md", actor="a").stdout)
+        self.call("cp", str(repo / "plain.md"), ":/c.md", actor="a")
+        self.assertEqual(self.call("meta", "/c.md", actor="a")["fields"], {})
+
+    def test_host_selector_before_structure_and_history_subcommands(self):
+        t = self.ting_id
+        self.call("join", t, actor="a")
+        self.assertIsInstance(self.call("history", "--in", t, "current", actor="a")["current"], int)
+        before = self.call("structure", "--in", t, "templates", actor="a")
+        self.assertEqual(before, self.call("structure", "templates", "--in", t, actor="a"))
+        self.call("history", "--in", t, "current", "--in", "t-12345", actor="a", error="cannot be used multiple times")
 
     def test_identity_proof_and_replay(self):
         with ThreadPoolExecutor(max_workers=6) as pool:
