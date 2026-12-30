@@ -15,7 +15,7 @@ pub(crate) struct SendInput {
 fn direct_targets(db: &Connection, mid: &str) -> Result<Vec<String>> {
     strings(
         db,
-        "SELECT actor_id FROM event_recipients WHERE event_seq=(SELECT seq FROM events WHERE id=?) ORDER BY actor_id",
+        "SELECT actor_id FROM event_recipients WHERE rule IS NULL AND event_seq=(SELECT seq FROM events WHERE id=?) ORDER BY actor_id",
         [mid],
     )
 }
@@ -124,7 +124,7 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
-                value["workflow"]=db.prepare_cached("SELECT id,state FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?})))?;
+                value["workflow"]=db.prepare_cached("SELECT id,state,assignee,description FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"assignee":r.get::<_,Option<String>>(2)?,"description":r.get::<_,Option<String>>(3)?})))?;
             }
         }
         if value["sender"].as_str().is_some_and(|a|a.starts_with("automation-") || a=="system")
@@ -134,6 +134,14 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
                 .query_row([r.get::<_,i64>(8)?],|r|Ok(json!({"run":r.get::<_,String>(0)?,"event":r.get::<_,String>(1)?,"root":r.get::<_,String>(2)?}))).optional()?{
             value["cause"]=cause;
         }
+        // Automations have no registry profile. Name them after their definition.
+        if let Some(rid) = value["sender"].as_str().and_then(|a| a.strip_prefix("automation-"))
+            && let Ok(Some(name)) = db
+                .prepare_cached("SELECT name FROM definitions WHERE resource=? ORDER BY seq DESC LIMIT 1")
+                .and_then(|mut q| q.query_row([rid], |r| r.get::<_, String>(0)).optional())
+        {
+            value["sender_name"] = json!(format!("{name} (automation)"));
+        }
         Ok(Event { value, body_id })
     })?)
 }
@@ -142,7 +150,9 @@ pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
     if let Some(id) = v["sender"].as_str()
         && (id.starts_with("automation-") || id == "system")
     {
-        v["sender_name"] = json!(id);
+        if v.get("sender_name").is_none() {
+            v["sender_name"] = json!(id);
+        }
         return Ok(());
     }
     let name: String = reg
@@ -160,6 +170,14 @@ pub fn recipients(req: &Call, a: &str, rows: &mut [Value]) {
         for row in rows {
             if let Some(to) = row["to"].as_array_mut() {
                 to.retain(|v| v.as_str().is_some_and(|id| id == a || users.allows(id)));
+            }
+            // A workflow assignee is as visible as a recipient.
+            if let Some(w) = row["workflow"].as_object_mut()
+                && w.get("assignee")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id != a && !users.allows(id))
+            {
+                w.insert("assignee".into(), Value::Null);
             }
         }
     }

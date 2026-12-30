@@ -62,7 +62,7 @@ The CLI can derive a default from a harness session. These are conventions for c
 
 A fork with a new harness ID gets a different default. An explicitly shared identity intentionally survives a fork. The CLI still uses the actual harness context to deliver notifications. A worker with a fixed Cottn identity can receive a notification in its current Claude conversation.
 
-Outside a harness, a first write without a selector can preserve the current manual workflow by generating a random identity and printing a reusable `TING_IDENTITY`. Reads never allocate an identity.
+Outside a harness, `join` and `connect` without a selector fail with `no_identity` (404) at the server and in the CLI. Only an explicit `ting iam` (profile creation) generates a random identity and prints a reusable `TING_IDENTITY`. Reads never allocate an identity.
 
 ## Enrollment and storage
 

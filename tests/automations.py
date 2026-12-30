@@ -271,6 +271,142 @@ def copy(e):
         self.restart_automation()
         self.assertFalse(self.automation("show", name="check")["enabled"])
 
+    def messages(self):
+        with sqlite3.connect(
+            Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")
+        ) as db:
+            n = db.execute("SELECT count(*) FROM events WHERE type='message'").fetchone()[0]
+        db.close()
+        return n
+
+    def test_automation_test_command(self):
+        self.automation_setup()
+        self.shell("echo 0 >/log; echo 0 >/trigger")
+        self.call("join", self.ting_id, actor="b")
+        self.call("feed", "subscribe", "/log", actor="b")
+        source = """@subscribe("/trigger", events="resource")
+def ping(e):
+    print("saw", e.type)
+    print(repr(e))
+    send("/log", "handled")"""
+        self.install(source, allow=["message.send"])
+        self.shell("echo 1 >/trigger")
+        row = self.wait_runs(1, "succeeded")[0]
+        self.assertEqual(self.messages(), 1)
+        # A dry run reports the staged send and commits nothing.
+        dry = self.automation("test", name="check", event=str(row["seq"]))
+        self.assertFalse(dry["committed"])
+        self.assertIn("saw", dry["stdout"])
+        self.assertIn("targets", dry["stdout"])
+        self.assertEqual([e["kind"] for e in dry["effects"]], ["send"])
+        self.assertEqual(dry["effects"][0]["tldr"], "handled")
+        self.assertEqual(self.messages(), 1)
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        # An event ID works too, and an event the handler does not watch warns.
+        warn = self.automation("test", name="check", event="1")
+        self.assertTrue(warn["warnings"])
+        self.assertEqual(self.messages(), 1)
+        # The same revision already handled this event, so --apply is refused.
+        self.automation("test", name="check", event=str(row["seq"]), apply=True, code=409)
+        # Fix the handler: a new revision can be applied to the old event.
+        self.install(source.replace('"handled"', '"fixed"'), allow=["message.send"])
+        done = self.automation("test", name="check", event=str(row["seq"]), apply=True)
+        self.assertTrue(done["committed"])
+        self.assertEqual(done["trigger"], "test")
+        self.assertEqual(self.messages(), 2)
+        self.assertEqual(self.automation("show", name=done["run"])["status"], "succeeded")
+        text = self.text_call("messages", "--in", self.ting_id, "--limit", "5", actor="a")
+        self.assertIn("check (automation)", text.stdout)
+        self.automation("test", name="check", event="evt-nonexistent0", code=422)
+        self.automation("test", name="missing", event="1", code=422)
+
+    def test_automation_control_prints_text_by_default(self):
+        self.automation_setup()
+        self.shell(f"cat >{DIR}/check.py <<'END'\n@subscribe('/x')\ndef f(e): pass\nEND")
+        run = lambda *a: self.text_call("automation", *a, actor="a")
+        on = run("enable", "check", "--allow", "resource.write")
+        self.assertEqual(on.returncode, 0, on.stderr)
+        self.assertTrue(on.stdout.startswith("Enabled check at revision"), on.stdout)
+        self.assertIn("allows resource.write", on.stdout)
+        off = run("disable", "check")
+        self.assertTrue(off.stdout.startswith("Disabled check"), off.stdout)
+        for op in ("stop", "start"):
+            out = run(op)
+            self.assertFalse(out.stdout.startswith("{"), out.stdout)
+        self.assertTrue(self.text_call("--json", "automation", "status", actor="a").stdout.startswith("{"))
+
+    def test_automation_handlers_read_content_fields_and_workflows(self):
+        self.automation_setup()
+        self.shell("echo hello >/doc; echo 0 >/trigger")
+        self.call("meta", "/doc", "--set", "title=Spec", actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        task = self.call("workflow", "start", "/doc", "--assign", b,
+                         "--description", "Write it", actor="a")["id"]
+        self.install(
+            f"""from ting import resource, workflow
+@subscribe("/trigger", events="resource")
+def check(e):
+    print("content=" + open("/doc").read().strip())
+    print("title=" + resource("/doc").fields.title)
+    w = workflow.get("{task}")
+    print("wf=" + w.state + "/" + w.assignee + "/" + w.description + "/" + w.path)
+    print("missing=" + str(workflow.get("wf-none0000")))"""
+        )
+        self.shell("echo 1 >/trigger")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", row)
+        out = self.automation("test", name="check", event=str(row["seq"]))
+        self.assertIn("content=hello", out["stdout"])
+        self.assertIn("title=Spec", out["stdout"])
+        self.assertIn(f"/{b}/Write it//doc", out["stdout"])
+        self.assertIn("missing=None", out["stdout"])
+
+    def test_failed_automation_test_is_unsuccessful_for_scripts(self):
+        self.automation_setup()
+        self.shell("echo 0 >/trigger")
+        self.install(
+            """@subscribe("/trigger", events="resource")
+def check(e):
+    if open("/trigger").read().strip() == "2":
+        raise ValueError("boom")
+    print("fine")"""
+        )
+        self.shell("echo 1 >/trigger")
+        row = self.wait_runs(1)[0]
+        ok = self.text_call("automation", "test", "check", "--event", str(row["seq"]),
+                            "--in", self.ting_id, actor="a")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("Add --apply", ok.stdout)
+        self.shell("echo 2 >/trigger")
+        bad = self.text_call("automation", "test", "check", "--event", str(row["seq"]),
+                             "--in", self.ting_id, actor="a")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("boom", bad.stdout)
+        self.assertNotIn("Add --apply", bad.stdout)
+        js = self.text_call("--json", "automation", "test", "check", "--event", str(row["seq"]),
+                            "--in", self.ting_id, actor="a")
+        self.assertNotEqual(js.returncode, 0)
+        self.assertTrue(json.loads(js.stdout)["error"])
+
+    def test_automation_fires_on_own_event_but_feed_does_not_echo(self):
+        self.automation_setup()
+        self.shell("echo 0 >/trigger; echo 0 >/log")
+        self.call("feed", "subscribe", "/trigger", actor="a")
+        self.call("feed", "subscribe", "/log", actor="a")
+        self.install(
+            """@subscribe("/trigger", events="resource")
+def ping(e):
+    send("/log", "automation saw it")""",
+            allow=["message.send"],
+        )
+        self.shell("echo 1 >/trigger")  # a's own event
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", self.automation("show", name=row["id"]))
+        events = self.call("feed", "poll", "--wait", "0", actor="a")["events"]
+        # a never hears its own write, but hears the automation's message.
+        self.assertEqual([e["tldr"] for e in events], ["automation saw it"])
+        self.assertTrue(events[0]["sender"].startswith("automation-"))
+
     def test_automation_loop_stop_and_agent_alert(self):
         self.automation_setup()
         self.call("join", self.ting_id, actor="b")

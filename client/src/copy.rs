@@ -156,6 +156,7 @@ fn gather(
         dir: meta.is_dir(),
         size: meta.is_file().then_some(meta.len()),
         digest: None,
+        provenance: None,
     });
     if meta.is_dir() {
         ensure!(recurse, "Use -r to copy directories");
@@ -250,7 +251,13 @@ fn component(v: &str) -> Result<()> {
     );
     Ok(())
 }
-fn download(dst: &str, name: &str, entries: &[Entry], input: &mut Remote<'_>) -> Result<Value> {
+fn download(
+    dst: &str,
+    name: &str,
+    entries: &[Entry],
+    parents: bool,
+    input: &mut Remote<'_>,
+) -> Result<Value> {
     let stdout = dst == "-";
     ensure!(
         !entries.is_empty() && entries[0].path.is_empty(),
@@ -280,8 +287,26 @@ fn download(dst: &str, name: &str, entries: &[Entry], input: &mut Remote<'_>) ->
                 }
             }
         }
+        if entry.path.is_empty()
+            && !stdout
+            && parents
+            && let Some(up) = p.parent().filter(|u| !u.as_os_str().is_empty())
+        {
+            fs::create_dir_all(up)?;
+        }
         if entry.dir {
-            fs::create_dir_all(&p)?;
+            // Folders inside the tree are created; a missing destination
+            // ancestor is created only with --parents.
+            if entry.path.is_empty() && !p.is_dir() {
+                fs::create_dir(&p).with_context(|| {
+                    format!(
+                        "Cannot create {}. Add --parents to create missing parents",
+                        p.display()
+                    )
+                })?;
+            } else {
+                fs::create_dir_all(&p)?;
+            }
             continue;
         }
         let temp = p.with_file_name(format!(".ting-{}", key()));
@@ -339,12 +364,14 @@ fn endpoint(s: &str, default: Option<&str>) -> Result<Option<(String, String)>> 
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     c: &Client,
     scope: Option<&str>,
     source: &str,
     dest: &str,
     recursive: bool,
+    parents: bool,
     at: Option<i64>,
     json: bool,
 ) -> Result<Value> {
@@ -373,12 +400,16 @@ pub fn run(
     ensure!(!json || dest != "-", "Omit --json for raw stdout");
     let mut files = vec![];
     let mut remote = None;
-    let entries: Vec<Entry>;
+    let mut entries: Vec<Entry>;
     let name: String;
     if let Some((ting_id, p)) = src {
         if let Some((to, d)) = &dst
             && *to == ting_id
         {
+            ensure!(
+                !parents,
+                "--parents is not supported for copies within a ting. Create the folder first with ting exec 'mkdir -p'"
+            );
             return c.send(
                 &format!("tings/{ting_id}/copy"),
                 json!({"source":p,"dest":d,"recursive":recursive,"at":at}),
@@ -400,7 +431,7 @@ pub fn run(
             retries: 0,
         };
         if dst.is_none() {
-            return download(dest, &name, &entries, &mut input)
+            return download(dest, &name, &entries, parents, &mut input)
                 .context("Download failed. Earlier files or stdout may be incomplete");
         }
         remote = Some(input);
@@ -411,6 +442,7 @@ pub fn run(
             dir: false,
             size: None,
             digest: None,
+            provenance: None,
         }];
     } else {
         let root = Path::new(source);
@@ -424,8 +456,15 @@ pub fn run(
         entries = list;
     }
     let (ting_id, p) = dst.context("Missing destination")?;
-    let (upload, _) =
-        Transfer::start(c, &ting_id, json!({"name":name,"dest":p,"entries":entries}))?;
+    if remote.is_none() {
+        let root = (source != "-").then(|| PathBuf::from(source));
+        provenance::annotate(&mut entries, root.as_deref());
+    }
+    let (upload, _) = Transfer::start(
+        c,
+        &ting_id,
+        json!({"name":name,"dest":p,"entries":entries,"parents":parents}),
+    )?;
     let mut offset = 0;
     let mut attempts = 0;
     loop {

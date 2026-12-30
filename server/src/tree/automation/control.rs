@@ -37,6 +37,19 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         return Ok(v);
     }
     policy::require(req.auth.parent.is_none())?;
+    if let Test {
+        name,
+        event,
+        handler,
+        apply,
+    } = &op
+    {
+        // Handler output can include identities, messages and file content.
+        policy::require(grant.users == policy::Selector::All)?;
+        let v = worker::test(app, ting, name, event, handler.as_deref(), *apply)?;
+        access(&*app.db()?, req, ting, actor)?;
+        return Ok(v);
+    }
     let plan = if let Reconcile { name, .. } = &op {
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;

@@ -158,7 +158,12 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
         return Err(Error(
             404,
             "no_identity",
-            "No identity. Use ting list and ting join <ID>, or run ting iam --name NAME or ting connect first.".into(),
+            if manual {
+                "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting iam --name NAME creates one."
+            } else {
+                "The selected identity is not registered or was closed. ting join <TING> or ting iam --name NAME registers it."
+            }
+            .into(),
         ));
     }
     let (name, desc) = if req.path == "tings" {
@@ -370,11 +375,46 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let tid = auth::user(&db, req)?;
     let op = (req.method.as_str(), path);
     let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["tings", _, "join"]));
-    let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
+    if create
+        && req.identity.is_empty()
+        && req.session.is_empty()
+        && req.auth.policy.identity.is_some()
+    {
+        // Join and connect never mint an identity. `ting iam` does that.
+        return Err(Error(
+            404,
+            "no_identity",
+            "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting iam --name NAME creates one.".into(),
+        ));
+    }
     let (name, desc) = profile(req)?;
+    // Remember an IAM already registered for this selector: `iam` never renames it.
+    let existing_iam = if matches!(op, ("POST", ["iam"]) | ("PATCH", ["me"])) && name.is_some() {
+        match resolve(&db, req, false) {
+            Ok((existing, _)) => {
+                let current: String = db.query_row(
+                    "SELECT display_name FROM agents WHERE agent_id=?",
+                    [&existing],
+                    |r| r.get(0),
+                )?;
+                Some((existing, current))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let grant = &req.auth.policy;
     locked(name, grant.name.as_deref())?;
     locked(desc, grant.description.as_deref())?;
+    if let (Some((existing, current)), Some(new)) = (&existing_iam, name)
+        && current != new
+    {
+        return Err(conflict(&format!(
+            "This identity already has an IAM ({current}, {existing}). Names are fixed. Edit the description with ting iam --description."
+        )));
+    }
     let policy = req.access(&db, Some(&a))?;
     let kind = kind(req)?;
     let replacement = req.body.get("tings");
@@ -556,4 +596,18 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
         }
     }
     req.page("actors", rows)
+}
+
+/// Replies wait in the feed until the sender connects. Polling does not count
+/// as connecting, so the warning persists until `ting connect` runs.
+pub fn unconnected_warning(app: &App, ting: &str, actor: &str) -> Result<Option<String>> {
+    let db = app.db()?;
+    let never: bool = db
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM participation WHERE ting_id=? AND agent_id=? AND last_connected_ms IS NOT NULL)",
+        )?
+        .query_row(params![ting, actor], |r| r.get(0))?;
+    Ok(never.then(|| {
+        "You have not connected in this ting; replies wait in your feed. See skill connect.".into()
+    }))
 }

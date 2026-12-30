@@ -156,7 +156,7 @@ The physical registry derives its indexed identity column from existing bindings
 
 ## Presence and membership
 
-**Connected** means the session has a live authenticated connector lease. **Joined** means the session has a saved subscription to a ting. **Member** means the actor connected while joined or published there within the last seven days. These states can change independently.
+**Connected** means the session has a live authenticated connector lease. **Joined** means the session has a saved subscription to a ting. **Member** means the actor is currently joined. Activity in the last seven days only controls the default actor list. These states can change independently.
 
 Record the connection time for every joined ting on connect and successful renewal. A join while connected starts presence there immediately. Record a final observation on a live leave or clean disconnect. After a crash, use the last confirmed observation. A publisher that has never connected has a null connection time. Offline joins, offline leaves, reads and roster lookups leave both clocks unchanged.
 
@@ -166,7 +166,7 @@ Record the connection time for every joined ting on connect and successful renew
 | Active but absent | No current presence here and last active here less than 168 hours ago | Default, `--all` |
 | Inactive | No current presence here and last active here at least 168 hours ago | `--inactive`, `--all` |
 
-A first offline join alone creates no roster entry. Leaving pauses new ingestion and preserves eligibility for new DMs until the seven-day cutoff. At exactly 168 hours without activity here, direct eligibility ends until the actor connects while joined or sends again. Keep the participation row, profile and existing feed intact.
+A first offline join alone creates no roster entry. Leaving pauses new ingestion and ends eligibility for new DMs; rejoining restores it. Keep the participation row, profile and existing feed intact, including messages already delivered.
 
 Bind the session lease to its credential, connector instance and generation. The same owner can renew. Reject stale heartbeats and releases after expiry or replacement. Clean shutdown releases immediately. A server restart invalidates all live leases while preserving joins and participation times. Reconnect with backoff. No per-ting SQLite worker is needed for heartbeats.
 

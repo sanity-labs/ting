@@ -11,6 +11,9 @@ class Workflows:
     def ensure_task(self, project, key, description):
         return _ting_task(project.id, key, description)
 
+    def get(self, id):
+        return _ting_workflow(str(id))
+
 workflow = Workflows()
 
 def send(to, tldr, body=""):

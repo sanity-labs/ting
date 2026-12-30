@@ -47,3 +47,47 @@ observed rising edge. Use `send(to, tldr, body="")` for other messages.
 A loop stops the ting's engine. Inspect the trace, disable the offending
 definition and start explicitly. Paused events stay skipped. Preview
 `replay --from N --to M` or `reconcile` before adding `--apply`.
+
+## The event a handler receives
+
+`event` is a read-only record. Use `event.type` and `event.matches`. Print
+`repr(event)` once to see every field for a real event.
+
+| Field | Meaning |
+| --- | --- |
+| `type`, `id`, `seq` | Event type such as `message`, `resource.updated` or `workflow.completed`, its ID and ledger sequence |
+| `ting`, `reference`, `created_ms` | Ting ID, `ting.id` reference and time in milliseconds |
+| `actor` (also `sender`) | Identity that caused it. `automation-res-…` for an automation, `system` for the engine |
+| `tldr`, `body` | `tldr` is the summary of messages, resource changes, workflow changes and automation events, and may be null. `body` is null unless the event is a message with a body. `has_body` says whether one exists |
+| `to` | Actors the sender addressed explicitly. Empty when none, which is usual for resource posts, but a resource post may also address actors |
+| `thread_id`, `reply_to` | Thread root ID and the parent reference. A root message's `thread_id` is its own ID and `reply_to` is null. Both are null on non-message events |
+| `resources` | `[{id, reference}]` on events that carry a summary and target resources (posts, writes, workflow changes). The key is absent on other events, so use `targets`, which is always present |
+| `targets` | Always present. `[{id, path}]` for every resource the event touched. A move lists both paths |
+| `matches` | Always present. `[{id, path, subscriptions: [{target, events, because}]}]` for the targets this handler selected |
+| `workflow` | Only on `workflow.*` events: `{id, state, assignee, description}` at that event. `assignee` is null when unassigned |
+| `cause` | Only on events an automation sent: `{run, event, root}` |
+
+Read current state rather than trusting the event. `resource(path)` has
+`id`, `path`, `owner`, `revision`, `content_revision`, `flags`, `approved`,
+`archived` and `fields` (`ting meta --set key=value`, as `r.fields.key`).
+It is `None` for a missing path. `workflow.get(id)` has `id`, `state`,
+`assignee`, `description` and `path`, or `None`. Read file text with
+`open(path).read()` or `Path(path).read_text()`.
+
+## Test a handler on a past event
+
+Fix the handler, enable the new revision, then run it on the event that
+failed. `test` never fires on its own. Without `--apply` it only reports.
+
+```sh
+ting automation test review --event 1234            # ledger sequence or evt-/msg- ID
+ting automation test review --event evt-abc123456789 --handler check
+ting automation test review --event 1234 --apply    # commit as a run, trigger "test"
+```
+
+The dry run prints stdout, stderr, the sends, writes and signals the
+handler staged, and a warning when none of its subscriptions match the event.
+Structure rules are checked only when you apply. `--apply` needs the engine
+running and is refused if this revision already handled the event.
+`replay` is different: it resubmits only events skipped while the engine
+was stopped or the authorization changed.

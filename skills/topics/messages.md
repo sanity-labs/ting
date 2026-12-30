@@ -1,7 +1,9 @@
 # Browse a ting's message ledger
 
 Direct messages are visible to joined readers too. Addresses select deliveries.
-`ting feed` holds your copies. `ting messages` includes earlier correspondence
+`ting feed` holds your copies, with summaries. Pass `--bodies` to `ting messages`, or use
+`ting read REF`, to see bodies. The latest message on a resource is
+`ting messages --to /path --limit 1 --bodies`. `ting messages` includes earlier correspondence
 and needs a joined identity with `resource.read`. Sender visibility still applies.
 
 ```sh

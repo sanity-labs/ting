@@ -30,6 +30,101 @@ fn directory() -> Result<PathBuf> {
     }
 }
 
+fn hash(s: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, s.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn identity_dir(base: &str) -> Result<PathBuf> {
+    Ok(directory()?
+        .join("identities")
+        .join(hash(&format!("{base}\ndefault"))))
+}
+
+const DRAFT_DAYS: u64 = 7;
+fn draft_path(scope: &str, key: &str) -> Option<PathBuf> {
+    let ok = !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
+    ok.then(|| {
+        directory()
+            .ok()
+            .map(|d| d.join("drafts").join(hash(&format!("{scope}\n{key}"))))
+    })
+    .flatten()
+}
+fn expired(path: &std::path::Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age.as_secs() > DRAFT_DAYS * 86400)
+}
+/// Keep the body of a failed send for this server and sender so a retry with its
+/// request ID can reuse it. Returns whether the draft was written completely.
+pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
+    let Some(path) = draft_path(scope, key) else {
+        return false;
+    };
+    let dir = path.parent().unwrap();
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if expired(&entry.path()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let temp = dir.join(format!(
+        ".tmp-{}",
+        hash(&format!("{scope}{key}{}", now_ms()))
+    ));
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = fs::File::create_new(&temp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    fs::read_to_string(&path).is_ok_and(|saved| saved == body)
+}
+pub fn load_draft(scope: &str, key: &str) -> Option<String> {
+    let path = draft_path(scope, key)?;
+    if expired(&path) {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+pub fn remove_draft(scope: &str, key: &str) {
+    if let Some(path) = draft_path(scope, key) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 pub struct Keys {
     path: PathBuf,
     signing: Ed25519KeyPair,
@@ -40,16 +135,7 @@ impl Keys {
         if identity.is_empty() {
             return Ok(None);
         }
-        let hash = |s: &str| {
-            ring::digest::digest(&ring::digest::SHA256, s.as_bytes())
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        };
-        let dir = directory()?
-            .join("identities")
-            .join(hash(&format!("{base}\ndefault")));
+        let dir = identity_dir(base)?;
         let path = dir.join(format!("{}.key", hash(identity)));
         if create && !path.try_exists()? {
             let mut builder = fs::DirBuilder::new();

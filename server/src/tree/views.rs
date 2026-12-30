@@ -288,7 +288,7 @@ impl Tree {
             if valid(to, "iam-", 5) {
                 policy::require(self.visible(to))?;
                 sql.push_str(
-                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE actor_id=? AND event_seq>?1 AND event_seq<?2)",
+                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)",
                 );
                 args.push(to.to_string().into());
             } else if valid(to, "res-", 8) {
