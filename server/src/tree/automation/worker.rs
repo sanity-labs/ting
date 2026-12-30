@@ -70,10 +70,14 @@ async fn dispatch_loop(app: App, ting: String) {
     });
     loop {
         let permit = slots.clone().acquire_owned().await.unwrap();
+        // Claim nothing new while draining; startup recovery re-arms pending runs.
+        let Some(guard) = app.shutdown.guard() else {
+            break;
+        };
         let (a, t) = (app.clone(), ting.clone());
         match tokio::task::spawn_blocking(move || claim(&a, &t)).await {
             Ok(Ok(Step::Run(job))) => {
-                tokio::spawn(run_job(app.clone(), ting.clone(), *job, permit));
+                tokio::spawn(run_job(app.clone(), ting.clone(), *job, permit, guard));
             }
             Ok(Ok(Step::More)) => continue,
             Ok(Ok(Step::Idle)) => {
@@ -94,7 +98,13 @@ async fn dispatch_loop(app: App, ting: String) {
         }
     }
 }
-async fn run_job(app: App, ting: String, job: Job, permit: tokio::sync::OwnedSemaphorePermit) {
+async fn run_job(
+    app: App,
+    ting: String,
+    job: Job,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    _guard: crate::shutdown::Guard,
+) {
     let (worker, key) = (app.clone(), ting.clone());
     let id = job.id.clone();
     let result = tokio::task::spawn_blocking(move || {

@@ -223,11 +223,14 @@ pub async fn handle(
         let wake = deadline
             .map(|t| Instant::now() + Duration::from_millis((t - now()).max(0) as u64))
             .unwrap_or(until);
+        // A draining server answers like an expired wait so clients re-poll
+        // against the next process.
         if Instant::now() >= until
-            || (timeout_at(until.min(wake), listener.signal.notified())
-                .await
-                .is_err()
-                && wake >= until)
+            || app.shutdown.requested()
+            || (tokio::select! {
+                r = timeout_at(until.min(wake), listener.signal.notified()) => r.is_err(),
+                _ = app.shutdown.wait() => true,
+            } && (wake >= until || app.shutdown.requested()))
         {
             if req.auth.expires.is_some_and(|t| now() >= t) {
                 return Err(auth::denied());

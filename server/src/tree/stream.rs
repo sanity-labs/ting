@@ -143,7 +143,11 @@ impl Transfers {
         self.active.lock().map_err(|_| unavailable())?.remove(id);
         Ok(())
     }
-    pub(crate) fn start(&self, pool: &workers::Pool) -> std::io::Result<()> {
+    pub(crate) fn start(
+        &self,
+        pool: &workers::Pool,
+        shutdown: crate::shutdown::Shutdown,
+    ) -> std::io::Result<()> {
         let pool = pool.clone();
         let transfers = self.clone();
         // Exclusive data-directory lock is already held. Live uploads never survive startup.
@@ -170,6 +174,10 @@ impl Transfers {
                         && let Ok(names) = tings(&pool)
                     {
                         for ting in names {
+                            // Finish the current ting before exit; start no new ones.
+                            let Some(_guard) = shutdown.guard() else {
+                                break;
+                            };
                             if let Err(e) = transfers.collect(&pool, &ting) {
                                 eprintln!("Failed to reclaim {ting}: {e:?}");
                             }
