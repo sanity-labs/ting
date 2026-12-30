@@ -41,3 +41,8 @@ ting scripts
 ting scripts review-status
 ting exec --read-only 'review-status /projects/demo'
 ```
+
+Read a file with `open(path).read()` or `Path(path).read_text()`. In an
+automation handler, `resource(path)` also has the custom `fields` set with
+`ting meta --set`, and `workflow.get(id)` returns a workflow's state,
+assignee and description. See `ting skill automation`.
