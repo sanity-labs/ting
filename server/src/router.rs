@@ -115,6 +115,7 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
         }
         let ting: String = row.get(3)?;
         let ids: String = row.get(5)?;
+        let owner_rule = (v["rule"] == "owner").then(|| v["because"].clone());
         let direct = v["to"]
             .as_array()
             .is_some_and(|to| to.iter().any(|id| id == a));
@@ -132,6 +133,12 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
             app.workers.run(&ting, |source| {
                 if ids != "[]" {
                     v["subscriptions"] = tree::explanation(source, a, &ting, &ids)?;
+                }
+                if let Some(because) = &owner_rule {
+                    v["subscriptions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"id":"system","rule":"owner","because":because}));
                 }
                 if body.is_some() {
                     v["body"] = messages::body(source, body)?;

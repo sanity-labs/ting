@@ -129,6 +129,8 @@ fn groups(w: &Window) -> Result<(usize, BTreeMap<Key, Group>)> {
         };
         if sub == "system" {
             g.label = "Assigned resources".into()
+        } else if sub == "own" {
+            g.label = "Owned resources (system rule)".into()
         } else {
             tings.entry(ting_id.clone()).or_default().push(sub.clone());
         }

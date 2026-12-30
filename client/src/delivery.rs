@@ -51,6 +51,9 @@ pub fn summary(v: &Value) -> String {
             s += &format!("\nThread   {}", safe(&json!(root)))
         }
     }
+    if v["rule"] == "owner" {
+        s += &format!("\nBecause  {}", safe(&v["because"]));
+    }
     s += &format!("\nTLDR     {}", v["tldr"]);
     if v["has_body"] == true && v.get("body").is_none() && qualified(reference).is_ok() {
         if let Some(n) = v["ordinal"].as_i64() {
@@ -370,7 +373,7 @@ fn preflight(route: &str, harness: &str) -> Result<()> {
     if route != harness {
         if route == "spinor" {
             bail!(
-                "--deliver spinor needs SPINOR_SESSION_ID, SPINOR_MESSAGING_SOCKET and SPINOR_MESSAGING_TOKEN from Spinor. SPINOR_SESSION_ID is not set (older Spinor versions do not set it)."
+                "--deliver spinor needs SPINOR_SESSION_ID, SPINOR_MESSAGING_SOCKET and SPINOR_MESSAGING_TOKEN from Spinor. SPINOR_SESSION_ID is not set (older Spinor)."
             )
         }
         let key = http::HARNESS_KEYS
@@ -408,7 +411,7 @@ pub fn connect(
     let route = match deliver.as_str() {
         "auto" if client.harness.is_empty() => {
             eprintln!(
-                "No harness session detected; streaming JSON lines to stdout. See ting skill connect."
+                "No harness session detected; streaming JSON lines to stdout. See skill connect."
             );
             "stdout".to_string()
         }

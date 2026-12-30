@@ -358,14 +358,16 @@ impl Tree {
                         } else {
                             self.check_actor(reg, actor)?;
                         }
-                        tx.prepare_cached("INSERT INTO event_recipients VALUES(?,?)")?
-                            .execute(params![seq, actor])?;
+                        tx.prepare_cached(
+                            "INSERT INTO event_recipients(event_seq,actor_id) VALUES(?,?)",
+                        )?
+                        .execute(params![seq, actor])?;
                     }
                     for actor in owners {
                         // An owner who left meanwhile is skipped, not an error.
                         if self.check_actor(reg, actor).is_ok() {
                             tx.prepare_cached(
-                                "INSERT OR IGNORE INTO event_recipients VALUES(?,?)",
+                                "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,'owner')",
                             )?
                             .execute(params![seq, actor])?;
                         }

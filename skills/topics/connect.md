@@ -18,9 +18,12 @@ repeats current work without consuming events. A new join adds orientation.
 Live notices aggregate for up to 60 seconds from the first event. An explicit
 address, a post to a resource you own or are assigned, or a change in your
 responsibility makes the window ready. Each confirmed feed notice also starts
-a 60-second cooldown. These clocks overlap. Ownership never creates a
-subscription, but owners are sent messages and thread replies on their
-resources, so those arrive as direct deliveries. Edits and flags do not.
+a 60-second cooldown. These clocks overlap. Ownership alone never subscribes
+you. Owners still receive messages and thread replies on their resources by
+a system rule, shown as `because you own /path (system rule)` and not
+as a direct address. The rule has no subscription to list or remove; transfer
+ownership to stop it. A matching subscription of yours takes the attribution
+and delivers once. Edits and flags are not delivered.
 Events you caused yourself, including your own workflow changes, are not delivered or pushed back to you. They still take effect: automations run, workflows change, and what an automation then does in its own name is delivered to you.
 
 One notice covers its whole range. Direct TLDRs get space first. Open condensed

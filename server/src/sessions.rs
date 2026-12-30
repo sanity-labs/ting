@@ -573,6 +573,6 @@ pub fn unconnected_warning(app: &App, ting: &str, actor: &str) -> Result<Option<
         )?
         .query_row(params![ting, actor], |r| r.get(0))?;
     Ok(never.then(|| {
-        "You have not connected in this ting, so replies wait in your feed. Run ting connect or poll with ting feed.".into()
+        "You have not connected in this ting; replies wait in your feed. See skill connect.".into()
     }))
 }

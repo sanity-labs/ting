@@ -240,7 +240,7 @@ fn display(v: &Value) {
         if !events.is_empty() {
             println!("{}", delivery::render(v))
         }
-    } else if v["id"] == "system" && v["workflows"].is_array() {
+    } else if v["id"] == "system" && (v["workflows"].is_array() || v["rule"].is_string()) {
         println!("system  {}", safe(&v["because"]));
     } else if v["target"].is_string() && v["id"].as_str().is_some_and(|id| id.starts_with("sub-")) {
         let mut line = format!("{}  {}", safe(&v["reference"]), safe(&v["target"]));
@@ -523,7 +523,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                         ..
                     }
                 ) {
-                    footer = "Showing active actors. --all includes inactive and closed ones."
+                    footer = "Showing active actors. --all shows the rest."
                 }
                 get(&kind.path()?)
             }
@@ -640,7 +640,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                             && to.iter().any(|t| t.starts_with("iam-"))
                         {
                             anyhow::anyhow!(
-                                "Direct messages travel within a ting you share with the recipient. Join one (ting list, then ting join <TING>) and pass --in <TING>."
+                                "Direct messages need a shared ting. Run ting join <TING> and pass --in <TING>. See skill tings."
                             )
                         } else {
                             e
@@ -782,8 +782,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                     query.append_pair(k, &s);
                 }
             }
-            empty_hint =
-                "No deliveries yet. Run ting connect to receive new events, or ting feed poll.";
+            empty_hint = "No deliveries yet. See skill connect.";
             get(&format!("feed?{}", query.finish()))
         }
         Cmd::Read { reference } => {

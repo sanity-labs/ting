@@ -50,7 +50,10 @@ pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Re
 pub fn subscribe(c: &Client, scope: Option<&str>, op: Subscription) -> Result<Value> {
     let explicit = match &op {
         Subscription::Subscribe { target, .. } => qualifier(target),
-        Subscription::Unsubscribe { id } => id.split_once('.').map(|p| p.0),
+        Subscription::Unsubscribe { id } => id
+            .split_once('.')
+            .map(|p| p.0)
+            .filter(|p| !p.starts_with('/')),
     };
     let ting_id = select(c, scope.into_iter().chain(explicit))?;
     c.send(&format!("tings/{ting_id}/subscriptions"), json!(op), &key())
@@ -104,7 +107,7 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
         return Ok(());
     }
     if !json && scripts && v["items"].as_array().is_some_and(Vec::is_empty) {
-        eprintln!("No custom commands. See ting skill resources.")
+        eprintln!("No custom commands. See skill resources.")
     }
     if json {
         println!(

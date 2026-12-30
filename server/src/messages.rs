@@ -15,7 +15,7 @@ pub(crate) struct SendInput {
 fn direct_targets(db: &Connection, mid: &str) -> Result<Vec<String>> {
     strings(
         db,
-        "SELECT actor_id FROM event_recipients WHERE event_seq=(SELECT seq FROM events WHERE id=?) ORDER BY actor_id",
+        "SELECT actor_id FROM event_recipients WHERE rule IS NULL AND event_seq=(SELECT seq FROM events WHERE id=?) ORDER BY actor_id",
         [mid],
     )
 }

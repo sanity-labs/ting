@@ -44,8 +44,11 @@ Your own actions are never delivered back to you, including workflow changes
 you make. They stay in `ting history`, `ting messages` and `workflow show`.
 
 Resource owners receive messages and thread replies on their resources
-without subscribing. Those copies show as direct deliveries. Owners do not get
-edit or flag events. A send receipt says who was notified: their names, or a
+without subscribing, by a system rule. Such a copy carries `rule: owner` and
+`because: you own /path (system rule)`, and `feed show` lists it as `system`.
+It is not a subscription: nothing to list, and `feed unsubscribe` says so.
+A matching subscription takes the attribution and delivers once. Owners do not
+get edit or flag events. A send receipt says who was notified: their names, or a
 count above five. A resource nobody follows notifies no one, which is fine
 for a progress log. Add `--to iam-…` to reach someone.
 

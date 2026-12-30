@@ -234,7 +234,7 @@ impl Client {
     /// Tell the user how to reuse an identity created by `ting iam`.
     pub fn identity_notice(&self, identity: &str) {
         eprintln!(
-            "New identity created. Later commands need it, so run this in every new shell:\n  export TING_IDENTITY={}",
+            "New identity created. Run in each new shell: export TING_IDENTITY={}",
             ting_skills::escape(identity)
         );
     }
@@ -425,11 +425,11 @@ impl Detection {
                 .next()
         {
             d.notes.push(format!(
-                "Spinor detected ({var} is set) but SPINOR_SESSION_ID is not. This Spinor is too old to expose its session. Update Spinor so ting can use its session automatically."
+                "Spinor detected ({var} is set) but SPINOR_SESSION_ID is not; this Spinor is too old. Update it."
             ))
         }
         if !d.present.contains(&"CLAUDE_CODE_SESSION_ID") && get("CLAUDECODE").is_some() {
-            d.notes.push("Claude Code detected (CLAUDECODE is set) but CLAUDE_CODE_SESSION_ID is not. Update Claude Code so ting can use its session automatically.".into())
+            d.notes.push("Claude Code detected (CLAUDECODE is set) but CLAUDE_CODE_SESSION_ID is not. Update it.".into())
         }
         d
     }
@@ -456,19 +456,19 @@ impl Detection {
     pub fn explain(&self) -> String {
         if let Some(source) = &self.source {
             return format!(
-                "Error: The identity from {source} is not registered on this server (no_identity). It may have been closed. Run ting join <TING> to register it, or check the value."
+                "Error: The identity from {source} is not registered (no_identity). Join a ting to register it, or check the value. See skill identity."
             );
         }
         let keys = HARNESS_KEYS.map(|(_, k)| k);
         let mut s = format!(
-            "Error: No Ting identity in this shell (no_identity).\nChecked --identity, TING_IDENTITY, TING_SESSION_ID and harness IDs {}, {}, {}, {}: none set.\n",
+            "Error: No identity (no_identity). Checked --identity, TING_IDENTITY, TING_SESSION_ID, {}, {}, {}, {}.\n",
             keys[0], keys[1], keys[2], keys[3]
         );
         for note in &self.notes {
             s += note;
             s += "\n"
         }
-        s += "Every command must use the same identity. Either:\n  ting iam --name NAME    create an identity, then export the TING_IDENTITY it prints\n  export TING_IDENTITY=agent:NAME; ting join <TING>    or choose a stable identity yourself\nOr reuse the TING_IDENTITY printed by an earlier ting iam.";
+        s += "Run ting iam --name NAME, or export TING_IDENTITY=agent:NAME. See skill identity.";
         s
     }
 }

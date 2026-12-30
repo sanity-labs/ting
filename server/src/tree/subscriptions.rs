@@ -88,6 +88,38 @@ impl Tree {
         };
         Ok(record.optional()?)
     }
+    // An owner has no subscription to remove. Say so when they name their resource.
+    fn owner_rule_error(&mut self, name: &str) -> Result<()> {
+        let Some(local) = self.local(name).ok() else {
+            return Ok(());
+        };
+        let Some(target) = target_selector(local).ok() else {
+            return Ok(());
+        };
+        let path = if target.starts_with('/') {
+            Some(target.clone())
+        } else {
+            self.resolve(local).ok()
+        };
+        let owned = match path {
+            Some(p) => self
+                .get(&p)?
+                .is_some_and(|n| n.meta["owner"].as_str() == Some(self.actor.as_str())),
+            None => false,
+        };
+        let subscribed: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE actor=? AND target=? AND end_seq IS NULL)",
+            )?
+            .query_row(params![self.actor, target], |r| r.get(0))?;
+        if owned && !subscribed {
+            return Err(invalid(
+                "Owner delivery is a system rule; transfer ownership to stop it. See skill connect.",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn change(&mut self, change: Subscription) -> Result {
         if self.readonly || !self.subscribe {
             return self.fail(
@@ -131,6 +163,7 @@ impl Tree {
                     &id
                 };
                 if !valid(short, "sub-", 12) {
+                    self.owner_rule_error(short)?;
                     return Err(invalid(
                         "Expected a subscription ID from ting feed subscriptions",
                     ));

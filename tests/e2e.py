@@ -1064,6 +1064,74 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
 
+    def owner_setup(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("exec", "echo hello >/doc", "--in", self.ting_id, actor="a")
+        self.call("meta", "/doc", "--owner", b, "--in", self.ting_id, actor="a")
+        return a, b
+
+    def test_owner_delivery_is_attributed_to_a_system_rule(self):
+        a, b = self.owner_setup()
+        self.send("/doc", "for the owner")
+        event = self.call("feed", "poll", "--wait", "0", actor="b")["events"][0]
+        self.assertEqual(event["rule"], "owner")
+        self.assertEqual(event["because"], "you own /doc (system rule)")
+        self.assertEqual(event["to"], [])
+        shown = self.call("feed", "show", str(event["ordinal"]), actor="b")
+        self.assertFalse(shown["direct"])
+        self.assertEqual(shown["subscriptions"],
+                         [{"id": "system", "rule": "owner", "because": event["because"]}])
+        # Text output says why in one line.
+        text = self.text_call("feed", "show", str(event["ordinal"]), actor="b").stdout
+        self.assertIn("Because  you own /doc (system rule)", text)
+        self.assertIn("system  you own /doc (system rule)", text)
+        listed = self.text_call("feed", actor="b").stdout
+        self.assertIn("Because  you own /doc (system rule)", listed)
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        # An explicit address is not an owner copy.
+        self.activate("b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "direct", actor="a")
+        direct = self.call("feed", "poll", "--after", str(event["ordinal"]), "--wait", "0", actor="b")["events"][0]
+        self.assertNotIn("rule", direct)
+        self.assertEqual(direct["to"], [b])
+
+    def test_owner_copy_with_subscription_keeps_subscription_attribution(self):
+        a, b = self.owner_setup()
+        sub = self.call("feed", "subscribe", "/doc", actor="b")
+        self.send("/doc", "once")
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in events], ["once"])
+        self.assertNotIn("rule", events[0])
+        shown = self.call("feed", "show", str(events[0]["ordinal"]), actor="b")
+        self.assertEqual([x["id"] for x in shown["subscriptions"]], [sub["id"]])
+
+    def test_owner_unsubscribe_explains_the_system_rule(self):
+        a, b = self.owner_setup()
+        err = self.call("feed", "unsubscribe", "/doc", actor="b", error="system rule")
+        self.assertIn("transfer ownership", err)
+        self.assertIn("See skill connect.", err)
+        self.assertLess(len(err.strip().splitlines()), 3)
+        # Not an owner, or a malformed ID: the usual guidance.
+        self.call("feed", "unsubscribe", "/doc", actor="a", error="subscription ID")
+        # With a real subscription the owner uses its ID as usual.
+        sub = self.call("feed", "subscribe", "/doc", actor="b")
+        self.call("feed", "unsubscribe", "/doc", actor="b", error="subscription ID")
+        self.call("feed", "unsubscribe", sub["id"], actor="b")
+
+    def test_owner_rule_in_native_brief(self):
+        a, b = self.owner_setup()
+        self.activate("b")
+        state = self.http("POST", "connect", {"instance": "fixture"}, identity="codex:b")
+        h = {"identity": "codex:b", "X-Ting-Lease": state["lease"]}
+        path = "connection/events?view=brief"
+        self.http("GET", path, **h)
+        self.send("/doc", "for the owner")
+        text = self.http("GET", path, **h)["text"]
+        self.assertIn("Owned resources (system rule)", text)
+        self.assertIn("for the owner", text)
+        self.assertNotIn("Addressed to you", text)
+
     def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
@@ -1931,7 +1999,7 @@ PY""")
         t = self.ting_id
         _, b = self.connect("b", t)
         self.call("iam", "--name", "Loner", actor="a")
-        err = self.call("send", "--to", b, "--tldr", "hi", actor="a", error="ting you share")
+        err = self.call("send", "--to", b, "--tldr", "hi", actor="a", error="shared ting")
         self.assertIn("ting join", err)
         self.call("create", "--title", "Elsewhere", "--slug", "elsewhere")
         self.call("join", "elsewhere", actor="a")
@@ -2882,8 +2950,9 @@ sys.exit(17)"""
         self.send("/owned", "for owner")
         live = self.http("GET", path, **h)
         self.assertIn("for owner", live["text"])
-        # The owner's copy is a direct delivery, with no subscription row.
-        self.assertIn("Addressed to you", live["text"])
+        # b also has a /** subscription: one copy, attributed to the subscription.
+        self.assertIn("sub-", live["text"])
+        self.assertNotIn("system rule", live["text"])
         self.http("POST", "connection/delivered", {"through": 2}, **h)
         h = connect()
         self.http("GET", path, **h)
