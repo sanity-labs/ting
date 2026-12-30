@@ -339,6 +339,7 @@ fn endpoint(s: &str, default: Option<&str>) -> Result<Option<(String, String)>> 
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     c: &Client,
     scope: Option<&str>,
