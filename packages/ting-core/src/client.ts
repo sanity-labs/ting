@@ -6,6 +6,7 @@ import {
   withIdempotencyKey,
 } from "./error.js";
 import { normalizeHeaders, normalizeV1Path, randomId } from "./http.js";
+import { createLiveManager, type LiveOptions, type LiveView } from "./live.js";
 import type { TingRequest, Transport } from "./transport.js";
 import type {
   Actor,
@@ -93,6 +94,8 @@ export interface CreateClientOptions {
   retries?: number;
   /** Base delay in ms for exponential retry backoff. Default: 100. */
   retryDelayMs?: number;
+  /** Timing configuration for live views. */
+  live?: LiveOptions;
 }
 
 export interface RawRequestOptions extends WriteOptions {}
@@ -225,6 +228,7 @@ export interface TingClient {
     query: Q,
     options?: RequestOptions,
   ): Promise<QueryResult<QueryRow<Q>>>;
+  live<Q extends TingQuery>(query: Q): LiveView<Q>;
   restrict(manifest: RestrictManifest, options?: RequestOptions): Promise<RestrictedTokenResult>;
   request<T = unknown>(req: TingRequest, options?: RawRequestOptions): Promise<T>;
   in(ting: string): TingScope;
@@ -1092,6 +1096,22 @@ export function createClient(options: CreateClientOptions): TingClient {
     );
   }
 
+  function runQuery<Q extends TingQuery>(
+    query: Q,
+    opts?: RequestOptions,
+  ): Promise<QueryResult<QueryRow<Q>>> {
+    return callRead<QueryResult<QueryRow<Q>>>(
+      { method: "POST", path: "/query", body: query },
+      opts,
+    );
+  }
+
+  const liveManager = createLiveManager({
+    transport,
+    query: runQuery,
+    options: options.live,
+  });
+
   return {
     transport,
 
@@ -1228,15 +1248,9 @@ export function createClient(options: CreateClientOptions): TingClient {
       hold: holdConnection,
     },
 
-    query<Q extends TingQuery>(
-      query: Q,
-      opts?: RequestOptions,
-    ): Promise<QueryResult<QueryRow<Q>>> {
-      return callRead<QueryResult<QueryRow<Q>>>(
-        { method: "POST", path: "/query", body: query },
-        opts,
-      );
-    },
+    query: runQuery,
+
+    live: liveManager.live,
 
     restrict(
       manifest: RestrictManifest,

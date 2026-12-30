@@ -13,6 +13,16 @@ export type {
   TingErrorOptions,
 } from "./error.js";
 
+export type {
+  LiveOptions,
+  LiveStateView,
+  LiveStreamView,
+  LiveView,
+  LiveViewStatus,
+  StateQuery,
+  StreamQuery,
+} from "./live.js";
+
 export { relayTransport } from "./transport.js";
 export type {
   HttpMethod,

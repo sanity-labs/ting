@@ -42,6 +42,8 @@ export interface TestDaemon {
   readonly dataDir: string;
   readonly configDir: string;
   issueToken(label?: string): Promise<string>;
+  revokeToken(token: string): Promise<void>;
+  restart(signal?: NodeJS.Signals): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -59,41 +61,64 @@ export async function startDaemon(prefix = "ting-core-test-"): Promise<TestDaemo
   const configDir = join(rootDir, "config");
   const adminToken = `adm-${randomBytes(16).toString("hex")}`;
 
-  const child: ChildProcess = spawn(bin, ["--listen", "127.0.0.1:0", "--data-dir", dataDir], {
-    env: cleanEnv({
-      TING_ADMIN_TOKEN: adminToken,
-      TING_CONFIG_DIR: configDir,
-    }),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  let stderrBuf = "";
-  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-    const timeout = setTimeout(() => {
-      rejectUrl(new Error(`Timed out waiting for tingd to listen. stderr:\n${stderrBuf}`));
-    }, 10_000);
-
-    child.on("error", (err) => {
-      clearTimeout(timeout);
-      rejectUrl(err);
+  async function spawnTingd(listenAddr: string): Promise<{ child: ChildProcess; url: string }> {
+    const proc: ChildProcess = spawn(bin, ["--listen", listenAddr, "--data-dir", dataDir], {
+      env: cleanEnv({
+        TING_ADMIN_TOKEN: adminToken,
+        TING_CONFIG_DIR: configDir,
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    child.on("exit", (code, signal) => {
-      clearTimeout(timeout);
-      rejectUrl(
-        new Error(
-          `tingd exited before listening (code=${code}, signal=${signal}). stderr:\n${stderrBuf}`,
-        ),
-      );
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrBuf += chunk.toString("utf8");
-      const match = /tingd listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stderrBuf);
-      if (match?.[1]) {
+
+    let stderrBuf = "";
+    const boundUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timeout = setTimeout(() => {
+        rejectUrl(new Error(`Timed out waiting for tingd to listen. stderr:\n${stderrBuf}`));
+      }, 10_000);
+
+      proc.on("error", (err) => {
         clearTimeout(timeout);
-        resolveUrl(match[1]);
-      }
+        rejectUrl(err);
+      });
+      proc.on("exit", (code, signal) => {
+        clearTimeout(timeout);
+        rejectUrl(
+          new Error(
+            `tingd exited before listening (code=${code}, signal=${signal}). stderr:\n${stderrBuf}`,
+          ),
+        );
+      });
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+        const match = /tingd listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stderrBuf);
+        if (match?.[1]) {
+          clearTimeout(timeout);
+          resolveUrl(match[1]);
+        }
+      });
     });
-  });
+
+    return { child: proc, url: boundUrl };
+  }
+
+  async function killProcess(proc: ChildProcess, signal: NodeJS.Signals): Promise<void> {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    await new Promise<void>((done) => {
+      const force = setTimeout(() => {
+        proc.kill("SIGKILL");
+      }, 3_000);
+      proc.once("exit", () => {
+        clearTimeout(force);
+        done();
+      });
+      proc.kill(signal);
+    });
+  }
+
+  const initial = await spawnTingd("127.0.0.1:0");
+  let child = initial.child;
+  const url = initial.url;
+  const hostPort = new URL(url).host;
 
   async function issueToken(label = "test-token"): Promise<string> {
     const res = await fetch(`${url}/v1/admin/tokens`, {
@@ -111,22 +136,31 @@ export async function startDaemon(prefix = "ting-core-test-"): Promise<TestDaemo
     return body.token;
   }
 
+  async function revokeToken(token: string): Promise<void> {
+    const tokenId = token.split(".")[0];
+    const res = await fetch(`${url}/v1/admin/tokens/${tokenId}`, {
+      method: "DELETE",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+      },
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Failed to revoke token (${res.status}): ${body}`);
+    }
+  }
+
+  async function restart(signal: NodeJS.Signals = "SIGKILL"): Promise<void> {
+    await killProcess(child, signal);
+    const respawned = await spawnTingd(hostPort);
+    child = respawned.child;
+  }
+
   let stopped = false;
   async function stop(): Promise<void> {
     if (stopped) return;
     stopped = true;
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((done) => {
-        const force = setTimeout(() => {
-          child.kill("SIGKILL");
-        }, 3_000);
-        child.once("exit", () => {
-          clearTimeout(force);
-          done();
-        });
-        child.kill("SIGTERM");
-      });
-    }
+    await killProcess(child, "SIGTERM");
     rmSync(rootDir, { recursive: true, force: true });
   }
 
@@ -136,6 +170,8 @@ export async function startDaemon(prefix = "ting-core-test-"): Promise<TestDaemo
     dataDir,
     configDir,
     issueToken,
+    revokeToken,
+    restart,
     stop,
   };
 }
