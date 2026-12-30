@@ -81,6 +81,7 @@ enum Local {
 
 #[derive(Clone)]
 struct App {
+    structures: tree::Cache,
     retention: i64,
     registry: Arc<Mutex<Connection>>,
     workers: workers::Pool,
@@ -131,6 +132,11 @@ impl From<rusqlite::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if self.1 == "structure" {
+            let mut report: Value = serde_json::from_str(&self.2).unwrap_or_default();
+            report["message"] = json!(ting_skills::structure::diagnostics(&report));
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response();
+        }
         if self.1 == "edit_conflict" {
             let changes = serde_json::from_str::<Value>(&self.2).unwrap_or_default();
             let names = changes
@@ -248,6 +254,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         db.execute("UPDATE tings SET state='live' WHERE id=?", [ting_id])?;
     }
     let app = App {
+        structures: Default::default(),
         retention: i64::from(args.retention_days) * 86400000,
         registry: Arc::new(Mutex::new(db)),
         workers: pool,

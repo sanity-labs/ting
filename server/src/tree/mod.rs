@@ -13,6 +13,8 @@ mod commit;
 mod history;
 mod ops;
 mod shell;
+mod structure;
+pub(crate) use structure::Cache;
 mod subscriptions;
 pub use subscriptions::{explanation, list};
 mod transfer;
@@ -297,15 +299,17 @@ impl Tree {
         self.app.workers.dir.join(&self.ting)
     }
     fn file(&self, n: &Node) -> Result<FileData> {
+        Self::file_at(&self.db, n)
+    }
+    fn file_at(db: &Connection, n: &Node) -> Result<FileData> {
         let mut f = n.file.clone().ok_or_else(|| invalid("Is a directory"))?;
         if !f.blob() && f.data.is_none() {
             f.data = Some(
-                self.db
-                    .prepare_cached(
-                        "SELECT CAST(content AS BLOB) FROM versions WHERE id=? AND revision=?",
-                    )?
-                    .query_row(params![n.id, n.content_rev], |r| r.get::<_, Vec<u8>>(0))?
-                    .into(),
+                db.prepare_cached(
+                    "SELECT CAST(content AS BLOB) FROM versions WHERE id=? AND revision=?",
+                )?
+                .query_row(params![n.id, n.content_rev], |r| r.get::<_, Vec<u8>>(0))?
+                .into(),
             );
         }
         Ok(f)

@@ -259,6 +259,7 @@ impl Client {
                 Err(HttpError {
                     code,
                     kind: text(&v["error"]).into(),
+                    details: v,
                     msg,
                 }
                 .into())
@@ -288,6 +289,7 @@ impl Client {
 pub struct HttpError {
     pub code: u16,
     pub kind: String,
+    pub details: Value,
     msg: String,
 }
 impl std::fmt::Display for HttpError {

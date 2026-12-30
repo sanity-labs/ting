@@ -46,9 +46,9 @@ enum Command {
 #[async_trait::async_trait]
 impl Builtin for Fs {
     async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
-        let args = match Inside::try_parse_from(
-            std::iter::once("ting").chain(ctx.args.iter().map(String::as_str)),
-        ) {
+        let args = match Inside::try_parse_from(ting_skills::structure::arguments(
+            std::iter::once("ting".into()).chain(ctx.args.iter().map(Into::into)),
+        )) {
             Ok(a) => a,
             Err(e) => {
                 return Ok(if e.use_stderr() {
@@ -93,13 +93,30 @@ impl Builtin for Fs {
             }
         };
         Ok(match result {
+            Ok(v) if args.json && v["structure"] == "schema" => {
+                ExecResult::ok(format!("{}\n", v["document"]))
+            }
             Ok(v) if args.json => ExecResult::ok(format!("{v}\n")),
             Ok(mut v) => {
                 if let Err(e) = messages::with_names(&t.app, &mut v) {
                     return Ok(ExecResult::err(e.2, 1));
                 }
                 ting_skills::intelligible(&mut v);
-                ExecResult::ok(render(&v))
+                let mut result = ExecResult::ok(render(&v));
+                result.stderr = ting_skills::structure::diagnostics(&v).into();
+                result
+            }
+            Err(e) if e.1 == "structure" => {
+                let mut v: Value = serde_json::from_str(&e.2).unwrap_or_default();
+                v.as_object_mut().unwrap().remove("committed");
+                ExecResult::err(
+                    if args.json {
+                        format!("{v}\n")
+                    } else {
+                        ting_skills::structure::diagnostics(&v)
+                    },
+                    1,
+                )
             }
             Err(e) => ExecResult::err(format!("ting: {}\n", e.2), 1),
         })
@@ -210,18 +227,24 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
     {
         stderr = format!("{reason} No changes committed.\n");
     }
-    for warning in
-        fs.0.lock()
-            .map_err(|_| unavailable())?
-            .warnings
-            .borrow()
-            .iter()
-    {
+    let mut tree = fs.0.lock().map_err(|_| unavailable())?;
+    for warning in tree.warnings.borrow().iter() {
         stderr.push_str(&format!("Warning: {warning}\n"));
     }
-    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    let mut out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
     if r.exit_code != 0 {
+        if !tree.actions.is_empty() || tree.staged.keys().any(|p| !virtual_path(p)) {
+            out["committed"] = json!(false);
+        }
         return Ok(out);
     }
-    fs.0.lock().map_err(|_| unavailable())?.finish(req, out)
+    tree.finish(req, out.clone()).map_err(|mut e| {
+        if e.1 == "structure" {
+            let mut report: Value = serde_json::from_str(&e.2).unwrap_or_default();
+            report["stdout"] = out["stdout"].clone();
+            report["stderr"] = out["stderr"].clone();
+            e.2 = report.to_string();
+        }
+        e
+    })
 }

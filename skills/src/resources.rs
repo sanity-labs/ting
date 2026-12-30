@@ -75,6 +75,21 @@ pub enum History {
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Discover types and templates, inspect a path, validate or create resources
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "See ting skill structure for usage, ting skill structure-rules for schemas and ting skill structure-templates for scaffolding."
+    )]
+    Structure {
+        /// Absolute path or resource ID, optionally ting-qualified
+        target: Option<String>,
+        /// Print the matched file's JSON Schema
+        #[arg(long, requires = "target")]
+        #[serde(default)]
+        schema: bool,
+        #[command(subcommand)]
+        query: Option<crate::structure::Query>,
+    },
     /// Inspect resource metadata or update custom fields
     Meta {
         /// Absolute path or resource ID, optionally qualified with a ting slug or ID
@@ -131,6 +146,10 @@ pub enum Action {
 impl Action {
     pub fn target(&self) -> Option<&str> {
         match self {
+            Self::Structure { query, target, .. } => match query {
+                Some(crate::structure::Query::Create { target, .. }) => Some(target),
+                _ => target.as_deref(),
+            },
             Self::History { query, target, .. } => match query {
                 Some(History::Show { target, .. }) => Some(target),
                 Some(History::Changed(range) | History::Diff(range)) => Some(&range.glob),
@@ -222,6 +241,9 @@ fn workflow_line(r: &Value) -> String {
 }
 
 pub fn render(v: &Value) -> String {
+    if v["structure"].is_string() {
+        return crate::structure::render(v);
+    }
     if v["type"] == "task" {
         return workflow_line(v);
     }

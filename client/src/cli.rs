@@ -184,7 +184,8 @@ fn scoped(cmd: clap::Command) -> clap::Command {
 
 impl Cli {
     pub fn parse_host() -> (Self, Option<String>) {
-        let matches = Self::command().get_matches();
+        let matches = Self::command()
+            .get_matches_from(ting_skills::structure::arguments(std::env::args_os()));
         let mut leaf = &matches;
         while let Some((_, child)) = leaf.subcommand() {
             leaf = child;

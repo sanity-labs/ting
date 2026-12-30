@@ -52,9 +52,15 @@ fn documented_examples_parse() {
                 shell = line == "```sh";
             } else if shell && line.split_whitespace().next() == Some(binary) {
                 let mut argv = shlex::split(line).expect("Unbalanced shell quoting");
-                if let Some(i) = argv.iter().position(|s| s == "<" || s == "|") {
+                if let Some(i) = argv.iter().position(|s| s == "<" || s == "<<" || s == "|") {
                     argv.truncate(i);
                 }
+                let args = argv.into_iter().map(std::ffi::OsString::from);
+                let argv = if binary == "ting" {
+                    ting_skills::structure::arguments(args)
+                } else {
+                    args.collect()
+                };
                 if let Err(error) = Cli::try_parse_from(argv) {
                     panic!("{name} example {line}\n{error}");
                 }

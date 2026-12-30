@@ -1,13 +1,13 @@
 //! Workflow changes and messages share the ordered effect list of an execution.
 use super::*;
 use commit::Effect;
-use ting_skills::workflow::{StartOptions, Workflow};
+use ting_skills::workflow::{StartOptions, TASK, TYPES, Workflow};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Record {
     id: String,
     // Only new workflows may insert the first version of an ID.
-    initial: bool,
+    start_kind: Option<String>,
     resource: String,
     creator: String,
     created: i64,
@@ -21,10 +21,14 @@ const CURRENT: &str = "SELECT id,resource,creator,created_ms,updated_ms,state,as
                         FROM workflow_versions WHERE next_seq IS NULL";
 
 impl Record {
+    pub(super) fn start_target(&self) -> Option<(&str, &str)> {
+        Some((&self.resource, self.start_kind.as_deref()?))
+    }
+
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
             id: r.get(0)?,
-            initial: false,
+            start_kind: None,
             resource: r.get(1)?,
             creator: r.get(2)?,
             created: r.get(3)?,
@@ -52,7 +56,7 @@ impl Record {
 
     pub fn value(&self, t: &Tree, path: &str) -> Value {
         json!({"ting":t.ting,"id":self.id,"reference":format!("{}:{}",t.ting,self.id),
-            "type":"task","resource":self.resource,"path":path,"description":self.description,
+            "type":TASK,"resource":self.resource,"path":path,"description":self.description,
             "state":self.state,"assignee":self.assignee.as_ref().filter(|a|t.visible(a)),
             "creator":t.visible(&self.creator).then_some(&self.creator),
             "created_ms":self.created,"updated_ms":self.updated})
@@ -78,7 +82,7 @@ impl Record {
             )?
             .query_row([&self.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if previous.is_some() == self.initial {
+        if previous.is_some() == self.start_kind.is_some() {
             return Err(conflict("Workflow ID conflict. Retry"));
         }
         let kind = match self.state.as_str() {
@@ -242,8 +246,12 @@ impl Tree {
             state,
             claim,
         } = options;
-        if kind.as_deref().is_some_and(|k| k != "task") {
-            return Err(invalid("Expected workflow type task"));
+        let kind = kind.unwrap_or_else(|| TASK.into());
+        if !TYPES.contains(&kind.as_str()) {
+            return Err(invalid(format!(
+                "Expected workflow type {}",
+                TYPES.join(", ")
+            )));
         }
         if claim && (assign.is_some() || state.is_some()) {
             return Err(invalid("claim conflicts with assign and state"));
@@ -272,7 +280,7 @@ impl Tree {
         };
         let record = Record {
             id: id("wf-", 8),
-            initial: true,
+            start_kind: Some(kind),
             resource: resource.id.clone(),
             creator: self.actor.clone(),
             created: self.at,
@@ -358,7 +366,7 @@ impl Tree {
         if new == old {
             return Ok(old.value(self, &p));
         }
-        new.initial = false;
+        new.start_kind = None;
         new.updated = self.at;
         self.stage_work(new, &p)
     }

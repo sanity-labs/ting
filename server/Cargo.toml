@@ -30,5 +30,10 @@ tempfile = "3"
 fs2 = "0.4"
 tokio-stream = "0.1"
 
+regex = "1"
+regex-syntax = "0.8"
+serde_norway = "0.9"
+jsonschema = { version = "0.60", default-features = false }
+
 [dev-dependencies]
 shlex.workspace=true

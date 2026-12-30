@@ -286,6 +286,18 @@ fn display(v: &Value) {
 }
 fn main() -> Result<()> {
     let (cli, host_ting) = Cli::parse_host();
+    let json = cli.json;
+    let result = run(cli, host_ting);
+    if let Err(e) = &result
+        && let Some(err) = e.downcast_ref::<http::HttpError>()
+        && err.kind == "structure"
+    {
+        resources::reject(&err.details, json);
+    }
+    result
+}
+
+fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
     match cli.cmd {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(topic, cli.json)?),
         Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
@@ -607,6 +619,9 @@ fn main() -> Result<()> {
         if !client.harness.is_empty() {
             out["harness"] = json!(client.harness)
         }
+    }
+    if !cli.json {
+        eprint!("{}", ting_skills::structure::diagnostics(&out));
     }
     if cli.json {
         println!("{out}")

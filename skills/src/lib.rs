@@ -39,6 +39,9 @@ macro_rules! topics {
 topics! {
     Start => "start",
     Resources => "resources",
+    Structure => "structure",
+    StructureRules => "structure-rules",
+    StructureTemplates => "structure-templates",
     History => "history",
     Workflow => "workflow",
     Send => "send",
@@ -71,8 +74,22 @@ impl Audience {
         use Topic::*;
         match self {
             Self::Client => &[
-                Start, Resources, Workflow, History, Send, Messages, Feed, Connect, Tings,
-                Identity, Restricted, Api, Live,
+                Start,
+                Resources,
+                Structure,
+                StructureRules,
+                StructureTemplates,
+                Workflow,
+                History,
+                Send,
+                Messages,
+                Feed,
+                Connect,
+                Tings,
+                Identity,
+                Restricted,
+                Api,
+                Live,
             ],
             Self::Server => &[Admin, Api, Live, Messages, Restricted],
         }
@@ -107,8 +124,14 @@ impl Audience {
             out.write_all(topic.markdown().as_bytes())
         } else {
             writeln!(out, "{}", self.intro())?;
+            let width = self
+                .topics()
+                .iter()
+                .map(|t| t.name().len())
+                .max()
+                .unwrap_or(0);
             for topic in self.topics() {
-                writeln!(out, "  {:12} {}", topic.name(), topic.title())?;
+                writeln!(out, "  {:width$}  {}", topic.name(), topic.title())?;
             }
             Ok(())
         }
@@ -149,6 +172,7 @@ impl Topic {
 }
 
 pub mod resources;
+pub mod structure;
 pub mod workflow;
 
 pub fn welcome(s: &str) -> Result<(), &'static str> {

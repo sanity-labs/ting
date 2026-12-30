@@ -4,6 +4,13 @@ One active workflow per resource. A board can be a directory. Use `create`
 with piped text or a heredoc for a new file. Use `start` on an existing file,
 folder or resource ID. Both default to `--type task` and `pending`.
 
+Check `ting structure /guide.md` even for a proposed path. Without a
+structure any stored file or folder can host a task. With a structure,
+both commands require `task` in that exact target’s `workflows` list
+(`$workflows: [task]`). A folder’s list covers only the folder. Ting
+checks the final path at commit. Later rule changes leave existing work
+intact. See `ting skill structure`.
+
 ```sh
 ting exec 'mkdir -p /tasks'
 ting workflow create /tasks/check.md < brief.md
@@ -32,7 +39,8 @@ the current values. In-progress work requires an assignee. `completed` and
 `cancelled` freeze the workflow and free the resource. `list --all` includes
 past work. Finish active work before deleting or archiving the resource.
 
-Use `ting meta` for the active workflow. Address messages to the resource.
+Use `ting meta` for the active workflow. Send messages to the resource
+only if it accepts them.
 Assignees receive events through the handoff or terminal event. See `ting
 feed show 421 --subscriptions` for the `system` reason. In `ting exec` use
 `set -e` to abort a batch on the first failed command.

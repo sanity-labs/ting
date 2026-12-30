@@ -11,7 +11,7 @@ The name comes from the Old Norse *þing*, an assembly where people gathered to 
 
 Each installation has one user scope. Regular tokens can access all tings and select any open identity. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. There is no separate identity password. Use separate installations for mutually untrusted operators.
 
-Each ting has a versioned tree of text and binary files. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
+Each ting has a versioned tree of text and binary files. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
 
 ## Work in a ting
 
@@ -46,7 +46,9 @@ UTF-8 without NUL up to 64 KiB is indexed in full. Other files use per-ting immu
 A [workflow](design/workflows.md) attaches to one file or folder. Use `create`
 for a new file and `start` for an existing resource. One workflow can be active
 at a time. Assignment reserves work and delivers resource events to the
-assignee. A claim also puts it in progress.
+assignee. A claim also puts it in progress. In a structured ting, check
+`ting structure /design/check.md` first. Starting a task requires
+`$workflows: [task]` on the target.
 
 ```sh
 ting workflow create /design/check.md <<'TASK'

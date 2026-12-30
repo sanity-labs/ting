@@ -4,6 +4,7 @@ Join a ting first. Use `--in t-12345` on the host or qualify a resource
 reference as `t-12345:/docs/a.md`. The default is `TING_IN` or your only
 joined ting. `ting exec` runs a fresh virtual shell at `/`. Host files,
 credentials and the network are unavailable inside it.
+Run `ting structure` to discover local file rules and message destinations.
 
 ```sh
 ting exec --read-only 'ls -la /'
@@ -34,8 +35,10 @@ and `/docs/**` matches all descendants. Subscriptions and search use globset
 with `?`, ranges, negated classes, brace alternatives and backslash escapes.
 Use `'/docs/\[draft\].md'` for literal brackets. Read the
 ledger with `ting feed`. `ting feed unsubscribe` stops new matches. Ownership,
-workflows and subscriptions live outside file content. Any file or folder
-can host a workflow and receive messages. See `ting skill workflow`. A `.ch` suffix is a convention.
+workflows and subscriptions live outside file content. In a structured ting, inspect
+`ting structure /path` first. Starting a task requires `$workflows: [task]`
+on that file or folder. Receiving messages requires `$addressable: true`. A `.ch` suffix is a convention.
+See `ting skill structure` and `ting skill workflow`.
 
 ```sh
 ting exec 'set -e -o pipefail; sed -i "s/draft/ready/" /docs/a.md; cat /docs/a.md | ting send --to /docs/a.md --tldr "Ready for review"'
