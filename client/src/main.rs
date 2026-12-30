@@ -601,6 +601,14 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             let target = if let Some(r) = reply {
                 let r = resolve(r)?;
                 let (ting_id, _) = qualified(&r)?;
+                if let Some(chosen) = &ting {
+                    ensure!(
+                        chosen == ting_id
+                            || resources::canonical(&client, checked_ting(chosen)?)?
+                                == resources::canonical(&client, ting_id)?,
+                        "--in {chosen} does not match the ting of the reply ({ting_id})"
+                    );
+                }
                 b["reply_to"] = json!(r);
                 ting_path(ting_id)?
             } else {
