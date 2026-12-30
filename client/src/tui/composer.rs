@@ -184,14 +184,21 @@ impl Composer {
         self.touch();
     }
 
-    pub fn vertical(&mut self, down: bool) {
+    /// Move cursor up/down between draft lines. Returns `true` if the cursor
+    /// actually changed lines, or `false` if it was already on the first/last line.
+    pub fn vertical(&mut self, down: bool) -> bool {
+        let before = self.area.cursor().0;
         self.area.cancel_selection();
         self.area.move_cursor(if down {
             CursorMove::Down
         } else {
             CursorMove::Up
         });
-        self.touch();
+        let moved = self.area.cursor().0 != before;
+        if moved {
+            self.touch();
+        }
+        moved
     }
 
     #[allow(dead_code)]

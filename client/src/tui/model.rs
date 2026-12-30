@@ -161,6 +161,7 @@ pub struct ResourceRow {
     pub format: Option<String>,
     pub storage: Option<String>,
     pub owner: Option<String>,
+    pub revision: Option<i64>,
     pub updated_ms: Option<i64>,
     /// Populated by the File view (`include: ["content"]`).
     pub content: Option<String>,
@@ -207,6 +208,10 @@ impl ResourceRow {
             format: v["format"].as_str().map(sanitize_inline),
             storage: v["storage"].as_str().map(sanitize_inline),
             owner: v["owner"].as_str().map(sanitize_inline),
+            revision: v
+                .get("revision")
+                .and_then(Value::as_i64)
+                .or_else(|| v["updated_ms"].as_i64()),
             updated_ms: v["updated_ms"].as_i64(),
             content: v["content"].as_str().map(sanitize_multiline),
         })

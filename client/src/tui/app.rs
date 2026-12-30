@@ -176,10 +176,52 @@ pub struct Draft {
     pub sending: bool,
 }
 
+const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const LOADING_DELAY: Duration = Duration::from_secs(1);
+const NOTICE_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Debug)]
+struct CachedChat {
+    chat: crate::tui::model::ChatState,
+    scroll: ChatScroll,
+    last_viewed: Instant,
+    approx_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CachedFile {
+    file: crate::tui::model::FileState,
+    scroll: FileScroll,
+    last_viewed: Instant,
+    approx_bytes: usize,
+}
+
+fn approx_chat_bytes(chat: &crate::tui::model::ChatState) -> usize {
+    let mut bytes = 256usize;
+    for m in &chat.messages {
+        bytes += m.tldr.len()
+            + m.body.as_deref().map_or(0, str::len)
+            + m.sender.len()
+            + m.sender_name.as_deref().map_or(0, str::len)
+            + 96;
+    }
+    bytes
+}
+
+fn approx_file_bytes(file: &crate::tui::model::FileState) -> usize {
+    let mut bytes = 256usize;
+    if let Some(res) = &file.resource {
+        bytes += res.path.len() + res.id.len() + res.content.as_deref().map_or(0, str::len) + 128;
+    }
+    bytes
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,
     pub is_error: bool,
+    pub expires_at: Option<Instant>,
 }
 
 pub struct App {
@@ -207,11 +249,17 @@ pub struct App {
     pub tree_viewport_height: usize,
 
     pub focus: Focus,
+    pub header_selected: bool,
     pub canvas_target: NodeTarget,
     pub canvas_view: CanvasView,
+    pub preferred_view: CanvasView,
     pub canvas_follow_at: Option<Instant>,
     pub chat_scroll: ChatScroll,
     pub file_scroll: FileScroll,
+    chat_cache: HashMap<(String, String), CachedChat>,
+    file_cache: HashMap<(String, String), CachedFile>,
+    pub chat_loading_since: Option<Instant>,
+    pub file_loading_since: Option<Instant>,
 
     pub composer: Composer,
     pub drafts: HashMap<(String, String), Draft>,
@@ -269,11 +317,17 @@ impl App {
             tree_scroll: 0,
             tree_viewport_height: 20,
             focus: Focus::Tree,
+            header_selected: false,
             canvas_target: NodeTarget::root(),
             canvas_view: CanvasView::Chat,
+            preferred_view: CanvasView::File,
             canvas_follow_at: None,
             chat_scroll: ChatScroll::default(),
             file_scroll: FileScroll::default(),
+            chat_cache: HashMap::new(),
+            file_cache: HashMap::new(),
+            chat_loading_since: Some(Instant::now()),
+            file_loading_since: None,
             composer,
             drafts: HashMap::new(),
             notice: None,
@@ -452,6 +506,27 @@ impl App {
         {
             self.older_retry_at = None;
         }
+        if let Some(ref notice) = self.notice
+            && let Some(exp) = notice.expires_at
+            && now >= exp
+        {
+            self.notice = None;
+            changed = true;
+        }
+        if let Some(since) = self.chat_loading_since
+            && !self.model.chat.loaded
+            && self.model.chat.error.is_none()
+            && now >= since + LOADING_DELAY
+        {
+            changed = true;
+        }
+        if let Some(since) = self.file_loading_since
+            && !self.model.file.loaded
+            && self.model.file.error.is_none()
+            && now >= since + LOADING_DELAY
+        {
+            changed = true;
+        }
         if self.maybe_request_older_messages() {
             changed = true;
         }
@@ -463,10 +538,47 @@ impl App {
             Some(Overlay::QuickOpen(s)) => s.search_debounce_at,
             _ => None,
         };
-        [self.canvas_follow_at, search_at, self.view_retry_at]
-            .into_iter()
-            .flatten()
-            .min()
+        let notice_at = self.notice.as_ref().and_then(|n| n.expires_at);
+        let chat_load_at = if !self.model.chat.loaded && self.model.chat.error.is_none() {
+            self.chat_loading_since.map(|t| t + LOADING_DELAY)
+        } else {
+            None
+        };
+        let file_load_at = if self.canvas_view == CanvasView::File
+            && !self.model.file.loaded
+            && self.model.file.error.is_none()
+        {
+            self.file_loading_since.map(|t| t + LOADING_DELAY)
+        } else {
+            None
+        };
+        [
+            self.canvas_follow_at,
+            search_at,
+            self.view_retry_at,
+            notice_at,
+            chat_load_at,
+            file_load_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn show_chat_loading(&self, now: Instant) -> bool {
+        !self.model.chat.loaded
+            && self.model.chat.error.is_none()
+            && self
+                .chat_loading_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= LOADING_DELAY)
+    }
+
+    pub fn show_file_loading(&self, now: Instant) -> bool {
+        !self.model.file.loaded
+            && self.model.file.error.is_none()
+            && self
+                .file_loading_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= LOADING_DELAY)
     }
 
     // ── Network events ───────────────────────────────────────────────────────
@@ -495,12 +607,14 @@ impl App {
                     self.notice = Some(Notice {
                         text: msg,
                         is_error: true,
+                        expires_at: None,
                     });
                 }
                 IdentityCheck::Error(msg) => {
                     self.notice = Some(Notice {
                         text: msg,
                         is_error: true,
+                        expires_at: None,
                     });
                     // Kick off live socket so reconnect loop runs; LiveConnected will re-check status.
                     self.sync_views();
@@ -528,6 +642,7 @@ impl App {
                         self.notice = Some(Notice {
                             text: format!("Registration failed: {err}"),
                             is_error: true,
+                            expires_at: None,
                         });
                     }
                 }
@@ -550,6 +665,7 @@ impl App {
                 self.notice = Some(Notice {
                     text: msg,
                     is_error: true,
+                    expires_at: None,
                 });
             }
             NetEvent::LiveBatch {
@@ -570,6 +686,7 @@ impl App {
                     self.notice = Some(Notice {
                         text: format!("Warning: {w}"),
                         is_error: false,
+                        expires_at: Some(Instant::now() + NOTICE_TTL),
                     });
                 }
                 // Decide per view: the server keeps unchanged views open across
@@ -591,8 +708,40 @@ impl App {
                         }
                     })
                     .collect();
+                // Invalidate cached chats/files for any deleted resources or closed views.
+                if let Some(tid) = self.active_ting.clone() {
+                    for change in &filtered {
+                        if let Some(removed) = change.get("remove").and_then(|v| v.as_array()) {
+                            for item in removed {
+                                if let Some(rid) = item.as_str() {
+                                    let path = self
+                                        .model
+                                        .find_resource_by_id(rid)
+                                        .map(|r| r.path.clone())
+                                        .unwrap_or_default();
+                                    self.invalidate_node_cache(&tid, rid, &path);
+                                }
+                            }
+                        }
+                        if let Some(closed) = change.get("closed").and_then(|v| v.as_str())
+                            && let Some(view_id) = change.get("view").and_then(|v| v.as_str())
+                        {
+                            self.chat_cache.remove(&(tid.clone(), view_id.to_owned()));
+                            self.file_cache.remove(&(tid.clone(), view_id.to_owned()));
+                            if closed == "forbidden" || closed == "unauthorized" {
+                                self.invalidate_ting_cache(&tid);
+                            }
+                        }
+                    }
+                }
                 let active_chat_id = self.canvas_target.chat_view_id();
                 let effect = self.model.apply_changes(&filtered, &active_chat_id);
+                if self.model.chat.loaded {
+                    self.chat_loading_since = None;
+                }
+                if self.model.file.loaded {
+                    self.file_loading_since = None;
+                }
                 if !effect.transient_closed_views.is_empty() {
                     self.transient_closed_views
                         .extend(effect.transient_closed_views);
@@ -618,6 +767,7 @@ impl App {
                 self.notice = Some(Notice {
                     text: message,
                     is_error: true,
+                    expires_at: None,
                 });
             }
             NetEvent::JoinedTing { ting_id, result } => {
@@ -632,6 +782,7 @@ impl App {
                         self.notice = Some(Notice {
                             text: format!("Join failed: {err}"),
                             is_error: true,
+                            expires_at: None,
                         });
                     }
                 }
@@ -676,6 +827,7 @@ impl App {
                         self.notice = Some(Notice {
                             text: format!("Send failed: {reason}"),
                             is_error: true,
+                            expires_at: None,
                         });
                     }
                 }
@@ -711,6 +863,7 @@ impl App {
                         self.notice = Some(Notice {
                             text: format!("Older messages: {err}"),
                             is_error: true,
+                            expires_at: None,
                         });
                     }
                 }
@@ -721,6 +874,7 @@ impl App {
                     self.notice = Some(Notice {
                         text: msg.clone(),
                         is_error: true,
+                        expires_at: None,
                     });
                 }
                 self.lease = Some(status);
@@ -782,6 +936,7 @@ impl App {
                 self.notice = Some(Notice {
                     text: format!("Warning: {w}"),
                     is_error: false,
+                    expires_at: Some(Instant::now() + NOTICE_TTL),
                 });
             }
         }
@@ -813,6 +968,7 @@ impl App {
                 self.notice = Some(Notice {
                     text: format!("Unknown ting: {req}"),
                     is_error: true,
+                    expires_at: None,
                 });
                 if self.overlay.is_none() {
                     self.overlay = Some(Overlay::TingPicker(TingPickerState { selected: 0 }));
@@ -840,8 +996,11 @@ impl App {
             self.sync_views();
             return;
         }
-        // Preserve any draft being typed in the outgoing ting.
+        // Preserve any draft and loaded views in the outgoing ting.
         self.sync_active_draft();
+        let now = Instant::now();
+        self.stash_current_views(now);
+        self.prune_caches(now);
 
         self.model.clear_ting_data();
         self.active_ting = Some(ting_id);
@@ -852,13 +1011,29 @@ impl App {
         self.selected_id = None;
         self.tree_scroll = 0;
         self.focus = Focus::Tree;
+        self.header_selected = false;
         self.canvas_target = NodeTarget::root();
         self.canvas_view = CanvasView::Chat;
         self.canvas_follow_at = None;
-        self.chat_scroll.reset();
         self.file_scroll.reset();
-        self.model.chat.reset(self.canvas_target.chat_view_id());
         self.model.file.reset(self.canvas_target.file_view_id());
+        self.file_loading_since = None;
+        let root_chat_id = self.canvas_target.chat_view_id();
+        if let Some(tid) = self.active_ting.as_ref()
+            && let Some(c) = self
+                .chat_cache
+                .get_mut(&(tid.clone(), root_chat_id.clone()))
+            && now.saturating_duration_since(c.last_viewed) < CACHE_TTL
+        {
+            c.last_viewed = now;
+            self.model.chat = c.chat.clone();
+            self.chat_scroll = c.scroll.clone();
+            self.chat_loading_since = None;
+        } else {
+            self.chat_scroll.reset();
+            self.model.chat.reset(root_chat_id);
+            self.chat_loading_since = Some(now);
+        }
         self.load_active_draft();
         self.names_index.clear();
         self.names_pending.clear();
@@ -975,30 +1150,25 @@ impl App {
             return;
         }
 
-        // Global Shift+Left / Shift+Right switch Chat / File from either pane.
+        // Global Shift+Up / Shift+Down step through visible tree rows from
+        // anywhere (including canvas and composer), keeping focus and preferred view.
         if key.modifiers == KeyModifiers::SHIFT {
             match key.code {
-                KeyCode::Left => {
-                    self.set_canvas_view(CanvasView::Chat);
+                KeyCode::Up => {
+                    self.step_tree_from_anywhere(-1, now);
                     return;
                 }
-                KeyCode::Right => {
-                    self.set_canvas_view(CanvasView::File);
+                KeyCode::Down => {
+                    self.step_tree_from_anywhere(1, now);
                     return;
                 }
                 _ => {}
             }
         }
 
-        // Tab flips between tree and canvas.
+        // Tab switches Chat / File for the current node from either pane.
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            if self.focus == Focus::Tree {
-                self.canvas_follow_at = None;
-                self.open_selected_in_canvas();
-                self.focus = Focus::Canvas;
-            } else {
-                self.focus = Focus::Tree;
-            }
+            self.toggle_canvas_view();
             return;
         }
 
@@ -1277,6 +1447,7 @@ impl App {
                 self.notice = Some(Notice {
                     text: "Unregistered identity · browsing read-only".to_owned(),
                     is_error: false,
+                    expires_at: Some(Instant::now() + NOTICE_TTL),
                 });
                 if self.active_ting.is_none()
                     && let Some(sel) = self.requested_ting.clone()
@@ -1482,7 +1653,6 @@ impl App {
         match self.canvas_view {
             CanvasView::Chat => {
                 let page = self.chat_scroll.viewport_height.saturating_sub(2).max(1) as isize;
-                let half = (page / 2).max(1);
                 match (key.code, key.modifiers) {
                     (KeyCode::PageUp, KeyModifiers::NONE) => {
                         self.chat_scroll.scroll_lines(-page);
@@ -1490,14 +1660,6 @@ impl App {
                     }
                     (KeyCode::PageDown, KeyModifiers::NONE) => {
                         self.chat_scroll.scroll_lines(page);
-                        true
-                    }
-                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                        self.chat_scroll.scroll_lines(-half);
-                        true
-                    }
-                    (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                        self.chat_scroll.scroll_lines(half);
                         true
                     }
                     (KeyCode::Home, KeyModifiers::CONTROL) => {
@@ -1513,7 +1675,6 @@ impl App {
             }
             CanvasView::File => {
                 let page = self.file_scroll.viewport_height.saturating_sub(2).max(1) as isize;
-                let half = (page / 2).max(1);
                 match (key.code, key.modifiers) {
                     (KeyCode::PageUp, KeyModifiers::NONE) => {
                         self.file_scroll.scroll_by(-page);
@@ -1521,14 +1682,6 @@ impl App {
                     }
                     (KeyCode::PageDown, KeyModifiers::NONE) => {
                         self.file_scroll.scroll_by(page);
-                        true
-                    }
-                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                        self.file_scroll.scroll_by(-half);
-                        true
-                    }
-                    (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                        self.file_scroll.scroll_by(half);
                         true
                     }
                     (KeyCode::Home, KeyModifiers::CONTROL) => {
@@ -1549,34 +1702,50 @@ impl App {
         if key.modifiers != KeyModifiers::NONE && key.modifiers != KeyModifiers::SHIFT {
             return;
         }
-        match key.code {
-            KeyCode::Char('q') => {
+        if self.header_selected {
+            match key.code {
+                KeyCode::Char('q') => self.quit = true,
+                KeyCode::Char('/') => {
+                    self.header_selected = false;
+                    self.open_quick_open();
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Esc => {
+                    self.header_selected = false;
+                }
+                KeyCode::Enter => {
+                    self.header_selected = false;
+                    self.open_ting_picker();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('q'), KeyModifiers::NONE) => {
                 self.quit = true;
             }
-            KeyCode::Char('/') => {
+            (KeyCode::Char('/'), _) => {
                 self.open_quick_open();
             }
-            KeyCode::Char('[') => {
-                self.set_canvas_view(CanvasView::Chat);
-            }
-            KeyCode::Char(']') => {
-                self.set_canvas_view(CanvasView::File);
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
+            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => {
                 self.pending_select = None;
-                self.move_selection(-1, now);
+                if self.selected_index == 0 {
+                    self.header_selected = true;
+                } else {
+                    self.move_selection(-1, now);
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
                 self.pending_select = None;
                 self.move_selection(1, now);
             }
-            KeyCode::Home => {
+            (KeyCode::Home, KeyModifiers::NONE) => {
                 self.pending_select = None;
                 if !self.tree_rows.is_empty() && self.selected_index != 0 {
                     self.select_index(0, now);
                 }
             }
-            KeyCode::End => {
+            (KeyCode::End, KeyModifiers::NONE) => {
                 self.pending_select = None;
                 if let Some(last) = self.last_selectable_index()
                     && self.selected_index != last
@@ -1584,18 +1753,28 @@ impl App {
                     self.select_index(last, now);
                 }
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            (KeyCode::Right | KeyCode::Char('l'), KeyModifiers::NONE) => {
                 self.pending_select = None;
                 self.tree_expand_or_enter(now);
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            (KeyCode::Left | KeyCode::Char('h'), KeyModifiers::NONE) => {
                 self.pending_select = None;
                 self.tree_collapse_or_parent(now);
             }
-            KeyCode::Enter => {
+            (KeyCode::Enter, KeyModifiers::SHIFT) | (KeyCode::Char('c'), KeyModifiers::NONE) => {
+                self.pending_select = None;
+                self.canvas_follow_at = None;
+                self.preferred_view = CanvasView::Chat;
+                self.open_selected_in_canvas_with_view(Some(CanvasView::Chat));
+                self.focus = Focus::Canvas;
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
                 self.pending_select = None;
                 self.canvas_follow_at = None;
                 self.open_selected_in_canvas();
+                if self.canvas_target.kind == ResourceKind::File {
+                    self.preferred_view = self.canvas_view;
+                }
                 self.focus = Focus::Canvas;
             }
             _ => {}
@@ -1604,11 +1783,9 @@ impl App {
 
     fn on_canvas_key(&mut self, key: KeyEvent) {
         if !self.composer_active() {
-            // Outside a text field: `[` / `]` switch views, `/` opens Quick open
-            // in File view, j/k/arrows/Home/End scroll.
+            // Outside a text field: `/` opens Quick open in File view,
+            // j/k/arrows/Home/End scroll.
             match (key.code, key.modifiers) {
-                (KeyCode::Char('['), KeyModifiers::NONE) => self.set_canvas_view(CanvasView::Chat),
-                (KeyCode::Char(']'), KeyModifiers::NONE) => self.set_canvas_view(CanvasView::File),
                 (KeyCode::Char('/'), KeyModifiers::NONE)
                     if self.canvas_view == CanvasView::File =>
                 {
@@ -1652,8 +1829,16 @@ impl App {
                 self.sync_active_draft();
                 self.clear_transient_notice();
             }
-            (KeyCode::Up, KeyModifiers::NONE) => self.composer.vertical(false),
-            (KeyCode::Down, KeyModifiers::NONE) => self.composer.vertical(true),
+            (KeyCode::Up, KeyModifiers::NONE) => {
+                if !self.composer.vertical(false) {
+                    self.chat_scroll.scroll_lines(-1);
+                }
+            }
+            (KeyCode::Down, KeyModifiers::NONE) => {
+                if !self.composer.vertical(true) {
+                    self.chat_scroll.scroll_lines(1);
+                }
+            }
             (KeyCode::Left, KeyModifiers::NONE) => self.composer.left(),
             (KeyCode::Right, KeyModifiers::NONE) => self.composer.right(),
             (KeyCode::Home, KeyModifiers::NONE) => self.composer.home(),
@@ -1677,22 +1862,45 @@ impl App {
         }
     }
 
-    fn set_canvas_view(&mut self, view: CanvasView) {
+    fn toggle_canvas_view(&mut self) {
         if self.focus == Focus::Tree {
+            self.header_selected = false;
             self.canvas_follow_at = None;
             self.open_selected_in_canvas();
-            if !self.is_wide() {
-                self.focus = Focus::Canvas;
-            }
         }
-        if view == CanvasView::File && self.canvas_target.kind == ResourceKind::Folder {
+        if self.canvas_target.kind == ResourceKind::Folder {
             // Folders have no File view.
+            return;
+        }
+        let next = match self.canvas_view {
+            CanvasView::Chat => CanvasView::File,
+            CanvasView::File => CanvasView::Chat,
+        };
+        self.canvas_view = next;
+        self.preferred_view = next;
+        self.sync_views();
+    }
+
+    fn set_canvas_view(&mut self, view: CanvasView) {
+        if view == CanvasView::File && self.canvas_target.kind == ResourceKind::Folder {
             return;
         }
         if self.canvas_view != view {
             self.canvas_view = view;
+            self.preferred_view = view;
             self.sync_views();
         }
+    }
+
+    fn step_tree_from_anywhere(&mut self, delta: isize, now: Instant) {
+        self.header_selected = false;
+        self.pending_select = None;
+        self.canvas_follow_at = None;
+        self.move_selection(delta, now);
+        // Cancel the 150 ms follow debounce and open immediately using `preferred_view`.
+        self.canvas_follow_at = None;
+        let view = self.preferred_view;
+        self.open_selected_in_canvas_with_view(Some(view));
     }
 
     fn default_view_for(kind: ResourceKind) -> CanvasView {
@@ -1807,6 +2015,10 @@ impl App {
 
     pub fn rebuild_tree_and_preserve_selection(&mut self) {
         let prev_rows = std::mem::take(&mut self.tree_rows);
+        let prev_top_path = prev_rows
+            .get(self.tree_scroll)
+            .and_then(|r| r.path())
+            .map(str::to_owned);
         let prev_idx = self.selected_index;
         let prev_id = self.selected_id.clone();
         let prev_path = self.selected_path.clone();
@@ -1881,6 +2093,19 @@ impl App {
             self.selected_id = id.clone();
             self.selected_path = path.clone();
         }
+        // Preserve the visible top row when folders above the viewport are evicted or change.
+        if let Some(top_path) = prev_top_path
+            && let Some(new_top) = self
+                .tree_rows
+                .iter()
+                .position(|r| r.path() == Some(&top_path))
+        {
+            self.tree_scroll = new_top;
+        } else if !self.tree_rows.is_empty() {
+            self.tree_scroll = self.tree_scroll.min(self.tree_rows.len() - 1);
+        } else {
+            self.tree_scroll = 0;
+        }
         self.ensure_selected_visible();
 
         // Keep canvas target's path/ID up to date if the open node moved or learned its ID.
@@ -1896,6 +2121,10 @@ impl App {
     }
 
     pub fn open_selected_in_canvas(&mut self) -> bool {
+        self.open_selected_in_canvas_with_view(None)
+    }
+
+    pub fn open_selected_in_canvas_with_view(&mut self, view_override: Option<CanvasView>) -> bool {
         let Some(TreeRow::Node {
             id,
             path,
@@ -1906,45 +2135,223 @@ impl App {
         else {
             return false;
         };
-        self.open_target_in_canvas(NodeTarget {
-            path,
-            id,
-            kind,
-            name,
-        })
+        self.open_target_in_canvas_with_view(
+            NodeTarget {
+                path,
+                id,
+                kind,
+                name,
+            },
+            view_override,
+            Instant::now(),
+        )
     }
 
     fn open_target_in_canvas(&mut self, target: NodeTarget) -> bool {
+        self.open_target_in_canvas_with_view(target, None, Instant::now())
+    }
+
+    pub fn open_target_in_canvas_with_view(
+        &mut self,
+        target: NodeTarget,
+        view_override: Option<CanvasView>,
+        now: Instant,
+    ) -> bool {
+        let desired_view = match (target.kind, view_override) {
+            (ResourceKind::Folder, _) => CanvasView::Chat,
+            (ResourceKind::File, Some(v)) => v,
+            (ResourceKind::File, None) => Self::default_view_for(target.kind),
+        };
         let same = self.canvas_target.path == target.path && self.canvas_target.id == target.id;
         if same {
+            if self.canvas_view != desired_view {
+                self.canvas_view = desired_view;
+                if self.canvas_view == CanvasView::File && !self.model.file.loaded {
+                    self.file_loading_since = Some(now);
+                }
+                self.sync_views();
+                return true;
+            }
             return false;
         }
-        // Stash current node's draft.
+        // Stash current node's draft and loaded views.
         self.sync_active_draft();
+        self.stash_current_views(now);
+        self.prune_caches(now);
 
-        let kind = target.kind;
         self.canvas_target = target;
-        self.canvas_view = Self::default_view_for(kind);
+        self.canvas_view = desired_view;
 
         // Restore destination node's draft.
         self.load_active_draft();
 
-        // Switch chat view cleanly and reset scroll to bottom.
+        let ting_id = self.active_ting.clone();
+
+        // Restore cached chat (if fresh) or reset.
         let new_view_id = self.canvas_target.chat_view_id();
         if self.model.chat.view_id != new_view_id {
-            self.model.chat.reset(new_view_id);
-            self.chat_scroll.reset();
             self.older_retry_at = None;
+            let cached = ting_id
+                .as_ref()
+                .and_then(|t| self.chat_cache.get_mut(&(t.clone(), new_view_id.clone())))
+                .filter(|c| now.saturating_duration_since(c.last_viewed) < CACHE_TTL);
+            if let Some(c) = cached {
+                c.last_viewed = now;
+                self.model.chat = c.chat.clone();
+                self.chat_scroll = c.scroll.clone();
+                self.chat_loading_since = None;
+            } else {
+                self.model.chat.reset(new_view_id);
+                self.chat_scroll.reset();
+                self.chat_loading_since = Some(now);
+            }
         }
-        // Reset file view state & scroll for the newly opened target.
+
+        // Restore cached file (if fresh and revision matches the tree row) or reset.
         let new_file_id = self.canvas_target.file_view_id();
         if self.model.file.view_id != new_file_id {
-            self.model.file.reset(new_file_id);
-            self.file_scroll.reset();
+            let tree_rev = self
+                .canvas_target
+                .id
+                .as_deref()
+                .and_then(|id| self.model.find_resource_by_id(id))
+                .or_else(|| self.model.find_resource_by_path(&self.canvas_target.path))
+                .and_then(|r| r.revision);
+            let cache_key = ting_id.as_ref().map(|t| (t.clone(), new_file_id.clone()));
+            let valid = cache_key
+                .as_ref()
+                .and_then(|k| self.file_cache.get(k))
+                .is_some_and(|c| {
+                    if now.saturating_duration_since(c.last_viewed) >= CACHE_TTL {
+                        return false;
+                    }
+                    if let (Some(tr), Some(cr)) =
+                        (tree_rev, c.file.resource.as_ref().and_then(|r| r.revision))
+                    {
+                        tr == cr
+                    } else {
+                        true
+                    }
+                });
+            if valid
+                && let Some(ref k) = cache_key
+                && let Some(c) = self.file_cache.get_mut(k)
+            {
+                c.last_viewed = now;
+                self.model.file = c.file.clone();
+                self.file_scroll = c.scroll.clone();
+                self.file_loading_since = None;
+            } else {
+                if let Some(k) = cache_key {
+                    self.file_cache.remove(&k);
+                }
+                self.model.file.reset(new_file_id);
+                self.file_scroll.reset();
+                self.file_loading_since = if self.canvas_view == CanvasView::File {
+                    Some(now)
+                } else {
+                    None
+                };
+            }
         }
         self.notice = None;
         self.sync_views();
         true
+    }
+
+    fn stash_current_views(&mut self, now: Instant) {
+        let Some(ting_id) = self.active_ting.clone() else {
+            return;
+        };
+        if self.model.chat.loaded && self.model.chat.error.is_none() {
+            let approx_bytes = approx_chat_bytes(&self.model.chat);
+            self.chat_cache.insert(
+                (ting_id.clone(), self.model.chat.view_id.clone()),
+                CachedChat {
+                    chat: self.model.chat.clone(),
+                    scroll: self.chat_scroll.clone(),
+                    last_viewed: now,
+                    approx_bytes,
+                },
+            );
+        }
+        if self.model.file.loaded && self.model.file.error.is_none() {
+            let approx_bytes = approx_file_bytes(&self.model.file);
+            self.file_cache.insert(
+                (ting_id, self.model.file.view_id.clone()),
+                CachedFile {
+                    file: self.model.file.clone(),
+                    scroll: self.file_scroll.clone(),
+                    last_viewed: now,
+                    approx_bytes,
+                },
+            );
+        }
+        self.prune_caches(now);
+    }
+
+    pub fn prune_caches(&mut self, now: Instant) {
+        self.chat_cache
+            .retain(|_, c| now.saturating_duration_since(c.last_viewed) < CACHE_TTL);
+        self.file_cache
+            .retain(|_, c| now.saturating_duration_since(c.last_viewed) < CACHE_TTL);
+        loop {
+            let total: usize = self
+                .chat_cache
+                .values()
+                .map(|c| c.approx_bytes)
+                .sum::<usize>()
+                + self
+                    .file_cache
+                    .values()
+                    .map(|c| c.approx_bytes)
+                    .sum::<usize>();
+            if total <= CACHE_MAX_BYTES {
+                break;
+            }
+            let oldest_chat = self
+                .chat_cache
+                .iter()
+                .min_by_key(|(_, c)| c.last_viewed)
+                .map(|(k, c)| (k.clone(), c.last_viewed));
+            let oldest_file = self
+                .file_cache
+                .iter()
+                .min_by_key(|(_, c)| c.last_viewed)
+                .map(|(k, c)| (k.clone(), c.last_viewed));
+            match (oldest_chat, oldest_file) {
+                (Some((ck, ct)), Some((fk, ft))) => {
+                    if ct <= ft {
+                        self.chat_cache.remove(&ck);
+                    } else {
+                        self.file_cache.remove(&fk);
+                    }
+                }
+                (Some((ck, _)), None) => {
+                    self.chat_cache.remove(&ck);
+                }
+                (None, Some((fk, _))) => {
+                    self.file_cache.remove(&fk);
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
+    pub fn invalidate_ting_cache(&mut self, ting_id: &str) {
+        self.chat_cache.retain(|(t, _), _| t != ting_id);
+        self.file_cache.retain(|(t, _), _| t != ting_id);
+    }
+
+    pub fn invalidate_node_cache(&mut self, ting_id: &str, resource_id: &str, path: &str) {
+        let chat_id = format!("chat:{resource_id}");
+        let chat_path = format!("chat:{path}");
+        let file_id = format!("file:{resource_id}");
+        let file_path = format!("file:{path}");
+        self.chat_cache.remove(&(ting_id.to_owned(), chat_id));
+        self.chat_cache.remove(&(ting_id.to_owned(), chat_path));
+        self.file_cache.remove(&(ting_id.to_owned(), file_id));
+        self.file_cache.remove(&(ting_id.to_owned(), file_path));
     }
 
     // ── Composer & sending ───────────────────────────────────────────────────
@@ -1999,6 +2406,7 @@ impl App {
             self.notice = Some(Notice {
                 text: "First line (TLDR) cannot be blank".to_owned(),
                 is_error: true,
+                expires_at: None,
             });
             return;
         }
@@ -2009,6 +2417,7 @@ impl App {
                     "First line exceeds 1,024 characters ({tldr_chars}). Keep it shorter or move detail to the body."
                 ),
                 is_error: true,
+                expires_at: None,
             });
             return;
         }
@@ -2046,6 +2455,7 @@ impl App {
         self.notice = Some(Notice {
             text: "Sending…".to_owned(),
             is_error: false,
+            expires_at: None,
         });
         self.outbound.push(NetCommand::SendMessage {
             ting_id,
@@ -2244,12 +2654,16 @@ impl App {
         }
         let mut parts = Vec::new();
         match self.focus {
+            Focus::Tree if self.header_selected => {
+                parts.push("Enter switch ting");
+                parts.push("↓ tree");
+                parts.push("? help");
+                parts.push("q quit");
+            }
             Focus::Tree => {
-                if self.is_wide() {
-                    parts.push("Tab canvas");
-                } else {
-                    parts.push("Tab / Enter open");
-                }
+                parts.push("Enter open");
+                parts.push("c chat");
+                parts.push("Tab view");
                 parts.push("Ctrl+P find");
                 parts.push("? help");
                 parts.push("q quit");
@@ -2258,7 +2672,8 @@ impl App {
                 parts.push("Esc tree");
                 if self.canvas_view == CanvasView::File {
                     parts.push("↑↓ scroll");
-                    parts.push("[ chat");
+                    parts.push("Tab chat");
+                    parts.push("Shift+↑↓ node");
                     parts.push("/ find");
                     parts.push("? help");
                 } else {
@@ -2266,10 +2681,11 @@ impl App {
                         parts.push("Enter send");
                         parts.push("Ctrl+J newline");
                     }
-                    parts.push("Ctrl+U/D scroll");
+                    parts.push("↑↓ scroll");
                     if self.canvas_target.kind == ResourceKind::File {
-                        parts.push("Shift+←→ view");
+                        parts.push("Tab file");
                     }
+                    parts.push("Shift+↑↓ node");
                 }
             }
         }
@@ -2507,20 +2923,147 @@ mod tests {
         seed_tree(&mut app);
         let t0 = Instant::now();
 
-        // On `/` (folder), Shift+Right does not switch to File view.
-        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
+        // On `/` (folder), Tab does not switch to File view.
+        app.on_key(key(KeyCode::Tab), t0);
         assert_eq!(app.canvas_view, CanvasView::Chat);
 
-        // Open `/README.md` (file): opens in File view by default; Shift+Left switches to Chat.
+        // Open `/README.md` (file): opens in File view by default; Tab toggles Chat / File.
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Down), t0);
         app.on_key(key(KeyCode::Enter), t0);
         assert_eq!(app.canvas_target.path, "/README.md");
         assert_eq!(app.canvas_view, CanvasView::File);
-        app.on_key(key_mod(KeyCode::Left, KeyModifiers::SHIFT), t0);
+        app.on_key(key(KeyCode::Tab), t0);
         assert_eq!(app.canvas_view, CanvasView::Chat);
-        app.on_key(key_mod(KeyCode::Right, KeyModifiers::SHIFT), t0);
+        app.on_key(key(KeyCode::Tab), t0);
         assert_eq!(app.canvas_view, CanvasView::File);
+    }
+
+    #[test]
+    fn new_navigation_keys_header_select_and_preferred_view() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+
+        // Moving Up from root `/` selects the ting header; Enter opens Ting picker; Down returns to root.
+        assert_eq!(app.selected_index, 0);
+        assert!(!app.header_selected);
+        app.on_key(key(KeyCode::Up), t0);
+        assert!(app.header_selected);
+        app.on_key(key(KeyCode::Down), t0);
+        assert!(!app.header_selected);
+        app.on_key(key(KeyCode::Up), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert!(matches!(app.overlay, Some(Overlay::TingPicker(_))));
+        app.on_key(key(KeyCode::Esc), t0);
+        assert!(app.overlay.is_none());
+
+        // `c` in the tree on `/README.md` opens Chat directly and sets preferred_view = Chat.
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Down), t0);
+        assert_eq!(app.selected_path, "/README.md");
+        app.on_key(key(KeyCode::Char('c')), t0);
+        assert_eq!(app.focus, Focus::Canvas);
+        assert_eq!(app.canvas_target.path, "/README.md");
+        assert_eq!(app.canvas_view, CanvasView::Chat);
+        assert_eq!(app.preferred_view, CanvasView::Chat);
+
+        // Switch to File with Tab, then Shift+Up to `/design` (folder -> Chat) and Shift+Down back to `/README.md` (remembers File!).
+        app.on_key(key(KeyCode::Tab), t0);
+        assert_eq!(app.canvas_view, CanvasView::File);
+        assert_eq!(app.preferred_view, CanvasView::File);
+        app.on_key(key_mod(KeyCode::Up, KeyModifiers::SHIFT), t0);
+        assert_eq!(app.focus, Focus::Canvas);
+        assert_eq!(app.canvas_target.path, "/design");
+        assert_eq!(app.canvas_view, CanvasView::Chat);
+        assert_eq!(app.preferred_view, CanvasView::File);
+        app.on_key(key_mod(KeyCode::Down, KeyModifiers::SHIFT), t0);
+        assert_eq!(app.focus, Focus::Canvas);
+        assert_eq!(app.canvas_target.path, "/README.md");
+        assert_eq!(app.canvas_view, CanvasView::File);
+    }
+
+    #[test]
+    fn view_cache_restores_content_and_scroll_and_expires_after_30m() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+
+        // Open `/README.md` and deliver a file snapshot, then scroll down.
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Down), t0);
+        app.open_target_in_canvas_with_view(
+            NodeTarget {
+                path: "/README.md".into(),
+                id: Some("res-readme".into()),
+                kind: ResourceKind::File,
+                name: "README.md".into(),
+            },
+            None,
+            t0,
+        );
+        let file_vid = app.canvas_target.file_view_id();
+        app.model.file.loaded = true;
+        app.model.file.resource = Some(crate::tui::model::ResourceRow {
+            id: "res-readme".into(),
+            path: "/README.md".into(),
+            kind: ResourceKind::File,
+            children: None,
+            messages: crate::tui::model::MessageCount::default(),
+            workflow: None,
+            size: Some(12),
+            format: Some("text".into()),
+            storage: Some("inline".into()),
+            owner: None,
+            revision: Some(1),
+            updated_ms: Some(1000),
+            content: Some("hello cached".into()),
+        });
+        app.file_scroll.max_scroll = 50;
+        app.file_scroll.scroll = 17;
+        assert_eq!(app.model.file.view_id, file_vid);
+
+        // Switch away to `/` and back within 5 minutes -> restored immediately with scroll 17.
+        app.open_target_in_canvas_with_view(NodeTarget::root(), None, t0 + Duration::from_secs(10));
+        app.open_target_in_canvas_with_view(
+            NodeTarget {
+                path: "/README.md".into(),
+                id: Some("res-readme".into()),
+                kind: ResourceKind::File,
+                name: "README.md".into(),
+            },
+            None,
+            t0 + Duration::from_secs(300),
+        );
+        assert!(app.model.file.loaded);
+        assert_eq!(
+            app.model
+                .file
+                .resource
+                .as_ref()
+                .and_then(|r| r.content.as_deref()),
+            Some("hello cached")
+        );
+        assert_eq!(app.file_scroll.scroll, 17);
+
+        // Switch away and return after 31 minutes -> cache expired, content & scroll reset.
+        app.open_target_in_canvas_with_view(
+            NodeTarget::root(),
+            None,
+            t0 + Duration::from_secs(301),
+        );
+        app.open_target_in_canvas_with_view(
+            NodeTarget {
+                path: "/README.md".into(),
+                id: Some("res-readme".into()),
+                kind: ResourceKind::File,
+                name: "README.md".into(),
+            },
+            None,
+            t0 + Duration::from_secs(301 + 31 * 60),
+        );
+        assert!(!app.model.file.loaded);
+        assert_eq!(app.file_scroll.scroll, 0);
     }
 
     #[test]
