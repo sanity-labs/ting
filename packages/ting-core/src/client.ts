@@ -378,10 +378,13 @@ export function createClient(options: CreateClientOptions): TingClient {
   const { transport } = options;
   const maxRetries = Math.max(0, options.retries ?? DEFAULT_RETRIES);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const CLOSE_LEASE_TIMEOUT_MS = 3_000;
   let closed = false;
   let closePromise: Promise<void> | undefined;
+  let closeDeadlineAbort: AbortController | undefined;
   const clientAbort = new AbortController();
   const heldLeases = new Set<ConnectionLease>();
+  const pendingHolds = new Set<Promise<void>>();
 
   function closedError(): TingError {
     return new TingError({
@@ -389,6 +392,20 @@ export function createClient(options: CreateClientOptions): TingClient {
       code: "closed",
       message: "Client is closed",
     });
+  }
+
+  function signalAbortError(
+    reqSignal: AbortSignal | undefined,
+    combinedSignal: AbortSignal | undefined,
+    allowWhileClosing: boolean,
+  ): TingError {
+    if (reqSignal?.aborted) {
+      return abortError(reqSignal.reason);
+    }
+    if (!allowWhileClosing && clientAbort.signal.aborted) {
+      return closedError();
+    }
+    return abortError(combinedSignal?.reason);
   }
 
   async function executeResponse(
@@ -425,8 +442,11 @@ export function createClient(options: CreateClientOptions): TingClient {
       req.headers,
       idempotencyKey !== undefined ? { "idempotency-key": idempotencyKey } : undefined,
     );
-    const requestToSend: TingRequest =
-      Object.keys(headers).length > 0 ? { ...req, headers } : req;
+    const requestToSend: TingRequest = {
+      ...req,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      signal,
+    };
 
     let outcomeUnknown = false;
     const attachKey = (err: TingError): TingError =>
@@ -436,7 +456,7 @@ export function createClient(options: CreateClientOptions): TingClient {
 
     for (let attempt = 0; ; attempt += 1) {
       if (signal?.aborted) {
-        throw attachKey(abortError(signal.reason));
+        throw attachKey(signalAbortError(req.signal, signal, allowWhileClosing));
       }
 
       let response;
@@ -447,16 +467,25 @@ export function createClient(options: CreateClientOptions): TingClient {
         if (rawErr instanceof TingError) {
           err = rawErr;
         } else if (signal?.aborted) {
-          err = abortError(signal.reason);
+          err = signalAbortError(req.signal, signal, allowWhileClosing);
         } else {
           err = networkError(rawErr);
         }
 
-        if (err.code === "network" || err.code === "aborted") {
+        if (
+          err.code === "aborted" &&
+          !allowWhileClosing &&
+          clientAbort.signal.aborted &&
+          !req.signal?.aborted
+        ) {
+          err = closedError();
+        }
+
+        if (err.code === "network" || err.code === "aborted" || err.code === "closed") {
           outcomeUnknown = true;
         }
 
-        if (err.code === "aborted") {
+        if (err.code === "aborted" || err.code === "closed") {
           throw attachKey(err);
         }
 
@@ -464,6 +493,9 @@ export function createClient(options: CreateClientOptions): TingClient {
           try {
             await sleep(backoffDelay(retryDelayMs, attempt), signal);
           } catch (sleepErr) {
+            if (!allowWhileClosing && clientAbort.signal.aborted && !req.signal?.aborted) {
+              throw attachKey(closedError());
+            }
             if (sleepErr instanceof TingError) {
               throw attachKey(sleepErr);
             }
@@ -473,6 +505,11 @@ export function createClient(options: CreateClientOptions): TingClient {
         }
 
         throw attachKey(err);
+      }
+
+      if (closed && !allowWhileClosing) {
+        outcomeUnknown = true;
+        throw attachKey(closedError());
       }
 
       if ((response.status >= 200 && response.status < 300) || (allow304 && response.status === 304)) {
@@ -489,6 +526,9 @@ export function createClient(options: CreateClientOptions): TingClient {
         try {
           await sleep(backoffDelay(retryDelayMs, attempt), signal);
         } catch (sleepErr) {
+          if (!allowWhileClosing && clientAbort.signal.aborted && !req.signal?.aborted) {
+            throw attachKey(closedError());
+          }
           if (sleepErr instanceof TingError) {
             throw attachKey(sleepErr);
           }
@@ -503,7 +543,7 @@ export function createClient(options: CreateClientOptions): TingClient {
 
   async function execute<T>(
     req: TingRequest,
-    policy: { retryable: boolean; idempotencyKey?: string },
+    policy: { retryable: boolean; idempotencyKey?: string; allowWhileClosing?: boolean },
   ): Promise<T> {
     const response = await executeResponse(req, policy);
     return response.body as T;
@@ -532,6 +572,9 @@ export function createClient(options: CreateClientOptions): TingClient {
     params: HoldConnectionParams = {},
     opts?: RequestOptions,
   ): Promise<ConnectionLease> {
+    if (closed) {
+      throw closedError();
+    }
     const instance = params.instance ?? randomId();
     const renewIntervalMs = params.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
     const leaseTtlMs = DEFAULT_LEASE_TTL_MS;
@@ -545,18 +588,65 @@ export function createClient(options: CreateClientOptions): TingClient {
       kind: params.kind,
     });
 
-    // opts.signal applies only to acquiring the lease, matching every other method.
-    const status = await callWrite<MeStatus>(
-      { method: "POST", path: "/connect", body },
-      opts,
-    );
+    let resolvePending!: () => void;
+    const pendingEntry = new Promise<void>((resolve) => {
+      resolvePending = resolve;
+    });
+    pendingHolds.add(pendingEntry);
+
+    let status: MeStatus;
+    try {
+      // Do not abort /connect via clientAbort: the server may already have granted
+      // a lease whose ID we need in order to release it if close() happens in flight.
+      // opts.signal applies only to acquiring the lease, matching every other method.
+      status = await execute<MeStatus>(
+        { method: "POST", path: "/connect", body, signal: opts?.signal },
+        { retryable: false, allowWhileClosing: true },
+      );
+    } catch (err) {
+      pendingHolds.delete(pendingEntry);
+      resolvePending();
+      if (closed && !opts?.signal?.aborted) {
+        throw closedError();
+      }
+      throw err;
+    }
+
     const lease = status.lease;
     if (typeof lease !== "string" || lease.length === 0) {
+      pendingHolds.delete(pendingEntry);
+      resolvePending();
       throw new TingError({
         status: 500,
         code: "invalid_response",
         message: "Server did not return a connector lease",
       });
+    }
+
+    if (closed) {
+      try {
+        const releaseSignal =
+          closeDeadlineAbort !== undefined
+            ? closeDeadlineAbort.signal
+            : typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(CLOSE_LEASE_TIMEOUT_MS)
+              : undefined;
+        await executeResponse(
+          {
+            method: "DELETE",
+            path: "/connection",
+            headers: { "x-ting-lease": lease },
+            signal: releaseSignal,
+          },
+          { retryable: false, allowWhileClosing: true },
+        );
+      } catch {
+        // Best-effort cleanup of a lease granted while closing.
+      } finally {
+        pendingHolds.delete(pendingEntry);
+        resolvePending();
+      }
+      throw closedError();
     }
 
     let active = true;
@@ -575,6 +665,7 @@ export function createClient(options: CreateClientOptions): TingClient {
       if (!active) return;
       active = false;
       stopTimer();
+      heldLeases.delete(handle);
       params.onLost?.(err);
     };
 
@@ -691,11 +782,13 @@ export function createClient(options: CreateClientOptions): TingClient {
       },
     };
     heldLeases.add(handle);
+    pendingHolds.delete(pendingEntry);
+    resolvePending();
 
     if (typeof Symbol.asyncDispose === "symbol") {
       (handle as ConnectionLease & { [Symbol.asyncDispose]?: () => Promise<void> })[
         Symbol.asyncDispose
-      ] = () => release();
+      ] = () => handle.release();
     }
 
     return handle;
@@ -1534,18 +1627,46 @@ export function createClient(options: CreateClientOptions): TingClient {
     close(): Promise<void> {
       if (closePromise !== undefined) return closePromise;
       closed = true;
+      const deadlineAbort = new AbortController();
+      closeDeadlineAbort = deadlineAbort;
+
+      let resolveClose!: () => void;
+      closePromise = new Promise<void>((resolve) => {
+        resolveClose = resolve;
+      });
+
       liveManager.close();
       clientAbort.abort(closedError());
+
       const leases = [...heldLeases];
       heldLeases.clear();
-      closePromise = Promise.allSettled(
-        leases.map((lease) =>
-          lease.release({
-            signal:
-              typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(3_000) : undefined,
-          }),
-        ),
-      ).then(() => {});
+      const pending = [...pendingHolds];
+
+      const tasks: Promise<unknown>[] = [
+        ...leases.map((lease) => lease.release({ signal: deadlineAbort.signal })),
+        ...pending,
+      ];
+
+      if (tasks.length === 0) {
+        resolveClose();
+        return closePromise;
+      }
+
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveClose();
+      };
+
+      const timer = setTimeout(() => {
+        deadlineAbort.abort();
+        finish();
+      }, CLOSE_LEASE_TIMEOUT_MS);
+      (timer as { unref?: () => void }).unref?.();
+
+      void Promise.allSettled(tasks).then(finish);
       return closePromise;
     },
 

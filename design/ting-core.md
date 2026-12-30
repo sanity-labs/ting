@@ -50,7 +50,7 @@ const t = ting.in("review")            // slug or ID, no request
 | `ting.actors` | `list` |
 | `ting.feed` | `list`, `get`, `poll` |
 | `ting.connection` | `hold`: keep this actor connected until released |
-| `ting` | `query`, `live`, `restrict`, `request` |
+| `ting` | `query`, `live`, `restrict`, `request`, `close` |
 | `t` | `join`, `leave`, `exec` |
 | `t.files` | `get`, `put`, `delete`, `commit` |
 | `t.resources` | `meta`, `setFields`, `search`, `archive`, `restore`, `copy` |

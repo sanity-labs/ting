@@ -313,7 +313,209 @@ describe("ting-core t.files against real tingd", () => {
     assert.equal(notified, true);
     assert.equal(laterView.status, "closed");
     assert.equal(laterView.error?.code, "closed");
+    assert.equal(laterView.more, false);
     stopLater();
+  });
+
+  it("nested client.close() from a subscriber shares one promise and waits for lease DELETE", async () => {
+    const base = signedTransport({
+      url: daemon.url,
+      token,
+      identity: "test:files-close-nested",
+      keys: generateKeys(),
+    });
+    let releaseDeleteGate!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDeleteGate = resolve;
+    });
+    let deleteStarted!: () => void;
+    const deleteStartedPromise = new Promise<void>((resolve) => {
+      deleteStarted = resolve;
+    });
+    let deleteCompleted = false;
+
+    const ephemeral = createClient({
+      transport: {
+        live: () => base.live(),
+        async request(req) {
+          if (req.method === "DELETE" && req.path === "/connection") {
+            deleteStarted();
+            await deleteGate;
+            const res = await base.request(req);
+            deleteCompleted = true;
+            return res;
+          }
+          return base.request(req);
+        },
+      },
+      retries: 0,
+    });
+
+    await ephemeral.me.update({ name: "Nested Close" });
+    await ephemeral.in(tingId).join();
+    const lease = await ephemeral.connection.hold({ renewIntervalMs: 5000 });
+
+    let nestedPromise: Promise<void> | undefined;
+    const view = ephemeral.live({ type: "resources", ting: tingId, path: "/**" });
+    const stop = view.subscribe(() => {
+      if (view.status === "closed" && nestedPromise === undefined) {
+        nestedPromise = ephemeral.close();
+      }
+    });
+    const deadline = Date.now() + 3000;
+    while (view.status !== "live" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(view.status, "live");
+
+    let outerResolved = false;
+    const outerPromise = ephemeral.close().then(() => {
+      outerResolved = true;
+    });
+
+    await deleteStartedPromise;
+    assert.ok(nestedPromise !== undefined, "subscriber should have called nested close()");
+    assert.equal(outerResolved, false, "outer close() must not resolve before lease DELETE finishes");
+    assert.equal(deleteCompleted, false);
+
+    releaseDeleteGate();
+    await Promise.all([outerPromise, nestedPromise]);
+    assert.equal(deleteCompleted, true);
+    assert.equal(outerResolved, true);
+    assert.equal(lease.active, false);
+    stop();
+  });
+
+  it("closing during connection.hold() rejects hold() with closed and releases the lease", async () => {
+    const keys = generateKeys();
+    const identity = "test:files-close-during-hold";
+    const base = signedTransport({ url: daemon.url, token, identity, keys });
+
+    let serverGranted!: () => void;
+    const serverGrantedPromise = new Promise<void>((resolve) => {
+      serverGranted = resolve;
+    });
+    let releaseConnectResponse!: () => void;
+    const connectResponseGate = new Promise<void>((resolve) => {
+      releaseConnectResponse = resolve;
+    });
+
+    const client1 = createClient({
+      transport: {
+        live: () => base.live(),
+        async request(req) {
+          if (req.method === "POST" && req.path === "/connect") {
+            const res = await base.request(req);
+            serverGranted();
+            await connectResponseGate;
+            return res;
+          }
+          return base.request(req);
+        },
+      },
+      retries: 0,
+    });
+
+    await client1.me.update({ name: "Hold Close Race" });
+    await client1.in(tingId).join();
+
+    let onLostCalled = false;
+    const holdPromise = client1.connection.hold({
+      renewIntervalMs: 100,
+      onLost: () => {
+        onLostCalled = true;
+      },
+    });
+    // Attach rejection handler immediately so it never triggers an unhandled rejection.
+    const holdResult = holdPromise.then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    await serverGrantedPromise;
+    const closePromise = client1.close();
+    releaseConnectResponse();
+
+    const [outcome] = await Promise.all([holdResult, closePromise]);
+    assert.equal(outcome.ok, false, "hold() must reject when closed in flight");
+    assert.ok(outcome.err instanceof TingError && outcome.err.code === "closed");
+    assert.equal(onLostCalled, false);
+
+    // A fresh client with the same identity must be able to hold immediately (no 409 Already connected).
+    const client2 = createClient({
+      transport: signedTransport({ url: daemon.url, token, identity, keys }),
+      retries: 0,
+    });
+    const lease2 = await client2.connection.hold({ renewIntervalMs: 5000 });
+    assert.equal(lease2.active, true);
+    await client2.close();
+  });
+
+  it("client.close() cancels in-flight requests and preserves idempotencyKey on interrupted writes", async () => {
+    const ephemeral = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:files-close-inflight",
+        keys: generateKeys(),
+      }),
+      retries: 0,
+    });
+    await ephemeral.me.update({ name: "Inflight Close" });
+    await ephemeral.in(tingId).join();
+
+    const startedAt = Date.now();
+    const pollPromise = ephemeral.feed.poll({ wait: 3 });
+    await new Promise((r) => setTimeout(r, 40));
+
+    await ephemeral.close();
+    await assert.rejects(
+      () => pollPromise,
+      (err: unknown) => err instanceof TingError && err.code === "closed",
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      elapsedMs < 1500,
+      `Expected long poll to cancel quickly on close(), took ${elapsedMs}ms`,
+    );
+
+    // Also verify an in-flight receipt-backed write receives the abort signal and keeps idempotencyKey.
+    let observedSignal: AbortSignal | undefined;
+    let writeInFlight!: () => void;
+    const writeInFlightPromise = new Promise<void>((resolve) => {
+      writeInFlight = resolve;
+    });
+    const synthetic = createClient({
+      transport: {
+        live: () => Promise.reject(new Error("unused")),
+        request(req) {
+          observedSignal = req.signal;
+          writeInFlight();
+          return new Promise((_resolve, reject) => {
+            req.signal?.addEventListener("abort", () => {
+              reject(req.signal?.reason ?? new Error("aborted"));
+            });
+          });
+        },
+      },
+      retries: 0,
+    });
+
+    const writePromise = synthetic.in(tingId).messages.send(
+      { to: ["/"], tldr: "interrupted" },
+      { idempotencyKey: "close-interrupt-key-1" },
+    );
+    await writeInFlightPromise;
+    await synthetic.close();
+
+    assert.equal(observedSignal?.aborted, true);
+    await assert.rejects(
+      () => writePromise,
+      (err: unknown) =>
+        err instanceof TingError &&
+        err.code === "closed" &&
+        err.idempotencyKey === "close-interrupt-key-1",
+    );
   });
 
   it("tings.get/update/archive and messages.get reject asynchronously on '.' or '..' IDs", async () => {

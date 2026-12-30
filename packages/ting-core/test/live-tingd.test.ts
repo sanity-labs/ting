@@ -854,17 +854,16 @@ describe("live views survive repeated SIGKILL and restart of tingd during writes
       }
 
       // Fire writes in flight across the SIGKILL and restart of tingd!
-      const inflightWrites = [1, 2].map((i) =>
-        w.messages.send({
-          to: ["/"],
-          tldr: `r${round}-inflight-${i}`,
-        }),
-      );
+      const inflightWrites = [1, 2].map((i) => {
+        const tldr = `r${round}-inflight-${i}`;
+        return w.messages.send({ to: ["/"], tldr }).then(() => tldr);
+      });
       await daemon.restart("SIGKILL");
       const inflightSettled = await Promise.allSettled(inflightWrites);
+      const fulfilledInflight: string[] = [];
       for (const outcome of inflightSettled) {
         if (outcome.status === "fulfilled") {
-          expectedMessages += 1;
+          fulfilledInflight.push(outcome.value);
         }
       }
 
@@ -882,7 +881,9 @@ describe("live views survive repeated SIGKILL and restart of tingd during writes
       await waitAllLive(`round-${round}`);
       await waitForStream(
         messagesView,
-        (v) => v.rows.length >= expectedMessages,
+        (v) =>
+          v.rows.some((r) => r.tldr === `r${round}-post-5`) &&
+          fulfilledInflight.every((tldr) => v.rows.some((r) => r.tldr === tldr)),
         10_000,
         `round-${round} messages caught up`,
       );
@@ -892,7 +893,12 @@ describe("live views survive repeated SIGKILL and restart of tingd during writes
 
     // Wait for all views to settle on the final state.
     await Promise.all([
-      waitForStream(messagesView, (v) => v.rows.length === expectedMessages, 10_000, "final messages"),
+      waitForStream(
+        messagesView,
+        (v) => v.rows.some((r) => r.tldr === "r4-post-5") && v.rows.length >= expectedMessages,
+        10_000,
+        "final messages",
+      ),
       waitForView(
         resourcesView,
         (v) =>

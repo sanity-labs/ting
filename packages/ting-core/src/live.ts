@@ -1876,6 +1876,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
         created.lifecycle = "closed";
         created.status = "closed";
         created.error = closedError();
+        created.more = false;
         return created.handle as LiveView<Q>;
       }
       const ref = new WeakRef(created);
@@ -1895,6 +1896,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
           view.lifecycle = "closed";
           view.status = "closed";
           view.error = err;
+          view.more = false;
           clearSubscriptions(view);
         }
       }
