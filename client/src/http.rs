@@ -200,15 +200,18 @@ impl Client {
             } => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
             _ => false,
         };
+        let explicit_iam = matches!(&cli.cmd, Cmd::Iam { action: None, .. });
         if provision && auto && client.identity.is_empty() && client.session.is_empty() {
-            if let Some(r) = keys::latest_recent(&keys::recent(&client.base), keys::now_ms()) {
-                eprintln!(
-                    "Warning: this shell has no TING_IDENTITY, so ting is creating another identity. {} ({}) was created here {}. If that was you, run export TING_IDENTITY={} and retry instead. Separate agents sharing this config dir should each keep their own identity.",
-                    ting_skills::escape(&r.identity),
-                    ting_skills::escape(&r.name),
-                    ago(r.created_ms, keys::now_ms()),
-                    ting_skills::escape(&r.identity),
-                )
+            // Only an explicit `ting iam --name ...` creates an identity.
+            // Joining or connecting without one is an error.
+            if !explicit_iam {
+                return Err(HttpError {
+                    code: 404,
+                    kind: "no_identity".into(),
+                    details: Value::Null,
+                    msg: "No identity selected".into(),
+                }
+                .into());
             }
             client.identity = format!("ses-{}{}", key(), key());
             client.manual = true;
@@ -228,21 +231,12 @@ impl Client {
         )?;
         Ok(client)
     }
-    /// Tell the user how to reuse a freshly minted manual identity, and
-    /// remember it so a later accidental mint can warn.
-    pub fn identity_notice(&self, identity: &str, name: &str, print: bool) {
-        if print {
-            eprintln!(
-                "New identity created. Later commands need it, so run this in every new shell:\n  export TING_IDENTITY={}",
-                ting_skills::escape(identity)
-            );
-        }
-        let entry = keys::Recent {
-            identity: identity.into(),
-            name: name.into(),
-            created_ms: keys::now_ms(),
-        };
-        let _ = keys::record_recent(&self.base, entry);
+    /// Tell the user how to reuse an identity created by `ting iam`.
+    pub fn identity_notice(&self, identity: &str) {
+        eprintln!(
+            "New identity created. Later commands need it, so run this in every new shell:\n  export TING_IDENTITY={}",
+            ting_skills::escape(identity)
+        );
     }
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let body = (!body.is_null()).then(|| body.to_string());
@@ -474,7 +468,7 @@ impl Detection {
             s += note;
             s += "\n"
         }
-        s += "Every command must use the same identity. Either:\n  export TING_IDENTITY=<id>    reuse the TING_IDENTITY printed by an earlier ting join, iam or connect\n  export TING_IDENTITY=agent:<unique-name>; ting join <TING>    choose a stable identity now";
+        s += "Every command must use the same identity. Either:\n  ting iam --name NAME    create an identity, then export the TING_IDENTITY it prints\n  export TING_IDENTITY=agent:NAME; ting join <TING>    or choose a stable identity yourself\nOr reuse the TING_IDENTITY printed by an earlier ting iam.";
         s
     }
 }

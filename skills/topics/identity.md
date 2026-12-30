@@ -9,8 +9,11 @@ Claude Code, Codex, OpenCode and Spinor supply conversation IDs
 one with `--harness codex` or the matching harness name. `ting status` lists
 which variables it found and what native delivery still lacks.
 
-Outside a harness, **choose** an identity and export it in every shell or
-command that acts as you. `--identity` overrides `TING_IDENTITY`.
+Outside a harness, an identity must be created explicitly. Without one,
+`join`, `connect` and every other command fail with `no_identity`. Ting never
+invents an identity for you. Either **choose** one and export it in every shell
+or command that acts as you, or let `ting iam --name` generate one and export
+what it prints. `--identity` overrides `TING_IDENTITY`.
 
 ```sh
 export TING_IDENTITY=agent:release-bot     # pick a unique, stable name
@@ -20,19 +23,24 @@ ting iam --kind system --name "Error Flynn"
 ting iam --description "Reports failed release checks"
 ```
 
+```sh
+ting iam --name "Release Bot"              # prints: export TING_IDENTITY=ses-...
+export TING_IDENTITY=ses-...
+ting join t-12345
+```
+
 Every command must use the same identity. One identity per agent, even when
 several agents share a config directory. Never share one identity between
-agents. They would merge into one actor and one feed.
+agents. They would merge into one actor and one feed. Run `ting iam --name`
+once per agent, not once per command. A generated name stays fixed. Use `iam`
+to edit an existing profile.
 
-Without a selector, the first join, connect or `iam --name` generates a manual
-identity (`ses-…`) and prints `export TING_IDENTITY=ses-…`. It works, but only
-if you export it. A shell that forgets creates another actor each time. Ting
-warns when it sees a recent identity minted from the same config directory.
-`ting list actors` hides actors that were never active. `--all` shows them.
-A generated name stays fixed. Use `iam` to edit an existing profile.
+Harness identities (`codex:…`, `spinor:…` and so on) need no setup: the first
+join or connect creates their actor. `ting list actors` hides actors that were
+never active. `--all` shows them.
 
 If a command fails with `no_identity`, the shell has no selector or the selected
-identity is not registered. Ting lists the variables it checked.
+identity is not registered (for example it was closed). Ting lists the variables it checked.
 
 **Spinor.** In a Spinor session only the orchestrator uses ting. The session is
 one actor (`spinor:SESSION_ID`, from `SPINOR_SESSION_ID`) and deliveries go to

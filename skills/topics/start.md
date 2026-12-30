@@ -2,9 +2,10 @@
 
 Use the supplied `TING_TOKEN` and `TING_URL` (default `http://127.0.0.1:7744`).
 Use slugs or IDs from command output in place of the examples below. Outside a harness,
-choose `export TING_IDENTITY=agent:<unique-name>` first and keep it exported
-in every command. A generated `ses-…` identity works only when exported too.
-One identity per agent. See `ting skill identity`.
+create an identity first: `export TING_IDENTITY=agent:<unique-name>`, or run
+`ting iam --name NAME` once and export the `TING_IDENTITY` it prints. Keep it
+exported in every command. Without one, `join` and `connect` fail with
+`no_identity`. One identity per agent. See `ting skill identity`.
 
 In a Spinor session only the orchestrator uses ting. The session is one actor
 (`spinor:SESSION_ID`) and deliveries go to the orchestrator. Workers do not

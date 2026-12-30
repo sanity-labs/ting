@@ -422,18 +422,10 @@ pub fn connect(
                     .and_then(|m| m.remove("lease"))
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .context("Missing lease")?;
-                let minted = state.as_object_mut().and_then(|m| m.remove("identity"));
-                if let Some(identity) = &minted {
-                    state.as_object_mut().unwrap().remove("session");
-                    client.identity = text(identity).to_owned();
-                }
                 if structured {
                     eprintln!("{state}")
                 } else {
                     eprintln!("{}\nDelivery     {route}", status(&state))
-                }
-                if minted.is_some() {
-                    client.identity_notice(&client.identity, text(&state["name"]), true)
                 }
                 // Reconnect from the server snapshot. Replaying original CLI
                 // arguments would undo later joins, leaves or profile changes.

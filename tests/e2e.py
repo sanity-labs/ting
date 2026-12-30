@@ -177,7 +177,7 @@ class Unreachable(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-            env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential")
+            env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential", TING_IDENTITY="agent:x")
             for command in ("list", "connect"):
                 with self.subTest(command=command):
                     result = subprocess.run(
@@ -1649,7 +1649,7 @@ PY""")
 
     def test_selector_reuse_after_close(self):
         t = self.ting_id
-        first = self.call("join", t, "--name", "Original")
+        first = self.call("iam", "--name", "Original")
         key, = (Path(self.env["TING_CONFIG_DIR"])/"identities").glob("*/*.key")
         original = key.read_bytes()
         env = {"TING_SESSION_ID": first["session"]}
@@ -1698,20 +1698,27 @@ PY""")
         # The wire contract is unchanged.
         self.call("status", error="no_identity")
 
-    def test_remint_warning_and_export_hint(self):
-        first = self.text("join", self.ting_id)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("export TING_IDENTITY=ses-", first.stderr)
-        identity = re.search(r"TING_IDENTITY=(ses-\w+)", first.stderr).group(1)
-        self.assertNotIn("Warning: this shell has no TING_IDENTITY", first.stderr)
-        second = self.text("join", self.ting_id)
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn("was created here", second.stderr)
-        self.assertIn(identity, second.stderr)
-        again = self.text("status", env={"TING_IDENTITY": identity})
-        self.assertEqual(again.returncode, 0, again.stderr)
-        # Joined output stays on stdout, the confirmation comes first.
-        self.assertTrue(first.stdout.startswith("Joined "), first.stdout)
+    def test_identity_is_created_explicitly(self):
+        for args in (("join", self.ting_id), ("connect",), ("join", self.ting_id, "--name", "X")):
+            p = self.text(*args)
+            self.assertEqual(p.returncode, 1, args)
+            self.assertIn("no_identity", p.stderr)
+            self.assertIn("ting iam --name NAME", p.stderr)
+            self.assertIn("export TING_IDENTITY=agent:NAME", p.stderr)
+            self.assertNotIn("HTTP 404", p.stderr)
+            self.assertEqual(p.stdout, "")
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+        made = self.text("iam", "--name", "Bright Kite")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("New identity created", made.stderr)
+        identity = re.search(r"export TING_IDENTITY=(ses-\w+)", made.stderr).group(1)
+        self.assertNotIn("Warning", made.stderr)
+        joined = self.text("join", self.ting_id, env={"TING_IDENTITY": identity})
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        self.assertTrue(joined.stdout.startswith("Joined "), joined.stdout)
+        self.assertEqual(joined.stderr, "")
+        # Harness identities still create their actor on first join.
+        self.assertEqual(self.text("join", self.ting_id, actor="a").returncode, 0)
 
     def test_actor_list_hides_never_active(self):
         env = {"TING_IDENTITY": "agent:quiet"}
@@ -3085,7 +3092,7 @@ echo "$@" >> "$DELIVERIES"
         self.assertEqual(
             len(self.call("list", "actors", "--in", u, "--connected")["items"]), 0
         )
-        handle = self.call("join", u)["session"]
+        handle = self.call("iam", "--name", "Manual")["session"]
         manual = self.call("status", "--session", handle, actor="a")
         self.assertNotEqual(a, manual["actor_id"])
         self.assertEqual(
@@ -3333,8 +3340,10 @@ else:
         self.assertEqual(len(self.call("feed", "--in", v, actor="b")["items"]), 2)
 
     def test_manual_shell_and_heredoc(self):
-        first = self.call("join", self.ting_id, "--name", "Luca")
-        second = self.call("join", self.ting_id, "--name", "Bea")
+        first = self.call("iam", "--name", "Luca")
+        second = self.call("iam", "--name", "Bea")
+        for handle in (first, second):
+            self.call("join", self.ting_id, env={"TING_SESSION_ID": handle["session"]})
         self.connect(None, env={"TING_SESSION_ID": first["session"]})
         listener, b = self.connect(None, env={"TING_SESSION_ID": second["session"]})
         env = dict(self.env, TING_SESSION_ID=first["session"], TOKEN="must not expand")

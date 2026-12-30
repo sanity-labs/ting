@@ -43,51 +43,6 @@ fn identity_dir(base: &str) -> Result<PathBuf> {
         .join(hash(&format!("{base}\ndefault"))))
 }
 
-/// Manual identities minted from this config dir, newest last.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Recent {
-    pub identity: String,
-    pub name: String,
-    pub created_ms: i64,
-}
-const RECENT_KEEP: usize = 5;
-pub const RECENT_WINDOW_MS: i64 = 30 * 60 * 1000;
-pub fn push_recent(mut list: Vec<Recent>, entry: Recent) -> Vec<Recent> {
-    list.retain(|r| r.identity != entry.identity);
-    list.push(entry);
-    let extra = list.len().saturating_sub(RECENT_KEEP);
-    list.drain(..extra);
-    list
-}
-pub fn latest_recent(list: &[Recent], now: i64) -> Option<&Recent> {
-    list.iter()
-        .filter(|r| (0..RECENT_WINDOW_MS).contains(&(now - r.created_ms)))
-        .max_by_key(|r| r.created_ms)
-}
-pub fn recent(base: &str) -> Vec<Recent> {
-    identity_dir(base)
-        .ok()
-        .and_then(|d| fs::read(d.join("recent.json")).ok())
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
-}
-pub fn record_recent(base: &str, entry: Recent) -> Result<()> {
-    let dir = identity_dir(base)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
-    let json = serde_json::to_vec(&push_recent(recent(base), entry))?;
-    // tempfile creates 0600 files. Rename keeps concurrent readers consistent.
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    tmp.write_all(&json)?;
-    tmp.persist(dir.join("recent.json")).map_err(|e| e.error)?;
-    Ok(())
-}
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -194,24 +149,6 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recent_identities_are_pruned_and_aged() {
-        let entry = |n: i64| Recent {
-            identity: format!("ses-{n}"),
-            name: "N".into(),
-            created_ms: n * 1000,
-        };
-        let mut list = vec![];
-        for n in 1..=7 {
-            list = push_recent(list, entry(n));
-        }
-        assert_eq!(list.len(), 5);
-        assert_eq!(list[0].identity, "ses-3");
-        assert_eq!(latest_recent(&list, 8_000).unwrap().identity, "ses-7");
-        assert!(latest_recent(&list, 7_000 + RECENT_WINDOW_MS).is_none());
-        assert!(latest_recent(&[], 0).is_none());
-    }
 
     #[test]
     fn late_close_preserves_replacement_keys() {

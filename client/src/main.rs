@@ -821,7 +821,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
     }
     if let Some(identity) = out["identity"].as_str() {
-        client.identity_notice(identity, text(&out["name"]), !cli.json)
+        if !cli.json {
+            client.identity_notice(identity)
+        }
     }
     Ok(())
 }
