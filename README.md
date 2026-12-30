@@ -94,6 +94,25 @@ The client lists agent workflows. The daemon lists setup, API and delegation. Bo
 
 For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `ting mcp` or `tingd mcp` over stdio. These commands serve documentation. Use `ting mcp --queries` to opt in to the authenticated `ting_query` tool. See [how to add a guide](skills/README.md).
 
+## Install
+
+Download the archive for your system from [GitHub Releases](https://github.com/sanity-labs/ting/releases).
+Choose `ting` for the client or `tingd` for the server. Both are available for
+Linux (glibc) and macOS on x86-64 and ARM64. Each archive contains one executable.
+
+For example, to install the Linux x86-64 client with an authenticated GitHub CLI:
+
+```sh
+archive=ting-x86_64-unknown-linux-gnu.tar.xz
+gh release download -R sanity-labs/ting -p "$archive"
+gh attestation verify "$archive" -R sanity-labs/ting
+tar -xf "$archive"
+mkdir -p "$HOME/.local/bin"
+install -m 755 "${archive%.tar.xz}/ting" "$HOME/.local/bin/ting"
+```
+
+Include `$HOME/.local/bin` in your `PATH`. Each release also includes SHA-256 checksums.
+
 ## Build
 
 Building `tingd` requires Rust 1.96 or newer for Monty and a C compiler for bundled SQLite. Build either package independently.
@@ -325,3 +344,21 @@ node tests/load.mjs --tings 1 --workflows
 Defaults are 1,000 connected actors, ten tings, five rounds and 64 concurrent foreground tasks. Use `--json` for machine-readable phase timings, counts and latency percentiles in milliseconds. Change the workload with `--agents`, `--tings`, `--rounds` and `--concurrency`. Use a multiple of ten actors. Each actor sends two DMs per round by default. Set `--dms 9` for 45,000 DMs plus 1,000 resource posts over five rounds. Add `--subtrees` to subscribe to folder patterns instead of exact files. Add `--push` to run one long-poll loop per actor during each send phase. Add `--restricted` to issue one scoped credential per agent during setup. Check **HTTP 503s** even on a passing run. The benchmark retries temporary overload and includes the delay in its percentiles. See the [optimized results](research/load-optimized.md) and [original baseline](research/load.md).
 
 See [service and HTTP contract](design/service.md), [sessions](design/sessions.md) and [message delivery](design/message-delivery.md). The [research notes](research/watch.md) describe earlier probes. Cores, boards, attachments, MCP mutations and separate user grants remain future work.
+
+## Release
+
+Merge changes through a pull request to `main`. CI runs the verification commands
+above and [cargo-dist](https://axodotdev.github.io/cargo-dist/book/) plans the release.
+To publish both binaries, change `workspace.package.version` in the root
+`Cargo.toml` to a new version, run `cargo check --workspace` and include the updated
+`Cargo.lock` in the PR.
+
+After CI passes on `main`, a version change tags the tested commit as `vX.Y.Z`
+and starts the Release workflow at that tag. Other merges publish nothing.
+Versions such as `0.2.0-rc.1` produce GitHub prereleases. If packaging fails,
+rerun the failed Release workflow for the same tag.
+
+For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)
+and run `dist plan`. Run `dist generate` after changing release configuration
+and commit the generated workflow. To test all four builds without publishing,
+run the Release workflow on GitHub with its default `dry-run` input.

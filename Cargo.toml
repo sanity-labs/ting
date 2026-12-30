@@ -7,6 +7,7 @@ version="0.1.0"
 edition="2024"
 rust-version="1.89"
 publish=false
+repository="https://github.com/sanity-labs/ting"
 
 [workspace.dependencies]
 ting-skills={path="skills"}
@@ -23,3 +24,6 @@ chrono={version="0.4",default-features=false,features=["std"]}
 lto="thin"
 strip=true
 opt-level="s"
+
+[profile.dist]
+inherits="release"
