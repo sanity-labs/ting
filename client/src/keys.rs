@@ -134,6 +134,46 @@ impl Keys {
         );
         Ok(r.set("Signature-Input", &input).set("Signature", &sig))
     }
+
+    /// Sign a standalone request represented as header pairs (used for `/v1/live`
+    /// WebSocket upgrade requests). Returns the added proof headers.
+    pub fn sign_headers(
+        &self,
+        method: &str,
+        url_str: &str,
+        existing: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut added = vec![("X-Ting-Keys".to_owned(), self.public.clone())];
+        if let Some(bytes) = body {
+            added.push((
+                "Content-Digest".to_owned(),
+                ting_proof::digest_header(bytes),
+            ));
+        }
+        let url = url::Url::parse(url_str)?;
+        let req = ting_proof::Request {
+            method,
+            authority: &url[url::Position::BeforeHost..url::Position::AfterPort],
+            target: &url[url::Position::BeforePath..],
+        };
+        let lookup = |k: &str| {
+            added
+                .iter()
+                .chain(existing.iter())
+                .find(|(name, _)| name.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        let (input, sig) = req.sign(
+            lookup,
+            &self.signing,
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            &key(),
+        );
+        added.push(("Signature-Input".to_owned(), input));
+        added.push(("Signature".to_owned(), sig));
+        Ok(added)
+    }
 }
 
 #[cfg(test)]

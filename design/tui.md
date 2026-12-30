@@ -204,6 +204,13 @@ six times a second. Draw nothing while idle. Restore the terminal on exit, error
 and panic. Nothing else may write to the terminal while the TUI runs, including
 the client's server warnings.
 
+Use the same family of tools as Spinor's TUI (Ratatui, crossterm,
+`ratatui-textarea`, `pulldown-cmark` and `TestBackend` tests) on current stable
+releases, and keep future integration easy where it costs nothing: pass the
+theme as a `Palette`, draw into a given area rather than assuming the whole
+terminal, and keep `App` state separate from terminal ownership and the event
+loop.
+
 The rest of the CLI must keep working without a terminal. `ting tui` without one
 fails with a short explanation.
 

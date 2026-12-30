@@ -4,7 +4,7 @@ use url::Url;
 
 pub struct Client {
     http: ureq::Agent,
-    keys: Option<keys::Keys>,
+    keys: Option<std::sync::Arc<keys::Keys>>,
     manual: bool,
     base: String,
     token: String,
@@ -15,7 +15,9 @@ pub struct Client {
     pub source: String,
     pub lease: String,
     names: bool,
+    quiet: bool,
     warnings: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pending_warnings: std::cell::RefCell<Vec<String>>,
     page: Vec<(String, String)>,
 }
 fn env_value(key: &str) -> Option<String> {
@@ -98,7 +100,9 @@ impl Client {
             harness: String::new(),
             source: "manual".into(),
             lease: String::new(),
+            quiet: false,
             warnings: Default::default(),
+            pending_warnings: Default::default(),
             names: !cli.json
                 && matches!(
                     cli.cmd,
@@ -199,8 +203,89 @@ impl Client {
             &client.base,
             selector,
             provision || matches!(cli.cmd, Cmd::Create(_)),
-        )?;
+        )?
+        .map(std::sync::Arc::new);
         Ok(client)
+    }
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+    pub fn drain_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_warnings.borrow_mut())
+    }
+    pub fn has_identity(&self) -> bool {
+        !self.identity.is_empty() || !self.session.is_empty()
+    }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+    /// Create an independent `Client` with its own HTTP agent and warning
+    /// buffers, suitable for moving to a worker thread.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            http: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(90))
+                .timeout_write(Duration::from_secs(90))
+                .build(),
+            keys: self.keys.clone(),
+            manual: self.manual,
+            base: self.base.clone(),
+            token: self.token.clone(),
+            identity: self.identity.clone(),
+            session: self.session.clone(),
+            harness: self.harness.clone(),
+            external: self.external.clone(),
+            source: self.source.clone(),
+            lease: self.lease.clone(),
+            names: false,
+            quiet: self.quiet,
+            warnings: Default::default(),
+            pending_warnings: Default::default(),
+            page: self.page.clone(),
+        }
+    }
+    /// Create an independent anonymous `Client` (no identity or signing headers)
+    /// for read-only browsing with a regular token.
+    pub fn duplicate_anonymous(&self) -> Self {
+        let mut c = self.duplicate();
+        c.keys = None;
+        c.identity.clear();
+        c.session.clear();
+        c.harness.clear();
+        c.external.clear();
+        c.lease.clear();
+        c
+    }
+    /// Build the WebSocket URL (`ws://` or `wss://`) and signed upgrade headers
+    /// for `GET <base>/v1/live`. Omits identity headers when anonymous.
+    pub fn live_upgrade(&self) -> Result<(String, Vec<(String, String)>)> {
+        let http_url = format!("{}/v1/live", self.base);
+        let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = http_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            bail!("Unsupported TING_URL scheme for /v1/live");
+        };
+        let mut headers = vec![("Authorization".to_owned(), format!("Bearer {}", self.token))];
+        if self.has_identity() {
+            for (name, value) in [
+                ("X-Ting-Session", &self.session),
+                ("X-Ting-Identity", &self.identity),
+                ("X-Ting-Lease", &self.lease),
+            ] {
+                if !value.is_empty() {
+                    headers.push((name.to_owned(), value.clone()));
+                }
+            }
+            if let Some(keys) = &self.keys {
+                let proof = keys.sign_headers("GET", &http_url, &headers, Some(&[]))?;
+                headers.extend(proof);
+            }
+        }
+        Ok((ws_url, headers))
     }
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let body = (!body.is_null()).then(|| body.to_string());
@@ -289,7 +374,12 @@ impl Client {
         if let Ok(response) | Err(ureq::Error::Status(_, response)) = &result {
             for warning in response.all("X-Ting-Warning") {
                 if self.warnings.borrow_mut().insert(warning.to_owned()) {
-                    eprintln!("Warning: {}", ting_skills::escape(warning));
+                    let clean = ting_skills::escape(warning);
+                    if self.quiet {
+                        self.pending_warnings.borrow_mut().push(clean);
+                    } else {
+                        eprintln!("Warning: {clean}");
+                    }
                 }
             }
         }
@@ -343,7 +433,7 @@ pub struct HttpError {
     pub code: u16,
     pub kind: String,
     pub details: Value,
-    msg: String,
+    pub msg: String,
 }
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
