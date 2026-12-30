@@ -2909,7 +2909,7 @@ echo "$@" >> "$DELIVERIES"
         self.assertEqual(json.loads(line(p.stdout))["tldr"], "third")
 
     def test_system_publisher(self):
-        self.call("iam", actor="new", error="No identity")
+        self.call("iam", actor="new", error="no_identity")
         self.assertEqual(self.call("list", "actors")["items"], [])
         row = self.call(
             "iam",
@@ -3049,7 +3049,7 @@ echo "$@" >> "$DELIVERIES"
     def test_identity_and_subscriptions(self):
         u = self.ting_id
         v = self.call("create", "--title", "Other")["id"]
-        self.call("status", actor="a", error="No identity")
+        self.call("status", actor="a", error="no_identity")
         self.call(
             "status",
             actor="a",
@@ -3385,7 +3385,8 @@ BODY
         self.assertEqual(json.loads(p.stdout)["slug"], "engineering")
         self.assertEqual(json.loads(p.stdout)["id"], second["id"])
         self.assertTrue(self.slug_cli("read", "eng").stdout.startswith("engineering "))
-        self.assertNotIn(second["id"], self.slug_cli("list").stdout)
+        self.assertNotIn("eng  ", self.slug_cli("list").stdout)
+        self.assertIn("engineering  " + second["id"], self.slug_cli("list").stdout)
         changed = self.slug_cli("update", "eng", "--slug", "team")
         self.assertIn("Use 'team'", changed.stderr)
         reclaimed = self.slug_cli("update", "eng", "--slug", "eng")
@@ -3623,7 +3624,7 @@ BODY
         b = self.call("join", ting, actor="b")
         self.assertEqual(b["joined"][0]["id"], ting)
         self.assertNotIn("channels", b["joined"][0])
-        actors = self.call("list", "actors")["items"]
+        actors = self.call("list", "actors", "--all")["items"]
         self.assertEqual(
             {x["id"]: x["kind"] for x in actors},
             {a["actor_id"]: "human", b["actor_id"]: "agent"},

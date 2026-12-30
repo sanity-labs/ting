@@ -282,6 +282,9 @@ fn meta(v: &Value) -> String {
     if let Some(size) = v["size"].as_u64() {
         out += &format!("  {size} bytes")
     }
+    if let Some(reference) = v["reference"].as_str() {
+        out += &format!("\nReference    {}", crate::escape(reference))
+    }
     out += &format!(
         "\nOwner        {}\nCreator      {}",
         s("owner"),
@@ -291,9 +294,8 @@ fn meta(v: &Value) -> String {
     match v["workflow"].as_object() {
         Some(w) => {
             let f = |k: &str| crate::escape(w.get(k).and_then(Value::as_str).unwrap_or_default());
-            out += &format!("{}  {}  {}", f("id"), f("state"), f("assignee"))
-                .trim_end()
-                .to_owned()
+            let row = format!("{}  {}  {}", f("id"), f("state"), f("assignee"));
+            out += row.trim_end()
         }
         None => out += "none",
     }
@@ -429,13 +431,14 @@ mod tests {
     #[test]
     fn meta_renders_as_text() {
         let v = json!({"path":"/a.md","id":"res-abc","kind":"file","revision":3,"content_revision":1,
-            "size":3,"owner":"Kite (iam-1)","creator":"Kite (iam-1)","workflow":null,
+            "size":3,"owner":"Kite (iam-1)","reference":"demo:/a.md","creator":"Kite (iam-1)","workflow":null,
             "flags":{"approved":{"actor":"iam-1","revision":1,"at":5}},
             "fields":{"title":"X"},"subscribers":[]});
         let text = render(&v);
         assert!(!text.starts_with('{'));
         assert!(text.starts_with("/a.md  res-abc  file  rev 3 (content 1)  3 bytes\n"));
         for line in [
+            "Reference    demo:/a.md",
             "Owner        Kite (iam-1)",
             "Workflow     none",
             "Flags        approved  rev 1  by iam-1",
