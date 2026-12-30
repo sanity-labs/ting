@@ -52,34 +52,28 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
         }
         "_ting_workflow" => {
             let id = string(0)?;
-            let row: Option<(String, String, Option<String>, Option<String>, String)> = tree
+            let row: Option<(Value, String)> = tree
                 .db
                 .prepare_cached(
                     "SELECT id,state,assignee,description,resource FROM workflow_versions
                      WHERE id=? AND next_seq IS NULL",
                 )?
                 .query_row([id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,
+                            "assignee":r.get::<_,Option<String>>(2)?,
+                            "description":r.get::<_,Option<String>>(3)?}),
+                        r.get::<_, String>(4)?,
+                    ))
                 })
                 .optional()?;
             Ok(match row {
                 None => Obj::none(),
-                Some((id, state, assignee, description, resource)) => {
-                    let path = Tree::live(&tree.db, &resource).ok();
-                    object(&json!({"id":id,"state":state,"assignee":assignee,
-                        "description":description,"path":path}))
+                Some((mut v, resource)) => {
+                    v["path"] = json!(Tree::live(&tree.db, &resource).ok());
+                    object(&v)
                 }
             })
-        }
-        "_ting_send" => {
-            let body = string(2)?;
-            let v = tree.post(
-                vec![string(0)?.into()],
-                string(1)?.into(),
-                (!body.is_empty()).then(|| body.into()),
-                None,
-            )?;
-            Ok(Obj::string(v["id"].as_str().unwrap()))
         }
         "_ting_task" => {
             let project = string(0)?;
