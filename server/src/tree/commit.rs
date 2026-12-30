@@ -365,11 +365,26 @@ impl Tree {
                     }
                     for actor in owners {
                         // An owner who left meanwhile is skipped, not an error.
-                        if self.check_actor(reg, actor).is_ok() {
+                        // The rule keeps the qualifying target at publication.
+                        if self.current_member(reg, actor) {
+                            let mut via = None;
+                            for rid in resources {
+                                let owner: Option<String> = tx
+                                    .prepare_cached(
+                                        "SELECT meta->>'owner' FROM resources WHERE id=?",
+                                    )?
+                                    .query_row(params![rid], |r| r.get(0))
+                                    .optional()?
+                                    .flatten();
+                                if owner.as_deref() == Some(actor.as_str()) {
+                                    via = Some(Self::live(tx, rid)?);
+                                    break;
+                                }
+                            }
                             tx.prepare_cached(
-                                "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,'owner')",
+                                "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
                             )?
-                            .execute(params![seq, actor])?;
+                            .execute(params![seq, actor, format!("owner:{}", via.unwrap_or_default())])?;
                         }
                     }
                     for rid in resources {

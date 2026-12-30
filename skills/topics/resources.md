@@ -69,10 +69,14 @@ file, in the custom metadata field `provenance` (one JSON document, committed
 with the content and replaced by the next upload): the host name and, when the source is inside a git work
 tree, the repository-relative path, commit SHA, branch, whether the file differs
 from that commit (`dirty`, which includes untracked files) and the `origin` URL
-with credentials removed. The server adds the authenticated uploader and the content digest, so a client
+reduced to a plain origin (credentials, queries and fragments removed; unrecognised
+remote forms are left out). Every file of a recursive upload gets its git context. The server adds the authenticated uploader and the content digest, so a client
 cannot claim another actor. `ting meta` shows the uploader's name. Copies between tings and downloads record
 nothing. `ting meta /file` shows it, and `--json` adds a `provenance` object
-(`host`, `git`, `by`, `digest`, `changed_since`):
+(`host`, `git`, `by` (actor ID, omitted when you cannot see it), `by_name`, `digest`, `changed_since`).
+Upgrade the daemon before the CLI: an older daemon rejects the new upload manifest. A ting migrated by
+this version (schema 13) cannot be reopened by an older daemon.
+
 
 ```
 Uploaded     by Calm Pine (iam-7hgzd) from build-1, git: https://example.com/o/r.git docs/a.md@1a2b3c4d (dirty), branch main

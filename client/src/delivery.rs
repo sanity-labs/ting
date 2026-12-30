@@ -373,7 +373,7 @@ fn preflight(route: &str, harness: &str) -> Result<()> {
     if route != harness {
         if route == "spinor" {
             bail!(
-                "--deliver spinor needs SPINOR_SESSION_ID, SPINOR_MESSAGING_SOCKET and SPINOR_MESSAGING_TOKEN from Spinor. SPINOR_SESSION_ID is not set (older Spinor)."
+                "--deliver spinor needs a Spinor session: SPINOR_SESSION_ID selects it (not detected; an older Spinor does not set it) and SPINOR_MESSAGING_SOCKET is the inbox. SPINOR_MESSAGING_TOKEN is optional. Use --deliver stdout elsewhere."
             )
         }
         let key = http::HARNESS_KEYS

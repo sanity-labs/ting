@@ -159,7 +159,7 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
             404,
             "no_identity",
             if manual {
-                "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting join <TING> creates one."
+                "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting iam --name NAME creates one."
             } else {
                 "The selected identity is not registered or was closed. ting join <TING> or ting iam --name NAME registers it."
             }
@@ -375,6 +375,18 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let tid = auth::user(&db, req)?;
     let op = (req.method.as_str(), path);
     let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["tings", _, "join"]));
+    if create
+        && req.identity.is_empty()
+        && req.session.is_empty()
+        && req.auth.policy.identity.is_some()
+    {
+        // Join and connect never mint an identity. `ting iam` does that.
+        return Err(Error(
+            404,
+            "no_identity",
+            "No identity selected. Set TING_IDENTITY, pass --identity or run inside a supported harness. ting iam --name NAME creates one.".into(),
+        ));
+    }
     let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let (name, desc) = profile(req)?;
     let grant = &req.auth.policy;

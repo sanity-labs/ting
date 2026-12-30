@@ -4,7 +4,11 @@
 //! content and a later upload replaces all of it. The server adds the
 //! authenticated uploader and the content digest.
 use super::*;
-use std::{env, path::Path};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    env,
+    path::{Path, PathBuf},
+};
 use ting_skills::resources::Entry;
 
 pub const FIELD: &str = "provenance";
@@ -18,21 +22,55 @@ pub struct Git {
     pub dirty: bool,
 }
 
-/// Remove credentials from a remote URL. `ssh://git@host/x` and scp-style
-/// `git@host:x` keep their plain user name, which is an account and not a secret.
-pub fn strip_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    if scheme.eq_ignore_ascii_case("ssh") && !userinfo.contains(':') {
-        return url.to_owned();
+fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~/%+:@[]".contains(c))
+}
+
+/// Reduce a git remote to a representable origin: `scheme://host[:port]/path`
+/// or scp-style `user@host:path`. Credentials, queries and fragments are dropped
+/// and anything else (helpers, odd forms) is omitted rather than recorded.
+/// `ssh://git@host` and `git@host:x` keep a plain account name.
+pub fn strip_credentials(url: &str) -> Option<String> {
+    let url = url.trim();
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !["https", "http", "ssh", "git"].contains(&scheme.to_ascii_lowercase().as_str()) {
+            return None;
+        }
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (user, host) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+        let keep = user.filter(|u| scheme.eq_ignore_ascii_case("ssh") && !u.contains(':'));
+        if host.is_empty()
+            || !plain(host)
+            || host.contains('@')
+            || !(path.is_empty() || plain(path))
+        {
+            return None;
+        }
+        return Some(match keep {
+            Some(u) if plain(u) => format!("{scheme}://{u}@{host}{path}"),
+            _ => format!("{scheme}://{host}{path}"),
+        });
     }
-    format!("{scheme}://{host}{tail}")
+    // scp-style: user@host:path
+    if let Some((left, path)) = url.split_once(':')
+        && let Some((user, host)) = left.split_once('@')
+        && plain(user)
+        && plain(host)
+        && !user.contains(['@', ':'])
+        && !path.is_empty()
+        && !path.contains(['?', '#'])
+        && plain(path)
+    {
+        return Some(url.to_owned());
+    }
+    // A local path is representable when it is plain.
+    (url.starts_with('/') && plain(url)).then(|| url.to_owned())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -49,26 +87,101 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     })
 }
 
+/// Repository-wide facts, read once per checkout.
+#[derive(Clone)]
+struct Repo {
+    remote: Option<String>,
+    sha: Option<String>,
+    branch: Option<String>,
+}
+
+fn repo_of(dir: &Path) -> Repo {
+    Repo {
+        remote: git(dir, &["config", "--get", "remote.origin.url"])
+            .and_then(|s| strip_credentials(&s)),
+        sha: git(dir, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty()),
+        branch: git(dir, &["branch", "--show-current"]).filter(|s| !s.is_empty()),
+    }
+}
+
+fn git_z(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let out = std::process::Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// Git context for files that share a directory, using a few git calls for the
+/// whole batch. Names are file names inside `dir`. `None` means outside git.
+fn git_batch(dir: &Path, names: &[String], repos: &mut Map<String, Repo>) -> Vec<Option<Git>> {
+    let Some(top) = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"]) else {
+        return names.iter().map(|_| None).collect();
+    };
+    let mut lines = top.lines();
+    let (toplevel, prefix) = (
+        lines.next().unwrap_or_default().to_owned(),
+        lines.next().unwrap_or_default().to_owned(),
+    );
+    if git(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        return names.iter().map(|_| None).collect();
+    }
+    let repo = repos
+        .entry(toplevel)
+        .or_insert_with(|| repo_of(dir))
+        .clone();
+    let mut tracked = Set::new();
+    let mut changed = Set::new();
+    for chunk in names.chunks(100) {
+        let mut ls = vec!["ls-files", "-z", "--"];
+        ls.extend(chunk.iter().map(String::as_str));
+        tracked.extend(git_z(dir, &ls).unwrap_or_default());
+        let mut st = vec!["status", "--porcelain", "-z", "--"];
+        st.extend(chunk.iter().map(String::as_str));
+        let entries = git_z(dir, &st).unwrap_or_default();
+        let mut it = entries.iter();
+        while let Some(e) = it.next() {
+            if e.len() > 3 {
+                changed.insert(e[3..].to_owned());
+                if e.starts_with(['R', 'C']) {
+                    it.next();
+                }
+            }
+        }
+    }
+    names
+        .iter()
+        .map(|name| {
+            let full = format!("{prefix}{name}");
+            Some(Git {
+                remote: repo.remote.clone(),
+                path: full.clone(),
+                sha: repo.sha.clone(),
+                branch: repo.branch.clone(),
+                dirty: !tracked.contains(name) || changed.contains(&full),
+            })
+        })
+        .collect()
+}
+
 /// Git context of a local file, or None outside a git work tree.
+#[cfg(test)]
 pub fn git_context(file: &Path) -> Option<Git> {
     let dir = file
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = file.file_name()?.to_str()?;
-    git(dir, &["rev-parse", "--is-inside-work-tree"]).filter(|s| s == "true")?;
-    let prefix = git(dir, &["rev-parse", "--show-prefix"])?;
-    let tracked = git(dir, &["ls-files", "--error-unmatch", "--", name]).is_some();
-    let changed = git(dir, &["status", "--porcelain", "--", name]).is_some_and(|s| !s.is_empty());
-    Some(Git {
-        remote: git(dir, &["config", "--get", "remote.origin.url"])
-            .filter(|s| !s.is_empty())
-            .map(|s| strip_credentials(&s)),
-        path: format!("{prefix}{name}"),
-        sha: git(dir, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty()),
-        branch: git(dir, &["branch", "--show-current"]).filter(|s| !s.is_empty()),
-        dirty: !tracked || changed,
-    })
+    let name = file.file_name()?.to_str()?.to_owned();
+    git_batch(dir, &[name], &mut Map::new()).pop().flatten()
 }
 
 pub fn hostname() -> String {
@@ -96,27 +209,58 @@ pub fn document(host: &str, git: Option<&Git>) -> Value {
 
 /// Add the provenance document to every file entry of a local upload. It travels
 /// in the upload manifest, so it commits atomically with the content and an
-/// overwrite replaces it.
+/// overwrite replaces it. Git is queried once per directory, never cut off.
 pub fn annotate(entries: &mut [Entry], root: Option<&Path>) {
     let host = hostname();
-    let mut git_calls = 0;
-    for e in entries.iter_mut().filter(|e| !e.dir) {
-        // Bound the git calls on large trees. Skip repository internals.
-        let internal = Path::new(&e.path)
-            .components()
-            .any(|c| c.as_os_str() == ".git");
-        let git = match root {
-            Some(root) if !internal && git_calls < 200 => {
-                git_calls += 1;
-                git_context(&if e.path.is_empty() {
-                    root.to_path_buf()
-                } else {
-                    root.join(&e.path)
-                })
+    let mut dirs: Map<PathBuf, Vec<usize>> = Map::new();
+    if let Some(root) = root {
+        for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.dir) {
+            // Skip repository internals.
+            if Path::new(&e.path)
+                .components()
+                .any(|c| c.as_os_str() == ".git")
+            {
+                continue;
             }
-            _ => None,
-        };
-        e.provenance = Some(document(&host, git.as_ref()));
+            let file = if e.path.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(&e.path)
+            };
+            if let (Some(dir), Some(_)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+            {
+                let dir = if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir.to_path_buf()
+                };
+                dirs.entry(dir).or_default().push(i);
+            }
+        }
+    }
+    let mut found: Map<usize, Git> = Map::new();
+    let mut repos = Map::new();
+    for (dir, idx) in dirs {
+        let names: Vec<String> = idx
+            .iter()
+            .map(|&i| {
+                let e = &entries[i];
+                let file = if e.path.is_empty() {
+                    root.unwrap().to_path_buf()
+                } else {
+                    root.unwrap().join(&e.path)
+                };
+                file.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        for (i, g) in idx.into_iter().zip(git_batch(&dir, &names, &mut repos)) {
+            if let Some(g) = g {
+                found.insert(i, g);
+            }
+        }
+    }
+    for (i, e) in entries.iter_mut().enumerate().filter(|(_, e)| !e.dir) {
+        e.provenance = Some(document(&host, found.get(&i)));
     }
 }
 
@@ -132,16 +276,18 @@ pub fn attach(c: &Client, meta: &mut Value) {
         return;
     };
     doc["changed_since"] = json!(doc["digest"] != meta["blake3"]);
-    if let Some(id) = doc["by"].as_str().map(str::to_owned)
-        && let Ok(actors) = c.call("GET", "actors?filter=all", Value::Null)
-        && let Some(row) = actors["items"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|r| r["id"] == id.as_str()))
+    // The server drops `by` when the uploader is not visible to this reader.
+    // `by` stays the stable actor id; the name is looked up separately.
+    if let Some(id) = doc["by"]
+        .as_str()
+        .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .map(str::to_owned)
+        && let Ok(actors) = c.call("GET", &format!("actors?filter=all&id={id}"), Value::Null)
+        && let Some(name) = actors["items"][0]["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
     {
-        doc["by"] = row["id"].clone();
-        if let Some(name) = row["name"].as_str() {
-            doc["by"] = json!(ting_skills::actor(&id, Some(name)))
-        }
+        doc["by_name"] = json!(name);
     }
     meta["provenance"] = doc;
 }
@@ -151,31 +297,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credentials_are_stripped_from_remotes() {
+    fn remotes_are_reduced_to_an_allowlist() {
         for (raw, clean) in [
             (
                 "https://user:pw@example.com/o/r.git",
-                "https://example.com/o/r.git",
+                Some("https://example.com/o/r.git"),
             ),
             (
                 "https://ghp_token@github.com/o/r.git",
-                "https://github.com/o/r.git",
+                Some("https://github.com/o/r.git"),
             ),
-            ("http://u:p@host:8080/r", "http://host:8080/r"),
-            ("https://example.com/o/r.git", "https://example.com/o/r.git"),
+            ("http://u:p@host:8080/r", Some("http://host:8080/r")),
+            (
+                "https://example.com/o/r.git",
+                Some("https://example.com/o/r.git"),
+            ),
             (
                 "ssh://git@example.com/o/r.git",
-                "ssh://git@example.com/o/r.git",
+                Some("ssh://git@example.com/o/r.git"),
             ),
             (
                 "ssh://git:secret@example.com/o/r.git",
-                "ssh://example.com/o/r.git",
+                Some("ssh://example.com/o/r.git"),
             ),
-            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
-            ("/srv/git/r.git", "/srv/git/r.git"),
-            ("https://u:p@h/p?x=a@b", "https://h/p?x=a@b"),
+            ("git@github.com:o/r.git", Some("git@github.com:o/r.git")),
+            ("/srv/git/r.git", Some("/srv/git/r.git")),
+            ("https://h/p?sig=SENTINEL#frag", Some("https://h/p")),
+            ("https://h?token=SENTINEL", Some("https://h")),
+            ("ext::sh -c SENTINEL", None),
+            ("helper::SENTINEL", None),
+            ("user:SENTINEL@host:o/r", None),
+            ("file:///x", None),
         ] {
-            assert_eq!(strip_credentials(raw), clean, "{raw}");
+            assert_eq!(strip_credentials(raw).as_deref(), clean, "{raw}");
         }
     }
 
@@ -242,5 +396,58 @@ mod tests {
             dirty: true,
         };
         assert_eq!(document("h", Some(&git))["git"]["dirty"], true);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn large_trees_keep_git_context_for_every_file() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("d")).unwrap();
+        for i in 0..201 {
+            std::fs::write(root.join(format!("d/f{i}.md")), "x\n").unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "c"]);
+        std::fs::write(root.join("d/f200.md"), "y\n").unwrap();
+        let mut entries: Vec<Entry> = (0..201)
+            .map(|i| Entry {
+                path: format!("d/f{i}.md"),
+                dir: false,
+                size: None,
+                digest: None,
+                provenance: None,
+            })
+            .collect();
+        annotate(&mut entries, Some(root));
+        for (i, e) in entries.iter().enumerate() {
+            let p = e.provenance.as_ref().unwrap();
+            assert_eq!(p["git"]["path"], format!("d/f{i}.md"), "{i}");
+            assert_eq!(p["git"]["dirty"], i == 200, "{i}");
+        }
     }
 }

@@ -272,9 +272,10 @@ fn is_meta(v: &Value) -> bool {
 /// `by NAME (iam-...) from HOST, git: REMOTE PATH@SHA (dirty), branch B`
 fn upload_line(p: &Value) -> String {
     let text = |v: &Value| crate::escape(v.as_str().unwrap_or_default());
-    let mut s = match p["by"].as_str() {
-        Some(by) => format!("by {} ", crate::escape(by)),
-        None => String::new(),
+    let mut s = match (p["by_name"].as_str(), p["by"].as_str()) {
+        (Some(name), Some(id)) => format!("by {} ", crate::escape(&format!("{name} ({id})"))),
+        (None, Some(id)) => format!("by {} ", crate::escape(id)),
+        _ => String::new(),
     };
     s += &format!("from {}", text(&p["host"]));
     if let Some(git) = p["git"].as_object().filter(|g| !g.is_empty()) {
@@ -285,7 +286,10 @@ fn upload_line(p: &Value) -> String {
         }
         s += &crate::escape(get("path").unwrap_or_default());
         if let Some(sha) = get("sha") {
-            s += &format!("@{}", crate::escape(&sha[..sha.len().min(8)]))
+            s += &format!(
+                "@{}",
+                crate::escape(&sha.chars().take(8).collect::<String>())
+            )
         }
         if git.get("dirty").and_then(Value::as_bool) == Some(true) {
             s += " (dirty)"
@@ -486,11 +490,13 @@ mod tests {
         }
         let mut v = v;
         v["fields"]["provenance"] = json!("{}");
-        v["provenance"] = json!({"host":"h1","by":"Kite (iam-1)","changed_since":false,
+        v["provenance"] = json!({"host":"h1","by":"iam-1","by_name":"Kite","changed_since":false,
             "git":{"remote":"https://e.com/o/r.git","path":"d/a.md","sha":"0123456789abcdef","dirty":true,"branch":"main"}});
         let text = render(&v);
         assert!(text.contains("Uploaded     by Kite (iam-1) from h1, git: https://e.com/o/r.git d/a.md@01234567 (dirty), branch main\n"), "{text}");
         assert!(text.contains("Fields       title=X\n"), "{text}");
+        v["provenance"]["git"]["sha"] = json!("ééééééééééé");
+        assert!(render(&v).contains("@éééééééé"));
         v["provenance"] = json!({"host":"h1","by":null,"git":null,"changed_since":true});
         assert!(render(&v).contains("Uploaded     from h1 (content changed since upload)"));
     }

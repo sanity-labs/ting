@@ -1064,6 +1064,50 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Parent folder /nope not found or inaccessible", p.stderr + p.stdout)
 
+    def test_cp_recursive_needs_parents_for_missing_destination(self):
+        self.call("join", self.ting_id, actor="a")
+        tree = Path(self.tmp) / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "sub" / "f.md").write_text("x")
+        self.call("cp", "-r", str(tree), ":/x/y/tree", actor="a", error="Parent folder /x/y not found")
+        self.call("cp", "-r", "-p", str(tree), ":/x/y/tree", actor="a")
+        self.assertEqual(self.call("exec", "cat /x/y/tree/sub/f.md", actor="a")["stdout"], "x")
+        out = Path(self.tmp) / "down" / "deep" / "out"
+        p = self.text_call("cp", "-r", ":/x/y/tree", str(out), actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(out.exists())
+        self.assertIn("--parents", p.stderr)
+        self.assertEqual(self.text_call("cp", "-r", "-p", ":/x/y/tree", str(out), actor="a").returncode, 0)
+        self.assertEqual((out / "sub" / "f.md").read_text(), "x")
+        p = self.text_call("cp", "-p", ":/x/y/tree/sub/f.md", str(Path(self.tmp) / "d2" / "f.md"), actor="a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.text_call("cp", "-p", ":/x/y/tree/sub/f.md", ":/x/z/f.md", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not supported", p.stderr)
+
+    def test_owner_who_left_before_publication_gets_no_copy(self):
+        a, b = self.owner_setup()
+        self.call("leave", self.ting_id, actor="b")
+        sent = self.send("/doc", "after leaving")
+        self.assertEqual(sent["notified"]["count"], 0)
+        self.call("join", self.ting_id, actor="b")
+        self.assertIsNone(self.call("feed", "poll", "--wait", "0", actor="b"))
+
+    def test_owner_reason_names_the_target_at_publication(self):
+        a, b = self.owner_setup()
+        self.call("exec", "echo x >/second", "--in", self.ting_id, actor="a")
+        self.call("meta", "/second", "--owner", a, "--in", self.ting_id, actor="a")
+        self.call("send", "--in", self.ting_id, "--to", "/doc", "--to", "/second", "--tldr", "two", actor="a")
+        self.call("meta", "/doc", "--owner", a, "--in", self.ting_id, actor="a")
+        self.call("meta", "/second", "--owner", b, "--in", self.ting_id, actor="a")
+        event = self.call("feed", "poll", "--wait", "0", actor="b")["events"][0]
+        self.assertEqual(event["because"], "you own /doc (system rule)")
+
+    def test_selector_free_join_and_connect_are_refused_by_the_server(self):
+        self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
+        self.http("POST", "connect", {"instance": "x"}, code=404)
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+
     def owner_setup(self):
         a = self.call("join", self.ting_id, actor="a")["actor_id"]
         b = self.call("join", self.ting_id, actor="b")["actor_id"]
@@ -2025,7 +2069,8 @@ PY""")
         meta = self.call("meta", "/a.md", actor="a")
         prov = meta["provenance"]
         self.assertEqual(prov["host"], host)
-        self.assertRegex(prov["by"], rf"^.+ \({a}\)$")
+        self.assertEqual(prov["by"], a)
+        self.assertTrue(prov["by_name"])
         self.assertFalse(prov["changed_since"])
         # Provenance commits with the content: no extra metadata revision.
         self.assertEqual(meta["revision"], meta["content_revision"])

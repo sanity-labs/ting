@@ -155,7 +155,11 @@ impl Tree {
                 if entry.size.is_some() {
                     return Err(invalid("Directory has a byte length"));
                 }
-                self.mkdir(&target, true)?;
+                // Folders inside the copied tree are created. A missing
+                // destination ancestor is not, unless `parents` made it above.
+                if !self.get(&target)?.is_some_and(|n| n.dir()) {
+                    self.mkdir(&target, false)?;
+                }
                 dirs.insert(target);
             } else {
                 if entry.size.is_none() && entries.len() != 1 {

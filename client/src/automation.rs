@@ -103,9 +103,18 @@ pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool)
             } else {
                 println!("{}", serde_json::to_string_pretty(&v)?)
             }
+            if let Automation::Test { .. } = &action
+                && test_failed(&v)
+            {
+                bail!("Automation test failed");
+            }
             return Ok(());
         }
     }
+}
+/// A dry run whose handler raised, or an applied run that did not succeed.
+fn test_failed(v: &Value) -> bool {
+    v["error"].is_string() || (v["run"].is_string() && v["status"] != "succeeded")
 }
 fn state(v: &Value) {
     println!(
@@ -153,7 +162,12 @@ fn test(v: &Value) {
     let target = format!("{}.{}", safe(&v["name"]), safe(&v["handler"]));
     if v["committed"] == true || v["run"].is_string() {
         println!(
-            "Applied {target} to {} as run {}: {} ({}).",
+            "{} {target} to {} as run {}: {} ({}).",
+            if v["status"] == "succeeded" {
+                "Applied"
+            } else {
+                "Failed to apply"
+            },
             safe(&v["event"]),
             safe(&v["run"]),
             safe(&v["status"]),
@@ -208,7 +222,9 @@ fn test(v: &Value) {
         println!("Warning: {}", safe(w))
     }
     if v["error"].is_string() {
-        println!("Error: {}", safe(&v["error"]))
+        println!("Error: {}", safe(&v["error"]));
+        println!("The handler failed. Fix it and test again.");
+        return;
     }
     println!("Add --apply to commit this as a run.");
 }

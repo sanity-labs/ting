@@ -12,15 +12,18 @@ fn message(db: &Connection, ting: &str, seq: i64, id: &str) -> Result<messages::
     });
     Ok(event)
 }
-// Say why an owner received a message nobody addressed to them.
+// Say why an owner received a message nobody addressed to them. The rule row
+// keeps the target that qualified at publication.
 fn owner_rule(db: &Connection, seq: i64, owner: &str, v: &mut Value) -> Result<()> {
-    let path: Option<String> = db
-        .prepare_cached(
-            "SELECT t.path FROM event_targets t JOIN resources r ON r.id=t.resource
-             WHERE t.seq=?1 AND r.meta->>'owner'=?2 ORDER BY t.rowid LIMIT 1",
-        )?
+    let rule: Option<String> = db
+        .prepare_cached("SELECT rule FROM event_recipients WHERE event_seq=?1 AND actor_id=?2")?
         .query_row(params![seq, owner], |r| r.get(0))
-        .optional()?;
+        .optional()?
+        .flatten();
+    let path = rule
+        .as_deref()
+        .and_then(|r| r.strip_prefix("owner:"))
+        .filter(|p| !p.is_empty());
     v["rule"] = json!("owner");
     v["because"] = json!(match path {
         Some(p) => format!("you own {p} (system rule)"),
@@ -52,7 +55,7 @@ WITH interests AS (
     SELECT id,target,glob,filters,max(?2,start_seq) AS lo,min(?3+1,coalesce(end_seq,?3+1)) AS hi
     FROM subscriptions WHERE actor=?1 AND ?5 AND (end_seq IS NULL OR end_seq>?2) AND start_seq<?3
 ), eligible(seq,subscription,filters) AS (
-    SELECT event_seq,CASE rule WHEN 'owner' THEN 'own' END,'' FROM event_recipients
+    SELECT event_seq,CASE WHEN rule LIKE 'owner%' THEN 'own' END,'' FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
     SELECT t.seq,w.workflow,'' FROM responsibilities w CROSS JOIN event_targets t
@@ -138,12 +141,14 @@ pub(crate) fn route(
                     // matched is attributed to the owner rule. Otherwise the
                     // other reason wins and the copy is delivered once.
                     let mut all: Vec<String> = serde_json::from_str(&ids).unwrap_or_default();
-                    if all.len() > 1 {
-                        all.retain(|id| id != "own");
-                        ids = json!(all).to_string();
-                    } else {
+                    all.retain(|id| id != "own");
+                    // Only a matching subscription outranks the owner rule;
+                    // workflow responsibility does not remove the explanation.
+                    if all.iter().all(|id| id.starts_with("wf-")) {
                         owner_rule(log, seq, who, &mut event.value)?;
+                        all.push("own".into());
                     }
+                    ids = json!(all).to_string();
                 }
                 posts.push((event, ids));
                 scanned += 1;

@@ -56,10 +56,10 @@ definition and start explicitly. Paused events stay skipped. Preview
 | `type`, `id`, `seq` | Event type such as `message`, `resource.written` or `workflow.completed`, its ID and ledger sequence |
 | `ting`, `reference`, `created_ms` | Ting ID, `ting.id` reference and time in milliseconds |
 | `actor` (also `sender`) | Identity that caused it. `automation-res-…` for an automation, `system` for the engine |
-| `tldr`, `body` | Summary and body. Both are null except for messages. `has_body` says whether a body exists |
-| `to` | Explicit IAM recipients. Empty for resource posts |
-| `thread_id`, `reply_to` | Thread root ID and the parent reference. Null for non-messages and thread roots |
-| `resources` | `[{id, reference}]` for events that target resources. Absent otherwise. Use `targets` instead |
+| `tldr`, `body` | `tldr` is the summary of messages, resource writes and workflow changes, and null on other events. `body` is null unless the event is a message with a body. `has_body` says whether one exists |
+| `to` | Actors the sender addressed explicitly. Empty when none, which is usual for resource posts, but a resource post may also address actors |
+| `thread_id`, `reply_to` | Thread root ID and the parent reference. A root message's `thread_id` is its own ID and `reply_to` is null. Both are null on non-message events |
+| `resources` | `[{id, reference}]` on events that carry a summary and target resources (posts, writes, workflow changes). The key is absent on other events, so use `targets`, which is always present |
 | `targets` | Always present. `[{id, path}]` for every resource the event touched. A move lists both paths |
 | `matches` | Always present. `[{id, path, subscriptions: [{target, events, because}]}]` for the targets this handler selected |
 | `workflow` | Only on `workflow.*` events: `{id, state, assignee, description}` at that event. `assignee` is null when unassigned |

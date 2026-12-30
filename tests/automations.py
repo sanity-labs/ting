@@ -361,6 +361,33 @@ def check(e):
         self.assertIn(f"/{b}/Write it//doc", out["stdout"])
         self.assertIn("missing=None", out["stdout"])
 
+    def test_failed_automation_test_is_unsuccessful_for_scripts(self):
+        self.automation_setup()
+        self.shell("echo 0 >/trigger")
+        self.install(
+            """@subscribe("/trigger", events="resource")
+def check(e):
+    if open("/trigger").read().strip() == "2":
+        raise ValueError("boom")
+    print("fine")"""
+        )
+        self.shell("echo 1 >/trigger")
+        row = self.wait_runs(1)[0]
+        ok = self.text_call("automation", "test", "check", "--event", str(row["seq"]),
+                            "--in", self.ting_id, actor="a")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("Add --apply", ok.stdout)
+        self.shell("echo 2 >/trigger")
+        bad = self.text_call("automation", "test", "check", "--event", str(row["seq"]),
+                             "--in", self.ting_id, actor="a")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("boom", bad.stdout)
+        self.assertNotIn("Add --apply", bad.stdout)
+        js = self.text_call("--json", "automation", "test", "check", "--event", str(row["seq"]),
+                            "--in", self.ting_id, actor="a")
+        self.assertNotEqual(js.returncode, 0)
+        self.assertTrue(json.loads(js.stdout)["error"])
+
     def test_automation_fires_on_own_event_but_feed_does_not_echo(self):
         self.automation_setup()
         self.shell("echo 0 >/trigger; echo 0 >/log")

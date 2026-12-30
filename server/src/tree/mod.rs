@@ -542,7 +542,12 @@ impl Tree {
 impl Tree {
     // Everyone besides the sender who will be sent this message: explicit
     // addresses, owners, subscribers and assignees of the target resources.
-    fn audience(&mut self, resources: &Set<String>, mut who: Set<String>) -> Result<Value> {
+    fn audience(
+        &mut self,
+        resources: &Set<String>,
+        direct: &Set<String>,
+        mut who: Set<String>,
+    ) -> Result<Value> {
         for rid in resources {
             let path = self.resolve(rid)?;
             let found = strings(
@@ -558,8 +563,11 @@ impl Tree {
         }
         who.remove(&self.actor);
         let reg = self.app.db()?;
-        let mut members = Set::new();
+        let mut members: Set<String> = direct.clone();
         for a in who {
+            if direct.contains(&a) {
+                continue;
+            }
             let joined: bool = reg
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
@@ -667,14 +675,11 @@ impl Tree {
                     && *o != self.actor
                     && !direct.contains(o)
                     && self.policy.users.allows(o)
-                    && self
-                        .app
-                        .db()
-                        .is_ok_and(|reg| self.check_actor(&reg, o).is_ok())
+                    && self.app.db().is_ok_and(|reg| self.current_member(&reg, o))
             })
             .collect();
         let who: Set<String> = direct.iter().chain(owners.iter()).cloned().collect();
-        let notified = self.audience(&resources, who)?;
+        let notified = self.audience(&resources, &direct, who)?;
         let mut result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
         result["notified"] = notified;
         self.actions.push(commit::Effect::Send {

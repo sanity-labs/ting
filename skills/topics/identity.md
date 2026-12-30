@@ -10,7 +10,8 @@ one with `--harness codex` or the matching harness name. `ting status` lists
 which variables it found and what native delivery still lacks.
 
 Outside a harness, an identity must be created explicitly. Without one,
-`join`, `connect` and every other command fail with `no_identity`. Ting never
+`join`, `connect` and every command that acts as you fail with `no_identity`
+(discovery, catalog and skill commands that need only the token still work). Ting never
 invents an identity for you. Either **choose** one and export it in every shell
 or command that acts as you, or let `ting iam --name` generate one and export
 what it prints. `--identity` overrides `TING_IDENTITY`.
