@@ -153,6 +153,12 @@ struct Tree {
 }
 fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
     auth::user(reg, req)?;
+    // Only query::batch passes an empty actor, for reads without an identity.
+    if a.is_empty() {
+        policy::require(req.anonymous())?;
+        sessions::target(reg, ting, true)?;
+        return Ok(req.auth.policy.clone());
+    }
     let p = req.access(reg, Some(a))?;
     p.ting(ting)?;
     sessions::target(reg, ting, true)?;
@@ -161,6 +167,7 @@ fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::P
 }
 impl Tree {
     fn open(app: &App, req: &Call, ting: &str, a: &str, readonly: bool) -> Result<Self> {
+        policy::require(readonly || !a.is_empty())?;
         let policy = access(&*app.db()?, req, ting, a)?;
         Self::snapshot(app, ting, a, readonly, policy)
     }

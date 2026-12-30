@@ -120,7 +120,7 @@ impl Client {
         if !identity && grant.is_none() && cli.identity.is_none() {
             return Ok(client);
         }
-        let explicit = cli.identity.clone().or_else(|| env_value("TING_IDENTITY"));
+        let explicit = cli.identity.clone();
         if cli.session.is_some() && explicit.is_some() {
             bail!("Conflicting identity selectors")
         }
@@ -162,17 +162,18 @@ impl Client {
         if let Some(s) = explicit {
             ensure!(!s.is_empty(), "Empty identity");
             client.identity = s;
-            client.source = if cli.identity.is_some() {
-                "--identity"
-            } else {
-                "TING_IDENTITY"
-            }
-            .into();
+            client.source = "--identity".into();
         } else if !auto {
             client.identity = grant.clone().unwrap_or_default();
             client.source = "TING_TOKEN".into();
         } else if !client.harness.is_empty() {
             client.identity = format!("{}:{}", client.harness, client.external);
+        } else if client.session.is_empty()
+            && let Some(s) = env_value("TING_IDENTITY")
+        {
+            // A person can export this globally. Agents keep their session identity.
+            client.identity = s;
+            client.source = "TING_IDENTITY".into();
         }
         let provision = match &cli.cmd {
             Cmd::Join { .. } | Cmd::Connect { .. } => true,

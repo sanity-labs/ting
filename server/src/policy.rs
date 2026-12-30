@@ -135,6 +135,11 @@ impl Policy {
 }
 
 impl api::Call {
+    /// A regular user token can join any ting, so it can also read one without
+    /// an identity. Restricted tokens always act as an enrolled actor.
+    pub fn anonymous(&self) -> bool {
+        self.auth.parent.is_none() && self.identity.is_empty() && self.session.is_empty()
+    }
     // Resolve saved subscriptions under the registry lock for each use.
     pub fn access<'a>(
         &'a self,

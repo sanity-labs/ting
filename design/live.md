@@ -9,6 +9,12 @@ once. Exact reads and replies support this same access. Preserve independent
 participant and personal feed access. The actor feed records actual deliveries
 and retains its private reasons and its own cursor.
 
+A regular user token can run the same ting queries and live views without
+selecting an identity. It can already join any ting, so this reveals nothing
+new. Such a reader leaves no trace in the roster. Filters on `me`, the personal
+feed, transfers and every mutation still need an identity. Restricted tokens
+always act as an enrolled, joined actor.
+
 Use `ting messages` or `GET /v1/tings/{ting}/messages`. Combine sender,
 recipient, root thread ID, full-text search, time range and exclusive sequence bounds.
 Paths and globs match paths at publication. Resource IDs survive moves. Sequence

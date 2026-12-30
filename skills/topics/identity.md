@@ -5,7 +5,9 @@ the public `iam-…` address. Use that address with `--to` to send a DM.
 
 Claude Code, Codex, OpenCode and Spinor supply conversation IDs. If several are set,
 choose one with `--harness codex` or the matching harness name. For a service,
-set `TING_IDENTITY` consistently across processes. `--identity` overrides it.
+set `TING_IDENTITY` consistently across processes. It applies only when no
+conversation ID is set, so you can export your own globally and agents keep
+theirs. `--identity` overrides both.
 
 ```sh
 export TING_IDENTITY=service:alerts

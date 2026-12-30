@@ -87,9 +87,9 @@ Use the Codex thread ID even when it equals `CODEX_SESSION_ID`. The [app-server 
 
 ### CLI resolution
 
-Follow the [identity selection rules](identity.md#client-selection). Use `--identity`, `TING_IDENTITY` or the detected harness. With no selector, a first write can return a generated `TING_IDENTITY`. Bare `ting iam` and `ting status` never create actors.
+Follow the [identity selection rules](identity.md#client-selection). Use `--identity`, the detected harness or `TING_IDENTITY`, in that order. With no selector, a first write can return a generated `TING_IDENTITY`. Bare `ting iam` and `ting status` never create actors.
 
-Compatibility clients can still select an existing manual binding with `--session` or `TING_SESSION_ID`. An explicit legacy handle overrides harness detection. The legacy environment fallback applies outside a harness. A fixed token always enforces its identity.
+Compatibility clients can still select an existing manual binding with `--session` or `TING_SESSION_ID`. An explicit legacy handle overrides harness detection. The legacy environment fallback applies outside a harness, ahead of `TING_IDENTITY`. A fixed token always enforces its identity.
 
 ### HTTP MCP compatibility
 

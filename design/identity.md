@@ -35,7 +35,7 @@ Cottn starts a worker with identity `cottn:agent:1234`. On the worker's first au
 
 ## Client selection
 
-An ordinary CLI invocation can supply the identity directly.
+Outside a harness, an ordinary CLI invocation can supply the identity directly.
 
 ```sh
 ting --identity cottn:agent:1234 iam --name "Error Flynn"
@@ -47,7 +47,7 @@ ting connect
 The client resolves the acting identity as follows.
 
 1. Honor an exact identity in a restricted token. A conflicting explicit selection fails. The wrapper clears stale inherited selectors when launching a child.
-2. With unrestricted identity selection, prefer `--identity`, then `TING_IDENTITY`, then a harness-derived identity. Use `--harness` to disambiguate nested harnesses.
+2. With unrestricted identity selection, prefer `--identity`, then a harness-derived identity, then `TING_IDENTITY`. A person can export `TING_IDENTITY` globally while agents keep their own identities. Use `--harness` to disambiguate nested harnesses. To fix the identity of an agent in a harness, pass `--identity` or give it an exact restricted token.
 3. When identity access is absent, reject actor operations. An ambient harness variable cannot grant it.
 
 The CLI can derive a default from a harness session. These are conventions for constructing opaque, case-sensitive strings.

@@ -60,7 +60,7 @@ Only a workflow ID can mutate existing work, so a late update cannot affect
 its successor. Unconditional handoffs are allowed.
 
 The CLI, shell builtin and ting resource API share these operations. Reading
-requires membership and `resource.read`. Mutations also require `resource.write`.
+requires `resource.read` and membership, except for [reads without an identity](live.md). Mutations also require `resource.write`.
 Use the existing actor visibility and membership checks. No workflow grants
 access. Scripts can stage several operations, read their effects and commit
 them together with edits and messages. Prevent deletion or archival from

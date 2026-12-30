@@ -14,7 +14,7 @@ pub struct Cli {
     /// JSON output for data commands
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
-    /// Override TING_IDENTITY or set a restricted grant
+    /// Override the detected identity or set a restricted grant
     #[arg(
         long,
         global = true,

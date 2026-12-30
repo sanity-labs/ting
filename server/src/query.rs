@@ -124,6 +124,17 @@ impl Query {
             }
         }
     }
+    fn mine(&self) -> bool {
+        match self {
+            Self::Resources {
+                owner, assigned_to, ..
+            } => [owner, assigned_to]
+                .iter()
+                .any(|v| v.as_deref() == Some("me")),
+            Self::Workflows { assigned_to, .. } => assigned_to.as_deref() == Some("me"),
+            _ => false,
+        }
+    }
     pub fn limit(&self) -> usize {
         match self {
             Self::Resource { .. } => 1,
@@ -317,7 +328,14 @@ pub fn batch(app: &App, req: &Call, group: &str, reads: &[Read<'_>]) -> Result<V
         if group == "registry" {
             return Ok(reads.iter().map(|(q, _)| registry(&db, req, q)).collect());
         }
-        sessions::resolve(&db, req, false)?.0
+        if group != "feed" && req.anonymous() {
+            if reads.iter().any(|(q, _)| q.mine()) {
+                return Err(invalid("Select an identity to filter by me"));
+            }
+            String::new()
+        } else {
+            sessions::resolve(&db, req, false)?.0
+        }
     };
     if group == "feed" {
         return Ok(reads
