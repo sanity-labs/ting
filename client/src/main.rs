@@ -4,6 +4,7 @@ mod copy;
 mod delivery;
 mod http;
 mod keys;
+mod provenance;
 mod resources;
 mod restricted;
 
@@ -820,10 +821,10 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
         }
     }
-    if let Some(identity) = out["identity"].as_str() {
-        if !cli.json {
-            client.identity_notice(identity)
-        }
+    if !cli.json
+        && let Some(identity) = out["identity"].as_str()
+    {
+        client.identity_notice(identity)
     }
     Ok(())
 }

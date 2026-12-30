@@ -339,78 +339,6 @@ fn endpoint(s: &str, default: Option<&str>) -> Result<Option<(String, String)>> 
     Ok(None)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches('\n')
-            .to_owned()
-    })
-}
-/// Describe a tracked file as `git:<repo path>@<short sha>`, and whether it
-/// differs from HEAD. None outside a git work tree or for untracked files.
-fn git_source(file: &Path) -> Option<(String, bool)> {
-    let dir = file
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = file.file_name()?.to_str()?;
-    git(dir, &["ls-files", "--error-unmatch", "--", name])?;
-    let prefix = git(dir, &["rev-parse", "--show-prefix"])?;
-    let sha = git(dir, &["rev-parse", "--short", "HEAD"])?;
-    let dirty = git(dir, &["status", "--porcelain", "--", name]).is_some_and(|s| !s.is_empty());
-    Some((format!("git:{prefix}{name}@{sha}"), dirty))
-}
-/// Best effort: a failed note never fails a copy that already committed.
-fn record_git_source(c: &Client, ting_id: &str, committed: &Value, root: &Path, entries: &[Entry]) {
-    let Some(base) = committed["reference"]
-        .as_str()
-        .and_then(|r| r.split_once(':'))
-        .map(|(_, path)| path.trim_end_matches('/').to_owned())
-    else {
-        return;
-    };
-    // Bound the git calls on large trees. Skip repository internals.
-    let files = entries
-        .iter()
-        .filter(|e| {
-            !e.dir
-                && !Path::new(&e.path)
-                    .components()
-                    .any(|c| c.as_os_str() == ".git")
-        })
-        .take(200);
-    for e in files {
-        let local = if e.path.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&e.path)
-        };
-        let Some((source, dirty)) = git_source(&local) else {
-            continue;
-        };
-        let target = if e.path.is_empty() {
-            base.clone()
-        } else {
-            format!("{base}/{}", e.path)
-        };
-        let mut set = vec![format!("source={source}")];
-        if dirty {
-            set.push("source_dirty=true".into())
-        }
-        let _ = c.send(
-            &format!("tings/{ting_id}/resources"),
-            json!({"op":"meta","target":target,"set":set}),
-            &key(),
-        );
-    }
-}
-
 pub fn run(
     c: &Client,
     scope: Option<&str>,
@@ -496,8 +424,9 @@ pub fn run(
         entries = list;
     }
     let (ting_id, p) = dst.context("Missing destination")?;
-    let local_root = (remote.is_none() && source != "-").then(|| PathBuf::from(source));
-    let entries_copy = if local_root.is_some() {
+    let local_upload = remote.is_none();
+    let local_root = (local_upload && source != "-").then(|| PathBuf::from(source));
+    let entries_copy = if local_upload {
         entries.clone()
     } else {
         vec![]
@@ -563,8 +492,14 @@ pub fn run(
         };
         ensure!(reply["offset"] == size, "Unexpected upload offset");
         let committed = upload.commit(size, &digests)?;
-        if let Some(root) = local_root.as_deref() {
-            record_git_source(c, &ting_id, &committed, root, &entries_copy);
+        if local_upload {
+            provenance::record(
+                c,
+                &ting_id,
+                &committed,
+                local_root.as_deref(),
+                &entries_copy,
+            );
         }
         return Ok(committed);
     }

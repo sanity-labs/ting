@@ -1813,30 +1813,56 @@ PY""")
         err = self.call("send", "--in", "elsewhere", "--to", b, "--tldr", "hi", actor="a", error="not an active ting member")
         self.assertIn("ting list actors --in", err)
 
-    def test_cp_records_git_source(self):
-        self.call("join", self.ting_id, actor="a")
+    def test_cp_records_upload_provenance(self):
+        a = self.call("join", self.ting_id, actor="a")["actor_id"]
         repo = Path(self.tmp) / "repo"
         (repo / "docs").mkdir(parents=True)
-        git = lambda *a: subprocess.run(
-            ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", *a],
+        git = lambda *args: subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
             check=True, capture_output=True, text=True).stdout.strip()
-        git("init", "-q")
+        git("init", "-q", "-b", "main")
+        git("remote", "add", "origin", "https://user:s3cret@example.com/org/repo.git")
         (repo / "docs/a.md").write_text("one\n")
         (repo / "plain.md").write_text("plain\n")
         git("add", "docs/a.md")
         git("commit", "-qm", "first")
-        sha = git("rev-parse", "--short", "HEAD")
+        sha = git("rev-parse", "HEAD")
+        host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
         self.call("cp", str(repo / "docs/a.md"), ":/a.md", actor="a")
-        fields = self.call("meta", "/a.md", actor="a")["fields"]
-        self.assertEqual(fields["source"], f"git:docs/a.md@{sha}")
-        self.assertNotIn("source_dirty", fields)
+        meta = self.call("meta", "/a.md", actor="a")
+        prov = meta["provenance"]
+        self.assertEqual(prov["host"], host)
+        self.assertIn(a, prov["by"])
+        self.assertFalse(prov["changed_since"])
+        self.assertEqual(prov["git"], {
+            "remote": "https://example.com/org/repo.git", "path": "docs/a.md",
+            "sha": sha, "branch": "main", "dirty": False})
+        self.assertNotIn("s3cret", json.dumps(meta))
+        text = self.text("meta", "/a.md", actor="a").stdout
+        self.assertRegex(text, rf"Uploaded     by .*\({a}\) from {re.escape(host)}, git: https://example.com/org/repo.git docs/a.md@{sha[:8]}, branch main\n")
+        self.assertNotIn("(dirty)", text)
+        self.assertNotIn("provenance=", text)
+        # An overwrite replaces the provenance, including git context.
         (repo / "docs/a.md").write_text("two\n")
-        self.call("cp", str(repo / "docs/a.md"), ":/b.md", actor="a")
-        fields = self.call("meta", "/b.md", actor="a")["fields"]
-        self.assertEqual(fields["source_dirty"], "true")
-        self.assertIn("source=git:docs/a.md@", self.text("meta", "/b.md", actor="a").stdout)
-        self.call("cp", str(repo / "plain.md"), ":/c.md", actor="a")
-        self.assertEqual(self.call("meta", "/c.md", actor="a")["fields"], {})
+        self.call("cp", str(repo / "docs/a.md"), ":/a.md", actor="a")
+        again = self.call("meta", "/a.md", actor="a")["provenance"]
+        self.assertTrue(again["git"]["dirty"])
+        self.assertIn("(dirty)", self.text("meta", "/a.md", actor="a").stdout)
+        plain = Path(self.tmp) / "outside.md"
+        plain.write_text("no git\n")
+        self.call("cp", str(plain), ":/a.md", actor="a")
+        replaced = self.call("meta", "/a.md", actor="a")["provenance"]
+        self.assertIsNone(replaced["git"])
+        self.assertEqual(replaced["host"], host)
+        # Recursive uploads record every file; stdin uploads record the host.
+        self.call("cp", "-r", str(repo / "docs"), ":/tree", actor="a")
+        self.assertEqual(self.call("meta", "/tree/a.md", actor="a")["provenance"]["git"]["path"], "docs/a.md")
+        self.call("cp", "-", ":/piped.md", actor="a", data="piped\n")
+        self.assertEqual(self.call("meta", "/piped.md", actor="a")["provenance"]["git"], None)
+        # Content changed after the upload is flagged.
+        self.call("exec", "echo edit > /piped.md", actor="a")
+        self.assertTrue(self.call("meta", "/piped.md", actor="a")["provenance"]["changed_since"])
+        self.assertIn("content changed since upload", self.text("meta", "/piped.md", actor="a").stdout)
 
     def test_host_selector_before_structure_and_history_subcommands(self):
         t = self.ting_id

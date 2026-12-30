@@ -85,7 +85,11 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
         _ => None,
     };
     let scripts = matches!(op, Action::Scripts { command: None });
-    let v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    let is_meta = matches!(op, Action::Meta { .. });
+    let mut v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    if is_meta {
+        provenance::attach(c, &ting_id, &mut v)
+    }
     if !json && let Some((target, name, clear)) = flag {
         let (target, name) = (ting_skills::escape(&target), ting_skills::escape(&name));
         let path = v["path"].as_str().map_or(target, ting_skills::escape);

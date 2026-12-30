@@ -269,6 +269,36 @@ fn is_meta(v: &Value) -> bool {
         && v["fields"].is_object()
         && matches!(v["kind"].as_str(), Some("file" | "folder"))
 }
+/// `by NAME (iam-...) from HOST, git: REMOTE PATH@SHA (dirty), branch B`
+fn upload_line(p: &Value) -> String {
+    let text = |v: &Value| crate::escape(v.as_str().unwrap_or_default());
+    let mut s = match p["by"].as_str() {
+        Some(by) => format!("by {} ", crate::escape(by)),
+        None => String::new(),
+    };
+    s += &format!("from {}", text(&p["host"]));
+    if let Some(git) = p["git"].as_object().filter(|g| !g.is_empty()) {
+        let get = |k: &str| git.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        s += ", git: ";
+        if let Some(remote) = get("remote") {
+            s += &format!("{} ", crate::escape(remote))
+        }
+        s += &crate::escape(get("path").unwrap_or_default());
+        if let Some(sha) = get("sha") {
+            s += &format!("@{}", crate::escape(&sha[..sha.len().min(8)]))
+        }
+        if git.get("dirty").and_then(Value::as_bool) == Some(true) {
+            s += " (dirty)"
+        }
+        if let Some(branch) = get("branch") {
+            s += &format!(", branch {}", crate::escape(branch))
+        }
+    }
+    if p["changed_since"] == true {
+        s += " (content changed since upload)"
+    }
+    s
+}
 fn meta(v: &Value) -> String {
     let s = |k: &str| crate::escape(v[k].as_str().unwrap_or_default());
     let mut out = format!(
@@ -311,10 +341,14 @@ fn meta(v: &Value) -> String {
     } else {
         out += "\nFlags        none"
     }
+    if v["provenance"].is_object() {
+        out += &format!("\nUploaded     {}", upload_line(&v["provenance"]));
+    }
     let fields: Vec<_> = v["fields"]
         .as_object()
         .into_iter()
         .flatten()
+        .filter(|(k, _)| !(k.as_str() == "provenance" && v["provenance"].is_object()))
         .map(|(k, val)| {
             format!(
                 "{}={}",
@@ -447,5 +481,14 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
+        let mut v = v;
+        v["fields"]["provenance"] = json!("{}");
+        v["provenance"] = json!({"host":"h1","by":"Kite (iam-1)","changed_since":false,
+            "git":{"remote":"https://e.com/o/r.git","path":"d/a.md","sha":"0123456789abcdef","dirty":true,"branch":"main"}});
+        let text = render(&v);
+        assert!(text.contains("Uploaded     by Kite (iam-1) from h1, git: https://e.com/o/r.git d/a.md@01234567 (dirty), branch main\n"), "{text}");
+        assert!(text.contains("Fields       title=X\n"), "{text}");
+        v["provenance"] = json!({"host":"h1","by":null,"git":null,"changed_since":true});
+        assert!(render(&v).contains("Uploaded     from h1 (content changed since upload)"));
     }
 }

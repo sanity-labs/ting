@@ -64,6 +64,24 @@ A recursive upload commits together. Each copy supports 8,192 entries,
 8 MiB of inline text and up to 1 TiB per upload. Local downloads install
 each verified file individually. Overwrites preserve destination IDs.
 
+Every upload from a local path or stdin records provenance on each uploaded
+file, in the custom metadata field `provenance` (one JSON document, replaced
+by the next upload): the host name and, when the source is inside a git work
+tree, the repository-relative path, commit SHA, branch, whether the file differs
+from that commit (`dirty`, which includes untracked files) and the `origin` URL
+with credentials removed. The uploader is the server's own author of that content
+revision, which `ting meta` looks up. Copies between tings and downloads record
+nothing. `ting meta /file` shows it, and `--json` adds a `provenance` object
+(`host`, `revision`, `git`, `by`, `changed_since`):
+
+```
+Uploaded     by Calm Pine (iam-7hgzd) from build-1, git: https://example.com/o/r.git docs/a.md@1a2b3c4d (dirty), branch main
+```
+
+`(content changed since upload)` marks a file whose content was edited after the
+upload. Do not rely on the field for security: any writer can set it with
+`ting meta --set`.
+
 UTF-8 without NUL up to 64 KiB is stored inline and full-text indexed.
 Other files use immutable blobs. Search their names and metadata. For large
 text files, try `head -n 10 /log` or `tail -n 10 /log`. Give `tail` the path
