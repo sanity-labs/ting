@@ -189,21 +189,43 @@ jq -c --argjson done false 'select(.done == $done) | {p: input_filename, k: .tit
   while IFS= read -r p; do ting meta "$p"; done | jq -c '[.path, .id, .revision, .blake3]'
 ```
 
-**Keep results live by rerunning them.** Open an `events` view with the
-collection's glob as `to` before the first run. It reports edits, deletions and
-moves in that collection and ignores the rest of the ting. A named query declares
-the globs it reads.
+**Every query is live.** The Node server holds the result and sends browsers only
+the differences, in the same snapshot, upsert, remove and order form as ting's live
+views. It includes content that is new to the browser. People with the same query
+open share one result. Once ting has access control, share only between users with
+the same access.
 
-- Combine a burst of events into one rerun, with at most one run in progress and
-  one waiting. Keep showing the previous result meanwhile.
-- The Node server shares one run between users who have the same query open. Once
-  ting has access control, share only between users with the same access.
+Open an `events` view with the collection's glob as `to` before the first run. It
+reports edits, deletions and moves there and ignores the rest of the ting.
+
+**Lists update one record at a time.** A list filter looks at a single record, so
+run the same `jq` on just the changed files and add, remove or move them in the
+held result. Keep the sort key and hash of every match, including those past
+`limit`, to know which record moves up when one leaves. Each check reads the file's
+current state, so repeated events do no harm. Run the checks for one query in order.
+
+**Named queries rerun with a throttle.** A script can depend on many files, so it
+declares the globs it reads and runs again when something there changes.
+
+- Run at once on the first change after a quiet period. Then wait at least 250 ms or
+  four times the last run's duration, whichever is longer, before starting again.
+  This keeps one busy query to about a fifth of one worker's time.
+- Combine changes that arrive meanwhile into one later run. Always run once more
+  after the last change, so the result ends up current.
+- Allow one run at a time per query and two across the Node server, leaving most of
+  ting's 32 request slots free. Queue the rest fairly.
+- Keep showing the previous result, marked `stale`. Back off after errors and stop
+  when nobody is watching. A script can declare a longer minimum interval.
+
+After a disconnect, resume events from the last processed position. If that fails,
+run the query in full.
+
 - For a pending local change, evaluate `where` and `orderBy` in the browser on that
-  record. A `jq` or named query updates when the rerun arrives.
+  record. Other queries update when the server's result arrives.
 - One unparsable file fails a `jq` query. Report the file's path. A structure
   prevents this for the collection.
 
-Each run reads every record in the collection. `exec` allows 5 seconds, 32 MiB of
+A full run reads every record in the collection. `exec` allows 5 seconds, 32 MiB of
 reads and 8,192 entries per folder. Divide larger collections into folders, for
 example by project or month, and query one at a time. An index in ting is the
 next step if apps outgrow this.
@@ -269,7 +291,10 @@ when these checks pass against a real `tingd`.
 - Two people change different fields of one record at the same moment. Both
   changes survive.
 - A change to one of 300 records fetches one content entry.
-- A filtered, sorted list gains, loses and reorders rows as an agent edits them.
+- With 5,000 records, many viewers and an agent making rapid edits, every live list
+  ends up equal to a fresh full run. Report the delay from write to browser.
+- A slow named query under constant edits stays within its throttle and still shows
+  the final state.
 - Stop and restart `tingd`. The client recovers without a reload or a missed change.
 - A file write with an old hash returns 412 and changes nothing. A batch with one
   failed condition commits none of its changes.
