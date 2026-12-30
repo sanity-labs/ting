@@ -2927,7 +2927,7 @@ impl App {
         }
 
         // Target `/` by path; files and folders by stable resource ID when known,
-        // plus any explicit recipients in the recipient line.
+        // plus any explicit inline recipient tokens in the composer.
         let primary_to = if self.canvas_target.path == "/" {
             "/".to_owned()
         } else {

@@ -268,9 +268,12 @@ impl Composer {
         let prev_text = self.text.clone();
         let prev_tokens = self.tokens.clone();
         let prev_cursor = self.cursor();
+        let prev_cursor_offset = char_offset_of(&prev_text, prev_cursor.0, prev_cursor.1);
         let modified = self.area.input(k);
         if modified {
             let new_text = self.area.lines().join("\n");
+            let new_cursor = self.cursor();
+            let new_cursor_offset = char_offset_of(&new_text, new_cursor.0, new_cursor.1);
             self.undo_stack.push(Snapshot {
                 text: prev_text.clone(),
                 tokens: prev_tokens,
@@ -280,7 +283,12 @@ impl Composer {
                 self.undo_stack.remove(0);
             }
             self.redo_stack.clear();
-            self.reconcile_tokens_after_edit(&prev_text, &new_text);
+            self.reconcile_tokens_after_edit(
+                &prev_text,
+                &new_text,
+                prev_cursor_offset,
+                new_cursor_offset,
+            );
             self.sync();
         } else {
             self.snap_cursor_out_of_token(0);
@@ -297,10 +305,18 @@ impl Composer {
     pub fn backspace(&mut self) {
         if self.area.is_selecting() {
             let prev_text = self.text.clone();
+            let prev_cursor_offset = self.cursor_char_offset();
             self.push_undo();
             self.area.cut();
             let new_text = self.area.lines().join("\n");
-            self.reconcile_tokens_after_edit(&prev_text, &new_text);
+            let (r, c) = self.cursor();
+            let new_cursor_offset = char_offset_of(&new_text, r, c);
+            self.reconcile_tokens_after_edit(
+                &prev_text,
+                &new_text,
+                prev_cursor_offset,
+                new_cursor_offset,
+            );
             self.sync();
             return;
         }
@@ -325,10 +341,18 @@ impl Composer {
     pub fn delete(&mut self) {
         if self.area.is_selecting() {
             let prev_text = self.text.clone();
+            let prev_cursor_offset = self.cursor_char_offset();
             self.push_undo();
             self.area.cut();
             let new_text = self.area.lines().join("\n");
-            self.reconcile_tokens_after_edit(&prev_text, &new_text);
+            let (r, c) = self.cursor();
+            let new_cursor_offset = char_offset_of(&new_text, r, c);
+            self.reconcile_tokens_after_edit(
+                &prev_text,
+                &new_text,
+                prev_cursor_offset,
+                new_cursor_offset,
+            );
             self.sync();
             return;
         }
@@ -517,14 +541,22 @@ impl Composer {
         }
     }
 
-    fn reconcile_tokens_after_edit(&mut self, old_text: &str, new_text: &str) {
+    fn reconcile_tokens_after_edit(
+        &mut self,
+        old_text: &str,
+        new_text: &str,
+        prev_cursor_offset: usize,
+        new_cursor_offset: usize,
+    ) {
         if old_text == new_text || self.tokens.is_empty() {
             return;
         }
         let old_chars: Vec<char> = old_text.chars().collect();
         let new_chars: Vec<char> = new_text.chars().collect();
+        let max_prefix = prev_cursor_offset.min(new_cursor_offset);
         let mut prefix = 0usize;
-        while prefix < old_chars.len()
+        while prefix < max_prefix
+            && prefix < old_chars.len()
             && prefix < new_chars.len()
             && old_chars[prefix] == new_chars[prefix]
         {
@@ -955,6 +987,40 @@ mod tests {
             .collect();
         assert_eq!(token_text, "花子");
         assert_eq!(c.recipient_actor_ids(), vec!["iam-wide"]);
+    }
+
+    #[test]
+    fn typing_first_letter_before_token_preserves_token_and_recipient() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key_ch = |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+
+        // Case 1: Pick Anna, press Home, type "Ask ".
+        let mut c = Composer::default();
+        c.insert_recipient_token(0, 0, "iam-anna".into(), "Anna");
+        c.home();
+        for (i, ch) in "Ask ".chars().enumerate() {
+            let before_len = c.text.chars().count();
+            let before_pos = c.cursor_char_offset();
+            c.input(key_ch(ch));
+            assert_eq!(c.text.chars().count(), before_len + 1);
+            assert_eq!(c.cursor_char_offset(), before_pos + 1);
+            assert_eq!(
+                c.recipient_actor_ids(),
+                vec!["iam-anna"],
+                "after typing char {i} ({ch:?})"
+            );
+        }
+        assert_eq!(c.text, "Ask Anna ");
+        assert_eq!(c.recipient_actor_ids(), vec!["iam-anna"]);
+
+        // Case 2: Type 'B' directly before "Bea Lie".
+        let mut c2 = Composer::default();
+        c2.insert_recipient_token(0, 0, "iam-bea".into(), "Bea Lie");
+        c2.home();
+        c2.input(key_ch('B'));
+        assert_eq!(c2.text, "BBea Lie ");
+        assert_eq!(c2.cursor_char_offset(), 1);
+        assert_eq!(c2.recipient_actor_ids(), vec!["iam-bea"]);
     }
 
     #[test]
