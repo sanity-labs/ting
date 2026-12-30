@@ -167,7 +167,7 @@ fn seeded_app(registered: bool) -> App {
             "more": false
         },
         {
-            "view": "chat:root",
+            "view": "chat:root:self",
             "snapshot": [
                 {
                     "id": "msg-1",
@@ -419,7 +419,7 @@ fn scrolled_up_chat_shows_scroll_badge_and_new_indicator() {
         generation: Some(2),
         ting: Some("t-61tyx".into()),
         changes: vec![json!({
-            "view": "chat:root",
+            "view": "chat:root:self",
             "snapshot": items,
             "through": 30,
             "more": true
@@ -445,7 +445,7 @@ fn scrolled_up_chat_shows_scroll_badge_and_new_indicator() {
         generation: Some(2),
         ting: Some("t-61tyx".into()),
         changes: vec![json!({
-            "view": "chat:root",
+            "view": "chat:root:self",
             "append": [{
                 "id": "msg-31",
                 "reference": "t-61tyx.msg-31",

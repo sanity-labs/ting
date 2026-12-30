@@ -84,14 +84,19 @@ impl NodeTarget {
     }
 
     pub fn chat_view_id(&self) -> String {
+        self.chat_view_id_for_scope(false)
+    }
+
+    pub fn chat_view_id_for_scope(&self, include_below: bool) -> String {
+        let suffix = if include_below { ":below" } else { ":self" };
         if self.path == "/" {
-            format!("{VIEW_CHAT_PREFIX}root")
+            format!("{VIEW_CHAT_PREFIX}root{suffix}")
         } else if self.kind == ResourceKind::File
             && let Some(id) = &self.id
         {
             format!("{VIEW_CHAT_PREFIX}{id}")
         } else {
-            format!("{VIEW_CHAT_PREFIX}dir:{}", self.path)
+            format!("{VIEW_CHAT_PREFIX}dir:{}{suffix}", self.path)
         }
     }
 
@@ -167,9 +172,24 @@ impl ChatScroll {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionBinding {
+    pub token: String,
+    pub actor_id: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPicker {
+    pub trigger_start: usize,
+    pub filter: String,
+    pub selected: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub text: String,
+    pub mentions: Vec<MentionBinding>,
     /// `(text_that_was_sent, idempotency_key)` so retries of identical text
     /// reuse the same idempotency key.
     pub pending_key: Option<(String, String)>,
@@ -262,6 +282,9 @@ pub struct App {
     pub file_loading_since: Option<Instant>,
 
     pub composer: Composer,
+    pub active_mentions: Vec<MentionBinding>,
+    pub mention_picker: Option<MentionPicker>,
+    pub folder_scope_below: BTreeSet<(String, String)>,
     pub drafts: HashMap<(String, String), Draft>,
     pub notice: Option<Notice>,
     pub overlay: Option<Overlay>,
@@ -329,6 +352,9 @@ impl App {
             chat_loading_since: Some(Instant::now()),
             file_loading_since: None,
             composer,
+            active_mentions: Vec::new(),
+            mention_picker: None,
+            folder_scope_below: BTreeSet::new(),
             drafts: HashMap::new(),
             notice: None,
             overlay: None,
@@ -734,7 +760,7 @@ impl App {
                         }
                     }
                 }
-                let active_chat_id = self.canvas_target.chat_view_id();
+                let active_chat_id = self.current_chat_view_id();
                 let effect = self.model.apply_changes(&filtered, &active_chat_id);
                 if self.model.chat.loaded {
                     self.chat_loading_since = None;
@@ -801,6 +827,8 @@ impl App {
                         if is_current {
                             if self.composer.text == sent_text {
                                 self.composer.clear();
+                                self.active_mentions.clear();
+                                self.mention_picker = None;
                             }
                             self.drafts.remove(&full_key);
                             self.chat_scroll.jump_bottom();
@@ -809,6 +837,7 @@ impl App {
                             d.pending_key = None;
                             if d.text == sent_text {
                                 d.text.clear();
+                                d.mentions.clear();
                             }
                         }
                         if self
@@ -821,11 +850,37 @@ impl App {
                     }
                     Err(reason) => {
                         // Keep the draft and its idempotency key so retrying reuses it.
+                        let closed_names: Vec<String> = self
+                            .drafts
+                            .get(&full_key)
+                            .map(|d| {
+                                d.mentions
+                                    .iter()
+                                    .filter(|m| {
+                                        reason.contains(&m.actor_id)
+                                            || self
+                                                .model
+                                                .actors
+                                                .get(&m.actor_id)
+                                                .is_some_and(|a| a.closed_ms.is_some())
+                                    })
+                                    .map(|m| m.display_name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         if let Some(d) = self.drafts.get_mut(&full_key) {
                             d.sending = false;
                         }
+                        let text = if !closed_names.is_empty() {
+                            format!(
+                                "Send failed ({} closed/unavailable): {reason}",
+                                closed_names.join(", ")
+                            )
+                        } else {
+                            format!("Send failed: {reason}")
+                        };
                         self.notice = Some(Notice {
-                            text: format!("Send failed: {reason}"),
+                            text,
                             is_error: true,
                             expires_at: None,
                         });
@@ -1018,7 +1073,7 @@ impl App {
         self.file_scroll.reset();
         self.model.file.reset(self.canvas_target.file_view_id());
         self.file_loading_since = None;
-        let root_chat_id = self.canvas_target.chat_view_id();
+        let root_chat_id = self.current_chat_view_id();
         if let Some(tid) = self.active_ting.as_ref()
             && let Some(c) = self
                 .chat_cache
@@ -1144,6 +1199,16 @@ impl App {
             return;
         }
 
+        // Ctrl+O toggles folder chat scope (this folder only / include everything below).
+        if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+            if self.canvas_target.kind == ResourceKind::Folder
+                && self.canvas_view == CanvasView::Chat
+            {
+                self.toggle_folder_chat_scope(now);
+            }
+            return;
+        }
+
         // `?` outside the composer opens Help.
         if key.code == KeyCode::Char('?') && !self.composer_active() {
             self.overlay = Some(Overlay::Help);
@@ -1163,6 +1228,19 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        // When the composer's @-mention picker is open, Tab inserts the mention
+        // and Esc closes the picker only (without returning to the tree).
+        if self.composer_active() && self.mention_picker.is_some() {
+            if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                self.insert_selected_mention();
+                return;
+            }
+            if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                self.mention_picker = None;
+                return;
             }
         }
 
@@ -1812,6 +1890,39 @@ impl App {
             return;
         }
 
+        // If the @-mention picker is open, Up/Down navigate and Enter inserts.
+        if let Some(filter) = self.mention_picker.as_ref().map(|p| p.filter.clone()) {
+            let count = self.mention_candidates(&filter).len();
+            match (key.code, key.modifiers) {
+                (KeyCode::Up, KeyModifiers::NONE) => {
+                    if let Some(ref mut p) = self.mention_picker
+                        && p.selected > 0
+                    {
+                        p.selected -= 1;
+                    }
+                    return;
+                }
+                (KeyCode::Down, KeyModifiers::NONE) => {
+                    if let Some(ref mut p) = self.mention_picker
+                        && count > 0
+                        && p.selected + 1 < count
+                    {
+                        p.selected += 1;
+                    }
+                    return;
+                }
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    if count > 0 {
+                        self.insert_selected_mention();
+                    } else {
+                        self.mention_picker = None;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Active Chat composer editing.
         match (key.code, key.modifiers) {
             (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -1821,42 +1932,53 @@ impl App {
                 if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
             {
                 self.composer.insert_newline();
-                self.sync_active_draft();
-                self.clear_transient_notice();
+                self.after_composer_edit();
             }
             (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
                 self.composer.insert_newline();
-                self.sync_active_draft();
-                self.clear_transient_notice();
+                self.after_composer_edit();
             }
             (KeyCode::Up, KeyModifiers::NONE) => {
                 if !self.composer.vertical(false) {
                     self.chat_scroll.scroll_lines(-1);
+                } else {
+                    self.update_mention_picker();
                 }
             }
             (KeyCode::Down, KeyModifiers::NONE) => {
                 if !self.composer.vertical(true) {
                     self.chat_scroll.scroll_lines(1);
+                } else {
+                    self.update_mention_picker();
                 }
             }
-            (KeyCode::Left, KeyModifiers::NONE) => self.composer.left(),
-            (KeyCode::Right, KeyModifiers::NONE) => self.composer.right(),
-            (KeyCode::Home, KeyModifiers::NONE) => self.composer.home(),
-            (KeyCode::End, KeyModifiers::NONE) => self.composer.end(),
+            (KeyCode::Left, KeyModifiers::NONE) => {
+                self.composer.left();
+                self.update_mention_picker();
+            }
+            (KeyCode::Right, KeyModifiers::NONE) => {
+                self.composer.right();
+                self.update_mention_picker();
+            }
+            (KeyCode::Home, KeyModifiers::NONE) => {
+                self.composer.home();
+                self.update_mention_picker();
+            }
+            (KeyCode::End, KeyModifiers::NONE) => {
+                self.composer.end();
+                self.update_mention_picker();
+            }
             (KeyCode::Backspace, KeyModifiers::NONE) => {
                 self.composer.backspace();
-                self.sync_active_draft();
-                self.clear_transient_notice();
+                self.after_composer_edit();
             }
             (KeyCode::Delete, KeyModifiers::NONE) => {
                 self.composer.delete();
-                self.sync_active_draft();
-                self.clear_transient_notice();
+                self.after_composer_edit();
             }
             _ => {
                 if self.composer.input(key) {
-                    self.sync_active_draft();
-                    self.clear_transient_notice();
+                    self.after_composer_edit();
                 }
             }
         }
@@ -2188,7 +2310,7 @@ impl App {
         let ting_id = self.active_ting.clone();
 
         // Restore cached chat (if fresh) or reset.
-        let new_view_id = self.canvas_target.chat_view_id();
+        let new_view_id = self.current_chat_view_id();
         if self.model.chat.view_id != new_view_id {
             self.older_retry_at = None;
             let cached = ting_id
@@ -2361,13 +2483,194 @@ impl App {
         Some((ting_id, self.canvas_target.draft_key()))
     }
 
+    pub fn own_actor_id(&self) -> Option<&str> {
+        match &self.identity {
+            IdentityMode::Registered { actor_id, .. } => Some(actor_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn current_chat_include_below(&self) -> bool {
+        if self.canvas_target.kind != ResourceKind::Folder {
+            return false;
+        }
+        let Some(tid) = self.active_ting.as_ref() else {
+            return false;
+        };
+        self.folder_scope_below
+            .contains(&(tid.clone(), self.canvas_target.path.clone()))
+    }
+
+    pub fn current_chat_view_id(&self) -> String {
+        self.canvas_target
+            .chat_view_id_for_scope(self.current_chat_include_below())
+    }
+
+    pub fn toggle_folder_chat_scope(&mut self, now: Instant) {
+        if self.canvas_target.kind != ResourceKind::Folder {
+            return;
+        }
+        let Some(tid) = self.active_ting.clone() else {
+            return;
+        };
+        self.stash_current_views(now);
+        self.prune_caches(now);
+
+        let key = (tid.clone(), self.canvas_target.path.clone());
+        if !self.folder_scope_below.remove(&key) {
+            self.folder_scope_below.insert(key);
+        }
+
+        let new_view_id = self.current_chat_view_id();
+        self.older_retry_at = None;
+        if let Some(c) = self
+            .chat_cache
+            .get_mut(&(tid, new_view_id.clone()))
+            .filter(|c| now.saturating_duration_since(c.last_viewed) < CACHE_TTL)
+        {
+            c.last_viewed = now;
+            self.model.chat = c.chat.clone();
+            self.chat_scroll = c.scroll.clone();
+            self.chat_loading_since = None;
+        } else {
+            self.model.chat.reset(new_view_id);
+            self.chat_scroll.reset();
+            self.chat_loading_since = Some(now);
+        }
+        self.sync_views();
+    }
+
+    pub fn mention_candidates(&self, filter: &str) -> Vec<&crate::tui::model::ActorRow> {
+        let own = self.own_actor_id();
+        let needle = filter.to_ascii_lowercase();
+        let mut list: Vec<&crate::tui::model::ActorRow> = self
+            .model
+            .actors
+            .values()
+            .filter(|a| a.closed_ms.is_none())
+            .filter(|a| own != Some(a.id.as_str()))
+            .filter(|a| {
+                needle.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&needle)
+                    || a.id.to_ascii_lowercase().contains(&needle)
+                    || a.description
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    pub fn has_duplicate_actor_name(&self, name: &str) -> bool {
+        self.model
+            .actors
+            .values()
+            .filter(|a| a.closed_ms.is_none() && a.name == name)
+            .count()
+            > 1
+    }
+
+    fn mention_token_for(&self, actor: &crate::tui::model::ActorRow) -> String {
+        if self.has_duplicate_actor_name(&actor.name) {
+            let short: String = actor.id.chars().take(7).collect();
+            format!("@{} ({short})", actor.name)
+        } else {
+            format!("@{}", actor.name)
+        }
+    }
+
+    fn after_composer_edit(&mut self) {
+        self.reconcile_mentions();
+        self.update_mention_picker();
+        self.sync_active_draft();
+        self.clear_transient_notice();
+    }
+
+    fn reconcile_mentions(&mut self) {
+        let text = &self.composer.text;
+        self.active_mentions
+            .retain(|m| contains_token_at_boundary(text, &m.token));
+    }
+
+    fn update_mention_picker(&mut self) {
+        let cursor = self.composer.cursor_byte_offset();
+        let before = &self.composer.text[..cursor.min(self.composer.text.len())];
+        // Find the start of the current word (after last whitespace or start of string).
+        let word_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let word = &before[word_start..];
+        if let Some(filter) = word.strip_prefix('@') {
+            let count = self.mention_candidates(filter).len();
+            let prev_sel = self
+                .mention_picker
+                .as_ref()
+                .filter(|p| p.trigger_start == word_start)
+                .map(|p| p.selected)
+                .unwrap_or(0);
+            let selected = if count == 0 {
+                0
+            } else {
+                prev_sel.min(count - 1)
+            };
+            self.mention_picker = Some(MentionPicker {
+                trigger_start: word_start,
+                filter: filter.to_owned(),
+                selected,
+            });
+        } else {
+            self.mention_picker = None;
+        }
+    }
+
+    fn insert_selected_mention(&mut self) {
+        let Some(picker) = self.mention_picker.clone() else {
+            return;
+        };
+        let candidates = self.mention_candidates(&picker.filter);
+        let Some(actor) = candidates.get(picker.selected).copied().cloned() else {
+            self.mention_picker = None;
+            return;
+        };
+        let token = self.mention_token_for(&actor);
+        let cursor = self.composer.cursor_byte_offset();
+        let replacement = format!("{token} ");
+        self.composer
+            .replace_byte_range(picker.trigger_start, cursor, &replacement);
+        if !self.active_mentions.iter().any(|m| m.actor_id == actor.id) {
+            self.active_mentions.push(MentionBinding {
+                token,
+                actor_id: actor.id,
+                display_name: actor.name,
+            });
+        }
+        self.mention_picker = None;
+        self.reconcile_mentions();
+        self.sync_active_draft();
+        self.clear_transient_notice();
+    }
+
     fn load_active_draft(&mut self) {
-        let draft_text = self
+        let (draft_text, mentions) = self
             .current_draft_key()
             .and_then(|k| self.drafts.get(&k))
-            .map(|d| d.text.clone())
+            .map(|d| (d.text.clone(), d.mentions.clone()))
             .unwrap_or_default();
         self.composer.set(&draft_text);
+        self.active_mentions = mentions;
+        self.mention_picker = None;
+        self.reconcile_mentions();
     }
 
     fn sync_active_draft(&mut self) {
@@ -2377,6 +2680,7 @@ impl App {
         if self.composer.text.is_empty() {
             if let Some(d) = self.drafts.get_mut(&key) {
                 d.text.clear();
+                d.mentions.clear();
                 if !d.sending {
                     d.pending_key = None;
                 }
@@ -2384,6 +2688,7 @@ impl App {
         } else {
             let entry = self.drafts.entry(key).or_default();
             entry.text = self.composer.text.clone();
+            entry.mentions = self.active_mentions.clone();
         }
     }
 
@@ -2442,8 +2747,9 @@ impl App {
         };
         entry.sending = true;
 
-        // Target `/` by path; files and folders by stable resource ID when known.
-        let to = if self.canvas_target.path == "/" {
+        // Target `/` by path; files and folders by stable resource ID when known,
+        // plus any actors bound via @-mentions.
+        let primary_to = if self.canvas_target.path == "/" {
             "/".to_owned()
         } else {
             self.canvas_target
@@ -2451,6 +2757,13 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| self.canvas_target.path.clone())
         };
+        self.reconcile_mentions();
+        let mut to = vec![primary_to];
+        for m in &self.active_mentions {
+            if !to.iter().any(|existing| existing == &m.actor_id) {
+                to.push(m.actor_id.clone());
+            }
+        }
 
         self.notice = Some(Notice {
             text: "Sending…".to_owned(),
@@ -2490,6 +2803,7 @@ impl App {
             &self.canvas_target.path,
             self.canvas_target.kind,
             self.canvas_target.id.as_deref(),
+            self.current_chat_include_below(),
         );
         self.outbound.push(NetCommand::LoadOlderMessages {
             ting_id,
@@ -2554,11 +2868,12 @@ impl App {
         }
 
         // Active Chat view.
-        let chat_id = self.canvas_target.chat_view_id();
+        let chat_id = self.current_chat_view_id();
         let to = chat_to_filter(
             &self.canvas_target.path,
             self.canvas_target.kind,
             self.canvas_target.id.as_deref(),
+            self.current_chat_include_below(),
         );
         views.insert(chat_id, messages_query(ting_id, to.as_deref(), None, 50));
 
@@ -2695,6 +3010,32 @@ impl App {
 
 /// Split composer text into `(tldr, Option<body>)` like a Git commit message:
 /// first line is TLDR, remaining lines (stripping leading blank lines) are body.
+fn contains_token_at_boundary(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(token) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || text[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let after = abs + token.len();
+        let after_ok = after == text.len()
+            || text[after..].chars().next_back().is_none()
+            || text[after..].chars().next().is_some_and(|c| {
+                c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?')
+            });
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + token.len();
+    }
+    false
+}
+
 pub fn split_tldr_body(raw: &str) -> (String, Option<String>) {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     match normalized.split_once('\n') {
@@ -3064,6 +3405,110 @@ mod tests {
         );
         assert!(!app.model.file.loaded);
         assert_eq!(app.file_scroll.scroll, 0);
+    }
+
+    #[test]
+    fn folder_chat_scope_toggles_with_ctrl_o_and_remembers_per_folder() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let t0 = Instant::now();
+
+        // Root `/` starts in self-only scope (`to = "/"`).
+        assert!(!app.current_chat_include_below());
+        assert_eq!(app.current_chat_view_id(), "chat:root:self");
+
+        // Ctrl+O switches `/` to include everything in the ting.
+        app.on_key(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL), t0);
+        assert!(app.current_chat_include_below());
+        assert_eq!(app.current_chat_view_id(), "chat:root:below");
+
+        // Moving to `/design` starts in self-only scope, while `/` remembers `below`.
+        app.on_key(key(KeyCode::Down), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert_eq!(app.canvas_target.path, "/design");
+        assert!(!app.current_chat_include_below());
+        assert_eq!(app.current_chat_view_id(), "chat:dir:/design:self");
+
+        // Returning to `/` restores `below`.
+        app.on_key(key(KeyCode::Esc), t0);
+        app.on_key(key(KeyCode::Up), t0);
+        app.on_key(key(KeyCode::Enter), t0);
+        assert!(app.current_chat_include_below());
+    }
+
+    #[test]
+    fn mention_picker_binds_actors_sends_recipients_and_removes_on_edit() {
+        let mut app = App::new(true, Some("t-61tyx".into()));
+        app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
+            actor_id: "i-self".into(),
+            name: "Simen".into(),
+        }));
+        seed_tree(&mut app);
+        app.joined_tings.insert("t-61tyx".into());
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "actors",
+                "snapshot": [
+                    {"id": "i-self", "name": "Simen", "kind": "human", "connected": true},
+                    {"id": "i-bea", "name": "Bea", "kind": "human", "connected": true, "description": "Release lead"},
+                    {"id": "i-closed", "name": "Old", "kind": "human", "connected": false, "closed_ms": 12345}
+                ]
+            })],
+            warnings: vec![],
+        });
+        let t0 = Instant::now();
+        app.focus = Focus::Canvas;
+
+        // Type `@B` -> picker opens with Bea only (self and closed excluded).
+        app.on_key(key(KeyCode::Char('@')), t0);
+        app.on_key(key(KeyCode::Char('B')), t0);
+        let picker = app.mention_picker.as_ref().expect("mention picker open");
+        let cands = app.mention_candidates(&picker.filter);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, "i-bea");
+
+        // Tab inserts `@Bea ` and binds `i-bea`.
+        app.on_key(key(KeyCode::Tab), t0);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.composer.text, "@Bea ");
+        assert_eq!(app.active_mentions.len(), 1);
+        assert_eq!(app.active_mentions[0].actor_id, "i-bea");
+
+        // Plain typed `@ghost` never chosen from picker addresses nobody.
+        for ch in "check @ghost".chars() {
+            app.on_key(key(KeyCode::Char(ch)), t0);
+        }
+        // Close picker opened by `@ghost` with Esc (stays on canvas!).
+        app.on_key(key(KeyCode::Esc), t0);
+        assert_eq!(app.focus, Focus::Canvas);
+        assert!(app.mention_picker.is_none());
+        assert_eq!(app.active_mentions.len(), 1);
+
+        // Send -> `to` holds `["/", "i-bea"]` (not `@ghost`).
+        app.outbound.clear();
+        app.on_key(key(KeyCode::Enter), t0);
+        let sent_to = app.outbound.iter().find_map(|c| match c {
+            NetCommand::SendMessage { to, .. } => Some(to.clone()),
+            _ => None,
+        });
+        assert_eq!(sent_to, Some(vec!["/".to_owned(), "i-bea".to_owned()]));
+
+        // Simulate failed send -> draft and mention binding survive.
+        app.apply_net_event(NetEvent::SendResult {
+            ting_id: "t-61tyx".into(),
+            draft_key: "/".into(),
+            sent_text: app.composer.text.clone(),
+            result: Err("actor i-bea is closed".into()),
+        });
+        assert_eq!(app.active_mentions.len(), 1);
+        assert!(app.notice.as_ref().unwrap().text.contains("Bea"));
+
+        // Editing `@Bea` removes the binding.
+        app.composer.set("@Be check");
+        app.after_composer_edit();
+        assert!(app.active_mentions.is_empty());
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub enum NetCommand {
     /// Send a message (`POST /v1/tings/<ting>/messages`).
     SendMessage {
         ting_id: String,
-        to: String,
+        to: Vec<String>,
         tldr: String,
         body: Option<String>,
         idempotency_key: String,
@@ -167,7 +167,7 @@ enum ReqMsg {
     },
     SendMessage {
         ting_id: String,
-        to: String,
+        to: Vec<String>,
         tldr: String,
         body: Option<String>,
         idempotency_key: String,
@@ -860,7 +860,7 @@ fn run_requests(
                 sent_text,
             } => {
                 let mut payload = json!({
-                    "to": [to],
+                    "to": to,
                     "tldr": tldr,
                 });
                 if let Some(b) = body {

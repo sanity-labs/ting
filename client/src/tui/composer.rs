@@ -184,6 +184,49 @@ impl Composer {
         self.touch();
     }
 
+    /// Byte offset of the cursor in `self.text`.
+    pub fn cursor_byte_offset(&self) -> usize {
+        let (row, col) = self.cursor();
+        let mut offset = 0usize;
+        for (i, line) in self.area.lines().iter().enumerate() {
+            if i == row {
+                for (ci, (bi, _)) in line.char_indices().enumerate() {
+                    if ci == col {
+                        return offset + bi;
+                    }
+                }
+                return offset + line.len();
+            }
+            offset += line.len() + 1; // + '\n'
+        }
+        self.text.len()
+    }
+
+    /// Replace byte range `start..end` in `self.text` with `replacement` and place
+    /// the cursor immediately after the inserted text.
+    pub fn replace_byte_range(&mut self, start: usize, end: usize, replacement: &str) {
+        if start > end || end > self.text.len() {
+            return;
+        }
+        let mut updated = String::with_capacity(self.text.len() + replacement.len());
+        updated.push_str(&self.text[..start]);
+        updated.push_str(replacement);
+        let new_cursor_byte = updated.len();
+        updated.push_str(&self.text[end..]);
+        self.set(&updated);
+        // Move cursor to `new_cursor_byte`.
+        let prefix = &updated[..new_cursor_byte];
+        let target_row = prefix.matches('\n').count();
+        let target_col = prefix
+            .rsplit('\n')
+            .next()
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        self.area
+            .move_cursor(CursorMove::Jump(target_row as u16, target_col as u16));
+        self.touch();
+    }
+
     /// Move cursor up/down between draft lines. Returns `true` if the cursor
     /// actually changed lines, or `false` if it was already on the first/last line.
     pub fn vertical(&mut self, down: bool) -> bool {

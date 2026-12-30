@@ -72,6 +72,7 @@ pub struct ActorRow {
     pub kind: String,
     pub connected: bool,
     pub closed_ms: Option<i64>,
+    pub description: Option<String>,
 }
 
 impl ActorRow {
@@ -87,6 +88,10 @@ impl ActorRow {
             kind: sanitize_inline(v["kind"].as_str().unwrap_or_default()),
             connected: v["connected"].as_bool().unwrap_or(false),
             closed_ms: v["closed_ms"].as_i64(),
+            description: v["description"]
+                .as_str()
+                .map(sanitize_inline)
+                .filter(|s| !s.is_empty()),
         })
     }
 }
@@ -921,14 +926,31 @@ pub fn folder_children_pattern(folder: &str) -> String {
 /// - Root `/`: `None` (all messages in the ting, including direct ones)
 /// - File: `Some(resource_id)` (survives moves)
 /// - Folder `/a/b`: `Some("/{a/b,a/b/**}")` (with glob chars escaped)
-pub fn chat_to_filter(path: &str, kind: ResourceKind, resource_id: Option<&str>) -> Option<String> {
-    if path == "/" {
-        return None;
+pub fn chat_to_filter(
+    path: &str,
+    kind: ResourceKind,
+    resource_id: Option<&str>,
+    include_below: bool,
+) -> Option<String> {
+    if kind == ResourceKind::File {
+        if let Some(id) = resource_id {
+            return Some(id.to_owned());
+        }
+        return Some(path.to_owned());
     }
-    if kind == ResourceKind::File
-        && let Some(id) = resource_id
-    {
-        return Some(id.to_owned());
+    if path == "/" {
+        return if include_below {
+            None
+        } else {
+            Some("/".to_owned())
+        };
+    }
+    if !include_below {
+        return Some(
+            resource_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.to_owned()),
+        );
     }
     let rel = path.trim_start_matches('/');
     let esc = glob_escape_braces(rel);
@@ -1058,23 +1080,32 @@ mod tests {
         assert_eq!(folder_children_pattern("/"), "/*");
         assert_eq!(folder_children_pattern("/a[1]"), r"/a\[1\]/*");
         assert_eq!(
-            chat_to_filter("/", ResourceKind::Folder, Some("res-11111111")),
+            chat_to_filter("/", ResourceKind::Folder, Some("res-11111111"), false),
+            Some("/".to_owned())
+        );
+        assert_eq!(
+            chat_to_filter("/", ResourceKind::Folder, Some("res-11111111"), true),
             None
         );
         assert_eq!(
             chat_to_filter(
                 "/design/review.md",
                 ResourceKind::File,
-                Some("res-m1asa6vy")
+                Some("res-m1asa6vy"),
+                false
             ),
             Some("res-m1asa6vy".to_owned())
         );
         assert_eq!(
-            chat_to_filter("/design", ResourceKind::Folder, Some("res-qhemcy8a")),
+            chat_to_filter("/design", ResourceKind::Folder, Some("res-qhemcy8a"), false),
+            Some("res-qhemcy8a".to_owned())
+        );
+        assert_eq!(
+            chat_to_filter("/design", ResourceKind::Folder, Some("res-qhemcy8a"), true),
             Some("/{design,design/**}".to_owned())
         );
         assert_eq!(
-            chat_to_filter("/a,b/c*", ResourceKind::Folder, None),
+            chat_to_filter("/a,b/c*", ResourceKind::Folder, None, true),
             Some(r"/{a\,b/c\*,a\,b/c\*/**}".to_owned())
         );
     }

@@ -162,7 +162,31 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     } else {
         1
     };
-    let use_half_pad = area.height >= composer_rows + 4;
+    let is_folder = app.canvas_target.kind == ResourceKind::Folder;
+    let scope_h: u16 = if is_folder && area.height >= composer_rows + 4 {
+        1
+    } else {
+        0
+    };
+    let to_preview_h: u16 =
+        if app.can_send() && !app.active_mentions.is_empty() && area.height >= composer_rows + 3 {
+            1
+        } else {
+            0
+        };
+    let picker_h: u16 = if app.composer_active()
+        && let Some(ref picker) = app.mention_picker
+    {
+        let count = app.mention_candidates(&picker.filter).len();
+        let wanted = (count.clamp(1, 6)) as u16;
+        wanted.min(
+            area.height
+                .saturating_sub(composer_rows + scope_h + to_preview_h + 2),
+        )
+    } else {
+        0
+    };
+    let use_half_pad = area.height >= composer_rows + scope_h + to_preview_h + picker_h + 4;
     let panel_h = if use_half_pad {
         composer_rows + 2
     } else {
@@ -170,18 +194,33 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(panel_h)])
+        .constraints([
+            Constraint::Length(scope_h),
+            Constraint::Min(1),
+            Constraint::Length(picker_h),
+            Constraint::Length(to_preview_h),
+            Constraint::Length(panel_h),
+        ])
         .split(area);
 
-    draw_message_stream(frame, chunks[0], app, palette);
+    if scope_h > 0 {
+        draw_folder_scope_line(frame, chunks[0], app, palette);
+    }
+    draw_message_stream(frame, chunks[1], app, palette);
+    if picker_h > 0 {
+        draw_mention_picker(frame, chunks[2], app, palette);
+    }
+    if to_preview_h > 0 {
+        draw_recipient_preview(frame, chunks[3], app, palette);
+    }
     if use_half_pad {
         let half_style = on(palette.panel, palette.canvas);
-        let top_row = Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1);
-        let inner = Rect::new(chunks[1].x, chunks[1].y + 1, chunks[1].width, composer_rows);
+        let top_row = Rect::new(chunks[4].x, chunks[4].y, chunks[4].width, 1);
+        let inner = Rect::new(chunks[4].x, chunks[4].y + 1, chunks[4].width, composer_rows);
         let bot_row = Rect::new(
-            chunks[1].x,
-            chunks[1].y + 1 + composer_rows,
-            chunks[1].width,
+            chunks[4].x,
+            chunks[4].y + 1 + composer_rows,
+            chunks[4].width,
             1,
         );
         frame.render_widget(
@@ -200,7 +239,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
             bot_row,
         );
     } else {
-        draw_composer(frame, chunks[1], app, palette);
+        draw_composer(frame, chunks[4], app, palette);
     }
 }
 
@@ -244,7 +283,18 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
     }
 
     if app.model.chat.messages.is_empty() {
-        let msg = truncate(" No messages yet.", area.width as usize);
+        let empty = if app.canvas_target.kind == ResourceKind::Folder
+            && !app.current_chat_include_below()
+        {
+            if app.canvas_target.path == "/" {
+                " No messages yet. Press Ctrl+O to include everything in the ting."
+            } else {
+                " No messages yet. Press Ctrl+O to include everything below."
+            }
+        } else {
+            " No messages yet."
+        };
+        let msg = truncate(empty, area.width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 msg,
@@ -325,9 +375,17 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
                 msg_offset += 1;
             }
 
+            let addressed_to_me = app
+                .own_actor_id()
+                .is_some_and(|me| msg.to.iter().any(|t| t == me));
             let sender = msg.display_sender(&app.model.actors);
+            let lead = if addressed_to_me {
+                Span::styled("▎", on(palette.accent, palette.canvas))
+            } else {
+                Span::styled(" ", bg_fill(palette.canvas))
+            };
             let mut hspans = vec![
-                Span::styled(" ", bg_fill(palette.canvas)),
+                lead,
                 Span::styled(sender.to_owned(), bold_on(palette.accent, palette.canvas)),
                 Span::styled(format!("  {clock}"), on(palette.muted, palette.canvas)),
             ];
@@ -503,6 +561,114 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
                 badge_rect,
             );
         }
+    }
+}
+
+fn draw_folder_scope_line(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let text = if app.canvas_target.path == "/" {
+        if app.current_chat_include_below() {
+            " Everything in ting · Ctrl+O root only"
+        } else {
+            " Root only · Ctrl+O include everything in ting"
+        }
+    } else if app.current_chat_include_below() {
+        " This folder and everything below · Ctrl+O this folder only"
+    } else {
+        " This folder only · Ctrl+O include everything below"
+    };
+    let shown = truncate(text, area.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            shown,
+            on(palette.dim, palette.canvas),
+        ))),
+        area,
+    );
+}
+
+fn draw_recipient_preview(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let names: Vec<&str> = app
+        .active_mentions
+        .iter()
+        .map(|m| m.display_name.as_str())
+        .collect();
+    let label = format!(" To {} · {}", app.canvas_target.path, names.join(", "));
+    let shown = truncate(&label, area.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            shown,
+            on(palette.soft, palette.canvas),
+        ))),
+        area,
+    );
+}
+
+fn draw_mention_picker(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let Some(ref picker) = app.mention_picker else {
+        return;
+    };
+    let bg = palette.panel;
+    frame.render_widget(Block::default().style(on(palette.text, bg)), area);
+    let candidates = app.mention_candidates(&picker.filter);
+    if candidates.is_empty() {
+        let shown = truncate(" No matching actors", area.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(shown, on(palette.muted, bg)))),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        return;
+    }
+    let visible_h = area.height as usize;
+    let start = if picker.selected >= visible_h {
+        picker.selected + 1 - visible_h
+    } else {
+        0
+    };
+    let max_w = area.width as usize;
+    for (row_i, actor) in candidates.iter().skip(start).take(visible_h).enumerate() {
+        let idx = start + row_i;
+        let sel = idx == picker.selected;
+        let row_bg = if sel { palette.panel_hi } else { bg };
+        let dot = if actor.connected { "● " } else { "○ " };
+        let dot_col = if actor.connected {
+            palette.ok
+        } else {
+            palette.muted
+        };
+        let label = if app.has_duplicate_actor_name(&actor.name) {
+            let short: String = actor.id.chars().take(7).collect();
+            format!("{} ({short})", actor.name)
+        } else {
+            actor.name.clone()
+        };
+        let name_style = if sel {
+            bold_on(palette.peak, row_bg)
+        } else {
+            on(palette.text, row_bg)
+        };
+        let mut spans = vec![
+            Span::styled(" ", bg_fill(row_bg)),
+            Span::styled(dot, on(dot_col, row_bg)),
+            Span::styled(label.clone(), name_style),
+        ];
+        let mut used = 1 + width(dot) + width(&label);
+        if let Some(desc) = &actor.description {
+            let budget = max_w.saturating_sub(used + 3);
+            if budget > 2 {
+                let d = truncate(desc, budget);
+                used += 2 + width(&d);
+                spans.push(Span::styled("  ", bg_fill(row_bg)));
+                spans.push(Span::styled(d, on(palette.muted, row_bg)));
+            }
+        }
+        let pad = max_w.saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), bg_fill(row_bg)));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, area.y + row_i as u16, area.width, 1),
+        );
     }
 }
 

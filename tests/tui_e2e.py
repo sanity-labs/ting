@@ -404,6 +404,25 @@ class TuiE2E(unittest.TestCase):
             f"sent message not found in {msgs}",
         )
 
+        # Mention @Luca via the @-picker and verify Luca receives it in his feed.
+        tui.send("@Lu")
+        tui.wait_for("Luca")
+        tui.send("\t")
+        tui.wait_for("To / · Luca")
+        tui.send("please check")
+        tui.send("\r")
+        # Wait for the composer to clear (placeholder returns), confirming the send succeeded.
+        tui.wait_for("Message release-review")
+        tui.wait_for("@Luca please check")
+        feed = self.call("feed", "poll", "--wait", "0", identity="seed:luca")
+        self.assertTrue(
+            any(
+                ev.get("tldr") == "@Luca please check"
+                for ev in (feed or {}).get("events", [])
+            ),
+            f"direct @Luca message not found in Luca's feed: {feed}",
+        )
+
         # Jump to /README.md in File view and verify live content edit appears automatically.
         tui.send("\x10")
         tui.wait_for("Quick open")
