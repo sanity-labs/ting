@@ -778,20 +778,61 @@ echo after >>/docs/a.md
         self.assertEqual(commit(up), saved)
         raw(src, "GET", 404)
 
-    def test_large_shell_budget(self):
+    def test_shell_unreadable_operands(self):
         self.call("join", self.uu, actor="a")
+        self.call("exec", "echo abc >/ok", actor="a")
+        for script, expected, status in [
+            ("cat /ok /missing /ok", "abc\nabc\n", 1),
+            ("cat /missing /ok | head -n 1", "abc\n", 0),
+            ("set -o pipefail; cat /missing /ok | head -n 1", "abc\n", 1),
+            ("wc -c /missing /ok", "4 /ok\n4 total\n", 1),
+            ("cut -c1 /missing /ok", "a\n", 1),
+            ("diff /missing /ok", "", 2),
+        ]:
+            with self.subTest(script=script):
+                result = self.http("POST", f"spaces/{self.uu}/exec", {"script": script},
+                                   identity="codex:a")
+                self.assertEqual(result["stdout"], expected)
+                self.assertEqual(result["exit_code"], status)
+                self.assertIn("/missing", result["stderr"])
+
+    def test_large_shell_budget(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.uu)
         src = Path(self.tmp) / "log"
         with src.open("wb") as f:
+            f.write(b"first\n")
+            block = (b"x" * 1023 + b"\n") * 1024
             for _ in range(33):
-                f.write(b"line 42\n" * 131072)
-        self.call("cp", str(src), ":/huge", actor="a")
-        for op in ("rg -q line /huge", "head /huge", "cat /huge"):
-            result = self.http("POST", f"spaces/{self.uu}/exec", {"script": "echo no >/x; " + op},
-                               identity="codex:a")
-            self.assertNotEqual(result["exit_code"], 0)
-            for hint in ("/huge", "32 MiB", "nuum cp"):
-                self.assertIn(hint, result["stderr"])
-        self.call("meta", "/x", actor="a", error="404")
+                f.write(block)
+            f.write(b"last")
+        run("cp", str(src), ":/huge")
+        original = run("meta", "/huge")
+        script = """set -e
+rg -q first /huge
+grep -q first /huge
+head -n 1 /huge
+cat /huge | head -n 1
+tail -c 1 /huge
+tail -n 1 < /huge
+"""
+        self.assertEqual(run("exec", script, "--read-only")["stdout"], "first\nfirst\ntlast")
+        redirect = "head -c 2000000 /huge >/tmp/a && cat /tmp/a >/tmp/b && wc -c /tmp/b"
+        self.assertEqual(run("exec", redirect)["stdout"], "2000000 /tmp/b\n")
+        for op in ("rg -q missing /huge", "wc -l /huge", "sed -i 's/first/next/' /huge",
+                   "cat /huge | tail -c 1", "sort /huge"):
+            run("exec", "echo no >/x; " + op + " || true", error="32 MiB")
+        for op in ("echo no >>/huge", "echo no | tee -a /huge"):
+            run("exec", "echo no >/x; " + op + " || true", error="8 MiB")
+        run("exec", "echo no >/x; cat /huge", error="32 MiB")
+        run("exec", "echo no >/x; head -c 1048577 /huge", error="Output limit")
+        run("meta", "/x", error="404")
+        self.assertEqual(run("meta", "/huge")["blake3"], original["blake3"])
+        result = run("exec", "echo new >/huge && tail -n 1 /huge")
+        self.assertEqual(result["stdout"], "new\n")
+        self.assertEqual(run("meta", "/huge")["id"], original["id"])
 
     def test_feed_subscription_attribution(self):
         u = self.uu

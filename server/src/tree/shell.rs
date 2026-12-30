@@ -1,5 +1,8 @@
 use super::*;
-use bashkit::{Bash, Builtin, BuiltinContext, ExecResult, ExecutionLimits, ShellFeatures};
+use bashkit::{
+    Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
+    LimitExceeded, ShellFeatures,
+};
 use nuum_skills::resources::render;
 use vfs::Fs;
 
@@ -155,21 +158,16 @@ fn allowed(name: &str) -> bool {
             | "nuum"
     )
 }
-pub(super) fn run(tree: Tree, req: &Call) -> Result {
-    let script = req.body["script"]
-        .as_str()
-        .ok_or_else(|| invalid("Expected script"))?;
-    check_text(script, 128 * 1024, "Script")?;
-    let fs = Fs(Arc::new(Mutex::new(tree)));
+pub(super) fn interpreter(fs: &Fs) -> Bash {
     let limits = ExecutionLimits::new()
         .timeout(Duration::from_secs(5))
         .max_commands(2000)
         .max_total_loop_iterations(10000)
-        .max_aggregate_input_bytes(32 * 1024 * 1024)
+        .max_aggregate_input_bytes(READ_BUDGET as u64)
         .max_live_intermediate_bytes(32 * 1024 * 1024)
         .max_stdout_bytes(1024 * 1024)
         .max_stderr_bytes(128 * 1024);
-    let mut bash = Bash::builder()
+    Bash::builder()
         .fs(Arc::new(fs.clone()))
         .cwd("/")
         .rootfs(false)
@@ -178,10 +176,29 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
         .shell_features(ShellFeatures::none().file_redirects(true))
         .builtin_filter(allowed)
         .builtin("nuum", Box::new(fs.clone()))
-        .build();
+        .build()
+}
+
+pub(super) fn run(tree: Tree, req: &Call) -> Result {
+    let script = req.body["script"]
+        .as_str()
+        .ok_or_else(|| invalid("Expected script"))?;
+    check_text(script, 128 * 1024, "Script")?;
+    let fs = Fs(Arc::new(Mutex::new(tree)));
+    let mut bash = interpreter(&fs);
+    // Live output would turn a single redirect into repeated append_file
+    // calls, each staging the entire growing file.
     let r = tokio::runtime::Handle::current()
         .block_on(bash.exec(script))
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err(|e| match e {
+            bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
+                ExecutionBudgetExceeded::InputBytes { .. },
+            )) => invalid("Shell input exceeds 32 MiB. Narrow the inputs or use nuum cp. No changes committed."),
+            bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
+                ExecutionBudgetExceeded::LiveBytes { .. },
+            )) => invalid("Shell working memory exceeds 32 MiB. Narrow the inputs or use nuum cp. No changes committed."),
+            _ => invalid(e.to_string()),
+        })?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use nuum cp. No changes committed.",

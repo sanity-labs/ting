@@ -151,10 +151,9 @@ impl Tree {
                     .and_then(FileData::inline)
                     .unwrap_or_default();
                 self.reads += a.len() + b.len();
-                if self.reads > BUDGET * 4 || Instant::now() >= deadline {
-                    return Err(invalid(
-                        "Diff exceeds execution limit. Narrow the glob or version range",
-                    ));
+                if self.reads > READ_BUDGET || Instant::now() >= deadline {
+                    return self
+                        .fail("Diff exceeds execution limit. Narrow the glob or version range");
                 }
                 if [left.as_ref(), right.as_ref()]
                     .into_iter()

@@ -31,7 +31,7 @@ Edits and sends publish together after a successful script. Use `--read-only` to
 
 `nuum cp` [streams files](design/large-files.md) between hosts and spaces. Use `nuum cp - :/clip.mp4 < clip.mp4` for stdin or `nuum cp --at 42 :/clip.mp4 - > prior.mp4` for a historical download. A recursive upload publishes atomically. Local downloads install each verified file separately. Upload limits are 1 TiB, 8,192 entries and 8 MiB of inline text.
 
-UTF-8 without NUL up to 64 KiB is indexed in full. Other files use per-space immutable blobs. Search them by name and metadata. Shell commands such as `rg` and `head` read whole text files within a shared 32 MiB budget. Use `nuum cp` and local tools for larger inputs. Superseded content is retained for 30 days by default (`nuumd --retention-days`). Back up the entire data directory with the daemon stopped.
+UTF-8 without NUL up to 64 KiB is indexed in full. Other files use per-space immutable blobs. Search them by name and metadata. For large text files, try `nuum exec 'tail -n 20 /log'`, `head` or `rg -q` for an early match. The shell reads these files in blocks and shares a 32 MiB read budget across the script. Use `nuum cp` and local tools for larger scans or binary data. Superseded content is retained for 30 days by default (`nuumd --retention-days`). Back up the entire data directory with the daemon stopped.
 
 ## Coordinate work
 

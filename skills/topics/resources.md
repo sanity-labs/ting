@@ -60,10 +60,14 @@ A recursive upload commits together. Each copy supports 8,192 entries,
 each verified file individually. Overwrites preserve destination IDs.
 
 UTF-8 without NUL up to 64 KiB is stored inline and full-text indexed.
-Other files use immutable blobs. Search their names and metadata. Shell
-tools such as `rg` and `head` read whole text files within a 32 MiB total
-read budget. Use `nuum cp` and local tools on bigger inputs. Shell staging
-allows 8 MiB of new bytes. Output allows 1 MiB stdout and 128 KiB stderr.
+Other files use immutable blobs. Search their names and metadata. For large
+text files, try `head -n 10 /log` or `tail -n 10 /log`. Give `tail` the path
+directly so it can seek from the end. `rg -q error /log` can stop at the
+first match. A scan that exceeds the script's 32 MiB read budget fails,
+even with `|| true`. Use `nuum cp` and local tools for larger scans.
+Replacing a file with `>` only needs the new content. Appending with `>>`
+stages the full result. Shell staging allows 8 MiB in total. Output allows
+1 MiB stdout and 128 KiB stderr.
 
 Use `mv` inside the space to retain identity. `rm` releases the path. Use the
 stable ID to recover retained text, adding `--dest /free/path` if needed.

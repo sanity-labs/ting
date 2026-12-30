@@ -16,12 +16,15 @@ class Large(e2e.Nuum):
     # Load only the opt-in scenario when run as a script.
     def round_trip(self):
         size = int(os.getenv("NUUM_FILE_BYTES", 2**32 + 7919))
-        self.assertGreater(shutil.disk_usage(self.tmp).free, 3 * size + 2**30)
+        self.assertGreater(shutil.disk_usage(self.tmp).free, 4 * size + 2**30)
         source = Path(self.tmp) / "generated"
         dest = Path(self.tmp) / "verified"
         with source.open("wb") as f:
             f.write(b"begin\n")
-            f.seek(size - 4)
+            # Populate the middle with text so the shell can seek in it.
+            block = (b"x" * 1023 + b"\n") * 1024
+            while f.tell() < size - 4:
+                f.write(block[:size - 4 - f.tell()])
             f.write(b"\nend")
         self.call("join", self.uu, actor="copy")
         second = self.call("create", "space", "--title", "Relay")["id"]
@@ -53,6 +56,11 @@ class Large(e2e.Nuum):
                 self.assertLess(max(peak), 256 * 1024)
 
         cp("upload", source, a)
+        def shell(script):
+            return self.call("exec", "--space", self.uu, script, actor="copy")["stdout"]
+
+        preview = shell("rg -q begin /large && head -n 1 /large && tail -n 1 < /large && tail -c 1 /large")
+        self.assertEqual(preview, "begin\nendd")
         transfer = f"spaces/{self.uu}/transfers"
         ident = "codex:copy"
         ticket = self.http("POST", transfer, {"source": "/large"}, identity=ident)
@@ -80,7 +88,9 @@ class Large(e2e.Nuum):
             self.assertEqual(f.read(6), b"begin\n")
             f.seek(-4, 2)
             self.assertEqual(f.read(), b"\nend")
-        self.call("exec", "--space", self.uu, "cp /large /clone && mv /clone /moved", actor="copy")
+        shell("cp /large /clone && mv /clone /moved")
+        self.assertEqual(shell("echo new >/large && cat /large && tail -c 3 /moved"), "new\nend")
+        self.assertEqual(self.call("meta", a, actor="copy")["id"], meta["id"])
         self.assertEqual(len(list((Path(self.tmp) / "nuums" / self.uu / "blobs").glob("*/*"))), 1)
         print(json.dumps({"bytes": size, **samples}))
 

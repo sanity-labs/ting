@@ -318,3 +318,101 @@ fn classification_across_chunks_and_thresholds() {
         assert_eq!(f.read(dir.path()).unwrap(), bytes);
     }
 }
+
+#[tokio::test]
+async fn segmented_reads_pin_versions_and_share_the_read_budget() {
+    use bashkit::FileSystem;
+    let (_dir, app, req) = setup();
+    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let mut seed = open();
+    seed.put("/log", &vec![b'a'; FILE + 1]).unwrap();
+    seed.put("/inline", b"abc").unwrap();
+    commit(&mut seed, &req).unwrap();
+    let fs = vfs::Fs(Arc::new(Mutex::new(open())));
+    let log = Path::new("/log");
+    let mut old = fs.open_read(log).await.unwrap().unwrap();
+    assert!(old.is_text());
+    assert_eq!(old.size(), FILE as u64 + 1);
+    fs.rename(log, Path::new("/saved")).await.unwrap();
+    fs.write_file(log, b"new").await.unwrap();
+    let mut new = fs.open_read(log).await.unwrap().unwrap();
+    fs.write_file(log, b"later").await.unwrap();
+    assert_eq!(fs.0.lock().unwrap().reads, 0);
+    let mut buf = [0; 3];
+    assert_eq!(old.read_at(FILE as u64, &mut buf).await.unwrap(), 1);
+    assert_eq!(buf[0], b'a');
+    assert_eq!(new.read_at(0, &mut buf).await.unwrap(), 3);
+    assert_eq!(&buf, b"new");
+    assert_eq!(fs.read_file(Path::new("/inline")).await.unwrap(), b"abc");
+    assert_eq!(fs.0.lock().unwrap().reads, 7);
+
+    fs.0.lock().unwrap().reads = 32 * 1024 * 1024 - 2;
+    assert_eq!(new.read_at(0, &mut buf).await.unwrap(), 2);
+    assert_eq!(new.read_at(3, &mut buf).await.unwrap(), 0);
+    assert_eq!(new.read_at(0, &mut []).await.unwrap(), 0);
+    assert!(old.read_at(0, &mut buf).await.is_err());
+    let err = commit(&mut fs.0.lock().unwrap(), &req).unwrap_err();
+    assert!(err.2.contains("read budget"));
+    assert!(open().get("/saved").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn shell_reads_only_requested_blocks_and_observes_the_source() {
+    let (_dir, app, req) = setup();
+    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let mut seed = open();
+    let mut data = b"first\n".to_vec();
+    data.extend(b"line\n".repeat(40000));
+    data.extend(b"last");
+    seed.put("/log", &data).unwrap();
+    commit(&mut seed, &req).unwrap();
+
+    let fs = vfs::Fs(Arc::new(Mutex::new(open())));
+    let mut bash = shell::interpreter(&fs);
+    let r = bash.exec("tail -c 1 /log").await.unwrap();
+    assert_eq!(r.stdout.as_bytes(), b"t");
+    assert_eq!(fs.0.lock().unwrap().reads, 1);
+    let r = bash
+        .exec("rg -q first /log && tail -n 1 < /log")
+        .await
+        .unwrap();
+    assert_eq!(r.stdout.as_bytes(), b"last");
+    assert_eq!(fs.0.lock().unwrap().reads, 1 + 2 * 65536);
+
+    let mut writer = open();
+    writer.put("/log", b"new").unwrap();
+    commit(&mut writer, &req).unwrap();
+    assert_eq!(bash.exec("echo stale >/report").await.unwrap().exit_code, 0);
+    assert_eq!(commit(&mut fs.0.lock().unwrap(), &req).unwrap_err().0, 409);
+    assert!(open().get("/report").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn segmented_storage_failures_prevent_commit() {
+    use bashkit::FileSystem;
+    let (_dir, app, req) = setup();
+    let open = || Tree::open(&app, &req, UU, A, false).unwrap();
+    let mut seed = open();
+    seed.put("/log", &vec![b'a'; FILE + 1]).unwrap();
+    commit(&mut seed, &req).unwrap();
+    let digest = open().node("/log").unwrap().file.unwrap().digest;
+    let blob = seed
+        .blob_dir()
+        .join("blobs")
+        .join(&digest[..2])
+        .join(digest);
+    let fs = vfs::Fs(Arc::new(Mutex::new(open())));
+    let log = Path::new("/log");
+    let mut reader = fs.open_read(log).await.unwrap().unwrap();
+    fs.write_file(Path::new("/report"), b"partial")
+        .await
+        .unwrap();
+    fs::write(&blob, b"short").unwrap();
+    assert!(reader.read_at(0, &mut [0; 20]).await.is_err());
+    assert!(commit(&mut fs.0.lock().unwrap(), &req).is_err());
+    assert!(open().get("/report").unwrap().is_none());
+
+    let fs = vfs::Fs(Arc::new(Mutex::new(open())));
+    assert!(fs.open_read(log).await.is_err());
+    assert!(fs.0.lock().unwrap().failed.is_some());
+}

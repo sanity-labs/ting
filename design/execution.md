@@ -4,7 +4,7 @@
 
 **Run a script against one consistent view. Commit automatically if it has persistent effects.** An execution that only reads can finish against its snapshot even if every file it saw has since changed.
 
-See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon uses Bashkit 0.25.0. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
+See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon pins the [Sanity Labs Bashkit fork](https://github.com/sanity-labs/bashkit/tree/047276771fb4fc8af447a0f088dafc9e00c3293d) for segmented file reads. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
 
 ## One execution, one space
 
@@ -88,7 +88,7 @@ nuum skill --json | jq -r '.items[].topic'
 
 Exclude unrelated commands even when they have virtual implementations. This includes `curl`, `wget`, `git`, `ssh`, package managers, database consoles and extra language runtimes. Leave optional integrations disabled at build time. Never fall back to a host command or a general host callback.
 
-Bashkit 0.25.0 provides [`builtin_filter` and `shell_features`](https://docs.rs/bashkit/0.25.0/bashkit/struct.BashBuilder.html#method.builtin_filter). The filter covers default builtins. Register custom commands and extensions explicitly, review interpreter-special commands separately and disable unneeded language features. Enforce the allowlist at dispatch, including indirect calls and nested evaluation. If a dispatch path cannot enforce the policy, disable it before exposing scripts. Static script analysis alone cannot enforce this.
+Bashkit provides [`builtin_filter` and `shell_features`](https://github.com/sanity-labs/bashkit/blob/047276771fb4fc8af447a0f088dafc9e00c3293d/crates/bashkit/src/lib.rs). The filter covers default builtins. Register custom commands and extensions explicitly, review interpreter-special commands separately and disable unneeded language features. Enforce the allowlist at dispatch, including indirect calls and nested evaluation. If a dispatch path cannot enforce the policy, disable it before exposing scripts. Static script analysis alone cannot enforce this.
 
 Compare the effective command inventory with the reviewed list on upgrades. Generate shell help from that inventory. Test direct and indirect invocation, plus allowed commands with side effects such as `sed -i`. Keep filesystem and domain authorization independent of command names.
 

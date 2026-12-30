@@ -1,11 +1,49 @@
 use super::*;
 use bashkit::{
-    DirEntry, FileSystem, FileSystemExt, FileType, Metadata, ReadCharge, Result as FsResult,
+    DirEntry, FileSystem, FileSystemExt, FileType, Metadata, ReadCharge, ReadHandle,
+    Result as FsResult,
 };
 use std::io;
 
 #[derive(Clone)]
 pub(super) struct Fs(pub Arc<Mutex<Tree>>);
+
+struct TextReader {
+    // Retains the snapshot pin and the request's shared read allowance.
+    fs: Fs,
+    path: String,
+    size: u64,
+    reader: Box<dyn blob::ReadSeek>,
+}
+
+#[async_trait::async_trait]
+impl ReadHandle for TextReader {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn is_text(&self) -> bool {
+        true
+    }
+    async fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> FsResult<usize> {
+        if offset >= self.size || dst.is_empty() {
+            return Ok(0);
+        }
+        // Reserve before releasing the tree lock. A short final block may
+        // answer the command, so only fail if it asks for another byte.
+        let wanted = (self.size - offset).min(dst.len() as u64);
+        let n = self
+            .fs
+            .run(|t| t.reserve_read(&self.path, wanted, ReadMode::Segmented))?;
+        let result = self
+            .reader
+            .seek(io::SeekFrom::Start(offset))
+            .and_then(|_| self.reader.read_exact(&mut dst[..n]))
+            .map_err(blob::storage);
+        self.fs.storage(result)?;
+        Ok(n)
+    }
+}
+
 fn path(p: &Path) -> Result<String> {
     clean(
         bashkit::normalize_path(p)
@@ -29,6 +67,22 @@ fn meta(n: Node) -> Metadata {
     }
 }
 impl Fs {
+    // Disk I/O runs outside the lock. Pass failures through the same path
+    // as database errors so a caught error cannot publish partial work.
+    fn storage<T>(&self, result: Result<T>) -> FsResult<T> {
+        result.or_else(|err| self.run(|_| Err(err)))
+    }
+    fn input(&self, p: &Path, mode: ReadMode) -> FsResult<(String, FileData, PathBuf)> {
+        self.run(|t| {
+            let p = path(p)?;
+            let n = t.node(&p)?;
+            let size = t.text_size(&n, &p)?;
+            if let ReadMode::Whole = mode {
+                t.reserve_read(&p, size, mode)?;
+            }
+            Ok((p, t.file(&n)?, t.blob_dir()))
+        })
+    }
     fn run<T>(&self, f: impl FnOnce(&mut Tree) -> Result<T>) -> FsResult<T> {
         let mut tree = self
             .0
@@ -74,19 +128,25 @@ impl Fs {
 impl FileSystemExt for Fs {}
 #[async_trait::async_trait]
 impl FileSystem for Fs {
+    async fn open_read(&self, p: &Path) -> FsResult<Option<Box<dyn ReadHandle>>> {
+        let (path, file, dir) = self.input(p, ReadMode::Segmented)?;
+        let reader = self.storage(file.reader(&dir))?;
+        Ok(Some(Box::new(TextReader {
+            fs: self.clone(),
+            path,
+            size: file.size,
+            reader,
+        })))
+    }
     async fn read_file(&self, p: &Path) -> FsResult<Vec<u8>> {
-        self.run(|t| {
-            let p = path(p)?;
-            let n = t.node(&p)?;
-            t.read_file(&n, &p)
-        })
+        self.read_file_bounded(p, None).await
     }
     async fn read_file_bounded(&self, p: &Path, charge: ReadCharge<'_>) -> FsResult<Vec<u8>> {
-        let data = self.read_file(p).await?;
+        let (_, file, dir) = self.input(p, ReadMode::Whole)?;
         if let Some(f) = charge {
-            f(data.len())?
+            f(file.size as usize)?
         }
-        Ok(data)
+        self.storage(file.read(&dir))
     }
     async fn stat(&self, p: &Path) -> FsResult<Metadata> {
         self.run(|t| Ok(meta(t.node(&path(p)?)?)))
@@ -117,7 +177,10 @@ impl FileSystem for Fs {
     async fn append_file(&self, p: &Path, data: &[u8]) -> FsResult<()> {
         self.run(|t| {
             let p = path(p)?;
+            t.writable(&p)?;
             let mut bytes = if let Some(n) = t.get(&p)? {
+                let size = t.text_size(&n, &p)?;
+                t.check_staging(&p, size.saturating_add(data.len() as u64))?;
                 t.read_file(&n, &p)?
             } else {
                 vec![]

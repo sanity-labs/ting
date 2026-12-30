@@ -22,6 +22,7 @@ mod workflow;
 
 const FILE: usize = 65536;
 const BUDGET: usize = 8 * 1024 * 1024;
+const READ_BUDGET: usize = 32 * 1024 * 1024;
 const ITEMS: usize = 8192;
 fn text<'a>(path: &str, data: &'a [u8]) -> Result<&'a str> {
     if data.len() > FILE {
@@ -115,6 +116,11 @@ impl Node {
         })
     }
 }
+enum ReadMode {
+    Whole,
+    Segmented,
+}
+
 struct Tree {
     db: Connection,
     pin: Arc<()>,
@@ -285,15 +291,27 @@ impl Tree {
     fn content(&mut self, n: &Node) -> Result<Vec<u8>> {
         self.read_file(n, &n.id)
     }
-    fn read_file(&mut self, n: &Node, p: &str) -> Result<Vec<u8>> {
+    fn text_size(&mut self, n: &Node, p: &str) -> Result<u64> {
         let f = n.file.as_ref().ok_or_else(|| invalid("Is a directory"))?;
         if f.binary {
             return self.fail(&format!("{p} is binary. Download with nuum cp instead."));
         }
-        if f.size > (BUDGET * 4).saturating_sub(self.reads) as u64 {
-            return self.fail(&format!("{p} ({} bytes) exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use nuum cp.", f.size,self.reads));
+        Ok(f.size)
+    }
+    fn reserve_read(&mut self, p: &str, bytes: u64, mode: ReadMode) -> Result<usize> {
+        let left = READ_BUDGET.saturating_sub(self.reads) as u64;
+        if bytes > left && (matches!(mode, ReadMode::Whole) || left == 0) {
+            return self.fail(&format!(
+                "{p} exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use nuum cp.", self.reads
+            ));
         }
-        self.reads += f.size as usize;
+        let n = bytes.min(left) as usize;
+        self.reads += n;
+        Ok(n)
+    }
+    fn read_file(&mut self, n: &Node, p: &str) -> Result<Vec<u8>> {
+        let size = self.text_size(n, p)?;
+        self.reserve_read(p, size, ReadMode::Whole)?;
         self.file(n)?.read(&self.blob_dir())
     }
     fn fail<T>(&mut self, msg: &str) -> Result<T> {
@@ -383,14 +401,18 @@ impl Tree {
         }
         Ok(Node::new(&self.actor, dir))
     }
-    fn put(&mut self, p: &str, data: &[u8]) -> Result<()> {
-        self.writable(p)?;
-        self.bytes += data.len();
-        if self.bytes > BUDGET {
+    fn check_staging(&mut self, p: &str, size: u64) -> Result<()> {
+        if size > BUDGET.saturating_sub(self.bytes) as u64 {
             return self.fail(&format!(
                 "{p} exceeds the 8 MiB shell staging limit. Use nuum cp or split the script."
             ));
         }
+        Ok(())
+    }
+    fn put(&mut self, p: &str, data: &[u8]) -> Result<()> {
+        self.writable(p)?;
+        self.check_staging(p, data.len() as u64)?;
+        self.bytes += data.len();
         self.put_file(p, FileData::new(data))
     }
     fn install_file(&mut self, p: &str, file: FileData) -> Result<()> {
