@@ -2,11 +2,14 @@
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
+pub const TASK: &str = "task";
+pub const TYPES: [&str; 1] = [TASK];
+
 #[derive(Args, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct StartOptions {
     /// Workflow type
-    #[arg(long = "type", default_value = "task", value_parser = ["task"])]
+    #[arg(long = "type", default_value = TASK, value_parser = TYPES)]
     #[serde(rename = "type")]
     pub kind: Option<String>,
     /// Short instructions for this work

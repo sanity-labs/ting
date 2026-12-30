@@ -98,6 +98,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
         INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL,NULL);").unwrap();
     let app = App {
+        structures: Default::default(),
         retention: 86400000,
         registry: Arc::new(Mutex::new(reg)),
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),

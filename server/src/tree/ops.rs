@@ -279,6 +279,11 @@ impl Tree {
             return self.search(*q, &key);
         }
         match op {
+            Action::Structure {
+                query,
+                target,
+                schema,
+            } => return self.structure(query, target, schema),
             Action::Workflow { query } => return self.workflow(query),
             Action::History {
                 query,

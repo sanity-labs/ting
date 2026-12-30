@@ -1,9 +1,9 @@
 use super::*;
 use ting_skills::resources::{History, Range};
 
-const TING_ID: &str = "t-12345";
-const A: &str = "iam-abcde";
-fn setup() -> (tempfile::TempDir, App, Call) {
+pub(super) const TING_ID: &str = "t-12345";
+pub(super) const A: &str = "iam-abcde";
+pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
     let root = tempfile::tempdir().unwrap();
     let reg = Connection::open_in_memory().unwrap();
     reg.execute_batch(include_str!("../registry.sql")).unwrap();
@@ -21,6 +21,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
     )
     .unwrap();
     let app = App {
+        structures: Default::default(),
         registry: Arc::new(Mutex::new(reg)),
         admin: [0; 32],
         retention: 86400000,
@@ -37,7 +38,7 @@ fn setup() -> (tempfile::TempDir, App, Call) {
     req.identity = "test".into();
     (root, app, req)
 }
-fn commit(t: &mut Tree, r: &Call) -> Result {
+pub(super) fn commit(t: &mut Tree, r: &Call) -> Result {
     t.finish(r, json!({}))
 }
 

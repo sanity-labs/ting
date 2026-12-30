@@ -312,6 +312,449 @@ class Ting(unittest.TestCase):
     def restrict(self, **manifest):
         return self.http("POST", "tokens/restrict", manifest)["token"]
 
+    def structured(self):
+        self.call("join", self.ting_id, actor="a")
+        folder = Path(self.tmp) / "structure"
+        files = {
+            "root.yaml": """
+projects/:
+  "{slug}/": {$use: project}
+knowledge/: {$use: knowledge}
+open/: {$additional: true}
+data.json: {$format: json, $schema: schemas/status.json}
+data.yaml: {$format: yaml, $schema: schemas/status.json}
+""",
+            "patterns.yaml": "slug: '[a-z0-9]+(-[a-z0-9]+)*'\nissue-id: 'ISS-\\d{4,}'\n",
+            "project.yaml": """
+$purpose: A project.
+README.md: {$presence: required, $format: markdown}
+design/: {$presence: required}
+issues/: {$presence: recommended, $use: issues}
+knowledge/: {$use: knowledge}
+assets/: {$additional: true}
+""",
+            "issues.yaml": '"{issue-id}-{slug}/": {$use: issue}',
+            "issue.yaml": """
+$addressable: true
+$usage: Send to this folder.
+issue.md: {$format: markdown, $frontmatter: schemas/article.yaml, $presence: required}
+""",
+            "knowledge.yaml": """
+index.md: {$format: markdown, $presence: recommended}
+"{slug}.md": {$use: article}
+"{slug}/": {$use: knowledge}
+""",
+            "article.yaml": """
+$kind: file
+$format: markdown
+$frontmatter: schemas/article.yaml
+$addressable: true
+""",
+            "unbound.yaml": "{}",
+            "schemas/article.yaml": """
+type: object
+required: [title, status]
+properties:
+  title: {type: string}
+  status: {enum: [open, closed]}
+""",
+            "schemas/status.json": '{"$ref":"article.yaml"}',
+            "templates/project/software/template.yaml": """
+description: Start software
+default: true
+parameters:
+  name: {type: string, required: true, example: BashKit}
+  stage: {enum: [alpha, beta], default: alpha}
+  slug: {type: string, default: readme}
+""",
+            "templates/project/software/content/README.md": "# {{name}} ({{stage}})\n",
+            "templates/project/software/content/assets/{{slug}}.txt": "test",
+            "templates/project/software/content/assets/static.txt": "static",
+            "templates/project/software/content/assets/blob": b"\0{{missing}}\xff",
+            "templates/project/basic/template.yaml": "description: Minimal",
+            "templates/project/basic/content/README.md": "basic",
+            "templates/article/tutorial/template.yaml": """
+description: Article
+parameters:
+  title: {type: string, required: true, example: Login}
+""",
+            "templates/article/tutorial/content.md": "---\ntitle: {{title}}\nstatus: open\n---\n",
+        }
+        for rel, data in files.items():
+            file = folder / rel
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_bytes(data if isinstance(data, bytes) else data.encode())
+        for name in ["software", "basic"]:
+            (folder / f"templates/project/{name}/content/design").mkdir()
+        self.call("exec", "mkdir /.config", actor="a")
+        self.call("cp", "-r", str(folder), ":/.config/", actor="a")
+        return lambda *args, **kw: self.call(*args, actor="a", **kw)
+
+    def test_structure_guides(self):
+        """Run embedded authoring examples in a disposable ting, never a host shell."""
+        import re
+        import shlex
+
+        def run(*args, **kwargs):
+            return self.call(*args, actor="a", **kwargs)
+
+        run("join", self.ting_id)
+        self.assertFalse(run("structure")["defined"])
+
+        def examples(topic):
+            guide = local("ting", "skill", topic)
+            return re.findall(r"^ting exec << 'TING'\n(.*?)^TING$", guide, re.M | re.S)
+
+        for topic, count in [("structure-rules", 2), ("structure-templates", 1)]:
+            scripts = examples(topic)
+            self.assertEqual(len(scripts), count)
+            for script in scripts:
+                result = run("exec", data=script)
+                self.assertIn("Structure valid", result["stdout"])
+                self.assertIn("version", result)
+        self.assertEqual(run("structure", "/status.json", "--schema")["required"],
+                         ["title", "status"])
+        guide = local("ting", "skill", "structure-templates")
+        commands = [shlex.split(line) for line in guide.splitlines()
+                    if line.startswith("ting structure create ")]
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            result = run(*command[1:])
+            self.assertEqual("version" in result, "--dry-run" not in command)
+        project = "/projects/bashkit"
+        self.assertTrue(run("structure", project + "/design")["exists"])
+        self.assertTrue(run("structure", project + "/channels/general.ch")["addressable"])
+        self.assertEqual(run("structure", project + "/knowledge/setup.md")["type"], "article")
+        for title in ['Fix "login": retry', "123"]:
+            preview = run("structure", "create", "article", "/knowledge/title.md",
+                          "--template", "tutorial", "--title", title, "--dry-run")
+            self.assertIn(title, preview["paths"][-1]["content"])
+        issue, = examples("structure")
+        self.assertIn("version", run("exec", data=issue))
+        self.assertEqual(len(run("messages")["items"]), 1)
+        folder = project + "/issues/ISS-0042-login"
+        self.assertEqual(run("workflow", "list")["items"][0]["path"], folder)
+        self.assertEqual(run("structure", folder)["workflows"], ["task"])
+        self.assertEqual(run("structure", folder + "/issue.md")["workflows"], [])
+        self.assertFalse(run("structure", folder + "/issue.md")["addressable"])
+        self.assertTrue(run("structure", "validate")["valid"])
+
+    def test_structure_catalog(self):
+        run = self.structured()
+        listing = run("structure", "--in", self.ting_id)
+        types = {t["name"]: t for t in listing["types"]}
+        self.assertEqual(sorted(types), ["article", "issue", "issues", "knowledge", "project"])
+        self.assertEqual(listing["unbound"][0]["name"], "unbound")
+        self.assertTrue(any("recursive" in s for s in types["knowledge"]["bindings"]))
+        self.assertEqual(types["project"]["bindings"], ["/projects/{slug}/"])
+        self.assertEqual([t["default"] for t in types["project"]["templates"]], [False, True])
+        self.assertEqual(len(run("structure", "templates")["types"]), 2)
+        self.assertEqual(run("structure", "templates", "project")["types"], [types["project"]])
+        info = run("structure", "template", "project/software")
+        self.assertIn("--dry-run", info["preview"])
+        self.assertEqual(info["parameters"]["name"]["example"], "BashKit")
+        self.assertIn("design/", info["paths"])
+        root = run("structure", self.ting_id + ":/")
+        self.assertIn("projects/", [c["matched"] for c in root["children"]])
+        issue = run("structure", "/projects/bash/issues/ISS-0042-new-thing")
+        self.assertFalse(issue["exists"])
+        self.assertEqual(issue["values"], {"slug":"new-thing", "issue-id":"ISS-0042"})
+        self.assertTrue(issue["addressable"])
+        self.assertFalse(issue["children"][0]["addressable"])
+        schema = run("structure", "type", "article", "--schema")
+        self.assertEqual(schema["required"], ["title", "status"])
+        self.assertEqual(run("structure", "/knowledge/one/two/login.md", "--schema"), schema)
+        run("structure", "/projects/bash/issues/oops", error="ISS-")
+        self.assertTrue(run("structure", "validate")["valid"])
+        raw = local("ting", "structure", "--help")
+        self.assertIn("validate", raw)
+
+    def test_structure_preview_suggestion(self):
+        import shlex
+        run = self.structured()
+
+        def check_preview(prefix):
+            command = run("structure", "template", "article/tutorial")["preview"]
+            args = shlex.split(command)
+            self.assertTrue(args[4].startswith(prefix), command)
+            self.assertTrue(run(*args[1:])["dry_run"])
+
+        # A generated project name alone cannot satisfy its required siblings.
+        check_preview("/knowledge/")
+        run("exec", "sed -i '/^knowledge/d' /.config/structure/root.yaml")
+        self.assertNotIn("preview", run("structure", "template", "article/tutorial"))
+        run("structure", "create", "project", "/projects/cloud", "--template", "basic")
+        check_preview("/projects/cloud/knowledge/")
+
+    def test_structure_create(self):
+        run = self.structured()
+        create = ("structure", "create", "project", "/projects/bashkit")
+        before = run("history", "current")
+        preview = run(*create, "--dry-run")
+        self.assertEqual(preview["examples"], ["name"])
+        self.assertIn("# BashKit (alpha)\n", [p.get("content") for p in preview["paths"]])
+        self.assertEqual(run("history", "current"), before)
+        run(*create, error="--name")
+        run(*create, "--name", "--dry-run", error="--name")
+        self.assertEqual(run("history", "current"), before)
+        for key, value, err in [
+            ("stage", "wrong", "beta"), ("slug", "../escape", "segment"),
+            ("slug", "static", "collides"), ("oops", "x", "Unknown")
+        ]:
+            run(*create, "--name", "hello", "--"+key, value, error=err)
+        result = run(*create, "--name", "BashKit", "--stage=beta", "--in", self.ting_id)
+        self.assertEqual(result["template"], "project/software")
+        self.assertEqual(result["findings"][0]["severity"], "recommended")
+        self.assertEqual(run("exec", "cat /projects/bashkit/README.md")["stdout"], "# BashKit (beta)\n")
+        self.assertEqual(run("meta", "/projects/bashkit/design")["revision"], result["version"])
+        dest = Path(self.tmp)/"binary"
+        run("cp", ":/projects/bashkit/assets/blob", str(dest))
+        self.assertEqual(dest.read_bytes(), b"\0{{missing}}\xff")
+        run(*create, "--name", "x", error="already exists")
+        run("structure", "create", "project", "/projects/two", "--template", "basic")
+        article = ("structure", "create", "article")
+        run(*article, "/knowledge/index.md", "--template", "tutorial", "--title", "T", error="Does not accept")
+        run(*article, "/knowledge/t.md", "--title", "T", error="--template tutorial")
+        run(*article, "/knowledge/t.md", "--template", "tutorial", "--title", "123", error="string")
+        run(*article, "/knowledge/a/b/t.md", "--template", "tutorial", "--title", "Topic")
+        self.assertTrue(run("structure", "/knowledge/a/b/t.md")["exists"])
+        shell = run("exec", "set -e\nting structure create project /projects/new --name New\nting structure validate\ncat /projects/new/README.md")
+        self.assertIn("# New (alpha)", shell["stdout"])
+
+    def test_structure_recovery(self):
+        import shlex
+        run = self.structured()
+        script = """echo provisional
+mkdir -p /projects/bashkit/issues/ISS-42-sync /projects/bashkit/issues/ISS-0044-login
+echo bad > /projects/bashkit/issues/ISS-0044-login/oops; echo bad > /bad
+echo '{}' > /data.json
+echo 'status: wrong' > /data.yaml
+ting send --to /projects/bashkit/issues/ISS-0044-login --tldr staged >/tmp/msg
+"""
+        before = run("history", "current")
+        message = "It's $HOME 'quoted'"
+        for args, data in [([], script), ([script], "")]:
+            report = json.loads(run("exec", *args, "--message", message, data=data, error="Nothing committed"))
+            self.assertFalse(report["committed"])
+            self.assertEqual(report["stdout"], "provisional\n")
+            self.assertEqual(run("history", "current"), before)
+            findings = report["findings"]
+            self.assertGreaterEqual(len(findings), 8)
+            self.assertIn("/status", [f.get("field") for f in findings])
+            self.assertIn("issue.md", report["message"])
+            self.assertIn("ISS-", report["message"])
+            recovery = report["recovery"]
+            path = Path(recovery["path"])
+            self.addCleanup(path.unlink, missing_ok=True)
+            self.assertEqual(path.parent, Path("/tmp"))
+            self.assertEqual(path.read_text(), script)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(shlex.split(recovery["command"]), ["ting", "exec", "--in", self.ting_id, "--message="+message, "<", str(path)])
+        self.assertEqual(run("messages")["items"], [])
+
+    def test_structure_recovery_with_slug_warning(self):
+        run = self.structured()
+        self.call("update", self.ting_id, "--slug", "review")
+        self.call("update", "review", "--slug", "final")
+        self.assertEqual(run("structure", "final:/projects")["path"], "/projects")
+        script = "set -e; ting structure review:/projects; echo bad > /unexpected"
+        report = json.loads(run("exec", "--in", "final", script, error="Nothing committed"))
+        saved = Path(report["recovery"]["path"])
+        self.addCleanup(saved.unlink, missing_ok=True)
+        self.assertIn("'review' is deprecated. Use 'final'", report["stderr"])
+        self.assertIn("/projects", report["stdout"])
+        self.assertIn("/unexpected", report["message"])
+        self.assertEqual(saved.read_text(), script)
+
+    def test_structure_messages(self):
+        run = self.structured()
+        _, b = self.connect("b", self.ting_id)
+        run("exec", "mkdir -p /open/deep; echo x > /open/deep/file")
+        self.send(b)
+        self.send("/open/deep/file", error="addressable")
+        self.send("/", error="addressable")
+        create = ("structure", "create", "article", "/knowledge/a.md")
+        run(*create, "--template", "tutorial", "--title", "Hello")
+        rid = run("meta", "/knowledge/a.md")["id"]
+        msg = self.send(rid)
+        self.call("exec", "sed -i 's/true/false/' /.config/structure/article.yaml", actor="b")
+        self.send(rid, error="addressable")
+        self.call("send", "--reply", msg["reference"], "--tldr", "blocked", actor="b", error="addressable")
+        self.call("exec", "sed -i 's/false/true/' /.config/structure/article.yaml", actor="b")
+        rejected = json.loads(run("exec", "ting send --to /knowledge/a.md --tldr moved; mv /knowledge/a.md /open/a.md", error="/open/a.md"))
+        Path(rejected["recovery"]["path"]).unlink()
+        self.assertEqual(run("meta", rid)["path"], "/knowledge/a.md")
+
+    def test_structure_workflow_targets(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.ting_id)
+        result = run("exec", """set -e
+mkdir -p /.config/structure /board /open
+cat > /.config/structure/root.yaml <<'YAML'
+board/:
+  $workflows: [task]
+  note: {$addressable: true}
+  item: {$use: brief}
+  locked: {$use: brief, $workflows: []}
+  extra: {$use: plain, $workflows: [task]}
+open/: {$additional: true}
+YAML
+echo '$kind: file' > /.config/structure/plain.yaml
+cat > /.config/structure/brief.yaml <<'YAML'
+$kind: file
+$workflows: [task]
+YAML
+echo x > /board/note
+echo x > /open/anything
+""")
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertEqual(run("structure", "type", "brief")["workflows"], ["task"])
+        board = run("structure", "/board")
+        self.assertEqual(board["workflows"], ["task"])
+        self.assertEqual({c["matched"]: c["workflows"] for c in board["children"]},
+                         {"note": [], "item": ["task"], "locked": [], "extra": ["task"]})
+        self.assertIn("Workflows  task", run("exec", "ting structure /board")["stdout"])
+        self.assertEqual(run("structure", "/open/anything")["workflows"], [])
+        run("workflow", "start", "/open/anything", error="$workflows")
+        self.send("/board/note")
+        rid = run("meta", "/board/note")["id"]
+        denial = json.loads(run("workflow", "start", rid, "--state", "completed", error="$workflows"))
+        finding, = denial["findings"]
+        self.assertEqual(finding["path"], "/board/note")
+        self.assertEqual(finding["actual"], "task")
+        self.assertEqual(finding["expected"], [])
+        self.assertIn("/board", finding["suggestion"])
+        denial = json.loads(run("workflow", "create", "/board/locked", data="x", error="$workflows"))
+        self.assertIn("root.yaml#board/locked", denial["findings"][0]["source"])
+        self.assertFalse(run("structure", "/board/locked")["exists"])
+        self.send("/board", error="addressable")
+        unknown = self.http("POST", f"tings/{self.ting_id}/resources", {
+            "op": "workflow", "query": {"kind": "start", "target": "/board", "type": "taks"}
+        }, identity="codex:a", code=422)
+        self.assertIn("Expected workflow type task", unknown["message"])
+        run("workflow", "start", board["id"], "--type", "task")
+        for name in ["item", "extra"]:
+            run("workflow", "create", "/board/" + name, data="brief")
+        self.assertEqual(len(run("workflow", "list", "--all")["items"]), 3)
+
+    def test_structure_workflow_transactions(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.ting_id)
+        root = "/.config/structure/root.yaml"
+        run("exec", f"""set -e
+mkdir -p /.config/structure
+echo 'a: {{$workflows: [task]}}
+b: {{$addressable: true}}' > {root}
+echo content > /a
+""")
+        before = run("history", "current")
+        for script in [
+            "ting workflow start /a; mv /a /b; ting send --to /b --tldr provisional",
+            f"ting workflow start /a; echo 'a: {{}}' > {root}",
+            "echo x | ting workflow create /b --state cancelled; echo changed > /a",
+            "id=$(echo x | ting --json workflow create /b | jq -r .id); "
+            'ting workflow update "$id" --state completed',
+        ]:
+            with self.subTest(script=script):
+                rejection = self.http("POST", f"tings/{self.ting_id}/exec",
+                                      {"script": "set -e\n" + script}, identity="codex:a", code=422)
+                self.assertIn("$workflows", rejection["message"])
+                self.assertEqual(run("history", "current"), before)
+                self.assertEqual(run("workflow", "list", "--all")["items"], [])
+                self.assertEqual(run("messages")["items"], [])
+        run("exec", "mv /a /b")
+        run("exec", "set -e; ting workflow start /b; mv /b /a")
+        task, = run("workflow", "list")["items"]
+        self.assertEqual(task["path"], "/a")
+        run("exec", f"echo 'a: {{}}' > {root}")
+        self.assertTrue(run("structure", "validate")["valid"])
+        run("workflow", "claim", task["id"])
+        run("workflow", "update", task["id"], "--state", "completed")
+        run("workflow", "start", "/a", error="$workflows")
+
+    def test_structure_permissions_and_migration(self):
+        run = self.structured()
+        action = f"tings/{self.ting_id}/resources"
+        reader = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["resource.read"])
+        query = {"op": "structure", "query": {"kind": "create", "name": "project",
+                 "target": "/projects/one", "template": "basic", "dry_run": True}}
+        self.assertTrue(self.http("POST", action, query, token=reader)["dry_run"])
+        query["query"]["dry_run"] = False
+        self.http("POST", action, query, token=reader, code=422)
+        self.assertFalse(run("structure", "/projects/one")["exists"])
+        original = run("exec", """echo '{"title":"A","status":"open"}' >/data.json""")
+        script = """set -e
+echo '{}' >/data.json
+if ting structure validate; then exit 9; fi
+echo '{"title":"B","status":"closed"}' >/data.json
+ting structure validate
+"""
+        result = run("exec", script)
+        self.assertIn("Missing /title", result["stderr"])
+        self.assertIn("Structure valid", result["stdout"])
+        schema = "/.config/structure/schemas/status.json"
+        script = f"""set -e
+echo '{{"type":"integer"}}' >{schema}
+echo 42 >/data.json
+"""
+        run("exec", script)
+        run("restore", "/data.json", "--revision", str(original["version"]), error="integer")
+        self.assertEqual(run("exec", "cat /data.json")["stdout"], "42\n")
+        self.assertTrue(run("structure", "validate")["valid"])
+        stop(self.server)
+        self.start_server()
+        run("cp", "-", ":/data.json", data="false", error="integer")
+        self.assertEqual(run("structure", "/data.json", "--schema"), {"type": "integer"})
+
+    def test_structure_plain_output(self):
+        run = self.structured()
+        def plain(*args):
+            return subprocess.run([BIN / "ting", *args], env=dict(self.env, CODEX_THREAD_ID="a"),
+                                  capture_output=True, text=True, input="", timeout=8)
+        self.assertIn("software (default)", plain("structure").stdout)
+        self.assertIn("Example", plain("structure", "template", "project/software").stdout)
+        self.assertIn("ISS-", plain("structure", "type", "issues").stdout)
+        self.assertIn("No messages", plain("structure", "/data.json").stdout)
+        result = plain("exec", "echo keep; mkdir -p /projects/a/issues/ISS-42-a /projects/a/issues/ISS-43-b")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "keep\n")
+        self.assertIn("Provisional shell output", result.stderr)
+        self.assertIn("Nothing committed. No messages sent.", result.stderr)
+        self.assertNotIn("error[", result.stderr)
+        for part in ["ISS-42-a", "ISS-43-b", "ISS-0000-a", "Contents unchecked", "README.md"]:
+            self.assertIn(part, result.stderr)
+        self.assertEqual(result.stderr.count("issue-id ="), 1)
+        saved = Path(result.stderr.split()[-1])
+        self.addCleanup(saved.unlink, missing_ok=True)
+        self.assertIn(f"ting exec --in {self.ting_id} < {saved}", result.stderr)
+        self.assertFalse(run("structure", "/projects/a")["exists"])
+
+
+    def test_structure_template_validation(self):
+        run = self.structured()
+        base = "/.config/structure/templates/project/"
+        for script, expected in [
+            ("echo 'default: true' > basic/template.yaml", "already default"),
+            ("echo '{{undeclared}}' > basic/content/README.md", "Undeclared"),
+            ("rm -r basic/content/design", "design"),
+            ("sed -i 's/example: BashKit/example: 42/' software/template.yaml", "example"),
+            ("sed -i 's/default: alpha/default: broken/' software/template.yaml", "default"),
+            ("echo x > basic/content/extra.txt", "extra.txt"),
+        ]:
+            with self.subTest(script=script):
+                report = self.http("POST", f"tings/{self.ting_id}/exec", {"script":f"cd {base}; {script}"}, identity="codex:a", code=422)
+                self.assertIn(expected, report["message"])
+                self.assertIn(base, report["message"])
+        run("cp", "-", ":/data.json", data='{"status":"open","title":"T"}')
+        run("cp", "-", ":/data.json", data="{}", error="title")
+        run("cp", ":/data.json", ":/oops", error="Unexpected")
+        self.assertTrue(run("structure", "validate")["valid"])
+
+
     def test_workflow_board(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)

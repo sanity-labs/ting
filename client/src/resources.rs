@@ -78,8 +78,16 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
     }
     let v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
     if json {
-        println!("{v}")
+        println!(
+            "{}",
+            if v["structure"] == "schema" {
+                &v["document"]
+            } else {
+                &v
+            }
+        )
     } else {
+        eprint!("{}", ting_skills::structure::diagnostics(&v));
         print!("{}", render(&v))
     }
     Ok(())
@@ -96,18 +104,39 @@ pub fn exec(
     let ting_id = select(c, ting_id.as_deref())?;
     let script = body_input(script)?.context("Supply a script or pipe it to ting exec")?;
     let request = request.unwrap_or_else(key);
-    let reply = c
-        .send(
-            &format!("tings/{ting_id}/exec"),
-            json!({"script":script,"read_only":read_only,"message":message}),
-            part(&request)?,
+    let result = c.send(
+        &format!("tings/{ting_id}/exec"),
+        json!({"script":script,"read_only":read_only,"message":message}),
+        part(&request)?,
+    );
+    if let Err(err) = &result
+        && !read_only
+        && let Some(e) = err.downcast_ref::<http::HttpError>()
+        && matches!(
+            e.kind.as_str(),
+            "structure" | "edit_conflict" | "invalid_input" | "conflict"
         )
-        .with_context(|| format!("Execution failed (request {request})"))?;
+        && !text(&e.details["message"]).contains("Request key reused")
+    {
+        let mut report = e.details.clone();
+        report["committed"] = json!(false);
+        if report["findings"].is_null() {
+            report["findings"] = json!([{"path":"","message":report["message"]}]);
+        }
+        recover(&mut report, &ting_id, &script, message.as_deref());
+        reject(&report, json)
+    }
+    let mut reply = result.with_context(|| format!("Execution failed (request {request})"))?;
+    if !read_only && reply["committed"] == false {
+        recover(&mut reply, &ting_id, &script, message.as_deref());
+    }
     if json {
         println!("{reply}")
     } else {
         io::stdout().write_all(text(&reply["stdout"]).as_bytes())?;
         io::stderr().write_all(text(&reply["stderr"]).as_bytes())?;
+        eprint!("{}", ting_skills::structure::diagnostics(&reply));
+        recovery_hint(&reply);
     }
     let status = reply["exit_code"].as_i64().context("Expected exit code")?;
     if status != 0 {
@@ -115,4 +144,66 @@ pub fn exec(
         std::process::exit(status.clamp(1, 255) as i32)
     }
     Ok(())
+}
+
+fn recover(report: &mut Value, ting: &str, script: &str, message: Option<&str>) {
+    let path = format!("/tmp/ting-exec-{}.sh", key());
+    let save = || -> io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        if let Err(e) = file
+            .write_all(script.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(())
+    };
+    match save() {
+        Ok(()) => {
+            let flag = message
+                .map(|s| format!(" --message='{}'", s.replace('\'', "'\\''")))
+                .unwrap_or_default();
+            report["recovery"] =
+                json!({"path":path,"command":format!("ting exec --in {ting}{flag} < {path}")});
+        }
+        Err(e) => report["recovery_error"] = json!(e.to_string()),
+    }
+}
+pub fn reject(report: &Value, json: bool) -> ! {
+    if json {
+        eprintln!("{report}")
+    } else {
+        if !text(&report["stdout"]).is_empty() {
+            eprintln!("Provisional shell output follows. Staged changes were rolled back.");
+        }
+        print!("{}", text(&report["stdout"]));
+        let _ = io::stdout().flush();
+        let stderr = text(&report["stderr"]);
+        if !stderr.is_empty() {
+            eprintln!("{}", stderr.trim_end())
+        }
+        eprint!("{}", ting_skills::structure::diagnostics(report));
+        recovery_hint(report);
+    }
+    std::process::exit(1)
+}
+
+fn recovery_hint(report: &Value) {
+    if let Some(path) = report["recovery"]["path"].as_str() {
+        eprintln!(
+            "\nOriginal exec script saved to {path}\nFix the script and rerun\n  {}",
+            text(&report["recovery"]["command"])
+        );
+    }
+    if let Some(error) = report["recovery_error"].as_str() {
+        eprintln!("Could not save original exec script. {error}")
+    }
 }

@@ -404,6 +404,7 @@ impl Tree {
                 return Ok(saved);
             }
             self.validate(&tx)?;
+            self.enforce_structure(&tx, &mut out)?;
             let at = now();
             let cid = id("cmt-", 12);
             out["commit"] = json!(cid);

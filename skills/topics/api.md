@@ -48,6 +48,12 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   `stdout` and `stderr`. A tree edit conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or
   `{"op":"search","text":"rotation","scope":"/docs/**"}`.
+- For the structure catalog, POST `{"op":"structure"}` to `resources`. Add
+  `"target":"/docs"` to inspect a path or `"query":{"kind":"validate"}` to
+  check the tree. In a structured ting, the target’s `workflows` array
+  lists allowed types for workflow `start` and `create`. Both default to
+  `"type":"task"`. Create a resource from a template with `"query":{"kind":"create","name":"project","target":"/projects/bashkit","parameters":["name=BashKit"]}`.
+  Structure violations return HTTP 422 with `findings`. See `ting skill structure`.
 - For work, POST `{"op":"workflow","query":{"kind":"create","target":"/task.md","content":"Review docs"}}`
   to `resources`. Substitute `{"kind":"start","target":"/doc","assign":"me"}`,
   `{"kind":"list","glob":"/tasks/**","unassigned":true}`,

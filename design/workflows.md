@@ -24,6 +24,11 @@ an existing directory. `start` needs an existing file or folder. Both accept
 `--assign`. `--claim` is shorthand for `--assign me --state in-progress` and
 conflicts with either flag. Assignment alone leaves the task pending.
 
+With a [structure](structure.md#say-where-work-can-start), both commands require the
+requested type in the target’s `$workflows` list at commit. No types are
+allowed by default. Existing work remains claimable and updatable when a
+rule changes. Without a structure there is no location restriction.
+
 Check exclusivity even when recording already finished work. An active workflow
 causes a 409 naming it. The ting writer checks this under the same transaction
 as creation and enforces it with a partial unique index by resource ID.
@@ -63,9 +68,9 @@ stranding active work. Preserve terminal history after resource deletion.
 
 ## Delivery
 
-Workflow events target the attached resource. Address questions and subscribe
-using that resource. The ting records assignment intervals in event sequence
-order, inclusive at **both** ends. A handoff reaches both actors, even when
+Workflow events target the attached resource. Subscribe using that resource.
+Send questions to it only when it accepts messages. The ting records
+assignment intervals in event sequence order, inclusive at **both** ends. A handoff reaches both actors, even when
 unguarded. A terminal event ends responsibility. Later activity on the same
 file follows the new assignment only. Resolve eligibility at publication,
 including for messages, edits, moves and historical reply authorization.
