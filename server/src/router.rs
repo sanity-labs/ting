@@ -53,6 +53,19 @@ fn events(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+pub fn has_delivery(app: &App, actor: &str, ting: &str) -> Result<bool> {
+    if !app.routers.exists(actor)? {
+        return Ok(false);
+    }
+    app.routers.run(actor, |db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feed WHERE ting=?)",
+            [ting],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 pub fn copy(app: &App, a: &str, ting: &str, id: &str) -> Result<Option<messages::Event>> {
     if !app.routers.exists(a)? {
         return Ok(None);

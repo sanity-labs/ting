@@ -8,6 +8,7 @@ mod query;
 mod restricted;
 mod router;
 mod sessions;
+mod slugs;
 mod tree;
 mod workers;
 
@@ -226,11 +227,16 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 10),
+        matches!(version, 0 | 10 | 11),
         "Incompatible registry schema. Start tingd with a fresh data directory."
     );
     directories.create(args.data_dir.join("tings"))?;
     directories.create(args.data_dir.join("actors"))?;
+    if version == 10 {
+        db.execute_batch(
+            "BEGIN; ALTER TABLE tings ADD COLUMN slug TEXT; PRAGMA user_version=11; COMMIT;",
+        )?;
+    }
     db.execute_batch(include_str!("registry.sql"))?;
     let idle = Duration::from_secs(args.idle_seconds.max(1));
     let pool = workers::Pool::new(args.data_dir.join("tings"), idle);

@@ -110,7 +110,13 @@ struct Views {
 }
 
 impl Views {
-    fn edit(&mut self, text: &str) -> Result<()> {
+    fn edit(
+        &mut self,
+        text: &str,
+        app: &App,
+        req: &api::Call,
+        slugs: &mut slugs::Resolver,
+    ) -> Result<()> {
         let edit: Edit = serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?;
         let replace = edit.replace.is_some();
         if replace == (edit.open.is_some() || edit.close.is_some()) {
@@ -128,11 +134,12 @@ impl Views {
         for id in &close {
             wanted.remove(id);
         }
-        for (id, v) in edit.replace.or(edit.open).unwrap_or_default() {
+        for (id, mut v) in edit.replace.or(edit.open).unwrap_or_default() {
             check_text(&id, 128, "view ID")?;
             if close.contains(&id) {
                 return Err(invalid("Cannot open and close the same ID"));
             }
+            slugs.query(app, req, &mut v)?;
             let q = query::parse(v)?;
             if q.stream().is_some_and(|s| s.before.is_some()) {
                 return Err(invalid("Use HTTP for historical pages"));
@@ -350,14 +357,10 @@ async fn run(
             .chain(req.auth.expires)
             .min()
             .unwrap_or(i64::MAX);
+        let mut edit = None;
         tokio::select! {
             msg=ws.recv()=>match msg{
-                Some(Ok(Message::Text(text)))=>{
-                    if let Err(e)=views.edit(&text){
-                        send(ws,json!({"error":e.1,"message":e.2})).await?;
-                        continue;
-                    }
-                }
+                Some(Ok(Message::Text(text)))=>edit=Some(text),
                 Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
                 _=>return Ok(())
             },
@@ -391,8 +394,22 @@ async fn run(
         let r = req.clone();
         let (state, (packets, again, expiry)) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = views.refresh(&a, &r, dirty)?;
-            Ok::<_, Error>((views, result))
+            let mut slugs = slugs::Resolver::default();
+            let change = edit
+                .map(|text| views.edit(&text, &a, &r, &mut slugs))
+                .transpose();
+            let (mut packets, again, expiry) = match change {
+                Ok(_) => views.refresh(&a, &r, dirty)?,
+                Err(e) => (vec![json!({"error":e.1,"message":e.2})], dirty, presence),
+            };
+            let warnings: Vec<_> = slugs.warnings().collect();
+            if !warnings.is_empty() {
+                if packets.is_empty() {
+                    packets.push(json!({"changes":[],"generation":views.generation}));
+                }
+                packets[0]["warnings"] = json!(warnings);
+            }
+            Ok::<_, Error>((views, (packets, again, expiry)))
         })
         .await
         .map_err(|_| unavailable())??;

@@ -229,6 +229,9 @@ pub fn attributions(v: &mut Value, visit: &mut impl FnMut(&mut Value)) {
 }
 
 pub fn intelligible(v: &mut Value) {
+    if let Some(slugs) = v.as_object_mut().and_then(|o| o.remove("ting_slugs")) {
+        ting_references(v, &mut |id| slugs[id].as_str().map(str::to_owned));
+    }
     let Some(names) = v.as_object_mut().and_then(|o| o.remove("actor_names")) else {
         return;
     };
@@ -239,4 +242,91 @@ pub fn intelligible(v: &mut Value) {
             *value = Value::String(actor(id, Some(name)));
         }
     });
+}
+
+// Only typed references may be rendered with local slugs. In particular,
+// file contents, custom metadata, TLDRs and quoted paths must stay verbatim.
+pub fn ting_references(v: &mut Value, visit: &mut impl FnMut(&str) -> Option<String>) {
+    for key in ["ting", "reference", "reply_to", "download"] {
+        let Some(Value::String(s)) = v.get_mut(key) else {
+            continue;
+        };
+        let start = if key == "download" {
+            let Some(pos) = s.find('\'') else { continue };
+            pos + 1
+        } else {
+            0
+        };
+        let id = s[start..].split([':', '.']).next().unwrap();
+        if resources::is_ting_id(id)
+            && let Some(slug) = visit(id)
+        {
+            s.replace_range(start..start + id.len(), &slug);
+        }
+    }
+    if let Some(work) = v.get_mut("workflow") {
+        ting_references(work, visit);
+    }
+    for key in ["items", "events", "subscriptions", "resources"] {
+        if let Some(Value::Array(rows)) = v.get_mut(key) {
+            for row in rows {
+                ting_references(row, visit);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_qualified_selectors_choose_a_ting() {
+        use resources::qualifier;
+        for local in ["/file", "res-abc12345", "wf-abc12345", "iam-abc12"] {
+            assert_eq!(qualifier(&format!("release-3:{local}")), Some("release-3"));
+        }
+        for text in [
+            ":/file",
+            "key:value",
+            "https://example.org",
+            "/a:/b",
+            "t-12345.msg-abc",
+        ] {
+            assert_eq!(qualifier(text), None);
+        }
+    }
+
+    #[test]
+    fn render_typed_references_only() {
+        let mut page = json!({
+            "ting_slugs":{"t-12345":"work"},
+            "items":[{
+                "ting":"t-12345", "reference":"t-12345.msg-abc",
+                "reply_to":"t-12345.msg-def",
+                "resources":[{"reference":"t-12345:/t-12345:/file"}],
+                "subscriptions":[{"reference":"t-12345.sub-123"}],
+                "workflow":{"reference":"t-12345:wf-123"},
+                "fields":{"reference":"t-12345:/file"},
+                "body":"t-12345:/file", "tldr":"t-12345"
+            },{"reference":"t-99999:/file"},
+            {"download":"ting cp --at 5 't-12345:/t-12345:/file' ./download"}]
+        });
+        intelligible(&mut page);
+        let row = &page["items"][0];
+        assert_eq!(row["ting"], "work");
+        assert_eq!(row["reference"], "work.msg-abc");
+        assert_eq!(row["reply_to"], "work.msg-def");
+        assert_eq!(row["resources"][0]["reference"], "work:/t-12345:/file");
+        assert_eq!(row["subscriptions"][0]["reference"], "work.sub-123");
+        assert_eq!(row["workflow"]["reference"], "work:wf-123");
+        assert_eq!(row["fields"]["reference"], "t-12345:/file");
+        assert_eq!(row["body"], "t-12345:/file");
+        assert_eq!(row["tldr"], "t-12345");
+        assert_eq!(page["items"][1]["reference"], "t-99999:/file");
+        assert_eq!(
+            page["items"][2]["download"],
+            "ting cp --at 5 'work:/t-12345:/file' ./download"
+        );
+    }
 }

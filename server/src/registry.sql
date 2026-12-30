@@ -9,7 +9,12 @@ CREATE TABLE IF NOT EXISTS tokens(
 ) STRICT;
 CREATE TABLE IF NOT EXISTS tings(
  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('creating','live','archived')), welcome TEXT NOT NULL DEFAULT ''
+ state TEXT NOT NULL CHECK(state IN ('creating','live','archived')), welcome TEXT NOT NULL DEFAULT '',
+ slug TEXT
+) STRICT;
+-- Permanent reservations. Only tings.slug decides which spelling is current.
+CREATE TABLE IF NOT EXISTS ting_slugs(
+ slug TEXT PRIMARY KEY, ting_id TEXT NOT NULL REFERENCES tings(id), created_ms INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS agents(
  session_id TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL,
@@ -40,5 +45,5 @@ CREATE TEMP TABLE scanned(
  agent_id TEXT NOT NULL, ting_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(agent_id,ting_id)
 ) STRICT;
-PRAGMA user_version=10;
+PRAGMA user_version=11;
 COMMIT;

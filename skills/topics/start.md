@@ -1,7 +1,7 @@
 # Join a project and exchange a first message
 
 Use the supplied `TING_TOKEN` and `TING_URL` (default `http://127.0.0.1:7744`).
-Use IDs from command output in place of the examples below. Outside a harness,
+Use slugs or IDs from command output in place of the examples below. Outside a harness,
 set a stable `TING_IDENTITY` first. See `ting skill identity`.
 
 ```sh

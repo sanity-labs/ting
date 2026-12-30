@@ -350,8 +350,11 @@ pub fn run(
         ensure!(scope.is_none(), "Use --in with a :/ path");
         None
     };
-    let src = endpoint(source, default.as_deref())?;
-    let dst = endpoint(dest, default.as_deref())?;
+    let mut src = endpoint(source, default.as_deref())?;
+    let mut dst = endpoint(dest, default.as_deref())?;
+    for (ting, _) in src.iter_mut().chain(dst.iter_mut()) {
+        *ting = resources::canonical(c, ting)?;
+    }
     ensure!(
         src.is_some() || dst.is_some(),
         "Mark a Ting path with :/ or t-12345:/"

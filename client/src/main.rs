@@ -33,7 +33,12 @@ impl Profile {
 }
 impl Details {
     fn body(self) -> Value {
-        json!({"title":self.title,"description":self.description,"welcome":self.welcome})
+        let mut body =
+            json!({"title":self.title,"description":self.description,"welcome":self.welcome});
+        if let Some(slug) = self.slug {
+            body["slug"] = json!(slug);
+        }
+        body
     }
 }
 impl Visibility {
@@ -95,8 +100,8 @@ fn qualified(s: &str) -> Result<(&str, &str)> {
 }
 fn checked_ting(s: &str) -> Result<&str> {
     ensure!(
-        ting_skills::resources::is_ting_id(s),
-        "Expected a ting ID (t-12345)"
+        ting_skills::resources::is_ting_id(s) || ting_skills::resources::is_slug(s),
+        "Expected a ting slug or ID (t-12345)"
     );
     Ok(s)
 }
@@ -119,6 +124,9 @@ fn text(v: &Value) -> &str {
 fn safe(v: &Value) -> String {
     ting_skills::escape(text(v))
 }
+fn handle(v: &Value) -> &str {
+    v["slug"].as_str().unwrap_or_else(|| text(&v["id"]))
+}
 fn attribution(v: &Value) -> String {
     ting_skills::actor(text(&v["actor_id"]), v["name"].as_str())
 }
@@ -136,11 +144,7 @@ fn status(v: &Value) -> String {
     );
     if let Some(items) = v["joined"].as_array().filter(|a| !a.is_empty()) {
         for item in items {
-            s += &format!(
-                "\nJoined       {}  {}",
-                text(&item["id"]),
-                safe(&item["title"])
-            );
+            s += &format!("\nJoined       {}  {}", handle(item), safe(&item["title"]));
             if item["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
                 s += &format!(
                     "\nWelcome      {}",
@@ -237,7 +241,7 @@ fn display(v: &Value) {
     } else if v["title"].is_string() {
         println!(
             "{}{}  {}  {}  {}",
-            text(&v["id"]),
+            handle(v),
             v["ting"]
                 .as_str()
                 .map(|s| format!("  {s}"))
@@ -252,6 +256,8 @@ fn display(v: &Value) {
                 ting_skills::escape(&v["welcome"].to_string())
             )
         }
+    } else if v["state"] == "archived" && v["slug"].is_string() {
+        println!("{}  archived", handle(v));
     } else if v["actor_id"].is_string() {
         let state = if v["connected"] == true {
             "connected"
@@ -288,7 +294,9 @@ fn main() -> Result<()> {
     let admin = matches!(cli.cmd, Cmd::Token(_));
     let needs_identity = match &cli.cmd {
         Cmd::Resource(Action::Archive { target }) => {
-            target.contains(':') || target.starts_with('/') || target.starts_with("res-")
+            target.contains(':')
+                || target.starts_with('/')
+                || (target.starts_with("res-") && !ting_skills::resources::is_slug(target))
         }
         Cmd::Read { reference } => reference.contains('.'),
         Cmd::Token(_)
@@ -390,11 +398,15 @@ fn main() -> Result<()> {
         },
         Cmd::Update {
             id,
+            slug,
             title,
             description,
             welcome,
         } => {
             let mut body = json!({});
+            if let Some(s) = slug {
+                body["slug"] = json!(s)
+            }
             if let Some(t) = title {
                 body["title"] = json!(t)
             }

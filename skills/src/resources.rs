@@ -77,7 +77,7 @@ pub enum History {
 pub enum Action {
     /// Inspect resource metadata or update custom fields
     Meta {
-        /// Absolute path or resource ID, optionally qualified with a ting ID
+        /// Absolute path or resource ID, optionally qualified with a ting slug or ID
         target: String,
         /// Set a custom text field, e.g. title=Guide. Repeat for more
         #[arg(long, value_name = "KEY=VALUE")]
@@ -182,9 +182,28 @@ pub fn is_ting_id(s: &str) -> bool {
     })
 }
 
+pub fn is_slug(s: &str) -> bool {
+    // "subscribed" selects a dynamic set in `ting restricted --ting`.
+    s != "subscribed" && s.len() <= 63
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+        && s.split('-').all(|word| !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        && !is_ting_id(s)
+        // A bare resource ID selects a resource in `ting archive`.
+        && !s.strip_prefix("res-").is_some_and(|id| id.len() == 8 && !id.contains('-'))
+}
+
 pub fn qualifier(s: &str) -> Option<&str> {
-    let (ting, _) = s.split_once(':')?;
-    is_ting_id(ting).then_some(ting)
+    let (ting, local) = s.split_once(':')?;
+    // Leave ordinary search terms such as "key:value" alone.
+    (is_ting_id(ting)
+        || (is_slug(ting)
+            && !local.starts_with("//")
+            && (local.starts_with('/')
+                || local.starts_with("res-")
+                || local.starts_with("wf-")
+                || local.starts_with("iam-"))))
+    .then_some(ting)
 }
 
 fn workflow_line(r: &Value) -> String {

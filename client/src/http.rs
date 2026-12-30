@@ -13,6 +13,7 @@ pub struct Client {
     pub source: String,
     pub lease: String,
     names: bool,
+    warnings: std::cell::RefCell<std::collections::BTreeSet<String>>,
     page: Vec<(String, String)>,
 }
 fn env_value(key: &str) -> Option<String> {
@@ -93,10 +94,16 @@ impl Client {
             harness: String::new(),
             source: "manual".into(),
             lease: String::new(),
+            warnings: Default::default(),
             names: !cli.json
                 && matches!(
                     cli.cmd,
-                    Cmd::Feed { .. } | Cmd::Read { .. } | Cmd::Messages { .. } | Cmd::Resource(_)
+                    Cmd::Feed { .. }
+                        | Cmd::Read { .. }
+                        | Cmd::Messages { .. }
+                        | Cmd::Resource(_)
+                        | Cmd::Send { .. }
+                        | Cmd::Cp { .. }
                 ),
             page,
         };
@@ -226,6 +233,13 @@ impl Client {
         &self,
         result: std::result::Result<ureq::Response, ureq::Error>,
     ) -> Result<ureq::Response> {
+        if let Ok(response) | Err(ureq::Error::Status(_, response)) = &result {
+            for warning in response.all("X-Ting-Warning") {
+                if self.warnings.borrow_mut().insert(warning.to_owned()) {
+                    eprintln!("Warning: {}", ting_skills::escape(warning));
+                }
+            }
+        }
         match result {
             Ok(response) => {
                 ensure!(
