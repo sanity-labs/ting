@@ -3,7 +3,7 @@
   "compilerOptions": {
     "rootDir": "test",
     "outDir": "dist-test",
-    "declaration": false,
+    "declaration": true,
     "declarationMap": false
   },
   "include": ["test/**/*.ts"]
