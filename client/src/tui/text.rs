@@ -109,21 +109,63 @@ pub fn wrap_literal(text: &str, max: usize) -> Vec<String> {
         };
         let mut line = String::new();
         let mut w = 0;
+        // Byte index in `line` right after the last breakable space (a space
+        // that follows non-space content on this segment).
+        let mut last_break: Option<usize> = None;
+        let mut seen_non_space = false;
         for g in expanded.graphemes(true) {
             let gw = width(g);
             if w > 0 && w + gw > max {
-                out.push(std::mem::take(&mut line));
-                if cont_indent > 0 {
-                    for _ in 0..cont_indent {
-                        line.push(' ');
+                if let Some(bp) = last_break {
+                    let tail = line[bp..].to_owned();
+                    line.truncate(bp);
+                    out.push(std::mem::take(&mut line));
+                    if cont_indent > 0 {
+                        for _ in 0..cont_indent {
+                            line.push(' ');
+                        }
                     }
-                    w = cont_indent;
+                    line.push_str(&tail);
+                    w = width(&line);
+                    last_break = None;
+                    seen_non_space = tail.bytes().any(|b| b != b' ');
+                    // If the carried word + new grapheme still overflows, fall
+                    // through to grapheme-break below.
+                    if w > 0 && w + gw > max {
+                        out.push(std::mem::take(&mut line));
+                        if cont_indent > 0 {
+                            for _ in 0..cont_indent {
+                                line.push(' ');
+                            }
+                            w = cont_indent;
+                        } else {
+                            w = 0;
+                        }
+                        seen_non_space = false;
+                    }
                 } else {
-                    w = 0;
+                    out.push(std::mem::take(&mut line));
+                    if cont_indent > 0 {
+                        for _ in 0..cont_indent {
+                            line.push(' ');
+                        }
+                        w = cont_indent;
+                    } else {
+                        w = 0;
+                    }
+                    last_break = None;
+                    seen_non_space = false;
                 }
             }
             line.push_str(g);
             w += gw;
+            if g == " " {
+                if seen_non_space {
+                    last_break = Some(line.len());
+                }
+            } else {
+                seen_non_space = true;
+            }
         }
         out.push(line);
     }
@@ -345,5 +387,8 @@ mod tests {
         // Long indented line repeats capped continuation indent
         let wrapped = wrap_literal("    abcdefghij", 10);
         assert_eq!(wrapped, vec!["    abcdef", "   ghij"]);
+        // Breaks at word boundaries when a space is available, keeping every space
+        let words = wrap_literal("  hello world again", 12);
+        assert_eq!(words, vec!["  hello ", "  world ", "  again"]);
     }
 }

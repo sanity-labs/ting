@@ -836,11 +836,21 @@ impl App {
                     if self.canvas_target.kind == ResourceKind::Folder
                         && self.canvas_target.path != "/"
                         && self.current_chat_include_below()
-                        && self.model.chat.subtree_sig.is_none()
                         && let Some(row) =
                             self.model.find_resource_by_path(&self.canvas_target.path)
                     {
                         self.model.chat.subtree_sig = row.messages.subtree_sig.clone();
+                    }
+                    if !self.chat_scroll.follow_bottom
+                        && self.model.chat.more_older
+                        && let Some((anchor_seq, _)) = self.chat_scroll.anchor
+                        && self
+                            .model
+                            .chat
+                            .oldest_seq()
+                            .is_some_and(|old| anchor_seq < old)
+                    {
+                        self.maybe_request_older_messages();
                     }
                 }
                 self.sync_views();
@@ -2701,6 +2711,10 @@ impl App {
                     return false;
                 };
                 cached.chat.subtree_sig == row.messages.subtree_sig
+                    || crate::tui::model::is_pure_tail_append(
+                        cached.chat.subtree_sig.as_deref(),
+                        row.messages.subtree_sig.as_deref(),
+                    )
             });
         }
         if self.canvas_target.kind == ResourceKind::Folder
@@ -2713,19 +2727,18 @@ impl App {
                 .map(|row| row.messages.subtree_sig.clone())
             && self.model.chat.subtree_sig != new_sig
         {
-            self.model.chat.subtree_sig = new_sig.clone();
-            let local_sig = {
-                let n = self.model.chat.messages.len();
-                let max_s = self.model.chat.messages.last().map(|m| m.seq).unwrap_or(0);
-                let sum_s: i64 = self.model.chat.messages.iter().map(|m| m.seq).sum();
-                format!("{n}:{max_s}:{sum_s}")
-            };
-            let already_matches =
-                !self.model.chat.more_older && new_sig.as_deref() == Some(local_sig.as_str());
-            if !already_matches {
-                self.model.chat.replace_on_next_snapshot = true;
-                self.chat_refresh_nonce = self.chat_refresh_nonce.wrapping_add(1);
+            if crate::tui::model::is_pure_tail_append(
+                self.model.chat.subtree_sig.as_deref(),
+                new_sig.as_deref(),
+            ) {
+                // Pure tail append: the live messages view delivers the new
+                // message(s) via `append` without disturbing older history or
+                // reading position.
+                return;
             }
+            self.model.chat.subtree_sig = new_sig;
+            self.model.chat.replace_on_next_snapshot = true;
+            self.chat_refresh_nonce = self.chat_refresh_nonce.wrapping_add(1);
         }
     }
 
@@ -5304,6 +5317,157 @@ mod tests {
         ));
         assert!(
             !app.chat_cache
+                .contains_key(&("t-1".into(), "chat:dir:/mv:below".into()))
+        );
+    }
+
+    #[test]
+    fn new_message_in_closed_folder_with_unloaded_history_preserves_reading_position() {
+        let batch = |generation: u64, changes: Vec<serde_json::Value>| NetEvent::LiveBatch {
+            generation: Some(generation),
+            ting: Some("t-1".into()),
+            changes,
+            warnings: Vec::new(),
+        };
+        let mut app = App::new(false, None);
+        let now = Instant::now();
+        app.apply_net_event(NetEvent::LiveConnected);
+        let init_gen = app.views_generation;
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(init_gen),
+            ting: None,
+            changes: vec![json!({
+                "view": "tings",
+                "snapshot": [{"id": "t-1", "name": "Demo", "role": "member", "state": "open"}]
+            })],
+            warnings: Vec::new(),
+        });
+        let gen0 = app.views_generation;
+        // Simulate 200 messages (seqs 1..=200), sum = 20100.
+        app.apply_net_event(batch(
+            gen0,
+            vec![
+                json!({
+                    "view": "root",
+                    "snapshot": [{"id": "res-root", "path": "/", "kind": "folder", "messages": {"count": 0, "total": 200, "subtree_sig": "200:200:20100"}}]
+                }),
+                json!({
+                    "view": "folder:/",
+                    "snapshot": [
+                        {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 200, "subtree_sig": "200:200:20100"}},
+                        {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0, "subtree_sig": "0:0:0"}}
+                    ]
+                }),
+            ],
+        ));
+        app.drain_outbound();
+
+        app.on_key(key(KeyCode::Down), now);
+        app.open_selected_in_canvas();
+        app.drain_outbound();
+
+        let msg = |seq: i64| {
+            json!({
+                "id": format!("m-{seq}"),
+                "reference": format!("t-1.m-{seq}"),
+                "seq": seq,
+                "sender": "iam-a",
+                "created_ms": seq * 1000,
+                "tldr": format!("msg {seq}"),
+                "resources": [{"id": "res-a", "reference": "t-1:/mv/a.md", "current_path": "/mv/a.md"}]
+            })
+        };
+        let gen1 = app.views_generation;
+        // Loaded messages 101..=200, with 1..=100 still unloaded (more_older = true).
+        let initial_msgs: Vec<_> = (101..=200).map(msg).collect();
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "snapshot": initial_msgs,
+                "more": true,
+                "through": 200
+            })],
+        ));
+        app.chat_scroll.follow_bottom = false;
+        app.chat_scroll.anchor = Some((120, 0));
+
+        // 1. New message 201 arrives: folder:/ updates BEFORE append.
+        app.drain_outbound();
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 201, "subtree_sig": "201:201:20301"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0, "subtree_sig": "0:0:0"}}
+                ]
+            })],
+        ));
+        // Must NOT re-open chat view or discard older messages!
+        assert!(
+            !app.drain_outbound()
+                .iter()
+                .any(|c| matches!(c, NetCommand::SetViews { .. }))
+        );
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "append": [msg(201)],
+                "through": 201
+            })],
+        ));
+        assert_eq!(app.model.chat.messages.first().map(|m| m.seq), Some(101));
+        assert_eq!(app.model.chat.messages.last().map(|m| m.seq), Some(201));
+        assert_eq!(app.chat_scroll.anchor, Some((120, 0)));
+
+        // 2. New message 202 arrives: append arrives BEFORE folder:/.
+        app.drain_outbound();
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": app.live_chat_view_id(),
+                "append": [msg(202)],
+                "through": 202
+            })],
+        ));
+        app.apply_net_event(batch(
+            gen1,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 202, "subtree_sig": "202:202:20503"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0, "subtree_sig": "0:0:0"}}
+                ]
+            })],
+        ));
+        assert!(
+            !app.drain_outbound()
+                .iter()
+                .any(|c| matches!(c, NetCommand::SetViews { .. }))
+        );
+        assert_eq!(app.model.chat.messages.first().map(|m| m.seq), Some(101));
+        assert_eq!(app.model.chat.messages.last().map(|m| m.seq), Some(202));
+        assert_eq!(app.chat_scroll.anchor, Some((120, 0)));
+
+        // 3. Navigate away (caching /mv), a new message 203 arrives in /mv while away:
+        //    cache entry must survive so returning preserves reading position.
+        app.on_key(key(KeyCode::Down), now);
+        app.open_selected_in_canvas();
+        let gen2 = app.views_generation;
+        app.apply_net_event(batch(
+            gen2,
+            vec![json!({
+                "view": "folder:/",
+                "snapshot": [
+                    {"id": "res-mv", "path": "/mv", "kind": "folder", "messages": {"count": 0, "total": 203, "subtree_sig": "203:203:20706"}},
+                    {"id": "res-other", "path": "/other", "kind": "folder", "messages": {"count": 0, "total": 0, "subtree_sig": "0:0:0"}}
+                ]
+            })],
+        ));
+        assert!(
+            app.chat_cache
                 .contains_key(&("t-1".into(), "chat:dir:/mv:below".into()))
         );
     }
