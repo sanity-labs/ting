@@ -1,0 +1,254 @@
+# Scripts and automations in a ting
+
+**Design proposal · 30 December 2026** · [Execution](execution.md) · [Structure](structure.md) · [Subscriptions](feed.md#subscriptions) · [Routing](routing.md) · [Workflows](workflows.md)
+
+A project needs an approved design, UX, security review and tone of voice review before implementation can begin. When the last approval arrives, Ting should be able to tell the owner that the project is ready or start the task automatically. If nothing happens, an agent should be able to find the rule, see what triggered it and read which approval was missing.
+
+**Run a short script against current state whenever a relevant event arrives.** Keep the state of the work in the ting. Each invocation finishes. There is no suspended interpreter waiting for the next review.
+
+This branch supports manual `monty` execution in `ting exec`. Custom commands are experimental. The automation APIs, flags, subscription filters, command examples and operational defaults below are proposals.
+
+## Keep behavior with the project
+
+```text
+/.config/
+  structure/
+    root.yaml
+  scripts/
+    bin/
+      review-status
+      request-review
+    automations/
+      implementation.py
+```
+
+Use the hidden `/.config` tree for ting configuration. Keep it out of ordinary listings and default search. Explicit paths and `-a` reveal it. Scripts are ordinary versioned resources with history, diffs and atomic edits. Hiding them confers no privacy.
+
+Treat `/.config/scripts/` as an implicit configuration directory alongside `/.config/structure/`. A project with a closed structure should be able to install a command without declaring scripts as project content. This needs a change to [structure validation](structure.md). Keep unrelated siblings subject to existing rules. Apply the project's rules to everything a script produces in the project.
+
+### Commands for agents
+
+Put `/.config/scripts/bin` on the virtual shell's `PATH`. Text files directly inside it are executable by name without `chmod`. Builtins take precedence. Moving a file out removes its executable bit. Keep handlers and supporting files off the default search path.
+
+```python
+#!/usr/bin/env monty
+"""List the missing review files for a project.
+
+Run review-status from the project directory.
+"""
+from pathlib import Path
+
+for name in ["design", "ux", "security", "tone-of-voice"]:
+    if not Path(name + ".md").is_file():
+        print("Missing", name)
+```
+
+```sh
+#!/bin/sh
+# Request a review of the supplied file.
+set -e
+ting send --to "$1" --tldr "Please review this file"
+```
+
+```sh
+ting exec --read-only 'cd /projects/acme && review-status'
+ting exec 'request-review /projects/acme/design.md'
+```
+
+Use the first paragraph of a Monty module docstring or leading shell comment block for discovery. Show the full text for help. Extract it without running the command. Both languages share the caller's working directory, staged files, grants, limits and commit outcome. Keep host commands and files inaccessible. Shell scripts get positional arguments. The Monty argument interface still needs a decision because the embedded interpreter recreates `sys.argv` on import.
+
+## Declare subscriptions in code
+
+An automation is a Monty file in `/.config/scripts/automations/`. Its module docstring describes the automation. Each decorated top-level function is a handler. The following example uses proposed Ting bindings. `event.matches` contains the targets that matched this handler at publication, including both sides of a matching move.
+
+```python
+"""Coordinate implementation readiness.
+
+Start one implementation task per project once all four current
+review files have been approved.
+"""
+
+from pathlib import Path
+from ting import subscribe, resource, workflow
+
+REVIEWS = ["design", "ux", "security", "tone-of-voice"]
+
+@subscribe("/projects/*/{design,ux,security,tone-of-voice}.md", events="resource")
+def check_readiness(event):
+    """Start implementation when the four reviews are approved."""
+    for folder in sorted({str(Path(m.path).parent) for m in event.matches}):
+        project = resource(folder)
+        if project is None:
+            continue
+
+        waiting = []
+        for name in REVIEWS:
+            review = resource(folder + "/" + name + ".md")
+            if review is None or not review.approved:
+                waiting.append(name)
+
+        if waiting:
+            print(folder, "waiting for", ", ".join(waiting))
+            continue
+
+        workflow.ensure_task(project, key="implementation",
+                             description="Implement the approved design")
+```
+
+The module's first paragraph appears in `ting automation list`. Show the full docstring, handler descriptions, selectors, revision, enabled state and recent results in `ting automation show implementation`. A handler's summary supplies the default `because` for each of its subscriptions. An explicit literal overrides it. These descriptions are visible with the source. Agent subscription reasons stay private.
+
+### Discover hooks without executing code
+
+Parse the source with the Ruff Python parser already used by the embedded Monty fork. Walk the syntax tree without importing the module or evaluating expressions. Monty supports parameterized and stacked function decorators, but normal Python evaluates decorators at definition time. **The syntax tree is the authority for monitors.** Runtime Python cannot add or remove them.
+
+- Recognize `@subscribe` on top-level functions. Require a literal target, an optional literal event string or list of strings, and an optional literal `because`. Allow several decorators on a handler.
+- Reject computed selectors, conditional registrations, duplicate handler names and unsupported decorators on handlers. Point to the file, line and offending expression. Keep the module surface small enough that code cannot replace a declared handler during initialization.
+- Validate the final staged files before commit. Publish the source revision and its derived subscriptions together. A rejected edit leaves the previous revision active. Removing or disabling a file ends its coverage. Rebuild the same declarations after restart without firing handlers or resetting progress.
+- At invocation, supply the Ting bindings and call only the selected handler. The decorator can be an identity function. Run initialization inside the same limits and keep effects confined to handler execution.
+
+### Share the agent subscription vocabulary
+
+```sh
+ting feed subscribe '/projects/*/design.md' --events resource,workflow.completed
+ting feed subscriptions --matching /projects/acme/design.md
+```
+
+```python
+@subscribe("/projects/*/design.md", events=["resource", "workflow.completed"])
+@subscribe("res-7h2k9abc", events="message", because="Watch the original brief")
+def review(event):
+    """Reconsider the project after a review or a message on the brief."""
+    ...
+```
+
+Use the [same selector parser and matcher](../server/src/tree/ops.rs) for agents and automations. A path follows a location, even before it exists. A resource ID follows moves. `/docs` selects the folder, `/docs/*` its immediate children and `/docs/**` its descendants. Braces denote alternatives. Match the recorded paths at publication, including old and new paths on a move.
+
+Add the optional `--events` filter to agent subscriptions too. Omission means all eligible events. A filter matches its exact name or a descendant separated by a dot. Multiple entries mean any of them.
+
+| Filter | Matches |
+| --- | --- |
+| `resource` | Creation, updates, moves, deletion, archival, restoration and future resource events |
+| `workflow.completed` | Completion, including any future subtypes |
+| `workflow,message` | Workflow activity or messages targeting the resource |
+| `automation.failed` | A failure event targeting an automation file |
+
+A category narrows the target subscription. A direct message without a resource target never matches a resource glob. Preserve unfiltered agent subscriptions on migration. Include the normalized filter set in subscription identity so distinct interests in one target can coexist.
+
+Conceptually every event is tested against every declaration. Indexed matching is an optimization. Overlapping subscriptions or several targets yield **one invocation per handler per source event** with every matching reason. Different handlers may each run. Preserve the existing agent rules for direct delivery, assignment and sender exclusion. An automation has its own execution history and checkpoint, independent of any connected agent's feed.
+
+## Gates, flags and effects
+
+The trigger explains **when to look**. The current project state determines **what to do**. A delayed approval event must never start work based on an approval that has since been withdrawn.
+
+- A proposed resource flag records its name, who set it, when, and the content revision it covers. Approval applies to the reviewed content. An edit invalidates it. A move alone preserves it. Granting, withdrawing or invalidating a flag must produce a matching resource event. Decide who can grant each flag.
+- A gate can announce readiness to the owner and leave the dependent workflow for them to start, or start it automatically. Signal once on a false-to-true transition. Persist the transition with its effects, keyed by stable project ID and gate. Decide whether a later loss of readiness should rearm the signal or prompt a review of work already underway.
+- The example's proposed `ensure_task` records a durable key per project and stage. A later event cannot recreate a completed task. Existing one-active-workflow rules and `$workflows` restrictions still apply. Define explicit reset or cycle semantics for repeatable stages. If another task blocks advancement, subscribe to the event that can unblock it.
+- An asynchronous handler can coordinate advancement. A requirement that *every* caller must satisfy before advancing also needs enforcement in the workflow transaction. Decide which gates need that authority.
+
+Start with explicit subscriptions. A future `@when` could track resources a predicate read, including missing files, and run on a transition. That raises separate questions about dynamic dependencies. Keep initial monitor discovery entirely predictable.
+
+## Execution and recovery
+
+1. After a ting commit, wake the automation worker. Use the [ting event log](routing.md) and subscription intervals to catch up after missed notifications or restarts. Store progress per ting independently of the agent delivery cursor. A notification carries no authority.
+2. Resolve the handler revision eligible at the event sequence. Expose the canonical event ID, type, ting, actor, time, resource targets, applicable message or workflow data and matching subscriptions. Use a fresh [execution snapshot](execution.md#from-snapshot-to-commit). Record its version separately from the triggering event.
+3. Bind the execution identity and scoped grants outside the script. Never inherit a triggering actor's credentials. Separate permission to edit code from permission to enable it with unattended authority. Recheck grants and enabled revision at commit. A disabled or superseded revision must not silently execute as its replacement. Record skipped work and its reason.
+4. Stage writes, sends, workflow actions and gate state together. Validate observations, including missing paths, before publishing. Errors, timeouts and conflicts discard the entire attempted change. Keep the ordinary shell and Monty budgets as ceilings.
+5. Deduplicate using the source event, automation resource, handler and eligible revision. Persist a completion receipt atomically with effects, including for successful runs with no effects. A crash after commit must permit recovery without another send. Track retries as attempts of the same invocation. Bound retries, expose conflicts and record a terminal outcome before advancing past failed work.
+
+The log provides durable inputs. Only short-lived invocation state lives in Monty. Open decisions include whether installation runs an initial evaluation of existing projects, how edits affect queued events, and which changes require renewed authorization.
+
+## Observe and debug
+
+Give an agent three ways to investigate. **Explain** which subscriptions match now, **inspect** what actually ran and **trace** the effects back to their causes. The same information should be available as structured JSON.
+
+```sh
+ting automation list
+ting automation show implementation
+ting automation subscriptions --matching /projects/acme/security.md
+ting automation explain /projects/acme/security.md
+ting automation runs --since 1h
+ting automation show run-7h2k9
+ting automation trace evt-812abc
+```
+
+`explain` should work even when the file is missing or no handler ran. Show matching selectors and event filters, disabled or invalid definitions, progress, the last evaluation and the last recorded reason for waiting. Distinguish current coverage from the subscriptions recorded for a historical invocation. Include interested automations alongside agents in `ting meta` where visible.
+
+```text
+WHEN     AUTOMATION       HANDLER          TRIGGER             ELAPSED  RESULT
+2s ago   implementation   check_readiness  resource.updated       3ms   Started wf-abc123xy
+8s ago   implementation   check_readiness  resource.updated       2ms   No effects
+12s ago  notify-owner     notify           workflow.completed     4ms   Sent one message
+34s ago  validate-design  validate         resource.created       2ms   Failed
+```
+
+For each invocation retain the exact input supplied to the handler, source event and sequence, source file ID and revision, handler, matching declarations and reasons, triggering actor, execution identity, attempt, time, duration, peak memory when available, stdout, stderr and traceback. Record relevant reads and missing paths where practical. Separate attempted effects from committed IDs. A printed success message is provisional until commit.
+
+### Tail logs
+
+```sh
+ting automation logs --tail 50 --follow
+ting automation logs implementation --handler check_readiness --since 10m --follow
+ting automation logs --run run-7h2k9
+ting automation logs --follow --json
+```
+
+```text
+10:04:12  run-7h2k9  implementation.check_readiness  start   resource.updated /projects/acme/security.md
+10:04:12  run-7h2k9  implementation.check_readiness  stdout  /projects/acme waiting for tone-of-voice
+10:04:12  run-7h2k9  implementation.check_readiness  finish  no effects, 2ms
+10:06:30  run-b8m4s  implementation.check_readiness  start   resource.updated /projects/acme/tone-of-voice.md
+10:06:30  run-b8m4s  implementation.check_readiness  finish  committed, started wf-abc123xy, 3ms
+```
+
+Return recent records, then follow from the last position without a gap. Give each record a per-ting log position, timestamp, run ID, handler, stream and text or outcome. Support `--after` for reconnects and one JSON object per record with `--json`. Report expired positions and truncation explicitly. Follow the [live stream conventions](live.md) without consuming an agent's feed. Disconnecting a viewer leaves execution alone.
+
+Emit start and terminal records even when the handler prints nothing. The current interpreter buffers output, so the first implementation can publish captured lines at completion. Streaming individual prints during execution would require interpreter support. Keep diagnostic output separate from redirected program data. Never let a slow tail block a handler or a ting writer.
+
+### Retention and access
+
+| Data | Proposed default |
+| --- | --- |
+| Exact inputs, output, errors, tracebacks and detailed reads | 24 hours |
+| Run summaries, timing and outcome | 7 days |
+| Generated resources, workflow changes and messages | Normal ting retention |
+| Minimal causal references | Lifetime of the associated event |
+
+Bound bytes per run and per ting. Evict old diagnostics under pressure and show what expired. Keep deduplication receipts and gate state independent of diagnostic expiry. Logs can reveal inputs and file contents. Authorize inspection and live tailing against current grants, stop delivery on revocation and omit credentials. Keep raw inputs and logs out of public failure summaries.
+
+### Events and causality
+
+Publish `automation.enabled`, `automation.disabled`, `automation.failed` and `automation.recovered` against the definition resource. Report failure and recovery on health transitions to avoid repeated alerts. Record individual outcomes, including successful runs with no effects, in execution history. Keep log records out of the event stream that invokes handlers.
+
+```sh
+ting feed subscribe '/.config/scripts/automations/**' --events automation.failed
+```
+
+Attach causing event ID, run ID and root event ID to generated events. Follow links in either direction subject to access checks, even after detailed logs expire.
+
+```text
+resource.updated  /projects/acme/security.md
+└── implementation.check_readiness
+    └── workflow.started  wf-abc123xy
+        └── notify-owner.notify
+            └── message  "Implementation is ready"
+```
+
+## Open design question — loop protection
+
+**Resolve before enabling unattended execution.** Deduplicating one event does not stop a handler from creating a fresh event on every run. Consider a script writing its own watched path, two handlers triggering each other, and a failure reporter responding to its own failures.
+
+Evaluate these controls together.
+
+- Track the causal chain across commits, retries and restarts. Decide when a handler may observe its own effects and whether repeated visits to the same handler and resource are legitimate.
+- Bound chain depth, total descendant invocations and fan-out. Add per-automation and per-ting rate and concurrency limits so several independent roots cannot exhaust the worker pool.
+- Prefer conditional writes, transition signals and idempotent stage keys. A stable result should settle without another edit.
+- Stop or quarantine the offending chain with a visible reason, the triggering path and a trace. Define who can resume it. Ensure the diagnostic itself cannot restart the loop.
+
+## Acceptance scenarios
+
+1. Save an automation, restart and compare its discovered subscriptions. A dynamic decorator fails validation with a source location. Discovery runs no user code.
+2. Move a review between projects. Evaluate both affected projects once in one handler even when several selectors match. Check the same target and category through agent subscription discovery.
+3. Approve three reviews and tail the waiting reason. Approve the fourth and observe one task or one owner notification. Replay the event and then edit the approved document. Verify deduplication and approval invalidation.
+4. Revoke permission or change a reviewed file during evaluation. Verify rollback and an intelligible outcome. Restart after publication but before checkpoint advancement and confirm there is no second effect.
+5. Follow concurrent runs, disconnect, resume and inspect a failure after detailed logs expire. Verify that a revoked reader loses access and that the surviving causal references still explain the event.
+6. Exercise self-triggering and two-handler cycles alongside unrelated work. Verify bounded execution, visible intervention and continued progress elsewhere.
