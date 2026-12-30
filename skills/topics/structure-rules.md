@@ -128,3 +128,10 @@ Use `ting structure /status.json --schema` to inspect the result.
 Definitions allow 8,192 entries and 32 MiB of text. Each JSON, YAML or
 frontmatter-bearing file must fit 32 MiB. See `ting skill structure-templates`
 for scaffolding and `ting skill structure` for diagnostics and retries.
+
+A rejected definition names the entry and keyword, for example
+`README.md: $use cannot be combined with $format`. Common causes:
+`$presence` or `$use` at the top of a type instead of on an entry inside a
+folder; content keys beside `$use`; `$format`, `$schema` or `$frontmatter` on a
+folder (a key ending in `/`); child entries or `$additional` on a file;
+and a `$kind` that contradicts the key's trailing `/`.

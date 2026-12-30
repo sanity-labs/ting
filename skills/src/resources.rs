@@ -263,7 +263,133 @@ fn workflow_line(r: &Value) -> String {
     )
 }
 
+fn is_meta(v: &Value) -> bool {
+    v["path"].is_string()
+        && v["revision"].is_number()
+        && v["fields"].is_object()
+        && matches!(v["kind"].as_str(), Some("file" | "folder"))
+}
+/// `by NAME (iam-...) from HOST, git: REMOTE PATH@SHA (dirty), branch B`
+fn upload_line(p: &Value) -> String {
+    let text = |v: &Value| crate::escape(v.as_str().unwrap_or_default());
+    let mut s = match (p["by_name"].as_str(), p["by"].as_str()) {
+        (Some(name), Some(id)) => format!("by {} ", crate::escape(&format!("{name} ({id})"))),
+        (None, Some(id)) => format!("by {} ", crate::escape(id)),
+        _ => String::new(),
+    };
+    s += &format!("from {}", text(&p["host"]));
+    if let Some(git) = p["git"].as_object().filter(|g| !g.is_empty()) {
+        let get = |k: &str| git.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        s += ", git: ";
+        if let Some(remote) = get("remote") {
+            s += &format!("{} ", crate::escape(remote))
+        }
+        s += &crate::escape(get("path").unwrap_or_default());
+        if let Some(sha) = get("sha") {
+            s += &format!(
+                "@{}",
+                crate::escape(&sha.chars().take(8).collect::<String>())
+            )
+        }
+        if git.get("dirty").and_then(Value::as_bool) == Some(true) {
+            s += " (dirty)"
+        }
+        if let Some(branch) = get("branch") {
+            s += &format!(", branch {}", crate::escape(branch))
+        }
+    }
+    if p["changed_since"] == true {
+        s += " (content changed since upload)"
+    }
+    s
+}
+fn meta(v: &Value) -> String {
+    let s = |k: &str| crate::escape(v[k].as_str().unwrap_or_default());
+    let mut out = format!(
+        "{}  {}  {}  rev {} (content {})",
+        s("path"),
+        s("id"),
+        s("kind"),
+        v["revision"],
+        v["content_revision"]
+    );
+    if let Some(size) = v["size"].as_u64() {
+        out += &format!("  {size} bytes")
+    }
+    if let Some(reference) = v["reference"].as_str() {
+        out += &format!("\nReference    {}", crate::escape(reference))
+    }
+    out += &format!(
+        "\nOwner        {}\nCreator      {}",
+        s("owner"),
+        s("creator")
+    );
+    out += "\nWorkflow     ";
+    match v["workflow"].as_object() {
+        Some(w) => {
+            let f = |k: &str| crate::escape(w.get(k).and_then(Value::as_str).unwrap_or_default());
+            let row = format!("{}  {}  {}", f("id"), f("state"), f("assignee"));
+            out += row.trim_end()
+        }
+        None => out += "none",
+    }
+    if let Some(flags) = v["flags"].as_object().filter(|f| !f.is_empty()) {
+        for (name, flag) in flags {
+            out += &format!(
+                "\nFlags        {}  rev {}  by {}",
+                crate::escape(name),
+                flag["revision"],
+                crate::escape(flag["actor"].as_str().unwrap_or_default())
+            )
+        }
+    } else {
+        out += "\nFlags        none"
+    }
+    if v["provenance"].is_object() {
+        out += &format!("\nUploaded     {}", upload_line(&v["provenance"]));
+    }
+    let fields: Vec<_> = v["fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !(k.as_str() == "provenance" && v["provenance"].is_object()))
+        .map(|(k, val)| {
+            format!(
+                "{}={}",
+                crate::escape(k),
+                crate::escape(val.as_str().unwrap_or(&val.to_string()))
+            )
+        })
+        .collect();
+    out += &format!(
+        "\nFields       {}",
+        if fields.is_empty() {
+            "none".into()
+        } else {
+            fields.join(" ")
+        }
+    );
+    let subscribers: Vec<_> = v["subscribers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| crate::escape(&x.as_str().map_or_else(|| x.to_string(), str::to_owned)))
+        .collect();
+    out += &format!(
+        "\nSubscribers  {}\n",
+        if subscribers.is_empty() {
+            "(none)".into()
+        } else {
+            subscribers.join(", ")
+        }
+    );
+    out
+}
+
 pub fn render(v: &Value) -> String {
+    if is_meta(v) {
+        return meta(v);
+    }
     if v["command"].is_string() {
         return format!("{}\n", v["description"].as_str().unwrap_or(""));
     }
@@ -333,4 +459,45 @@ pub struct Entry {
     pub dir: bool,
     pub size: Option<u64>,
     pub digest: Option<String>,
+    /// Where an upload came from. The server adds the uploader and digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn meta_renders_as_text() {
+        let v = json!({"path":"/a.md","id":"res-abc","kind":"file","revision":3,"content_revision":1,
+            "size":3,"owner":"Kite (iam-1)","reference":"demo:/a.md","creator":"Kite (iam-1)","workflow":null,
+            "flags":{"approved":{"actor":"iam-1","revision":1,"at":5}},
+            "fields":{"title":"X"},"subscribers":[]});
+        let text = render(&v);
+        assert!(!text.starts_with('{'));
+        assert!(text.starts_with("/a.md  res-abc  file  rev 3 (content 1)  3 bytes\n"));
+        for line in [
+            "Reference    demo:/a.md",
+            "Owner        Kite (iam-1)",
+            "Workflow     none",
+            "Flags        approved  rev 1  by iam-1",
+            "Fields       title=X",
+            "Subscribers  (none)",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        let mut v = v;
+        v["fields"]["provenance"] = json!("{}");
+        v["provenance"] = json!({"host":"h1","by":"iam-1","by_name":"Kite","changed_since":false,
+            "git":{"remote":"https://e.com/o/r.git","path":"d/a.md","sha":"0123456789abcdef","dirty":true,"branch":"main"}});
+        let text = render(&v);
+        assert!(text.contains("Uploaded     by Kite (iam-1) from h1, git: https://e.com/o/r.git d/a.md@01234567 (dirty), branch main\n"), "{text}");
+        assert!(text.contains("Fields       title=X\n"), "{text}");
+        v["provenance"]["git"]["sha"] = json!("ééééééééééé");
+        assert!(render(&v).contains("@éééééééé"));
+        v["provenance"] = json!({"host":"h1","by":null,"git":null,"changed_since":true});
+        assert!(render(&v).contains("Uploaded     from h1 (content changed since upload)"));
+    }
 }

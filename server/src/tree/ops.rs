@@ -54,6 +54,30 @@ fn matches(choices: &[String], value: Option<&str>, me: &str) -> bool {
         })
 }
 impl Tree {
+    /// A live actor with a current join. Unlike `check_actor`, recent activity
+    /// after leaving does not qualify.
+    pub(super) fn current_member(&self, reg: &Connection, a: &str) -> bool {
+        self.policy.users.allows(a)
+            && identity::live(reg, a).is_ok()
+            && reg
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+                )
+                .and_then(|mut q| q.query_row(params![self.ting, a], |r| r.get::<_, bool>(0)))
+                .unwrap_or(false)
+    }
+    /// A new DM needs a live actor with a current join. Leaving ends eligibility.
+    pub(super) fn require_member(&self, reg: &Connection, a: &str) -> Result<()> {
+        if a == self.actor {
+            return Ok(());
+        }
+        policy::require(self.policy.users.allows(a))?;
+        identity::live(reg, a)?;
+        if !self.current_member(reg, a) {
+            return Err(invalid(format!("{a} is not a member of this ting")));
+        }
+        Ok(())
+    }
     pub(super) fn check_actor(&self, reg: &Connection, a: &str) -> Result<()> {
         if a == self.actor {
             return Ok(());
@@ -139,6 +163,16 @@ impl Tree {
             {
                 v[field] = Value::Null;
             }
+        }
+        // Server-generated uploader attribution follows the same visibility
+        // as the other actor fields.
+        if let Some(text) = v["fields"]["provenance"].as_str()
+            && let Ok(mut doc) = serde_json::from_str::<Value>(text)
+            && let Some(by) = doc["by"].as_str()
+            && !self.visible(by)
+        {
+            doc.as_object_mut().map(|o| o.remove("by"));
+            v["fields"]["provenance"] = json!(doc.to_string());
         }
         if let Some(flags) = v.get_mut("flags").and_then(Value::as_object_mut) {
             for flag in flags.values_mut() {

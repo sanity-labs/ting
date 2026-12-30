@@ -154,9 +154,25 @@ struct Tree {
 fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
     auth::user(reg, req)?;
     let p = req.access(reg, Some(a))?;
+    let joined = sessions::joined(reg, a)?.iter().any(|s| s == ting);
+    // Say so only when joining is actionable: the credential names this ting
+    // and may manage joins. A "subscribed" grant covers existing joins only, so
+    // it gets the plain error and learns nothing about other tings.
+    let policy = &req.auth.policy;
+    if !joined
+        && policy.tings.allows(ting)
+        && policy.manage.subscriptions
+        && sessions::target(reg, ting, true).is_ok()
+    {
+        return Err(Error(
+            403,
+            "forbidden",
+            format!("You have not joined {ting}. Run ting join {ting} first."),
+        ));
+    }
     p.ting(ting)?;
     sessions::target(reg, ting, true)?;
-    policy::require(sessions::joined(reg, a)?.iter().any(|s| s == ting))?;
+    policy::require(joined)?;
     Ok(p.into_owned())
 }
 impl Tree {
@@ -241,7 +257,7 @@ impl Tree {
         }
         if !valid(s, "res-", 8) {
             return Err(invalid(format!(
-                "Expected resource ID or absolute path (try /{s})"
+                "{s} is not a resource. Use an absolute path starting with / or a res- ID"
             )));
         }
         if let Some((p, _)) = self
@@ -453,7 +469,18 @@ impl Tree {
     }
     fn create(&mut self, p: &str, dir: bool) -> Result<Node> {
         self.writable(p)?;
-        if !self.node(parent(p))?.dir() {
+        let up = parent(p);
+        let Some(folder) = self.get(up)? else {
+            // The wording keeps the non-disclosure: absent and inaccessible look alike.
+            return Err(Error(
+                404,
+                "not_found",
+                format!(
+                    "Parent folder {up} not found or inaccessible. Create it first with mkdir -p {up}."
+                ),
+            ));
+        };
+        if !folder.dir() {
             return Err(invalid("Parent is not a directory"));
         }
         Ok(Node::new(&self.actor, dir))
@@ -529,6 +556,65 @@ impl Tree {
 }
 
 impl Tree {
+    // Everyone besides the sender who will be sent this message: explicit
+    // addresses, owners, subscribers and assignees of the target resources.
+    fn audience(
+        &mut self,
+        resources: &Set<String>,
+        direct: &Set<String>,
+        mut who: Set<String>,
+    ) -> Result<Value> {
+        for rid in resources {
+            let path = self.resolve(rid)?;
+            // Pin the subscription view so a concurrent change fails the commit.
+            if self.subscription_snapshot.get().is_none() {
+                self.subscription_snapshot
+                    .set(Some(Self::subscription_seq(&self.db)?));
+            }
+            let found = strings(
+                &self.db,
+                "SELECT s.actor FROM subscriptions s WHERE s.end_seq IS NULL
+                    AND ting_accepts(s.filters,'message')
+                    AND (s.target=?1 OR (s.glob=0 AND s.target=?2) OR (s.glob=1 AND ting_match(s.target,?2)))",
+                params![rid, path],
+            )?;
+            who.extend(found);
+            // The assignment as staged so far in this operation, not the stored one.
+            if let Some(r) = self.active_work(rid)?
+                && let Some(a) = r.assignee
+            {
+                who.insert(a);
+            }
+        }
+        who.remove(&self.actor);
+        let reg = self.app.db()?;
+        let mut members: Set<String> = direct.clone();
+        for a in who {
+            if direct.contains(&a) {
+                continue;
+            }
+            let joined: bool = reg
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+                )?
+                .query_row(params![self.ting, a], |r| r.get(0))?;
+            if joined {
+                members.insert(a);
+            }
+        }
+        let mut out = json!({"count":members.len()});
+        // Name a handful of recipients. A long list is only a count.
+        if members.len() <= 5 && members.iter().all(|a| self.visible(a)) {
+            let names = messages::names(&reg, members.iter().map(String::as_str))?;
+            out["actors"] = json!(
+                members
+                    .iter()
+                    .map(|a| json!({"id":a,"name":names.get(a)}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(out)
+    }
     fn post(
         &mut self,
         to: Vec<String>,
@@ -543,6 +629,8 @@ impl Tree {
         let mid = id("msg-", 12);
         let mut direct = Set::new();
         let mut resources = Set::new();
+        let mut owners: Map<String, String> = Map::new();
+        let mut paths: Map<String, String> = Map::new();
         let mut thread = mid.clone();
         let mut parent = None;
         if let Some(reference) = &mut reply {
@@ -566,7 +654,12 @@ impl Tree {
             )? {
                 policy::require(self.policy.actions.allows("resource.read"))?;
                 let path = self.resolve(&rid)?;
-                resources.insert(self.node(&path)?.id);
+                let node = self.node(&path)?;
+                owners
+                    .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
+                    .or_insert(path.clone());
+                paths.insert(node.id.clone(), path.clone());
+                resources.insert(node.id);
             }
             parent = Some(p);
         } else {
@@ -583,7 +676,12 @@ impl Tree {
                     if virtual_path(&path) {
                         return Err(invalid("Use an IAM address for actors"));
                     }
-                    resources.insert(self.node(&path)?.id);
+                    let node = self.node(&path)?;
+                    owners
+                        .entry(node.meta["owner"].as_str().unwrap_or_default().to_owned())
+                        .or_insert(path.clone());
+                    paths.insert(node.id.clone(), path.clone());
+                    resources.insert(node.id);
                 }
             }
         }
@@ -599,11 +697,29 @@ impl Tree {
                 "Staged data exceeds 8 MiB. Split the operation or transfer the file with ting cp.",
             );
         }
-        let result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
+        // Owners hear about messages on their resources without a subscription.
+        // Only a live ting member the sender may address qualifies, and only
+        // when the owner's own credential can read resources at delivery.
+        let owners: Map<String, String> = owners
+            .into_iter()
+            .filter(|(o, _)| {
+                valid(o, "iam-", 5)
+                    && *o != self.actor
+                    && !direct.contains(o)
+                    && self.policy.users.allows(o)
+                    && self.app.db().is_ok_and(|reg| self.current_member(&reg, o))
+            })
+            .collect();
+        let who: Set<String> = direct.iter().chain(owners.keys()).cloned().collect();
+        let notified = self.audience(&resources, &direct, who)?;
+        let mut result = json!({"id":mid,"reference":format!("{}.{mid}",self.ting),"thread_id":thread,"reply_to":reply,"resources":resources});
+        result["notified"] = notified;
         self.actions.push(commit::Effect::Send {
             mid,
             direct,
+            owners,
             resources,
+            paths,
             tldr,
             body,
             thread,
@@ -646,7 +762,13 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
             if msg.to.is_some() == msg.reply_to.is_some() {
                 return Err(invalid("Supply either to or reply_to"));
             }
-            tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?
+            let mut v = tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?;
+            let mut warnings: Vec<String> = tree.warnings.borrow().iter().cloned().collect();
+            warnings.extend(sessions::unconnected_warning(app, ting, a)?);
+            if !warnings.is_empty() {
+                v["warnings"] = json!(warnings);
+            }
+            v
         }
         _ => return Err(missing()),
     };

@@ -15,6 +15,7 @@ impl Snapshot {
             return Err(invalid("Copy exceeds 8192 entries. Split the tree."));
         }
         self.entries.push(Entry {
+            provenance: None,
             path,
             dir: file.is_none(),
             size: file.as_ref().map(|f| f.size),
@@ -107,6 +108,31 @@ impl Tree {
         }
         Ok(dst)
     }
+    // With `parents`, an upload creates missing parent folders like mkdir -p.
+    // Rules still apply, because each folder is staged like any other write.
+    // An existing file in the way is left for the import to reject.
+    pub(super) fn upload(
+        &mut self,
+        p: &str,
+        entries: &[Entry],
+        files: Option<&[FileData]>,
+        parents: bool,
+    ) -> Result<()> {
+        if p != "/" && !virtual_path(p) && self.get(parent(p))?.is_none() {
+            if !parents {
+                let up = parent(p);
+                return Err(Error(
+                    404,
+                    "not_found",
+                    format!(
+                        "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}'), or add --parents to ting cp."
+                    ),
+                ));
+            }
+            self.mkdir(parent(p), true)?;
+        }
+        self.import(p, entries, files)
+    }
     // A dry run resolves the same paths before any network bytes arrive.
     pub(super) fn import(
         &mut self,
@@ -139,7 +165,11 @@ impl Tree {
                 if entry.size.is_some() {
                     return Err(invalid("Directory has a byte length"));
                 }
-                self.mkdir(&target, true)?;
+                // Folders inside the copied tree are created. A missing
+                // destination ancestor is not, unless `parents` made it above.
+                if !self.get(&target)?.is_some_and(|n| n.dir()) {
+                    self.mkdir(&target, false)?;
+                }
                 dirs.insert(target);
             } else {
                 if entry.size.is_none() && entries.len() != 1 {
@@ -153,10 +183,32 @@ impl Tree {
                     None => FileData::new(&[]),
                 };
                 self.install_file(&target, f)?;
+                if let Some(doc) = &entry.provenance {
+                    self.note_provenance(&target, doc)?;
+                }
                 i += 1;
             }
         }
         Ok(())
+    }
+    // An upload records where it came from in the same commit as its content.
+    // The server fills in the uploader and the content digest, so neither can be
+    // claimed by the client.
+    fn note_provenance(&mut self, p: &str, doc: &Value) -> Result<()> {
+        let mut doc = doc
+            .as_object()
+            .cloned()
+            .ok_or_else(|| invalid("Provenance must be an object"))?;
+        doc.retain(|k, _| matches!(k.as_str(), "host" | "git"));
+        let mut n = self.node(p)?;
+        doc.insert("by".into(), json!(self.actor));
+        doc.insert("digest".into(), json!(n.file.as_ref().map(|f| &f.digest)));
+        let text = Value::Object(doc).to_string();
+        if text.len() > 4096 {
+            return Err(invalid("Provenance exceeds 4 KiB"));
+        }
+        n.meta["fields"]["provenance"] = json!(text);
+        self.stage(p, Some(n))
     }
     pub(super) fn copy(&mut self, src: &str, dst: &str, recursive: bool) -> Result<()> {
         if below(dst, src) {

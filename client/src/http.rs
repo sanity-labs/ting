@@ -18,7 +18,24 @@ pub struct Client {
     warnings: std::cell::RefCell<std::collections::BTreeSet<String>>,
     page: Vec<(String, String)>,
 }
-fn env_value(key: &str) -> Option<String> {
+pub const HARNESS_KEYS: [(&str, &str); 4] = [
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("codex", "CODEX_THREAD_ID"),
+    ("opencode", "OPENCODE_SESSION_ID"),
+    ("spinor", "SPINOR_SESSION_ID"),
+];
+/// Variables a harness needs for native delivery, besides its session ID.
+pub fn delivery_keys(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude" => &[
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ],
+        "spinor" => &["SPINOR_MESSAGING_SOCKET"],
+        _ => &[],
+    }
+}
+pub fn env_value(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
 fn header(s: &str) -> Result<()> {
@@ -51,7 +68,14 @@ fn endpoint(raw: &str) -> Result<String> {
 }
 
 impl Client {
+    /// A client with only endpoint, transport and token: no identity selection.
+    pub fn endpoint_only(cli: &Cli) -> Result<Self> {
+        Self::build(cli, false, false, true)
+    }
     pub fn new(cli: &Cli, admin: bool, identity: bool) -> Result<Self> {
+        Self::build(cli, admin, identity, false)
+    }
+    fn build(cli: &Cli, admin: bool, identity: bool, bare: bool) -> Result<Self> {
         let token_key = if admin {
             "TING_ADMIN_TOKEN"
         } else {
@@ -111,7 +135,7 @@ impl Client {
                 ),
             page,
         };
-        if admin || matches!(cli.cmd, Cmd::Restricted(_)) {
+        if bare || admin || matches!(cli.cmd, Cmd::Restricted(_)) {
             return Ok(client);
         }
         // An unverified hint only suppresses ambient defaults. The server
@@ -131,12 +155,7 @@ impl Client {
             client.session = session.clone();
             client.source = "--session".into()
         } else if auto || delivering || cli.harness.is_some() {
-            for (h, key) in [
-                ("claude", "CLAUDE_CODE_SESSION_ID"),
-                ("codex", "CODEX_THREAD_ID"),
-                ("opencode", "OPENCODE_SESSION_ID"),
-                ("spinor", "SPINOR_SESSION_ID"),
-            ] {
+            for (h, key) in HARNESS_KEYS {
                 if cli.harness.as_ref().is_some_and(|v| v != h) {
                     continue;
                 }
@@ -152,7 +171,13 @@ impl Client {
                 }
             }
             if client.harness.is_empty() {
-                ensure!(cli.harness.is_none(), "Selected harness has no session ID");
+                if let Some(h) = &cli.harness {
+                    let key = HARNESS_KEYS
+                        .iter()
+                        .find(|(name, _)| name == h)
+                        .map_or("its session ID", |(_, key)| key);
+                    bail!("--harness {h} was selected but {key} is not set")
+                }
                 if auto && let Some(s) = env_value("TING_SESSION_ID") {
                     client.session = s;
                     client.source = "TING_SESSION_ID".into()
@@ -182,7 +207,19 @@ impl Client {
             } => p.name.is_some() || p.description.is_some() || p.kind.is_some(),
             _ => false,
         };
+        let explicit_iam = matches!(&cli.cmd, Cmd::Iam { action: None, .. });
         if provision && auto && client.identity.is_empty() && client.session.is_empty() {
+            // Only an explicit `ting iam --name ...` creates an identity.
+            // Joining or connecting without one is an error.
+            if !explicit_iam {
+                return Err(HttpError {
+                    code: 404,
+                    kind: "no_identity".into(),
+                    details: Value::Null,
+                    msg: "No identity selected".into(),
+                }
+                .into());
+            }
             client.identity = format!("ses-{}{}", key(), key());
             client.manual = true;
         }
@@ -200,6 +237,54 @@ impl Client {
             provision || matches!(cli.cmd, Cmd::Create(_)),
         )?;
         Ok(client)
+    }
+    /// Check that the server answers and accepts the token, without involving
+    /// any actor. A restricted token can always list the tings it may see.
+    pub fn probe(&self) -> Result<()> {
+        let result = self
+            .http
+            .request("GET", &format!("{}/v1/tings", self.base))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .query("limit", "1")
+            .timeout(Duration::from_secs(10))
+            .call();
+        match self.response(result) {
+            Ok(response) => {
+                let v: Value = serde_json::from_reader(response.into_reader()).unwrap_or_default();
+                ensure!(
+                    v["items"].is_array(),
+                    "Unexpected response from {}. Is this a Ting server?",
+                    self.base
+                );
+                Ok(())
+            }
+            // A recognizable Ting refusal means the token authenticated but may not list.
+            Err(e)
+                if e.downcast_ref::<HttpError>()
+                    .is_some_and(|h| h.code == 403 && h.kind == "forbidden") =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Scope for retry drafts: this server and this sender, so unrelated
+    /// callers sharing a config directory never see each other's bodies.
+    pub fn draft_scope(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}",
+            self.base, self.identity, self.session, self.harness, self.external
+        )
+    }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+    /// Tell the user how to reuse an identity created by `ting iam`.
+    pub fn identity_notice(&self, identity: &str) {
+        eprintln!(
+            "New identity created. Run in each new shell: export TING_IDENTITY={}",
+            ting_skills::escape(identity)
+        );
     }
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let body = (!body.is_null()).then(|| body.to_string());
@@ -337,12 +422,111 @@ impl Client {
     }
 }
 
+/// Which identity selectors and harness variables this process can see.
+#[derive(Debug, Default, PartialEq)]
+pub struct Detection {
+    /// Where an explicit selector came from, if any.
+    pub source: Option<String>,
+    /// Harness session variables that are set.
+    pub present: Vec<&'static str>,
+    /// Extra lines about partly detected harnesses.
+    pub notes: Vec<String>,
+    /// Native delivery variables missing for the detected harnesses.
+    pub delivery_missing: Vec<&'static str>,
+}
+impl Detection {
+    pub fn from(
+        identity: Option<&str>,
+        session: Option<&str>,
+        names: &[String],
+        get: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
+        let mut d = Self::default();
+        for (harness, key) in HARNESS_KEYS {
+            if get(key).is_some() {
+                d.present.push(key);
+                for var in delivery_keys(harness) {
+                    if get(var).is_none() {
+                        d.delivery_missing.push(var)
+                    }
+                }
+            }
+        }
+        d.source = if session.is_some() {
+            Some("--session".into())
+        } else if identity.is_some() {
+            Some("--identity".into())
+        } else if get("TING_IDENTITY").is_some() {
+            Some("TING_IDENTITY".into())
+        } else if let Some(key) = d.present.first() {
+            Some((*key).into())
+        } else if get("TING_SESSION_ID").is_some() {
+            Some("TING_SESSION_ID".into())
+        } else {
+            None
+        };
+        if !d.present.contains(&"SPINOR_SESSION_ID")
+            && let Some(var) = std::iter::once("SPINOR_SCRATCH")
+                .filter(|k| get(k).is_some())
+                .map(str::to_owned)
+                .chain(names.iter().filter(|n| n.starts_with("SPINOR_")).cloned())
+                .next()
+        {
+            d.notes.push(format!(
+                "Spinor detected ({var} is set) but SPINOR_SESSION_ID is not; this Spinor is too old. Update it."
+            ))
+        }
+        if !d.present.contains(&"CLAUDE_CODE_SESSION_ID") && get("CLAUDECODE").is_some() {
+            d.notes.push("Claude Code detected (CLAUDECODE is set) but CLAUDE_CODE_SESSION_ID is not. Update it.".into())
+        }
+        d
+    }
+    pub fn current(cli: &Cli) -> Self {
+        let names: Vec<String> = env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .collect();
+        Self::from(
+            cli.identity.as_deref(),
+            cli.session.as_deref(),
+            &names,
+            &env_value,
+        )
+    }
+    pub fn json(&self) -> Value {
+        json!({
+            "checked": HARNESS_KEYS.map(|(_, k)| k),
+            "present": self.present,
+            "delivery_missing": self.delivery_missing,
+            "notes": self.notes,
+        })
+    }
+    /// Local rendering of the server's no_identity error.
+    pub fn explain(&self) -> String {
+        if let Some(source) = &self.source {
+            return format!(
+                "Error: The identity from {source} is not registered (no_identity). Join a ting to register it, or check the value. See skill identity."
+            );
+        }
+        let keys = HARNESS_KEYS.map(|(_, k)| k);
+        let mut s = format!(
+            "Error: No identity (no_identity). Checked --identity, TING_IDENTITY, TING_SESSION_ID, {}, {}, {}, {}.\n",
+            keys[0], keys[1], keys[2], keys[3]
+        );
+        for note in &self.notes {
+            s += note;
+            s += "\n"
+        }
+        s += "Run ting iam --name NAME, or export TING_IDENTITY=agent:NAME. See skill identity.";
+        s
+    }
+}
+
 #[derive(Debug)]
 pub struct HttpError {
     pub code: u16,
     pub kind: String,
     pub details: Value,
-    msg: String,
+    pub msg: String,
 }
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -361,5 +545,46 @@ mod tests {
         assert!(endpoint("http://127.0.0.1:7744").is_ok());
         assert!(endpoint("https://ting.example.com").is_ok());
         assert!(endpoint("https://u:p@example.com").is_err());
+    }
+    fn detect(identity: Option<&str>, vars: &[&str]) -> Detection {
+        let names: Vec<String> = vars.iter().map(|s| s.to_string()).collect();
+        Detection::from(identity, None, &names, &|k| {
+            vars.contains(&k).then(|| "x".to_owned())
+        })
+    }
+    #[test]
+    fn detection_reports_selectors_and_partial_harnesses() {
+        let none = detect(None, &[]);
+        assert_eq!(none.source, None);
+        assert!(none.notes.is_empty());
+        let text = none.explain();
+        assert!(text.contains("export TING_IDENTITY") && text.contains("(no_identity)"));
+        assert!(!text.contains("HTTP"));
+        let spinor = detect(None, &["SPINOR_SCRATCH"]);
+        assert!(spinor.explain().contains("too old"));
+        assert!(spinor.explain().contains("SPINOR_SESSION_ID is not"));
+        assert!(
+            detect(None, &["SPINOR_SESSION_ID", "SPINOR_SCRATCH"])
+                .notes
+                .is_empty()
+        );
+        assert!(detect(None, &["CLAUDECODE"]).notes[0].contains("CLAUDE_CODE_SESSION_ID"));
+        let env = detect(None, &["TING_IDENTITY"]);
+        assert_eq!(env.source.as_deref(), Some("TING_IDENTITY"));
+        assert!(
+            env.explain()
+                .contains("from TING_IDENTITY is not registered")
+        );
+        assert_eq!(
+            detect(Some("a"), &["TING_IDENTITY"]).source.as_deref(),
+            Some("--identity")
+        );
+        assert_eq!(
+            detect(None, &["CODEX_THREAD_ID"]).present,
+            ["CODEX_THREAD_ID"]
+        );
+        let spinor = detect(None, &["SPINOR_SESSION_ID"]);
+        assert_eq!(spinor.delivery_missing, ["SPINOR_MESSAGING_SOCKET"]);
+        assert_eq!(spinor.json()["present"][0], "SPINOR_SESSION_ID");
     }
 }
