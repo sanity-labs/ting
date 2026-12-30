@@ -178,3 +178,21 @@ fn switch(
     db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because FROM hooks WHERE definition=?",params![seq,prev])?;
     inspect::definition(db, name)
 }
+
+pub(crate) fn release(db: &Connection, actor: &str) -> Result<()> {
+    for name in strings(
+        db,
+        "SELECT name FROM definitions WHERE end_seq IS NULL AND enabled AND actor=?",
+        [actor],
+    )? {
+        switch(
+            db,
+            "system",
+            &name,
+            None,
+            Some("Authorizing identity permanently closed".into()),
+            None,
+        )?;
+    }
+    Ok(())
+}

@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod catalog;
+mod identity;
 mod live;
 mod messages;
 mod policy;
@@ -88,6 +89,7 @@ struct App {
     structures: tree::Cache,
     retention: i64,
     registry: Arc<Mutex<Connection>>,
+    nonces: Arc<Mutex<identity::Nonces>>,
     workers: workers::Pool,
     routers: workers::Pool,
     admin: [u8; 32],
@@ -213,6 +215,62 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    anyhow::ensure!(
+        matches!(version, 0 | 10..=13),
+        "Incompatible registry schema. Start tingd with a fresh data directory."
+    );
+    db.execute_batch("PRAGMA journal_mode=WAL;")?;
+    // Schema 11 on main added slugs. Earlier identity builds used 11
+    // for separate keys and 12 for reusable selectors, both without slugs.
+    let separate_keys = version == 11 && db.table_exists(None, "identity_keys")?;
+    let upgrade = matches!(version, 10 | 11);
+    // Rebuild the old unconditional selector constraints in one transaction.
+    // Keep the referenced IAMs and check every foreign key before committing.
+    if upgrade {
+        db.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    }
+    let tx = db.transaction()?;
+    if matches!(version, 10 | 12) || separate_keys {
+        tx.execute_batch("ALTER TABLE tings ADD COLUMN slug TEXT;")?;
+    }
+    if upgrade {
+        tx.execute_batch("CREATE TEMP TABLE old_agents AS
+            SELECT session_id,agent_id,scope_id,harness,external_id,display_name,description,kind FROM agents;
+            DROP TABLE agents;")?;
+        if separate_keys {
+            tx.execute_batch(
+                "DROP TRIGGER remember_join;
+                ALTER TABLE identity_tings RENAME TO old_tings;",
+            )?;
+        }
+    }
+    tx.execute_batch(include_str!("registry.sql"))?;
+    if upgrade {
+        tx.execute_batch("INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind)
+            SELECT * FROM old_agents;
+            DROP TABLE old_agents;")?;
+        if separate_keys {
+            tx.execute_batch(
+                "UPDATE agents SET keys=k.keys, closed_ms=k.closed_ms, reason=k.reason
+                FROM identity_keys AS k WHERE agents.agent_id=k.agent_id;
+                INSERT INTO identity_tings SELECT * FROM old_tings;
+                DROP TABLE old_tings;
+                DROP TABLE identity_keys;
+                DROP TABLE IF EXISTS identity_nonces;",
+            )?;
+        }
+        anyhow::ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "Invalid registry references"
+        );
+    }
+    tx.commit()?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn serve(args: Cli) -> anyhow::Result<()> {
     let token = std::env::var("TING_ADMIN_TOKEN").unwrap_or_default();
@@ -235,20 +293,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     let lock = fs::File::create(args.data_dir.join("server.lock"))?;
     lock.try_lock()
         .map_err(|_| anyhow::anyhow!("Another tingd owns the data directory"))?;
-    let db = Connection::open(args.data_dir.join("registry.sqlite"))?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(
-        matches!(version, 0 | 10 | 11),
-        "Incompatible registry schema. Start tingd with a fresh data directory."
-    );
+    let mut db = Connection::open(args.data_dir.join("registry.sqlite"))?;
+    init_registry(&mut db)?;
     directories.create(args.data_dir.join("tings"))?;
     directories.create(args.data_dir.join("actors"))?;
-    if version == 10 {
-        db.execute_batch(
-            "BEGIN; ALTER TABLE tings ADD COLUMN slug TEXT; PRAGMA user_version=11; COMMIT;",
-        )?;
-    }
-    db.execute_batch(include_str!("registry.sql"))?;
     let idle = Duration::from_secs(args.idle_seconds.max(1));
     let pool = workers::Pool::new(args.data_dir.join("tings"), idle);
     for ting_id in strings(&db, "SELECT id FROM tings WHERE state='creating'", [])
@@ -263,6 +311,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     let app = App {
         structures: Default::default(),
         retention: i64::from(args.retention_days) * 86400000,
+        nonces: Default::default(),
         registry: Arc::new(Mutex::new(db)),
         workers: pool,
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
@@ -273,8 +322,11 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
     };
+    identity::recover(&app)
+        .map_err(|e| anyhow::anyhow!("Cannot finish identity closure: {e:?}"))?;
     let pools = [app.workers.clone(), app.routers.clone()];
     let registry = app.registry.clone();
+    let nonces = app.nonces.clone();
     // Keep the sweep delay small relative to short idle intervals.
     let sweep = (idle / 10).min(Duration::from_secs(1));
     std::thread::Builder::new()
@@ -284,6 +336,9 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
                 std::thread::sleep(sweep);
                 for pool in &pools {
                     pool.retire();
+                }
+                if let Ok(mut seen) = nonces.lock() {
+                    seen.expire(now() as u64 / 1000);
                 }
                 // Discard abandoned transient offers even if an actor never returns.
                 if let Ok(reg) = registry.try_lock() {

@@ -1,4 +1,5 @@
 // Run with Node >= 20 against a disposable local release server. No npm dependencies.
+import {proof} from "./proof.mjs";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -194,7 +195,7 @@ async function call(op, a, method, path, data, key) {
     const [status, raw] = await request(
       method,
       path,
-      headers,
+      {...headers,...await proof(method,"127.0.0.1:"+port,"/v1/"+path,headers,JSON.stringify(data))},
       JSON.stringify(data),
     );
     if (status === 503) {
@@ -455,7 +456,9 @@ async function observe(ting, i) {
       }
     } catch (error) { fatal = error; }
   };
-  ws.send(JSON.stringify({ token, identity: "codex:load-" + app.i }));
+  const identity="codex:load-" + app.i;
+  ws.send(JSON.stringify({token, identity, proof:await proof("GET","127.0.0.1:"+port,"/v1/live",
+    {authorization:"Bearer "+token,"x-ting-identity":identity})}));
   ws.send(JSON.stringify({ replace: views }));
   const deadline = clock() + 5000;
   while (!fatal && clock() < deadline && snapshots.size < 3) await sleep(5);

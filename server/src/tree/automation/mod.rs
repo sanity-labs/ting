@@ -8,7 +8,7 @@ mod control;
 mod inspect;
 mod runtime;
 mod worker;
-pub(crate) use control::request;
+pub(crate) use control::{release, request};
 pub(super) use inspect::interests;
 use parse::Module;
 pub(super) use worker::Job;

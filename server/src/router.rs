@@ -34,7 +34,9 @@ fn actor<T>(
         auth::user(&*app.db()?, req)?;
         job(db)
     })?;
-    auth::user(&*app.db()?, req)?;
+    let reg = app.db()?;
+    auth::user(&reg, req)?;
+    identity::live(&reg, a)?;
     Ok(result)
 }
 
@@ -309,6 +311,7 @@ pub(crate) fn window(
 
 fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<sessions::Lease> {
     let tid = auth::user(reg, req)?;
+    identity::live(reg, a)?;
     sessions::lease(reg, a, &tid, req)
 }
 

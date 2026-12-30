@@ -1,7 +1,18 @@
 # Discover guides and call Ting from an application
 
 Send `Authorization: Bearer <TING_TOKEN>` to `TING_URL`. Use JSON except for raw file data. Use `X-Ting-Identity` for actor operations unless the token fixes it.
-Send credentials only to your configured server.
+Send credentials only to your configured server. For enrollment and every
+protected actor operation, sign with the Ed25519 key using the Ting RFC 9421
+profile. See `design/identity.md` and `tests/proof.mjs` for the wire format.
+The CLI manages signatures and local keys automatically. Sign each retry
+with a new nonce. Reuse the same idempotency key where supported. A restart
+clears the server's nonce cache, so a still-fresh request can run again.
+
+- `POST /v1/iam/close` permanently closes the signing IAM. Send `{}` or
+  a single-line `reason` of up to 1024 characters. Addressing a closed IAM
+  returns HTTP 410 `identity_closed` and rejects the whole send.
+  The selector becomes available for a new IAM with fresh keys. A close
+  retry signed with the original keys returns the original receipt.
 
 - `POST /v1/query` reads any view. `/v1/live` tracks a set over one WebSocket.
   Use `ting skill live` for payloads, incremental updates and reconnects.

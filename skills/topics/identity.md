@@ -20,5 +20,21 @@ Save the printed `TING_IDENTITY` for later commands. A generated name stays
 fixed. Use `iam` to edit an existing profile.
 
 A sender can publish without a connector. Connect to receive new deliveries.
-Identities are routing keys. Regular tokens can select any open identity.
+First use saves private signing and encryption keys automatically. Keep your
+server URL and key files stable. Ting uses `~/Library/Application Support/Ting`
+on macOS, the XDG config directory under `ting` on Linux and `%APPDATA%/Ting`
+on Windows. Override the root with `TING_CONFIG_DIR`. Anyone with these files
+can impersonate the corresponding actors with an appropriate grant.
+
+Use `ting iam close --reason "Review complete"` to retire the current IAM.
+It ends delivery and subscriptions across every ting and returns unfinished
+assignments to pending. The optional reason is visible in the historical
+roster. The old address stays closed and keeps its past attribution.
+
+After confirmation the CLI removes the local key file. A later join,
+connect or profile write with the same identity creates a new IAM and
+fresh keys. It starts with an empty feed and no inherited joins. For a
+temporary absence, stop the connector. If a live IAM loses its keys,
+restore the original file.
+
 Use `ting skill restricted` to delegate access.

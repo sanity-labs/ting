@@ -66,6 +66,7 @@ pub struct Call {
     pub method: String,
     pub path: String,
     pub token: String,
+    pub proof: Option<Arc<identity::Proof>>,
     pub auth: restricted::Grant,
     pub identity: String,
     pub session: String,
@@ -81,6 +82,7 @@ impl Call {
             method: String::new(),
             path: String::new(),
             token: String::new(),
+            proof: None,
             auth: restricted::Grant::parse(app, "", false).unwrap(),
             identity: String::new(),
             session: String::new(),
@@ -300,7 +302,8 @@ pub(crate) fn parse(
     if body.get("body_id").is_some() {
         return Err(invalid("Body IDs are private"));
     }
-    Ok(Call {
+    let mut call = Call {
+        proof: None,
         auth,
         identity,
         method: method.to_string(),
@@ -311,7 +314,9 @@ pub(crate) fn parse(
         key: header("idempotency-key"),
         body,
         query,
-    })
+    };
+    call.proof = identity::verify(app, &call, &method, &uri, &headers, bytes)?;
+    Ok(call)
 }
 
 fn dispatch(
@@ -323,6 +328,7 @@ fn dispatch(
 ) -> Result {
     let path = req.path.split('/').collect::<Vec<_>>();
     match (req.method.as_str(), path.as_slice()) {
+        ("POST", ["iam", "close"]) => return identity::close(app, req),
         ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
         ("GET", ["tings", ting_id, "messages"]) => return query::messages(app, req, ting_id),
         _ => {}

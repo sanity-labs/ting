@@ -69,7 +69,8 @@ class Large(e2e.Ting):
         headers = {"Authorization": "Bearer " + self.env["TING_TOKEN"],
                    "X-Ting-Identity": ident, "Range": f"bytes={size - 4}-"}
         try:
-            conn.request("GET", "/v1/" + url + "/data", headers=headers)
+            endpoint = "/v1/" + url + "/data"
+            conn.request("GET", endpoint, headers=self.signed("GET", endpoint, headers))
             res = conn.getresponse()
             self.assertEqual(res.status, 206)
             self.assertEqual(res.read(), b"\nend")
@@ -113,8 +114,8 @@ class Large(e2e.Ting):
                 conn = connection()
                 try:
                     length = size if start == 0 else end - start
-                    conn.request("PATCH", endpoint, headers={
-                        **headers, "Upload-Offset": str(start), "Content-Length": str(length)})
+                    conn.request("PATCH", endpoint, headers=self.signed("PATCH", endpoint, {
+                        **headers, "Upload-Offset": str(start), "Content-Length": str(length)}))
                     while f.tell() < end:
                         conn.send(f.read(min(1024 * 1024, end - f.tell())))
                     if start == 0:
@@ -129,7 +130,7 @@ class Large(e2e.Ting):
                     conn.close()
                 conn = connection()
                 try:
-                    conn.request("HEAD", endpoint, headers=headers)
+                    conn.request("HEAD", endpoint, headers=self.signed("HEAD", endpoint, headers))
                     res = conn.getresponse()
                     self.assertEqual(res.status, 200)
                     start = int(res.headers["Upload-Offset"])

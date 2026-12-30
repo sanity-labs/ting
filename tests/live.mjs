@@ -1,4 +1,5 @@
 // Browser-compatible application client, launched by e2e.py against its own daemon.
+import {proof} from "./proof.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -7,11 +8,10 @@ const ting = process.argv[2];
 const { TING_URL: url, TING_TOKEN: token } = process.env;
 const identity = "live:app";
 async function call(path, body, method = "POST", who = identity, credential = token) {
-  const response = await fetch(url + "/v1/" + path, {
-    method, body: JSON.stringify(body),
-    headers: {Authorization: "Bearer " + credential, "X-Ting-Identity": who,
-      "Idempotency-Key": randomUUID(), "Content-Type": "application/json"},
-  });
+  const headers={Authorization:"Bearer "+credential,"X-Ting-Identity":who,
+    "Idempotency-Key": randomUUID(), "Content-Type":"application/json"};
+  if (!path.startsWith("admin/")) Object.assign(headers,await proof(method,new URL(url).host,"/v1/"+path,headers,JSON.stringify(body)));
+  const response = await fetch(url + "/v1/" + path, {method,body:JSON.stringify(body),headers});
   const value = await response.json();
   assert.equal(response.status, 200, JSON.stringify(value));
   return value;
@@ -27,7 +27,8 @@ async function connect() {
   };
   await once(socket, "open");
   const send = v => socket.send(JSON.stringify(v));
-  send({token, identity});
+  send({token, identity,proof:await proof("GET",new URL(url).host,"/v1/live",
+    {authorization:"Bearer "+token,"x-ting-identity":identity})});
   async function next() {
     if (queue.length) return queue.shift();
     const timer = setTimeout(() => assert.fail("Timed out waiting for live response"), 4000);

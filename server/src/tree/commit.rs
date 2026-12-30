@@ -534,14 +534,27 @@ impl Tree {
                 Some(seq) => automation::index_events(&tx, seq)?,
                 None => vec![],
             };
-            if let Some(req) = req {
-                auth::user(&*self.app.db()?, req)?;
-                tx.commit()?;
-            } else if let Some(job) = job {
-                let reg = self.app.db()?;
-                job.authorize(&reg, &self.ting)?;
-                tx.commit()?;
+            // Linearize addressing and publication with permanent closure.
+            let reg = self.app.db()?;
+            match origin {
+                Origin::Request(r) => {
+                    auth::user(&reg, r)?;
+                    identity::live(&reg, &self.actor)?;
+                }
+                Origin::Automation(job) => job.authorize(&reg, &self.ting)?,
             }
+            for actor in &self.addressed {
+                identity::live(&reg, actor)?
+            }
+            for action in &self.actions {
+                if let Effect::Send { direct, .. } = action {
+                    for a in direct {
+                        identity::live(&reg, a)?
+                    }
+                }
+            }
+            tx.commit()?;
+            drop(reg);
             if changed {
                 self.app.automations.arm(&self.ting);
             }

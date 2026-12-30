@@ -5,11 +5,11 @@ pub(super) const TING_ID: &str = "t-12345";
 pub(super) const A: &str = "iam-abcde";
 pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
     let root = tempfile::tempdir().unwrap();
-    let reg = Connection::open_in_memory().unwrap();
-    reg.execute_batch(include_str!("../registry.sql")).unwrap();
+    let mut reg = Connection::open_in_memory().unwrap();
+    init_registry(&mut reg).unwrap();
     reg.execute_batch(
         "
-        INSERT INTO agents VALUES ('s','iam-abcde','default','identity','test','Alice','','agent');
+        INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES ('s','iam-abcde','default','identity','test','Alice','','agent');
         INSERT INTO tings(id,title,description,state) VALUES ('t-12345','Ting','','live');
         INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
     ",
@@ -22,6 +22,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
     .unwrap();
     let app = App {
         structures: Default::default(),
+        nonces: Default::default(),
         registry: Arc::new(Mutex::new(reg)),
         admin: [0; 32],
         retention: 86400000,

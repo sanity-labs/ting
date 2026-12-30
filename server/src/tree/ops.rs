@@ -59,6 +59,7 @@ impl Tree {
             return Ok(());
         }
         policy::require(self.policy.users.allows(a))?;
+        identity::live(reg, a)?;
         if !reg.query_row(
             "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
             params![self.ting, a],

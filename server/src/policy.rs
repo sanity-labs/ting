@@ -33,7 +33,7 @@ impl Selector {
                 if field == "actions" {
                     matches!(
                         id.as_str(),
-                        "message.send" | "resource.read" | "resource.write"
+                        "identity.close" | "message.send" | "resource.read" | "resource.write"
                     )
                 } else {
                     valid(id, prefix, 5)
@@ -142,6 +142,9 @@ impl api::Call {
         actor: Option<&str>,
     ) -> Result<std::borrow::Cow<'a, Policy>> {
         use std::borrow::Cow;
+        if let Some(a) = actor {
+            identity::live(db, a)?
+        }
         let policy = &self.auth.policy;
         if policy.tings != Selector::Subscribed {
             return Ok(Cow::Borrowed(policy));

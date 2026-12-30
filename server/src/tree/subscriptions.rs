@@ -254,3 +254,16 @@ pub(super) fn target_selector(local: &str) -> Result<String> {
     }
     Ok(path)
 }
+
+pub(super) fn release(db: &Connection, a: &str, at: i64) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT id,target,because,filters FROM subscriptions WHERE actor=? AND end_seq IS NULL",
+    )?;
+    let records = q
+        .query_map([a], Record::row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for r in records {
+        r.apply(db, a, at, false)?
+    }
+    Ok(())
+}

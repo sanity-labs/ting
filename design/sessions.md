@@ -12,7 +12,7 @@ An **identity** selects a participant within a user scope. The server derives an
 
 Run `ting iam --kind system --name "Error Flynn" --description "Operational events from subsystem A"` to establish a [publisher](routing.md#example-publisher). This creates or edits the profile without changing subscriptions, obtaining a lease or starting routing. With no arguments, `ting iam` only inspects an existing identity. Ordinary reads never provision an identity.
 
-The first successful profile write, join or connect binds an actor permanently to the identity. Join manages subscriptions. Connect activates routing and delivery.
+The first successful profile write, join or connect binds an actor to the identity until explicit closure. Join manages subscriptions. Connect activates routing and delivery.
 
 ## Connect and join
 
@@ -72,7 +72,7 @@ Update only the fields supplied. An explicit empty description clears it. Reject
 
 ## Identity and authority
 
-Authenticate every request against the shared registry. The key is **`(scope_id, identity)`**. Tings, credentials and connector leases stay separate. A restricted credential can fix the acting identity, permit any open identity or forbid acting altogether.
+Authenticate every request against the shared registry. The key is **`(scope_id, identity)`**. Tings, credentials and connector leases stay separate. A restricted credential can fix the acting identity, allow free identity selection or forbid acting altogether. Enrolled actors also require [signed requests](identity.md#request-proof).
 
 ## Harness bindings
 
@@ -101,12 +101,12 @@ Keep Ting state independent of MCP transport state. [MCP 2026-07-28](https://mod
 
 ## Registry invariants
 
-A single row can represent the permanent one-to-one binding. See [registry.sql](../server/src/registry.sql) for the ting and lease schema. The following is the logical schema for the identity and participation portion of `registry.sqlite`. The catalog and credentials are described in the [service design](service.md#sqlite-ownership-and-worker-lifecycle).
+One row represents each IAM. Only live rows reserve a selector and session handle. See [registry.sql](../server/src/registry.sql) for the ting and lease schema. The following is the logical schema for the identity and participation portion of `registry.sqlite`. The catalog and credentials are described in the [service design](service.md#sqlite-ownership-and-worker-lifecycle).
 
 ```sql
 CREATE TABLE agents (
-    session_id    TEXT PRIMARY KEY,
-    agent_id      TEXT NOT NULL UNIQUE,
+    session_id    TEXT NOT NULL,
+    agent_id      TEXT PRIMARY KEY,
     scope_id      TEXT NOT NULL,
     harness       TEXT NOT NULL,
     external_id   TEXT NOT NULL,
@@ -114,9 +114,13 @@ CREATE TABLE agents (
     description   TEXT,
     kind          TEXT NOT NULL DEFAULT 'agent' CHECK(kind IN ('agent','human','system')),
     identity      TEXT NOT NULL,
-    UNIQUE (scope_id, identity),
-    UNIQUE (scope_id, harness, external_id)
+    keys          TEXT,
+    closed_ms     INTEGER,
+    reason        TEXT
 ) STRICT;
+
+CREATE UNIQUE INDEX by_identity ON agents(scope_id, identity) WHERE closed_ms IS NULL;
+CREATE UNIQUE INDEX by_session ON agents(scope_id, session_id) WHERE closed_ms IS NULL;
 
 CREATE TABLE joined_tings (
     agent_id  TEXT NOT NULL REFERENCES agents(agent_id),
@@ -144,7 +148,11 @@ Replacement changes only which tings the session listens to. The actor retains i
 
 Keep saved joins separate from participation. Connection observations update both clocks. A committed send advances only activity in its own ting. Use the greatest observed server UTC time. After commit, wake the [delivery wait](message-delivery.md#following-joins).
 
-The physical registry derives its indexed identity column from existing bindings. Manual creation uses `manual` and a fresh generated handle. Explicit and harness-derived values use `identity` and the full string. A manually supplied handle must already exist. Two clients resuming the same conversation share one profile and read progress. A subagent that exposes its own conversation ID receives its own agent. A shared harness ID means one participant in v1.
+The physical registry derives its indexed identity column from existing bindings. The CLI creates a fresh random selector for manual use. Older `manual` bindings retain their handles. Explicit and harness-derived values use `identity` and the full string. A manually supplied session handle must have been issued previously. A retired manual selector can enroll a new IAM with fresh keys. Two clients resuming the same conversation share one profile and read progress. A subagent that exposes its own conversation ID receives its own agent. A shared harness ID means one participant in v1.
+
+## Permanent closure
+
+[Closure](identity.md#permanent-closure) is independent of presence. A closed actor is permanently inactive in every ting. Show the closure timestamp and optional reason in historical rosters. Reject new addresses immediately, even within the seven-day activity window. Preserve attribution and existing ledger records. The same selector can enroll a new IAM without inheriting any joins, subscriptions or delivery progress.
 
 ## Presence and membership
 

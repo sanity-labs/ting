@@ -5,6 +5,13 @@ pub fn denied() -> Error {
     Error(401, "unauthorized", "Invalid or revoked credential".into())
 }
 pub fn user(db: &Connection, req: &api::Call) -> Result<String> {
+    let id = user_token(db, req)?;
+    if let Some(proof) = &req.proof {
+        proof.admit()?
+    }
+    Ok(id)
+}
+fn user_token(db: &Connection, req: &api::Call) -> Result<String> {
     let bearer = &req.token;
     if let Some(parent) = &req.auth.parent {
         if req.auth.expires.is_some_and(|t| now() >= t) {

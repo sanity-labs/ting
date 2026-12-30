@@ -1,6 +1,3 @@
-PRAGMA foreign_keys=ON;
-PRAGMA journal_mode=WAL;
-BEGIN;
 CREATE TABLE IF NOT EXISTS scope(generation INTEGER NOT NULL) STRICT;
 INSERT INTO scope SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM scope);
 CREATE TABLE IF NOT EXISTS tokens(
@@ -17,14 +14,19 @@ CREATE TABLE IF NOT EXISTS ting_slugs(
  slug TEXT PRIMARY KEY, ting_id TEXT NOT NULL REFERENCES tings(id), created_ms INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS agents(
- session_id TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL,
+ session_id TEXT NOT NULL, agent_id TEXT PRIMARY KEY,
  scope_id TEXT NOT NULL DEFAULT 'default', harness TEXT NOT NULL, external_id TEXT NOT NULL,
  display_name TEXT NOT NULL, description TEXT NOT NULL,
  identity TEXT GENERATED ALWAYS AS
    (CASE harness WHEN 'manual' THEN session_id WHEN 'identity' THEN external_id ELSE harness||':'||external_id END) VIRTUAL,
- kind TEXT NOT NULL DEFAULT 'agent' CHECK(kind IN ('agent','human','system')), UNIQUE(scope_id,harness,external_id)
+ kind TEXT NOT NULL DEFAULT 'agent' CHECK(kind IN ('agent','human','system')), keys TEXT, closed_ms INTEGER, reason TEXT,
+ CHECK(closed_ms IS NULL OR keys IS NOT NULL)
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS by_identity ON agents(scope_id,identity);
+-- Closure releases the selector and its session alias together. An IAM never changes.
+CREATE UNIQUE INDEX IF NOT EXISTS by_identity ON agents(scope_id,identity) WHERE closed_ms IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS by_session ON agents(scope_id,session_id) WHERE closed_ms IS NULL;
+CREATE INDEX IF NOT EXISTS closed_bindings ON agents(scope_id,identity) WHERE closed_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS closed_sessions ON agents(scope_id,session_id) WHERE closed_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS joined_tings(
  agent_id TEXT REFERENCES agents(agent_id), ting_id TEXT REFERENCES tings(id),
  epoch TEXT NOT NULL, PRIMARY KEY(agent_id,ting_id)
@@ -45,5 +47,14 @@ CREATE TEMP TABLE scanned(
  agent_id TEXT NOT NULL, ting_id TEXT NOT NULL, epoch TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(agent_id,ting_id)
 ) STRICT;
-PRAGMA user_version=11;
-COMMIT;
+-- Remember even a former join until closure releases its outstanding work.
+CREATE TABLE IF NOT EXISTS identity_tings(
+ agent_id TEXT REFERENCES agents(agent_id), ting_id TEXT REFERENCES tings(id),
+ PRIMARY KEY(agent_id,ting_id)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS remember_join AFTER INSERT ON joined_tings
+WHEN EXISTS(SELECT 1 FROM agents WHERE agent_id=NEW.agent_id AND keys IS NOT NULL)
+BEGIN
+ INSERT OR IGNORE INTO identity_tings VALUES(NEW.agent_id,NEW.ting_id);
+END;
+PRAGMA user_version=13;

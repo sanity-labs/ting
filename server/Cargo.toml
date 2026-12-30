@@ -6,6 +6,7 @@ rust-version="1.96"
 publish.workspace=true
 
 [dependencies]
+ting-proof={path="../proof"}
 ting-skills.workspace=true
 anyhow.workspace=true
 clap.workspace=true

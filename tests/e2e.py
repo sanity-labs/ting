@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import secrets
+import shutil
 import select
 import socket
 import sqlite3
@@ -200,6 +201,8 @@ class Unreachable(unittest.TestCase):
 
 class Ting(AutomationTests, unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
+        if addr == "127.0.0.1:0" and "TING_URL" in self.env:
+            addr = self.env["TING_URL"].split("//")[1]
         self.server = subprocess.Popen(
             [
                 BIN / "tingd",
@@ -223,7 +226,7 @@ class Ting(AutomationTests, unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.tmp = directory.name
-        self.env = dict(ENV, TING_ADMIN_TOKEN=secrets.token_hex(32))
+        self.env = dict(ENV, TING_CONFIG_DIR=str(Path(self.tmp)/"config"), TING_ADMIN_TOKEN=secrets.token_hex(32))
         self.start_server()
         self.token = self.call("token", "mint", "--label", "agent")
         self.env["TING_TOKEN"] = self.token["token"]
@@ -284,6 +287,12 @@ class Ting(AutomationTests, unittest.TestCase):
             "send", "--in", self.ting_id, "--to", recipient, "--tldr", summary, actor="a", **kw
         )
 
+    def signed(self, method, path, headers, body=""):
+        proof = subprocess.check_output(
+            ["node", ROOT / "tests/proof.mjs"], env=self.env, text=True,
+            input=json.dumps(dict(method=method, path=path, headers=headers, body=body)))
+        return {**headers, **json.loads(proof)}
+
     def http(
         self, method, path, body=None, *, token=None, identity=None, code=200, **headers
     ):
@@ -298,7 +307,7 @@ class Ting(AutomationTests, unittest.TestCase):
                 method,
                 "/v1/" + path,
                 json.dumps(body) if body is not None else None,
-                headers,
+                self.signed(method, "/v1/" + path, headers, json.dumps(body) if body is not None else ""),
             )
             response = conn.getresponse()
             value = json.load(response)
@@ -1180,7 +1189,8 @@ echo after >>/docs/a.md
             conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
             try:
                 headers.update({"X-Ting-Identity": actor, "Authorization": "Bearer " + self.env["TING_TOKEN"]})
-                conn.request(method, f"/v1/{base}/{tid}/data", data, headers)
+                endpoint = f"/v1/{base}/{tid}/data"
+                conn.request(method, endpoint, data, self.signed(method, endpoint, headers))
                 reply = conn.getresponse()
                 body = reply.read()
                 self.assertEqual(reply.status, status, body)
@@ -1593,6 +1603,174 @@ from automations import AutomationTests; Path("/f").write_text("changed")'""",
         joined = self.http("GET", "status", token=auto)["joined"]
         self.assertEqual([s["id"] for s in joined], [ting])
         self.http("PUT", f"tings/{self.ting_id}/join", {}, token=auto, code=403)
+
+    def test_permanent_closure(self):
+        t = self.ting_id
+        self.call("join", t, actor="a")
+        listener, b = self.connect("b", t)
+        _, c = self.connect("c", t)
+        work = self.call("workflow", "create", "/task", "--assign", b, "--state", "in-progress", actor="a")
+        self.call("feed", "subscribe", "/task", actor="b")
+        original = self.send(b, "before")
+        self.call("iam", "close", actor="b", env={"TING_TOKEN": self.restrict(
+            identity="codex:b", actions=["message.send"])}, error="403")
+        old = {"TING_CONFIG_DIR": str(Path(self.tmp)/"old")}
+        shutil.copytree(self.env["TING_CONFIG_DIR"], old["TING_CONFIG_DIR"])
+        token = self.restrict(identity="codex:b", actions=["identity.close"])
+        receipt = self.call("iam", "close", "--reason", "Review complete", env={"TING_TOKEN": token})
+        self.assertEqual((receipt["actor_id"], receipt["reason"]), (b, "Review complete"))
+        self.assertNotEqual(listener.wait(timeout=4), 0)
+        self.call("status", actor="b", error="no_identity")
+        self.call("join", t, actor="b", env=old, error="identity_closed")
+        self.call("send", "--to", c, "--to", b, "--tldr", "group", actor="a", error="identity_closed")
+        self.call("send", "--reply", original["reference"], "--tldr", "reply", actor="a", error="identity_closed")
+        self.call("workflow", "update", work["id"], "--assign", b, actor="a", error="identity_closed")
+        task = self.call("meta", "/task", actor="a")["workflow"]
+        self.assertEqual((task["assignee"], task["state"]), (None, "pending"))
+        self.assertEqual([v["tldr"] for v in self.call("messages", actor="a")["items"]], ["before"])
+        self.assertNotIn(b, [v["id"] for v in self.call("list", "actors", "--in", t)["items"]])
+        rows = self.call("list", "actors", "--all", "--in", t)["items"]
+        closed = next(v for v in rows if v["id"] == b)
+        self.assertEqual(closed["close_reason"], "Review complete")
+        self.assertFalse(closed["active"] or closed["connected"])
+        with sqlite3.connect(Path(self.tmp)/"tings"/(t+".sqlite")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM subscriptions WHERE actor=? AND end_seq IS NULL", (b,)).fetchone()[0], 0)
+        stop(self.server)
+        self.start_server()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            successors = list(pool.map(lambda _: self.call("join", t, actor="b")["actor_id"], range(8)))
+        self.assertEqual(len(set(successors)), 1)
+        successor = successors[0]
+        self.assertNotEqual(successor, b)
+        self.assertEqual(self.call("feed", actor="b")["items"], [])
+        self.assertEqual(self.call("feed", "subscriptions", actor="b")["items"], [])
+        self.call("status", actor="b", env=old, error="identity_closed")
+        self.assertEqual(self.call("iam", "close", "--reason", "ignored", actor="b", env=old), receipt)
+        self.assertEqual(self.call("status", actor="b")["actor_id"], successor)
+        self.send(b, error="identity_closed")
+        self.call("send", "--reply", original["reference"], "--tldr", "reply", actor="a", error="identity_closed")
+        rows = {row["id"]: row for row in self.call("list", "actors", "--all")["items"]}
+        self.assertEqual(rows[b], closed)
+        for before, after in zip(rows[b]["public_keys"].split(), rows[successor]["public_keys"].split()):
+            self.assertNotEqual(before, after)
+
+    def test_selector_reuse_after_close(self):
+        t = self.ting_id
+        first = self.call("join", t, "--name", "Original")
+        key, = (Path(self.env["TING_CONFIG_DIR"])/"identities").glob("*/*.key")
+        original = key.read_bytes()
+        env = {"TING_SESSION_ID": first["session"]}
+        self.call("iam", "close", "--reason", "bad\nreason", env=env, error="422")
+        self.assertEqual(key.read_bytes(), original)
+        self.call("iam", "close", env=env)
+        self.assertFalse(key.exists())
+        self.call("iam", "--identity", first["identity"], error="no_identity")
+        self.assertFalse(key.exists())
+        second = self.call("iam", "--name", "Replacement", env=env)
+        self.assertNotEqual(second["actor_id"], first["actor_id"])
+        self.assertNotEqual(original, key.read_bytes())
+        self.assertEqual(second["joined"], [])
+        self.assertEqual(self.call("iam", "--identity", first["identity"])["name"], "Replacement")
+        self.call("iam", "close", "--identity", first["identity"])
+        _, third = self.connect(None, env={"TING_IDENTITY": first["identity"]})
+        self.assertNotIn(third, [first["actor_id"], second["actor_id"]])
+
+    def test_identity_proof_and_replay(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            ids = list(pool.map(lambda _: self.call("join", self.ting_id, actor="a")["actor_id"], range(8)))
+        self.assertEqual(len(set(ids)), 1)
+        key, = (Path(self.env["TING_CONFIG_DIR"])/"identities").glob("*/*.key")
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(len(key.read_bytes()), 64)
+        foreign = {"TING_CONFIG_DIR": str(Path(self.tmp)/"foreign")}
+        self.call("status", actor="a", env=foreign, error="identity_proof")
+        self.call("join", self.ting_id, actor="a", env=foreign, error="identity_proof")
+        self.call("iam", "close", actor="a", env=foreign, error="identity_proof")
+        other = self.call("token", "mint", "--label", "reissued")["token"]
+        self.assertEqual(self.call("status", actor="a", env={"TING_TOKEN": other})["actor_id"], ids[0])
+        path = "/v1/iam"
+        body = '{"name":"Luca"}'
+        headers = {"X-Ting-Identity":"codex:a","Authorization":"Bearer "+self.env["TING_TOKEN"]}
+        signed = self.signed("POST", path, headers, body)
+
+        def post(h, data=body, target=path):
+            conn = http.client.HTTPConnection(self.env["TING_URL"].split("//")[1], timeout=5)
+            try:
+                conn.request("POST", target, data, h)
+                reply = conn.getresponse()
+                reply.read()
+                return reply.status
+            finally:
+                conn.close()
+        self.assertEqual(post(headers), 403)
+        self.assertEqual(post(signed, '{"name":"wrong"}'), 403)
+        self.assertEqual(post(signed, target=path+"?other=1"), 403)
+        self.assertEqual(post({**signed, "Authorization": "Bearer "+other}), 403)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(post, [signed] * 8))
+        self.assertCountEqual(replies, [200] + [403] * 7)
+        stop(self.server)
+        self.start_server()
+        # A still-fresh proof can be admitted once by each daemon process.
+        self.assertEqual(post(signed), 200)
+        self.assertEqual(post(signed), 403)
+        self.assertEqual(self.call("iam", actor="a")["name"], "Luca")
+
+    def downgrade_registry(self, db, version):
+        # Recreate the selector constraints shared by pre-identity versions.
+        db.executescript("""
+            DROP TRIGGER remember_join;
+            DROP TABLE identity_tings;
+            CREATE TABLE previous_agents(
+                session_id TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL,
+                scope_id TEXT NOT NULL DEFAULT 'default', harness TEXT NOT NULL, external_id TEXT NOT NULL,
+                display_name TEXT NOT NULL, description TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'agent', UNIQUE(scope_id,harness,external_id)
+            ) STRICT;
+            INSERT INTO previous_agents SELECT session_id,agent_id,scope_id,harness,external_id,display_name,description,kind FROM agents;
+            DROP TABLE agents;
+            ALTER TABLE previous_agents RENAME TO agents;
+            PRAGMA user_version=11;
+        """)
+        if version == 10:
+            db.executescript("DROP TABLE ting_slugs; ALTER TABLE tings DROP COLUMN slug; PRAGMA user_version=10;")
+
+    def test_legacy_actors_cannot_be_claimed_or_closed(self):
+        self.call("update", self.ting_id, "--slug", "review")
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp)/"registry.sqlite") as db:
+            self.downgrade_registry(db, 11)
+            db.executescript("""
+                INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description)
+                  VALUES('ses-original','iam-abcde','identity','codex:a','Original','');
+            """)
+        self.start_server()
+        self.assertEqual(self.call("read", "review")["id"], self.ting_id)
+        self.assertEqual(self.call("iam", actor="a")["actor_id"], "iam-abcde")
+        self.call("join", self.ting_id, actor="a")
+        self.call("iam", "close", actor="a", error="identity_unprotected")
+        self.assertFalse(self.call("iam", actor="a")["protected"])
+        with sqlite3.connect(Path(self.tmp)/"registry.sqlite") as db:
+            self.assertIsNone(db.execute("SELECT keys FROM agents WHERE agent_id='iam-abcde'").fetchone()[0])
+
+    def test_interrupted_closure_after_leaving(self):
+        t = self.ting_id
+        self.call("join", t, actor="a")
+        b = self.call("join", t, actor="b")["actor_id"]
+        self.call("workflow", "create", "/task", "--assign", b, actor="a")
+        self.call("feed", "subscribe", "/task", actor="b")
+        self.call("leave", t, actor="b")
+        stop(self.server)
+        # Crash boundary between the permanent registry transition and per-ting cleanup.
+        with sqlite3.connect(Path(self.tmp)/"registry.sqlite") as db:
+            db.execute("UPDATE agents SET closed_ms=1234 WHERE agent_id=?", (b,))
+        self.start_server()
+        self.assertIsNone(self.call("meta", "/task", actor="a")["workflow"]["assignee"])
+        self.assertEqual(self.call("iam", "close", actor="b")["closed_ms"], 1234)
+        with sqlite3.connect(Path(self.tmp)/"tings"/(t+".sqlite")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='subscription.ended'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='workflow.updated' AND tldr LIKE '%identity closed%'").fetchone()[0], 1)
 
     def test_identity_grants(self):
         identity = "cottn:agent:1234"
@@ -3088,13 +3266,29 @@ BODY
         self.call("exec", "echo retained >/note", actor="a")
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            db.executescript("DROP TABLE ting_slugs; ALTER TABLE tings DROP COLUMN slug; PRAGMA user_version=10;")
+            self.downgrade_registry(db, 10)
         self.start_server()
         self.assertIsNone(self.call("status", actor="a")["joined"][0]["slug"])
         self.call("update", self.ting_id, "--slug", "notes")
         self.assertEqual(self.call("exec", "--in", "notes", "cat /note", actor="a")["stdout"], "retained\n")
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (11,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (13,))
+
+    def test_slug_upgrade_preserves_reused_identity(self):
+        closed = self.call("join", self.ting_id, actor="a")["actor_id"]
+        self.call("iam", "close", actor="a")
+        current = self.call("join", self.ting_id, actor="a")["actor_id"]
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp)/"registry.sqlite") as db:
+            db.executescript("DROP TABLE ting_slugs; ALTER TABLE tings DROP COLUMN slug; PRAGMA user_version=12;")
+        self.start_server()
+        self.call("update", self.ting_id, "--slug", "review")
+        self.assertEqual(self.call("join", "review", actor="a")["actor_id"], current)
+        self.send(closed, error="identity_closed")
+        rows = {row["id"]: row for row in self.call("list", "actors", "--all")["items"]}
+        self.assertIsNotNone(rows[closed]["closed_ms"])
+        self.assertIsNone(rows[current]["closed_ms"])
+        self.assertNotEqual(rows[closed]["public_keys"], rows[current]["public_keys"])
 
     def test_slug_selectors_and_rendering(self):
         first = self.ting_id
@@ -3247,7 +3441,7 @@ BODY
     def test_registry_requires_fresh_directory(self):
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (11,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (13,))
             db.execute("PRAGMA user_version=9")
         attempt = subprocess.run(
             [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],

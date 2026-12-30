@@ -38,6 +38,8 @@ impl Signals {
 struct Login {
     token: String,
     identity: Option<String>,
+    #[serde(default)]
+    proof: Map<String, String>,
 }
 
 pub async fn upgrade(
@@ -251,6 +253,7 @@ impl Views {
         }
         let db = app.db()?;
         auth::user(&db, req)?;
+        sessions::optional(&db, req)?;
         // Presence can change without a write when a lease or activity expires.
         let expiry = if presence {
             db.query_row("SELECT min(deadline) FROM (SELECT expires AS deadline FROM leases UNION ALL SELECT last_activity_ms+? FROM participation) WHERE deadline>?",params![sessions::WEEK,started],|r|r.get(0))?
@@ -342,6 +345,18 @@ async fn run(
         );
         if let Some(id) = login.identity {
             headers.append("x-ting-identity", id.parse().map_err(|_| auth::denied())?);
+        }
+        for (k, v) in login.proof {
+            if !matches!(
+                k.as_str(),
+                "signature" | "signature-input" | "content-digest" | "x-ting-keys"
+            ) {
+                return Err(auth::denied());
+            }
+            headers.append(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| auth::denied())?,
+                v.parse().map_err(|_| auth::denied())?,
+            );
         }
         let req = api::parse(app, Method::GET, uri, headers, Map::new(), &[])?;
         auth::user(&*app.db()?, &req)?;
