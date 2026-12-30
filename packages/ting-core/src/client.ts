@@ -309,10 +309,17 @@ function isReceiptWriteRoute(method: string, path: string): boolean {
 function encodeFilePath(path: string): string {
   const trimmed = path.replace(/^\/+/, "");
   if (trimmed.length === 0) return "";
-  return trimmed
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
+  const segments = trimmed.split("/");
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") {
+      throw new TingError({
+        status: 422,
+        code: "invalid_input",
+        message: "File path must not contain '.' or '..' segments",
+      });
+    }
+  }
+  return segments.map((segment) => encodeURIComponent(segment)).join("/");
 }
 
 function formatStrongEtag(value: string): string {
@@ -351,6 +358,13 @@ function isReadRoute(method: string, path: string): boolean {
 }
 
 function encodeSegment(segment: string): string {
+  if (segment === "." || segment === "..") {
+    throw new TingError({
+      status: 422,
+      code: "invalid_input",
+      message: `Invalid path segment "${segment}"`,
+    });
+  }
   return encodeURIComponent(segment);
 }
 
@@ -815,7 +829,7 @@ export function createClient(options: CreateClientOptions): TingClient {
           };
         },
 
-        delete(
+        async delete(
           path: string,
           params?: FileDeleteParams,
           opts?: WriteOptions,

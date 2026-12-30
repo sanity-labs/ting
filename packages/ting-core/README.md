@@ -10,11 +10,7 @@ Requires **Node 22.4+** (built-in `fetch` and `WebSocket`) or a modern browser.
 
 ## Install
 
-```bash
-pnpm add ting-core
-```
-
-In this monorepo:
+`ting-core` is currently a workspace package (`private: true`) inside `packages/`:
 
 ```bash
 cd packages && pnpm install && pnpm -r run build
@@ -23,16 +19,18 @@ cd packages && pnpm install && pnpm -r run build
 ## Quick start (Node -> live view)
 
 ```ts
+import { randomUUID } from "node:crypto";
 import { createClient } from "ting-core";
 import { generateKeys, signedTransport } from "ting-core/node";
 
-// 1. Create a signed transport (store `keys` persistently for a real identity).
-const keys = generateKeys();
+// 1. Create a signed transport.
+//    For a persistent identity, save and reuse the 64-byte `keys` across runs;
+//    generating new keys for an existing identity is rejected with 403 identity_proof.
 const transport = signedTransport({
   url: process.env.TING_URL ?? "http://127.0.0.1:4100",
   token: process.env.TING_TOKEN!,
-  identity: "bot:watcher",
-  keys,
+  identity: `bot:watcher-${randomUUID().slice(0, 8)}`,
+  keys: generateKeys(),
 });
 
 const ting = createClient({ transport });
@@ -48,20 +46,24 @@ const messages = ting.live({
   bodies: true,
 });
 
+let loadedOlder = false;
 const stop = messages.subscribe(() => {
   console.log(`[${messages.status}] ${messages.rows.length} messages`);
   for (const row of messages.rows) {
-    console.log(`  #${row.seq} ${row.actor}: ${row.tldr}`);
+    console.log(`  #${row.seq} ${row.sender}: ${row.tldr ?? ""}`);
+  }
+  // Load older history once the initial snapshot is live and `more` is true:
+  if (messages.status === "live" && messages.more && !loadedOlder) {
+    loadedOlder = true;
+    void messages.loadOlder();
   }
 });
 
-// Load older history on stream views when `messages.more` is true:
-if (messages.more) {
-  await messages.loadOlder();
-}
-
-// Unsubscribe when done (the view closes after a short idle delay).
-stop();
+// Unsubscribe on shutdown (the view closes after a short idle delay).
+process.on("SIGINT", () => {
+  stop();
+  process.exit(0);
+});
 ```
 
 ## Browser usage (via a relay)
@@ -75,7 +77,7 @@ const ting = createClient({
   transport: relayTransport({ url: "/api/ting" }),
 });
 
-const resources = ting.live({ type: "resources", ting: "t-12345" });
+const resources = ting.live({ type: "resources", ting: "t-12345", path: "/**" });
 const stop = resources.subscribe(() => {
   render(resources.rows, resources.status, resources.error);
 });
@@ -119,6 +121,7 @@ Failed preconditions reject with `TingError` (`status: 412`, `code: "preconditio
 - **Row types** are inferred automatically from `query.type` without casts.
 - **`status`** is `"connecting" | "live" | "reconnecting" | "closed"`. Note that a stream view can report `"reconnecting"` during a multi-frame forward catch-up burst even while the socket is healthy; check `view.status === "live"` before treating a stream and state window as fully caught up.
 - **`more`** on stream views indicates whether older historical pages remain for `loadOlder()`, not remaining forward catch-up.
+- **Long-lived streams**: `view.rows` retains every appended row. To bound memory on a permanent stream, open a replacement view with `after: oldView.through`, wait for `status === "live"`, then unsubscribe from `oldView`.
 
 ## Runnable example
 

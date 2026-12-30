@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { TingError, createClient, type TingClient } from "ting-core";
 import { generateKeys, signedTransport } from "ting-core/node";
@@ -181,5 +183,126 @@ describe("ting-core t.files against real tingd", () => {
     const gotB = await t.files.get("/batch/b.json");
     assert.equal(gotB.notModified, false);
     assert.equal(gotB.text(), '{"v":1}\n');
+  });
+
+  it("rejects '.' and '..' path segments before sending any request", async () => {
+    let fetchCalls = 0;
+    const guarded = createClient({
+      transport: signedTransport({
+        url: daemon.url,
+        token,
+        identity: "test:files-guard",
+        keys: generateKeys(),
+        fetch: async (...args) => {
+          fetchCalls += 1;
+          return globalThis.fetch(...args);
+        },
+      }),
+      retries: 0,
+    });
+    const t = guarded.in(tingId);
+
+    const badPaths = [
+      "../../other-ting/files/victim.txt",
+      "/x/../../../other-ting/files/planted.txt",
+      "/../../other-ting/files/victim.txt",
+      "/docs/./note.txt",
+      "..",
+      ".",
+    ];
+
+    for (const p of badPaths) {
+      await assert.rejects(
+        () => t.files.get(p),
+        (err: unknown) =>
+          err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+      await assert.rejects(
+        () => t.files.put(p, "nope"),
+        (err: unknown) =>
+          err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+      await assert.rejects(
+        () => t.files.delete(p),
+        (err: unknown) =>
+          err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+      );
+    }
+
+    assert.throws(
+      () => guarded.in(".."),
+      (err: unknown) =>
+        err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+    );
+    assert.throws(
+      () => guarded.in("."),
+      (err: unknown) =>
+        err instanceof TingError && err.status === 422 && err.code === "invalid_input",
+    );
+    assert.equal(fetchCalls, 0, "Traversal paths must be rejected before calling fetch");
+  });
+
+  it("runs examples/follow-ting.mjs twice against real tingd while editing the ting", async () => {
+    const examplePath = resolve("examples/follow-ting.mjs");
+    const t = alice.in(tingId);
+
+    const runOnce = async (runIndex: number) => {
+      const child = spawn(process.execPath, [examplePath], {
+        env: {
+          ...process.env,
+          TING_URL: daemon.url,
+          TING_TOKEN: token,
+          TING_ID: tingId,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      const waitForOutput = async (needle: string, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!stdout.includes(needle) && Date.now() < deadline) {
+          if (child.exitCode !== null) {
+            throw new Error(
+              `follow-ting.mjs exited early (${child.exitCode}) waiting for "${needle}". stdout:\n${stdout}\nstderr:\n${stderr}`,
+            );
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.ok(
+          stdout.includes(needle),
+          `Expected stdout to include "${needle}". stdout:\n${stdout}\nstderr:\n${stderr}`,
+        );
+      };
+
+      try {
+        await waitForOutput("[resources:live]");
+        const path = `/example/run-${runIndex}.txt`;
+        await t.files.put(path, `hello ${runIndex}\n`, { createOnly: true });
+        await t.messages.send({ to: [path], tldr: `example msg ${runIndex}` });
+
+        await waitForOutput(path);
+        await waitForOutput(`example msg ${runIndex}`);
+        assert.ok(stdout.includes("[event #"), `Expected event line in stdout:\n${stdout}`);
+        assert.ok(!stdout.includes("undefined"), `Output must not contain undefined:\n${stdout}`);
+        assert.equal(stderr, "", `Expected empty stderr, got:\n${stderr}`);
+      } finally {
+        child.kill("SIGINT");
+        await new Promise<void>((resolveExit) => {
+          if (child.exitCode !== null) return resolveExit();
+          child.once("exit", () => resolveExit());
+        });
+      }
+    };
+
+    await runOnce(1);
+    await runOnce(2);
   });
 });

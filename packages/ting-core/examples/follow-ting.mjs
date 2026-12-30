@@ -7,16 +7,17 @@
  *     node packages/ting-core/examples/follow-ting.mjs
  *
  * Optional:
- *   TING_IDENTITY=example:follower
+ *   TING_IDENTITY=example:follower-1   (uses a fresh identity per run by default)
  */
 
+import { randomUUID } from "node:crypto";
 import { createClient } from "../dist/index.js";
 import { generateKeys, signedTransport } from "../dist/node.js";
 
 const url = process.env.TING_URL ?? "http://127.0.0.1:4100";
 const token = process.env.TING_TOKEN;
 const ting = process.env.TING_ID;
-const identity = process.env.TING_IDENTITY ?? "example:follower";
+const identity = process.env.TING_IDENTITY ?? `example:follower-${randomUUID().slice(0, 8)}`;
 
 if (!token || !ting) {
   console.error("Usage: TING_TOKEN=ting_... TING_ID=<slug-or-id> [TING_URL=...] node follow-ting.mjs");
@@ -37,7 +38,7 @@ await client.in(ting).join();
 
 const messages = client.live({ type: "messages", ting, bodies: true });
 const events = client.live({ type: "events", ting });
-const resources = client.live({ type: "resources", ting });
+const resources = client.live({ type: "resources", ting, path: "/**" });
 
 let seenMessages = 0;
 let seenEvents = 0;
@@ -48,7 +49,7 @@ const stopMessages = messages.subscribe(() => {
   }
   while (seenMessages < messages.rows.length) {
     const row = messages.rows[seenMessages++];
-    console.log(`[message #${row.seq}] ${row.actor}: ${row.tldr ?? ""}`);
+    console.log(`[message #${row.seq}] ${row.sender}: ${row.tldr ?? ""}`);
   }
 });
 
@@ -58,11 +59,16 @@ const stopEvents = events.subscribe(() => {
   }
   while (seenEvents < events.rows.length) {
     const row = events.rows[seenEvents++];
-    console.log(`[event #${row.seq}] ${row.kind} by ${row.actor}`);
+    console.log(`[event #${row.seq}] ${row.type} by ${row.sender}`);
   }
 });
 
 const stopResources = resources.subscribe(() => {
+  if (resources.error) {
+    console.error(
+      `[resources:${resources.status}] ${resources.error.code}: ${resources.error.message}`,
+    );
+  }
   console.log(
     `[resources:${resources.status}] ${resources.rows.length} paths: ${resources.rows
       .map((r) => r.path)
