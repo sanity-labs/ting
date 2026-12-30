@@ -17,6 +17,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from automations import AutomationTests
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
 ENV = {"PATH": os.environ["PATH"]}
@@ -197,7 +199,7 @@ class Unreachable(unittest.TestCase):
                     self.assertNotIn("Retrying", result.stderr)
 
 
-class Ting(unittest.TestCase):
+class Ting(AutomationTests, unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
         if addr == "127.0.0.1:0" and "TING_URL" in self.env:
             addr = self.env["TING_URL"].split("//")[1]
@@ -1419,6 +1421,75 @@ tail -n 1 < /huge
         self.assertEqual(event["type"], "resource.created")
         self.assertIn("/docs/info", event["tldr"])
 
+    def test_monty_file_gate(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        run("join", self.ting_id)
+        listener, owner = self.connect("b", self.ting_id)
+        check = f"""
+monty check.py
+if test -f /tmp/notice; then
+    ting send --to {owner} --tldr "Review ready" < /tmp/notice
+fi
+"""
+        result = run("exec", data="""set -e
+mkdir /review
+cd /review
+cat > check.py <<'PY'
+from pathlib import Path
+missing = [p for p in ("design.md", "approval.md") if not Path(p).is_file()]
+if missing:
+    print("waiting for", ", ".join(missing))
+elif not Path("ready").exists():
+    Path("ready").write_text("approved")
+    Path("/tmp/notice").write_text(Path("design.md").read_text())
+PY
+echo draft > design.md
+""" + check)
+        self.assertEqual(result["stdout"], "waiting for approval.md\n")
+        run("meta", "/review/ready", error="404")
+        run("exec", "set -e; cd /review; echo approved > approval.md" + check)
+        self.assertEqual(run("exec", "cat /review/ready")["stdout"], "approved")
+        self.assertEqual(json.loads(line(listener.stdout))["tldr"], "Review ready")
+        again = run("exec", "set -e; cd /review" + check)
+        self.assertNotIn("commit", again)
+
+    def test_monty_shell(self):
+        self.call("join", self.ting_id, actor="a")
+
+        def run(script, **extra):
+            return self.http("POST", f"tings/{self.ting_id}/exec",
+                             {"script": script, **extra}, identity="codex:a")
+
+        self.assertIn("Usage: monty", run("monty --help")["stdout"])
+        self.assertEqual(run('monty -c "print(6 * 7)"')["stdout"], "42\n")
+        self.assertEqual(run('echo "print(7)" | monty -')["stdout"], "7\n")
+        result = run("""monty <<'PY'
+import json, os
+from pathlib import Path
+print(json.dumps([os.getenv("TING_ADMIN_TOKEN"), Path("/etc/passwd").exists()]))
+PY""")
+        self.assertEqual(json.loads(result["stdout"]), [None, False])
+        for name in ("python", "command python3"):
+            result = run(f'{name} -c "print(42)"')
+            self.assertEqual((result["exit_code"], result["stdout"]), (127, ""))
+            self.assertIn("monty --help", result["stderr"])
+        self.assertIn("monty:", run("monty /missing.py")["stderr"])
+        self.assertEqual(run('monty -c "print(1)" extra')["exit_code"], 2)
+        self.assertIn("ModuleNotFoundError", run(
+            'echo "print(1)" > local.py; monty -c "import local"'
+        )["stderr"])
+        self.assertNotEqual(run('monty -c "import subprocess"')["exit_code"], 0)
+        write = """monty -c 'from pathlib import Path; Path("/out").write_text("ok")'"""
+        self.assertNotEqual(run(write, read_only=True)["exit_code"], 0)
+        scratch = write.replace("/out", "/tmp/out")
+        self.assertEqual(run(scratch + " && cat /tmp/out", read_only=True)["stdout"], "ok")
+        result = run(write + """ && monty -c 'raise ValueError("stop")'""")
+        self.assertNotEqual(result["exit_code"], 0)
+        self.assertIn("ValueError: stop", result["stderr"])
+        self.assertNotEqual(run("cat /out")["exit_code"], 0)
+
     def test_shell_permissions(self):
         self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo old >/f", actor="a")
@@ -1430,7 +1501,9 @@ tail -n 1 < /huge
         self.assertEqual(run("cat /f")["stdout"], "old\n")
         self.assertEqual(run("echo ok >/tmp/x && cat /tmp/x", read_only=True)["stdout"], "ok\n")
         self.assertNotEqual(run("cat /tmp/x")["exit_code"], 0)
-        for cmd in ["echo changed >/f", "rm /f", "mv /f /new", "ting meta /f --set title=a",
+        self.assertEqual(run("""monty -c 'print(open("/f").read())'""")["stdout"], "old\n\n")
+        for cmd in ["""monty -c 'from pathlib import Path; Path("/f").write_text("changed")'""",
+                    "echo changed >/f", "rm /f", "mv /f /new", "ting meta /f --set title=a",
                     "ting send --to /f --tldr no", "ting feed subscribe /f", "cat /etc/passwd",
                     "git status", "x=curl; $x --version", "command python3", "eval 'git status'"]:
             self.assertNotEqual(run(cmd)["exit_code"], 0, cmd)

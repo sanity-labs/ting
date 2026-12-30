@@ -2,7 +2,7 @@
 name="tingd"
 version.workspace=true
 edition.workspace=true
-rust-version.workspace=true
+rust-version="1.96"
 publish.workspace=true
 repository.workspace=true
 
@@ -26,7 +26,7 @@ sha2="0.10"
 subtle="2"
 ring="0.17"
 
-bashkit={git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d",default-features=false,features=["jq"]}
+bashkit={git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d",default-features=false,features=["jq","python"]}
 async-trait="0.1"
 globset="0.4"
 similar="2.7"
@@ -39,6 +39,10 @@ regex = "1"
 regex-syntax = "0.8"
 serde_norway = "0.9"
 jsonschema = { version = "0.60", default-features = false }
+
+ruff_python_ast = "0.0.14"
+ruff_python_parser = "0.0.14"
+ruff_text_size = "0.0.14"
 
 [dev-dependencies]
 shlex.workspace=true

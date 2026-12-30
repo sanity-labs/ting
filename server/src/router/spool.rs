@@ -33,29 +33,29 @@ fn append(db: &Connection, event: &messages::Event, ids: &str) -> Result<()> {
 // ID and path lookups separate from glob matching. UNION deduplicates overlaps.
 const ROUTE: &str = "
 WITH interests AS (
-    SELECT id,target,glob,max(?2,start_seq) AS lo,min(?3+1,coalesce(end_seq,?3+1)) AS hi
+    SELECT id,target,glob,filters,max(?2,start_seq) AS lo,min(?3+1,coalesce(end_seq,?3+1)) AS hi
     FROM subscriptions WHERE actor=?1 AND ?5 AND (end_seq IS NULL OR end_seq>?2) AND start_seq<?3
-), eligible(seq,subscription) AS (
-    SELECT event_seq,NULL FROM event_recipients
+), eligible(seq,subscription,filters) AS (
+    SELECT event_seq,NULL,'' FROM event_recipients
     WHERE actor_id=?1 AND event_seq>?2 AND event_seq<=?3
     UNION
-    SELECT t.seq,w.workflow FROM responsibilities w CROSS JOIN event_targets t
+    SELECT t.seq,w.workflow,'' FROM responsibilities w CROSS JOIN event_targets t
     WHERE ?5 AND w.actor=?1 AND w.first_seq<=?3 AND w.last_seq>?2 AND t.resource=w.resource
       AND t.seq BETWEEN max(?2+1,w.first_seq) AND min(?3,w.last_seq)
     UNION
-    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id,i.filters FROM interests i CROSS JOIN event_targets t
     WHERE t.resource=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
-    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id,i.filters FROM interests i CROSS JOIN event_targets t
     WHERE NOT i.glob AND t.path=i.target AND t.seq>i.lo AND t.seq<i.hi
     UNION
-    SELECT t.seq,i.id FROM interests i CROSS JOIN event_targets t
+    SELECT t.seq,i.id,i.filters FROM interests i CROSS JOIN event_targets t
     WHERE i.glob AND t.seq>i.lo AND t.seq<i.hi AND ting_match(i.target,t.path)
 )
 -- Drive primary key lookups from the short candidate list, even without ANALYZE.
 SELECT seq,id,json_group_array(subscription) FILTER (WHERE subscription IS NOT NULL)
 FROM eligible CROSS JOIN events USING(seq)
-WHERE (?5 OR resource_id IS NULL)
+WHERE (?5 OR resource_id IS NULL) AND (filters='' OR ting_accepts(filters,type))
     AND (subscription IS NULL OR subscription GLOB 'wf-*' OR (actor_id!=?1 AND created_ms>=?4))
 GROUP BY seq ORDER BY seq LIMIT 128";
 

@@ -3,7 +3,8 @@
 Join a ting first. Use `--in t-12345` on the host or qualify a resource
 reference as `t-12345:/docs/a.md`. The default is `TING_IN` or your only
 joined ting. `ting exec` runs a fresh virtual shell at `/`. Host files,
-credentials and the network are unavailable inside it.
+credentials and the network are unavailable inside it. For Python scripts
+use `monty` inside the shell. See `ting skill monty`.
 Run `ting structure` to discover local file rules and message destinations.
 
 ```sh

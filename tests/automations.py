@@ -1,0 +1,522 @@
+"""Automation scenarios for the disposable tingd fixture in e2e.py."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+DIR = "/.config/scripts/automations"
+
+
+class AutomationTests:
+    def automation_setup(self):
+        self.call("join", self.ting_id, actor="a")
+        self.shell(f"mkdir -p {DIR}")
+
+    def shell(self, script, code=200, **kw):
+        return self.http(
+            "POST",
+            f"tings/{self.ting_id}/exec",
+            {"script": script, **kw},
+            identity="codex:a",
+            code=code,
+        )
+
+    def automation(self, op, code=200, token=None, **kw):
+        return self.http(
+            "POST",
+            f"tings/{self.ting_id}/automation",
+            {"op": op, **kw},
+            identity="codex:a",
+            code=code,
+            token=token,
+        )
+
+    def install(self, source, name="check", allow=()):
+        result = self.shell(f"cat >{DIR}/{name}.py <<'END'\n{source}\nEND")
+        self.assertEqual(result["exit_code"], 0, result)
+        return self.automation("enable", name=name, allow=list(allow))
+
+    def wait_runs(self, count, state=None, timeout=8):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            rows = self.automation("runs")["items"]
+            if len(rows) >= count and (
+                rows[0]["status"] == state
+                if state
+                else all(r["status"] not in ("running", "pending") for r in rows)
+            ):
+                return rows
+            time.sleep(0.01)
+        self.fail(rows[:4])
+
+    def restart_automation(self):
+        self.server.terminate()
+        self.server.wait(timeout=4)
+        self.start_server()
+
+    def test_script_commands(self):
+        self.automation_setup()
+        result = self.shell("""mkdir -p /.config/scripts/bin /work
+cat >/.config/scripts/bin/m <<'END'
+#!/usr/bin/env monty
+\"\"\"First.
+
+More help.
+\"\"\"
+from pathlib import Path
+print(argv[0], argv[1], Path('local').read_text().strip())
+END
+cat >/.config/scripts/bin/w <<'END'
+#!/bin/sh
+# Call Monty.
+echo here >local
+m "$1"
+END
+echo false >/.config/scripts/bin/echo
+cd /work && w 'a b'""")
+        self.assertEqual(result["stdout"], "/.config/scripts/bin/m a b here\n", result)
+        docs = self.call("scripts", actor="a")["items"]
+        self.assertEqual([r["summary"] for r in docs], ["", "First.", "Call Monty."])
+        self.assertIn("More help", self.call("scripts", "m", actor="a")["description"])
+        self.assertNotIn(".config", self.shell("ls /")["stdout"])
+        self.assertNotEqual(self.shell("w ignored", read_only=True)["exit_code"], 0)
+        self.assertNotEqual(
+            self.shell("mv /.config/scripts/bin/m /m; m hello")["exit_code"], 0
+        )
+        self.assertEqual(self.shell("cd /work; m hello")["exit_code"], 0)
+        for cmd in ("sh", "bash", "source", "."):
+            self.assertNotEqual(
+                self.shell(f"{cmd} /.config/scripts/bin/w")["exit_code"], 0
+            )
+
+    def test_automation_static_validation_and_structure(self):
+        self.automation_setup()
+        self.shell("""mkdir /.config/structure
+echo 'note: {}' >/.config/structure/root.yaml
+mkdir -p /.config/other
+echo hello >/.config/other/unrelated""")
+        source = '''"""First paragraph.
+
+Extra detail."""
+from ting import subscribe
+@subscribe("/note", events=["resource", "workflow.completed"])
+def check(event):
+    """Record change."""
+    print(event.type)'''
+        original = self.install(source)
+        self.assertEqual(original["subscriptions"][0]["because"], "Record change.")
+        self.assertEqual(
+            self.call("automation", "list", actor="a")["items"][0]["summary"],
+            "First paragraph.",
+        )
+        self.assertEqual(self.automation("runs")["items"], [])
+        for bad in [
+            "@subscribe(prefix)",
+            '@subscribe("/note", events=types)',
+            '@unknown("/note")',
+        ]:
+            v = self.shell(
+                f"echo x >/note; cat >{DIR}/check.py <<'END'\n{bad}\ndef f(e): pass\nEND",
+                422,
+            )
+            self.assertIn("check.py:1", v["message"])
+        self.assertNotEqual(self.shell("cat /note")["exit_code"], 0)
+        self.shell("mv /.config/other/unrelated /forbidden", 422)
+        self.shell("echo ok >/.config/other/another")
+        self.restart_automation()
+        self.assertEqual(self.automation("show", name="check"), original)
+        self.assertTrue(self.automation("explain", target="/note")["items"])
+        self.shell("echo hi >/note")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        self.shell(f"echo '# changed' >>{DIR}/check.py")
+        self.assertFalse(self.automation("show", name="check")["enabled"])
+        self.automation("enable", name="check", revision=original["revision"], code=409)
+        self.shell(f"rm {DIR}/check.py")
+        self.assertEqual(self.automation("list")["items"], [])
+
+    def test_automation_subscription_overlap(self):
+        self.automation_setup()
+        self.shell("mkdir /x /y; echo hi >/x/note")
+        rid = self.call("meta", "/x/note", actor="a")["id"]
+        self.install(f'''@subscribe("/**", events="resource")
+@subscribe("{rid}", events=["resource.moved"], because="follow")
+def on_move(e):
+    print(len(e.matches))
+@subscribe("/.config/explicit")
+def config(e):
+    print(e.type)''')
+        self.call("join", self.ting_id, actor="b")
+
+        def subscribe(filters):
+            return self.call("feed", "subscribe", "/**", "--events", filters, actor="b")
+
+        a = subscribe("resource.moved,workflow.completed")
+        self.assertEqual(
+            a["id"], subscribe("workflow.completed,resource.moved,resource.moved")["id"]
+        )
+        b = subscribe("message")
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual(
+            len(
+                self.call("feed", "subscriptions", "--matching", "/x/note", actor="b")[
+                    "items"
+                ]
+            ),
+            2,
+        )
+        self.shell(
+            "echo y >/.config/ignored; echo z >/.config/explicit; mv /x/note /y/note"
+        )
+        self.send("/y/note")
+        self.assertEqual(
+            self.call("meta", "/y/note", actor="a")["automations"], ["check"]
+        )
+        rows = self.wait_runs(2)
+        self.assertEqual(sorted(r["handler"] for r in rows), ["config", "on_move"])
+        run = next(r for r in rows if r["handler"] == "on_move")
+        data = self.automation("show", name=run["id"])["details"]["input"]
+        self.assertEqual({m["path"] for m in data["matches"]}, {"/x/note", "/y/note"})
+        self.assertTrue(all(len(m["subscriptions"]) == 2 for m in data["matches"]))
+        received = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["type"] for e in received], ["resource.moved", "message"])
+        self.shell("mv /y/note /.config/note")
+        data = self.automation("show", name=self.wait_runs(3)[0]["id"])["details"][
+            "input"
+        ]
+        self.assertEqual(
+            sorted(len(m["subscriptions"]) for m in data["matches"]), [1, 2]
+        )
+
+    def test_automation_four_approvals(self):
+        self.automation_setup()
+        design = Path(__file__).resolve().parents[1] / "design/automations.md"
+        example = design.read_text().split("```python")[2].split("```")[0].strip()
+        folder = "/projects/acme"
+        docs = [
+            f"{folder}/{name}.md"
+            for name in ("ux", "design", "security", "tone-of-voice")
+        ]
+        self.shell(
+            "mkdir -p " + folder + "; " + "; ".join("echo v1 >" + p for p in docs)
+        )
+        self.install(example, "implementation", ["resource.write"])
+        for p in docs[:3]:
+            flag = self.call("flag", p, actor="a")
+            self.assertEqual(
+                flag["flags"]["approved"]["revision"], flag["content_revision"]
+            )
+        self.wait_runs(3)
+        self.assertIn(
+            "waiting for tone-of-voice",
+            self.automation("explain", target=docs[-1])["items"][0]["last_output"],
+        )
+        self.call("flag", docs[-1], actor="a")
+        rows = self.wait_runs(4)
+        tasks = self.call("workflow", "list", actor="a")["items"]
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["path"], folder)
+        self.assertEqual(
+            self.automation("trace", id=rows[0]["event"])["items"][0]["effect_type"],
+            "workflow.started",
+        )
+        self.call(
+            "workflow", "update", tasks[0]["id"], "--state", "completed", actor="a"
+        )
+        self.assertEqual(
+            self.automation(
+                "replay",
+                **{"from": rows[0]["seq"], "to": rows[0]["seq"], "apply": True},
+            )["submitted"],
+            0,
+        )
+        self.assertEqual(self.automation("reconcile", apply=True)["submitted"], 4)
+        self.wait_runs(8)
+        self.assertFalse(self.call("workflow", "list", actor="a")["items"])
+        self.shell("mv /projects/acme/ux.md /projects/acme/old")
+        self.assertIn(
+            "approved", self.call("meta", folder + "/old", actor="a")["flags"]
+        )
+        self.shell("echo v2 >/projects/acme/old")
+        self.assertNotIn("flags", self.call("meta", folder + "/old", actor="a"))
+
+    def test_automation_pause_restart_and_replay(self):
+        self.automation_setup()
+        self.install(
+            """from pathlib import Path
+@subscribe("/src")
+def copy(e):
+    Path("/dest").write_text(Path("/src").read_text())""",
+            allow=["resource.write"],
+        )
+        self.automation("stop", because="Import")
+        self.shell("echo first >/src")
+        self.restart_automation()
+        self.assertEqual(self.automation("status")["reason"], "Import")
+        self.automation("start")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "skipped")
+        args = {"from": row["seq"], "to": row["seq"]}
+        self.assertEqual(self.automation("replay", **args)["eligible"], 1)
+        self.assertNotEqual(self.shell("cat /dest")["exit_code"], 0)
+        self.automation("replay", apply=True, **args)
+        self.wait_runs(1, "succeeded")
+        self.assertEqual(self.shell("cat /dest")["stdout"], "first\n")
+        self.assertEqual(self.automation("replay", apply=True, **args)["submitted"], 0)
+        self.automation("disable", name="check")
+        self.automation("stop")
+        self.automation("start")
+        self.restart_automation()
+        self.assertFalse(self.automation("show", name="check")["enabled"])
+
+    def test_automation_loop_stop_and_agent_alert(self):
+        self.automation_setup()
+        self.call("join", self.ting_id, actor="b")
+        self.call("feed", "subscribe", DIR, "--events", "automation.stopped", actor="b")
+        for a, b in (("one", "two"), ("two", "one")):
+            self.install(
+                f"""from pathlib import Path
+@subscribe("/{a}")
+def loop(event):
+    Path("/{b}").write_text(event.id)""",
+                a,
+                ["resource.write"],
+            )
+        self.shell("echo start >/one")
+        self.wait_runs(13)
+        state = self.automation("status")
+        self.assertEqual(state["state"], "stopped")
+        self.assertEqual(state["enabled"], 2)
+        incident = state["incident"]
+        self.assertEqual(incident["limit"], "causal depth")
+        self.assertEqual(
+            len(self.automation("trace", id=incident["root"])["items"]), 13
+        )
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["type"] for e in events], ["automation.stopped"])
+        self.restart_automation()
+        self.assertEqual(self.automation("status")["incident"], incident)
+        self.automation("disable", name="one")
+        self.automation("start")
+        self.shell("echo again >/two")
+        self.assertEqual(self.wait_runs(14)[0]["status"], "succeeded")
+
+    def test_automation_loop_isolation(self):
+        self.automation_setup()
+        original = self.ting_id
+        self.install('@subscribe("/tick")\ndef check(e): print("healthy")')
+        self.ting_id = self.call("create", "--title", "Loop")["id"]
+        self.automation_setup()
+        self.install(
+            """from pathlib import Path
+@subscribe("/tick")
+def check(e):
+    Path("/tick").write_text(e.id)""",
+            allow=["resource.write"],
+        )
+        self.shell("echo start >/tick")
+        self.wait_runs(13)
+        self.assertEqual(self.automation("status")["state"], "stopped")
+        self.ting_id = original
+        self.shell("echo start >/tick")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        self.assertEqual(self.automation("status")["state"], "running")
+
+    def test_automation_signaling_and_receipts(self):
+        self.automation_setup()
+        self.shell("mkdir /project; echo test >/project/design")
+        self.send("/project", "Review requested")
+        self.install(
+            """from ting import resource, signal, subscribe
+@subscribe("/project/design",events="resource")
+def notify(e):
+    p = resource("/project")
+    signal(p, "reviews", resource("/project/design").approved, "Ready")""",
+            allow=["message.send"],
+        )
+        self.call("flag", "/project/design", actor="a")
+        self.wait_runs(1)
+        self.call("meta", "/project/design", "--set", "title=Design", actor="a")
+        self.wait_runs(2)
+        self.restart_automation()
+        self.call("flag", "/project/design", "--clear", actor="a")
+        self.wait_runs(3)
+        self.call("flag", "/project/design", actor="a")
+        self.wait_runs(4)
+        page = self.call("feed", "poll", "--wait", "0", actor="a")
+        self.assertEqual([e["summary"] for e in page["events"]], ["Ready", "Ready"])
+        self.assertTrue(
+            all(e["sender"].startswith("automation-") for e in page["events"])
+        )
+
+    def test_automation_logs_and_access(self):
+        self.automation_setup()
+        script = """from pathlib import Path
+@subscribe("/trigger")
+def update(e):
+    Path("/effect").write_text("result")
+    print("started")
+    if Path("/trigger").read_text().strip() == "fail":
+        raise ValueError("secret details")"""
+        self.install(script, allow=["resource.write"])
+        self.call("join", self.ting_id, actor="b")
+        self.call(
+            "feed",
+            "subscribe",
+            DIR + "/**",
+            "--events",
+            "automation.failed,automation.recovered",
+            actor="b",
+        )
+        for i in range(2):
+            self.shell(f"printf 'fail{' ' * i}' >/trigger")
+            fail = self.wait_runs(i + 1)[0]
+            self.assertEqual(fail["status"], "failed")
+            run = self.automation("show", name=fail["id"])
+            self.assertIn("secret details", run["details"]["stderr"])
+            self.assertEqual(run["details"]["attempted"]["paths"], ["/effect"])
+            self.assertNotEqual(self.shell("cat /effect")["exit_code"], 0)
+        first = self.automation("logs", tail=2)
+        self.assertEqual(len(first["items"]), 2)
+        self.shell("echo ok >/trigger")
+        row = self.wait_runs(3)[0]
+        self.assertEqual(row["status"], "succeeded")
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual(
+            [e["type"] for e in events], ["automation.failed", "automation.recovered"]
+        )
+        self.assertNotIn("secret details", str(events))
+        next_page = self.automation("logs", after=first["next"], handler="update")
+        self.assertEqual(
+            [l["stream"] for l in next_page["items"]], ["start", "stdout", "finish"]
+        )
+        self.assertEqual(self.automation("logs", run=row["id"]), next_page)
+        token = self.restrict(
+            identity="codex:a", tings=[self.ting_id], actions=["resource.read"]
+        )
+        self.automation("logs", token=token, code=403)
+        self.automation("enable", name="check", token=token, code=403)
+        self.automation("stop", token=token, code=403)
+        self.assertEqual(self.automation("status")["state"], "running")
+        with sqlite3.connect(
+            Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")
+        ) as db:
+            db.execute("UPDATE details SET at=0")
+            db.execute("UPDATE automation_log SET at=0")
+        db.close()
+        self.assertTrue(self.automation("show", name=row["id"])["expired"])
+        self.automation("logs", after=1, code=422)
+        self.assertEqual(
+            self.automation("trace", id=row["id"])["items"][0]["effect_type"],
+            "resource.created",
+        )
+
+    def test_automation_live_tail_and_revocation(self):
+        from e2e import BIN, line, stop
+
+        self.automation_setup()
+        self.install('@subscribe("/x")\ndef test(e): print("line")')
+        extra = self.call("token", "mint", "--label", "reader")
+        viewer = subprocess.Popen(
+            [BIN / "ting", "--json", "automation", "logs", "--follow"],
+            env=dict(self.env, CODEX_THREAD_ID="a", TING_TOKEN=extra["token"]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.addCleanup(stop, viewer)
+        self.shell("echo x >/x")
+        records = [json.loads(line(viewer.stdout)) for _ in range(3)]
+        self.assertEqual([l["stream"] for l in records], ["start", "stdout", "finish"])
+        self.call("token", "revoke", extra["id"])
+        self.assertNotEqual(viewer.wait(timeout=4), 0)
+        self.assertIn("401", viewer.stderr.read().decode())
+
+    def test_automation_identity_closure(self):
+        self.automation_setup()
+        self.install('@subscribe("/x")\ndef test(e): print("line")')
+        self.call("join", self.ting_id, actor="b")
+        self.call("iam", "close", actor="a")
+        state = self.call("automation", "show", "check", actor="b")
+        self.assertFalse(state["enabled"])
+        self.assertIn("closed", state["reason"])
+
+    def test_automation_stop_during_execution(self):
+        self.automation_setup()
+        self.install(SLOW, allow=["resource.write"])
+        self.shell("echo x >/src")
+        self.wait_runs(1, "running")
+        self.automation("stop")
+        self.automation("start")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "skipped")
+        self.assertNotEqual(self.shell("cat /out")["exit_code"], 0)
+
+    def test_automation_conflict_and_revocation(self):
+        self.automation_setup()
+        self.install(SLOW, allow=["resource.write"])
+        self.shell("echo x >/src")
+        self.wait_runs(1, "running")
+        time.sleep(0.025)
+        self.shell("echo y >/observed")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["attempt"], 2)
+        self.assertEqual(self.shell("cat /out")["stdout"], "present")
+        grant = self.call("token", "mint", "--label", "enabler")
+        self.automation(
+            "enable", name="check", allow=["resource.write"], token=grant["token"]
+        )
+        self.shell("rm /observed; echo z >/src")
+        self.wait_runs(2, "running")
+        self.call("token", "revoke", grant["id"])
+        self.assertEqual(self.wait_runs(2)[0]["status"], "failed")
+        self.assertEqual(self.shell("cat /out")["stdout"], "present")
+
+    def test_automation_crash_recovery(self):
+        self.automation_setup()
+        self.install(SLOW, allow=["resource.write"])
+        self.shell("echo trigger >/src")
+        row = self.wait_runs(1, "running")[0]
+        self.restart_automation()
+        recovered = self.wait_runs(1)[0]
+        self.assertEqual(
+            (row["id"], recovered["attempt"], recovered["status"]),
+            (recovered["id"], 2, "succeeded"),
+        )
+        self.restart_automation()
+        self.assertEqual(self.wait_runs(1), [recovered])
+        self.assertEqual(self.shell("cat /out")["stdout"], "absent")
+
+    def test_automation_timeout_and_default_grants(self):
+        self.automation_setup()
+        self.install("""from pathlib import Path
+@subscribe("/x")
+def slow(e):
+    Path("/effect").write_text("discard")
+    while True:
+        pass""")
+        self.shell("echo a >/x")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "failed")
+        self.automation("enable", name="check", allow=["resource.write"])
+        self.shell("echo b >/x")
+        row = self.wait_runs(2)[0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn(
+            "timed out", self.automation("show", name=row["id"])["details"]["stderr"]
+        )
+        self.assertNotEqual(self.shell("cat /effect")["exit_code"], 0)
+        self.assertEqual(self.automation("status")["state"], "running")
+
+
+SLOW = """from pathlib import Path
+@subscribe("/src")
+def slow(event):
+    present = Path("/observed").is_file()
+    total = 0
+    for i in range(2500000):
+        total += i
+    Path("/out").write_text("present" if present else "absent")"""
+
+if "release" in os.environ.get("TING_BIN", ""):
+    SLOW = SLOW.replace("2500000", "30000000")

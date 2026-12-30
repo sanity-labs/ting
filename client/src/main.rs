@@ -1,3 +1,4 @@
+mod automation;
 mod cli;
 mod copy;
 mod delivery;
@@ -188,7 +189,9 @@ fn display(v: &Value) {
         }
     } else if let Some(token) = v["token"].as_str() {
         println!("{token}")
-    } else if let Some(events) = v["events"].as_array() {
+    } else if let Some(events) = v["events"].as_array()
+        && !v["target"].is_string()
+    {
         if !events.is_empty() {
             println!("{}", delivery::render(v))
         }
@@ -196,6 +199,12 @@ fn display(v: &Value) {
         println!("system  {}", safe(&v["because"]));
     } else if v["target"].is_string() && v["id"].as_str().is_some_and(|id| id.starts_with("sub-")) {
         let mut line = format!("{}  {}", safe(&v["reference"]), safe(&v["target"]));
+        if let Some(filters) = v["events"].as_array().filter(|v| !v.is_empty()) {
+            line += &format!(
+                "  --events {}",
+                filters.iter().map(safe).collect::<Vec<_>>().join(",")
+            );
+        }
         if v["path"].is_string() {
             line += &format!("  → {}", safe(&v["path"]));
         }
@@ -341,6 +350,9 @@ fn run(cli: Cli, host_ting: Option<String>) -> Result<()> {
     };
     let identity = matches!(cli.cmd, Cmd::Iam { action: None, .. });
     let mut out = match cli.cmd {
+        Cmd::Automation { ting, action } => {
+            return automation::run(&client, ting, action, cli.json);
+        }
         Cmd::Exec {
             ting,
             script,

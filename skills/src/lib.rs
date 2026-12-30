@@ -1,4 +1,5 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
+pub mod automation;
 mod mcp;
 pub use mcp::{serve, serve_queries};
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ macro_rules! topics {
 topics! {
     Start => "start",
     Resources => "resources",
+    Monty => "monty",
+    Automation => "automation",
     Structure => "structure",
     StructureRules => "structure-rules",
     StructureTemplates => "structure-templates",
@@ -76,6 +79,8 @@ impl Audience {
             Self::Client => &[
                 Start,
                 Resources,
+                Monty,
+                Automation,
                 Structure,
                 StructureRules,
                 StructureTemplates,

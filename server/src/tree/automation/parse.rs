@@ -1,0 +1,288 @@
+//! Discover subscriptions without evaluating module code. The same parse
+//! identifies the only import rewritten for the embedded interpreter.
+use super::*;
+use ruff_python_ast::{
+    Expr, Stmt,
+    visitor::{self, Visitor},
+};
+use ruff_text_size::{Ranged, TextRange};
+
+pub(super) struct Hook {
+    pub handler: String,
+    pub description: String,
+    pub target: String,
+    pub filters: String,
+    pub because: String,
+}
+pub(super) struct Module {
+    pub doc: String,
+    pub hooks: Vec<Hook>,
+    pub source: String,
+}
+fn string(e: &Expr) -> Option<String> {
+    if let Expr::StringLiteral(s) = e {
+        Some(s.value.to_str().to_owned())
+    } else {
+        None
+    }
+}
+fn doc(body: &[Stmt]) -> String {
+    if let Some(Stmt::Expr(s)) = body.first() {
+        string(&s.value).unwrap_or_default().trim().to_owned()
+    } else {
+        String::new()
+    }
+}
+fn literal(e: &Expr) -> bool {
+    match e {
+        Expr::StringLiteral(_)
+        | Expr::NumberLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => true,
+        Expr::List(v) => v.elts.iter().all(literal),
+        Expr::Tuple(v) => v.elts.iter().all(literal),
+        Expr::Dict(v) => v
+            .items
+            .iter()
+            .all(|i| i.key.as_ref().is_some_and(literal) && literal(&i.value)),
+        _ => false,
+    }
+}
+#[derive(Default)]
+struct Nested(Option<TextRange>);
+impl<'a> Visitor<'a> for Nested {
+    fn visit_decorator(&mut self, d: &'a ruff_python_ast::Decorator) {
+        self.0 = Some(d.range)
+    }
+    fn visit_expr(&mut self, e: &'a Expr) {
+        if let Expr::Name(n) = e
+            && n.id == "subscribe"
+        {
+            self.0 = Some(n.range)
+        }
+        visitor::walk_expr(self, e)
+    }
+}
+
+pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
+    let error = |range: TextRange, msg: &str| {
+        let start = usize::from(range.start()).min(source.len());
+        let line = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+        let expr: String = source[start..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        invalid(format!("{path}:{line}: {msg} ({expr})"))
+    };
+    let ast =
+        ruff_python_parser::parse_module(source).map_err(|e| error(e.location, &e.to_string()))?;
+    let body = &ast.syntax().body;
+    let mut out = Module {
+        doc: doc(body),
+        hooks: vec![],
+        source: source.into(),
+    };
+    let mut names = Set::new();
+    let mut imports = vec![];
+    for (i, s) in body.iter().enumerate() {
+        let fail = |m: &str| error(s.range(), m);
+        let mut bind = |n: &str| {
+            if n == "*" || n.starts_with("_ting") || n.len() > 128 || !names.insert(n.to_owned()) {
+                return Err(fail("Duplicate or reserved module name"));
+            }
+            Ok(())
+        };
+        match s {
+            Stmt::Expr(e) if i == 0 && string(&e.value).is_some() => {}
+            Stmt::ImportFrom(f) if f.level == 0 => {
+                let ting = f.module.as_ref().is_some_and(|m| m == "ting");
+                for a in &f.names {
+                    if ting
+                        && (a.asname.is_some()
+                            || !matches!(
+                                a.name.as_str(),
+                                "subscribe" | "resource" | "workflow" | "send" | "signal"
+                            ))
+                    {
+                        return Err(fail("Unknown or aliased Ting binding"));
+                    }
+                    let n = a.asname.as_ref().unwrap_or(&a.name).as_str();
+                    if !ting && n == "subscribe" {
+                        return Err(fail("Reserved name subscribe"));
+                    }
+                    bind(n)?;
+                }
+                if ting {
+                    imports.push(f.range)
+                }
+            }
+            Stmt::Import(m) => {
+                for a in &m.names {
+                    let n = a
+                        .asname
+                        .as_ref()
+                        .map(|s| s.as_str())
+                        .unwrap_or_else(|| a.name.as_str().split('.').next().unwrap());
+                    if n == "subscribe" || a.name.as_str() == "ting" {
+                        return Err(fail("Use from ting import subscribe"));
+                    }
+                    bind(n)?;
+                }
+            }
+            Stmt::Assign(a) if a.targets.len() == 1 && literal(&a.value) => {
+                let Expr::Name(n) = &a.targets[0] else {
+                    return Err(fail("Expected a named constant"));
+                };
+                if n.id == "subscribe" {
+                    return Err(fail("Reserved name subscribe"));
+                }
+                bind(n.id.as_str())?;
+            }
+            Stmt::FunctionDef(f) => {
+                bind(f.name.as_str())?;
+                let args = &f.parameters;
+                if f.name.as_str() == "subscribe"
+                    || f.is_async
+                    || f.returns.is_some()
+                    || f.type_params.is_some()
+                    || args.iter_non_variadic_params().any(|p| {
+                        p.parameter.annotation.is_some() || p.default().is_some_and(|e| !literal(e))
+                    })
+                    || args.vararg.is_some()
+                    || args.kwarg.is_some()
+                {
+                    return Err(fail("Expected a plain function with literal defaults"));
+                }
+                let mut nested = Nested::default();
+                for stmt in &f.body {
+                    nested.visit_stmt(stmt)
+                }
+                if let Some(r) = nested.0 {
+                    return Err(error(r, "Subscriptions must be top-level decorators"));
+                }
+                let description = doc(&f.body);
+                for d in &f.decorator_list {
+                    if args.args.len() != 1
+                        || !args.kwonlyargs.is_empty()
+                        || !args.posonlyargs.is_empty()
+                        || args.args[0].default.is_some()
+                    {
+                        return Err(fail("A handler takes one event argument"));
+                    }
+                    let bad = |m: &str| error(d.range, m);
+                    let Expr::Call(c) = &d.expression else {
+                        return Err(bad("Expected @subscribe(target, ...)"));
+                    };
+                    if !matches!(c.func.as_ref(),Expr::Name(n) if n.id=="subscribe")
+                        || c.arguments.args.len() != 1
+                    {
+                        return Err(bad("Expected @subscribe with one literal target"));
+                    }
+                    let raw = string(&c.arguments.args[0])
+                        .ok_or_else(|| bad("Expected literal subscription target"))?;
+                    let target = subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?;
+                    let mut filters = String::new();
+                    let mut because = summary(&description).to_string();
+                    for kw in &c.arguments.keywords {
+                        match kw.arg.as_ref().map(|n| n.as_str()) {
+                            Some("events") => {
+                                let event = |e: &Expr| {
+                                    string(e).ok_or_else(|| bad("Expected literal event type"))
+                                };
+                                let list = match &kw.value {
+                                    Expr::List(l) if !l.elts.is_empty() => {
+                                        l.elts.iter().map(event).collect::<Result<Vec<_>>>()?
+                                    }
+                                    e => vec![event(e)?],
+                                };
+                                filters = subscriptions::normalize(list).map_err(|e| bad(&e.2))?;
+                            }
+                            Some("because") => {
+                                because = string(&kw.value)
+                                    .ok_or_else(|| bad("Expected literal because"))?;
+                                check_text(&because, 1024, "because").map_err(|e| bad(&e.2))?;
+                            }
+                            _ => return Err(bad("Expected events or because")),
+                        }
+                    }
+                    if out.hooks.len() >= 64 {
+                        return Err(bad("At most 64 subscriptions per automation"));
+                    }
+                    out.hooks.push(Hook {
+                        handler: f.name.to_string(),
+                        description: description.clone(),
+                        target,
+                        filters,
+                        because,
+                    });
+                }
+            }
+            _ => {
+                return Err(fail(
+                    "Only imports, a docstring, literal constants and functions at module scope",
+                ));
+            }
+        }
+    }
+    if out.hooks.is_empty() {
+        return Err(invalid(format!(
+            "{path}: expected at least one @subscribe handler"
+        )));
+    }
+    for range in imports.into_iter().rev() {
+        // Preserve line numbers and neighboring statements.
+        let r = usize::from(range.start())..usize::from(range.end());
+        let lines = source[r.clone()].bytes().filter(|b| *b == b'\n').count();
+        out.source
+            .replace_range(r, &format!("pass{}", "\n".repeat(lines)));
+    }
+    Ok(out)
+}
+
+impl Tree {
+    pub(in crate::tree) fn scripts(&mut self, command: Option<String>) -> Result {
+        let dir = shell::COMMAND_DIR;
+        let paths = match &command {
+            Some(c) if !c.contains('/') => vec![child(dir, c)],
+            Some(_) => return Err(invalid("Expected a command name")),
+            None if self.get(dir)?.is_none() => vec![],
+            None => self.children(dir)?,
+        };
+        let mut items = vec![];
+        for p in paths {
+            let n = self.node(&p)?;
+            if n.file.as_ref().is_none_or(|f| f.binary) {
+                continue;
+            }
+            let data = self.content(&n)?;
+            let source =
+                std::str::from_utf8(&data).map_err(|_| invalid("Expected UTF-8 command"))?;
+            let monty = source
+                .lines()
+                .next()
+                .is_some_and(|l| l.starts_with("#!") && l.trim_end().ends_with("monty"));
+            let description = if monty {
+                ruff_python_parser::parse_module(source)
+                    .map(|m| doc(&m.syntax().body))
+                    .unwrap_or_default()
+            } else {
+                source
+                    .lines()
+                    .skip(usize::from(source.starts_with("#!")))
+                    .map_while(|l| l.strip_prefix('#'))
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let v = json!({"command":name(&p),"path":p,"language":if monty{"monty"}else{"shell"},"description":description,"summary":summary(&description)});
+            if command.is_some() {
+                return Ok(v);
+            }
+            items.push(v);
+        }
+        Ok(json!({"items":items}))
+    }
+}

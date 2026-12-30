@@ -3,7 +3,8 @@ use commit::Effect;
 
 #[derive(Clone)]
 pub(super) struct Record {
-    id: String,
+    pub id: String,
+    events: String,
     pub target: String,
     because: Option<String>,
 }
@@ -14,11 +15,12 @@ impl Record {
             id: r.get(0)?,
             target: r.get(1)?,
             because: r.get(2)?,
+            events: r.get(3)?,
         })
     }
     fn value(&self, ting: &str) -> Value {
         json!({"ting":ting,"reference":format!("{ting}.{}",self.id),
-            "id":self.id,"target":self.target,"because":self.because})
+            "id":self.id,"target":self.target,"events":self.events.split_terminator(',').collect::<Vec<_>>(),"because":self.because})
     }
     pub(super) fn apply(&self, tx: &Connection, actor: &str, at: i64, start: bool) -> Result<()> {
         let kind = if start {
@@ -26,23 +28,30 @@ impl Record {
         } else {
             "subscription.ended"
         };
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO events(id,type,actor_id,created_ms,resource_id) VALUES(?,?,?,?,?)",
-            params![id("evt-", 12), kind, actor, at, self.target],
-        )?;
+        )?
+        .execute(params![id("evt-", 12), kind, actor, at, self.target])?;
         let seq = tx.last_insert_rowid();
         let changed = if start {
-            tx.execute(
-                "INSERT INTO subscriptions(id,actor,target,glob,because,start_seq)
-                VALUES(?1,?2,?3,ting_is_glob(?3),?4,?5)
-                ON CONFLICT(actor,target) WHERE end_seq IS NULL DO NOTHING",
-                params![self.id, actor, self.target, self.because, seq],
+            tx.prepare_cached(
+                "INSERT INTO subscriptions(id,actor,target,glob,because,start_seq,filters)
+                VALUES(?1,?2,?3,ting_is_glob(?3),?4,?5,?6)
+                ON CONFLICT(actor,target,filters) WHERE end_seq IS NULL DO NOTHING",
             )?
+            .execute(params![
+                self.id,
+                actor,
+                self.target,
+                self.because,
+                seq,
+                &self.events
+            ])?
         } else {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE subscriptions SET end_seq=? WHERE id=? AND actor=? AND end_seq IS NULL",
-                params![seq, self.id, actor],
             )?
+            .execute(params![seq, self.id, actor])?
         };
         if changed == 0 {
             return Err(conflict("Subscription changed during execution. Retry"));
@@ -52,7 +61,7 @@ impl Record {
 }
 
 enum Selector<'a> {
-    Target(&'a str),
+    Target(&'a str, &'a str),
     Id(&'a str),
 }
 
@@ -62,28 +71,22 @@ impl Tree {
         for op in self.actions.iter().rev() {
             if let Effect::Subscription(r, on) = op
                 && match selector {
-                    Selector::Target(t) => t == r.target,
+                    Selector::Target(t, f) => t == r.target && f == r.events,
                     Selector::Id(id) => id == r.id,
                 }
             {
                 return Ok(on.then(|| r.clone()));
             }
         }
-        let (sql, key) = match selector {
-            Selector::Target(target) => (
-                "SELECT id,target,because FROM subscriptions WHERE actor=? AND target=? AND end_seq IS NULL",
-                target,
-            ),
-            Selector::Id(id) => (
-                "SELECT id,target,because FROM subscriptions WHERE actor=? AND id=? AND end_seq IS NULL",
-                id,
-            ),
+        let record=match selector{
+            Selector::Target(target,filters)=>self.db.prepare_cached(
+                "SELECT id,target,because,filters FROM subscriptions WHERE actor=? AND target=? AND filters=? AND end_seq IS NULL"
+            )?.query_row(params![self.actor,target,filters],Record::row),
+            Selector::Id(id)=>self.db.prepare_cached(
+                "SELECT id,target,because,filters FROM subscriptions WHERE actor=? AND id=? AND end_seq IS NULL"
+            )?.query_row(params![self.actor,id],Record::row),
         };
-        Ok(self
-            .db
-            .prepare_cached(sql)?
-            .query_row(params![self.actor, key], Record::row)
-            .optional()?)
+        Ok(record.optional()?)
     }
     pub(super) fn change(&mut self, change: Subscription) -> Result {
         if self.readonly || !self.subscribe {
@@ -92,32 +95,29 @@ impl Tree {
             );
         }
         let (record, start) = match change {
-            Subscription::Subscribe { target, because } => {
+            Subscription::Subscribe {
+                target,
+                because,
+                events,
+            } => {
+                let events = normalize(events)?;
                 if let Some(reason) = &because {
                     check_text(reason, 1024, "Reason")?;
                 }
                 let local = self.local(&target)?;
-                let target = if local.starts_with('/') {
-                    let path = clean(local)?;
-                    if virtual_path(&path) {
-                        return Err(invalid("Not a persistent resource"));
-                    }
-                    if path.contains(ops::META) {
-                        ops::pattern(&path)?;
-                    }
-                    path
-                } else {
+                let target = target_selector(local)?;
+                if !target.starts_with('/') {
                     let p = self.resolve(local)?;
                     self.node(&p)?;
-                    local.to_owned()
-                };
-                if let Some(r) = self.active_subscription(Selector::Target(&target))? {
+                }
+                if let Some(r) = self.active_subscription(Selector::Target(&target, &events))? {
                     return Ok(r.value(&self.ting));
                 }
                 (
                     Record {
                         id: id("sub-", 12),
                         target,
+                        events,
                         because,
                     },
                     true,
@@ -154,7 +154,7 @@ impl Tree {
 // Historical lookup only uses the IDs copied into this actor's feed.
 pub fn explanation(db: &Connection, actor: &str, ting: &str, ids: &str) -> Result {
     let mut q = db.prepare_cached(
-        "SELECT id,target,because FROM subscriptions
+        "SELECT id,target,because,filters FROM subscriptions
         WHERE actor=? AND id IN (SELECT value FROM json_each(?)) ORDER BY start_seq",
     )?;
     let rows = q.query_map(params![actor, ids], Record::row)?;
@@ -194,7 +194,7 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
             .transpose()?;
         {
             let mut q = tree.db.prepare_cached(
-                "SELECT s.id,s.target,s.because,r.path,e.created_ms
+                "SELECT s.id,s.target,s.because,s.filters,r.path,e.created_ms
                 FROM subscriptions s JOIN events e ON e.seq=s.start_seq
                 LEFT JOIN resources r ON r.id=s.target
                 LEFT JOIN resources current ON current.id=?2
@@ -206,8 +206,8 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
             let mut rows = q.query(params![actor, target])?;
             while let Some(row) = rows.next()? {
                 let mut v = Record::row(row)?.value(&ting);
-                v["path"] = json!(row.get::<_, Option<String>>(3)?);
-                v["created_ms"] = json!(row.get::<_, i64>(4)?);
+                v["path"] = json!(row.get::<_, Option<String>>(4)?);
+                v["created_ms"] = json!(row.get::<_, i64>(5)?);
                 items.push(v);
             }
         }
@@ -218,9 +218,54 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
     req.page(actor, items)
 }
 
+pub(super) fn normalize(events: Vec<String>) -> Result<String> {
+    if events.len() > 32
+        || events.iter().any(|e| {
+            e.len() > 96
+                || e.split('.').any(|s| {
+                    s.is_empty()
+                        || !s.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                        })
+                })
+        })
+    {
+        return Err(invalid(
+            "Expected up to 32 event categories or types such as resource or workflow.completed",
+        ));
+    }
+    Ok(events
+        .into_iter()
+        .collect::<Set<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(","))
+}
+pub(super) fn accepts(filters: &str, kind: &str) -> bool {
+    filters.is_empty()
+        || filters
+            .split(',')
+            .any(|f| kind == f || kind.strip_prefix(f).is_some_and(|s| s.starts_with('.')))
+}
+
+pub(super) fn target_selector(local: &str) -> Result<String> {
+    if valid(local, "res-", 8) {
+        return Ok(local.into());
+    }
+    let path = clean(local)?;
+    if virtual_path(&path) {
+        return Err(invalid("Not a persistent resource"));
+    }
+    if path.contains(ops::META) {
+        ops::pattern(&path)?;
+    }
+    Ok(path)
+}
+
 pub(super) fn release(db: &Connection, a: &str, at: i64) -> Result<()> {
-    let mut q = db
-        .prepare("SELECT id,target,because FROM subscriptions WHERE actor=? AND end_seq IS NULL")?;
+    let mut q = db.prepare(
+        "SELECT id,target,because,filters FROM subscriptions WHERE actor=? AND end_seq IS NULL",
+    )?;
     let records = q
         .query_map([a], Record::row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;

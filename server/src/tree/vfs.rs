@@ -51,7 +51,10 @@ fn path(p: &Path) -> Result<String> {
             .ok_or_else(|| invalid("Non UTF-8 path"))?,
     )
 }
-fn meta(n: Node) -> Metadata {
+fn meta(path: &str, n: Node) -> Metadata {
+    // The tree stores content, not Unix permissions. Moving a text file
+    // into or out of the command directory changes its executable bit.
+    let command = parent(path) == shell::COMMAND_DIR && n.file.as_ref().is_some_and(|f| !f.binary);
     let date = UNIX_EPOCH + Duration::from_millis(n.updated as u64);
     Metadata {
         file_type: if n.dir() {
@@ -62,7 +65,7 @@ fn meta(n: Node) -> Metadata {
         size: n.file.as_ref().map_or(0, |f| f.size),
         modified: date,
         created: date,
-        mode: if n.dir() { 0o755 } else { 0o644 },
+        mode: if n.dir() || command { 0o755 } else { 0o644 },
         ..Default::default()
     }
 }
@@ -114,7 +117,7 @@ impl Fs {
                 .map(|p| {
                     Ok(DirEntry {
                         name: name(&p).into(),
-                        metadata: meta(t.node(&p)?),
+                        metadata: meta(&p, t.node(&p)?),
                     })
                 })
                 .collect::<Result<Vec<_>>>()
@@ -149,7 +152,10 @@ impl FileSystem for Fs {
         self.storage(file.read(&dir))
     }
     async fn stat(&self, p: &Path) -> FsResult<Metadata> {
-        self.run(|t| Ok(meta(t.node(&path(p)?)?)))
+        self.run(|t| {
+            let p = path(p)?;
+            Ok(meta(&p, t.node(&p)?))
+        })
     }
     async fn exists(&self, p: &Path) -> FsResult<bool> {
         self.run(|t| {

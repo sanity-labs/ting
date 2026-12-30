@@ -80,8 +80,8 @@ TING
 - A trailing `/` declares a folder. Other keys declare files. `{}` gives
   a file unrestricted bytes or a folder no children. `$additional: true`
   permits extra entries and their subtrees. Declared children still obey
-  their rules. Ting handles `/.config/structure/` separately. Other
-  `/.config/` entries need rules. `/.actors/` and shell `/tmp` are virtual.
+  their rules. The whole root `/.config/` tree is outside project rules.
+  Each subsystem validates its own definitions. `/.actors/` and shell `/tmp` are virtual.
 - Quote keys containing `{capture}`. Each regex in `patterns.yaml` matches
   part of one name. The assembled pattern must match the whole segment.
   `ISS-0042-login/` fits the issue rule. Literal names like `index.md` win.

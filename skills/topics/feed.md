@@ -25,14 +25,16 @@ successful handoff.
 ```sh
 ting feed subscribe 't-12345:/docs/**' --because "Review documentation"
 ting feed subscribe res-7h2k9abc
+ting feed subscribe '/docs/**' --events resource,workflow.completed
 ting feed subscriptions
 ting feed subscriptions --matching t-12345:/docs/a.md
 ting feed unsubscribe t-12345.sub-abc123456789
 ```
 
 Paths follow locations. IDs follow moves. Quote globs. Use the returned
-subscription ID to cancel. Repeating a selector keeps its ID and private
-reason. Subscriptions cover future events. Leaving pauses ingestion and
+subscription ID to cancel. Repeating a selector and event set keeps its
+ID and private reason. Each comma-separated event matches itself or a
+dot-separated descendant. Omit --events for all types. Subscriptions cover future events. Leaving pauses ingestion and
 keeps subscriptions. `--matching` checks current coverage. `show 42
 --subscriptions` explains the original delivery, even after cancellation.
 Direct addresses and all matching subscriptions produce one copy. The

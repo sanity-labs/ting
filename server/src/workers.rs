@@ -58,7 +58,7 @@ impl Pool {
             db.execute("INSERT INTO identity(id) VALUES(?)", [id])?;
             db.execute_batch("COMMIT")?;
         }
-        verify(&db, id)
+        migrate(&db, id)
     }
     // Lock order during service is actor -> ting -> registry. No caller
     // holding the registry lock may enter either pool.
@@ -137,9 +137,19 @@ impl Pool {
         drop(old);
     }
 }
+fn migrate(db: &Connection, id: &str) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 11 {
+        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id {
+            return Err(unavailable());
+        }
+        db.execute_batch(include_str!("tree/automation/schema.sql"))?;
+    }
+    verify(db, id)
+}
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 11
+    if version != 12
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());
@@ -164,7 +174,7 @@ fn open(path: &PathBuf, id: &str) -> Result<Connection> {
         return Ok(db);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    verify(&db, id)?;
+    migrate(&db, id)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
     Ok(db)
 }

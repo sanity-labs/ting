@@ -60,11 +60,12 @@ impl Tree {
         }
         policy::require(self.policy.users.allows(a))?;
         identity::live(reg, a)?;
-        if !reg.query_row(
-            "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
-            params![self.ting, a],
-            |r| r.get::<_, bool>(0),
-        )? && !sessions::active(reg, &self.ting, a)?
+        if !reg
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
+            )?
+            .query_row(params![self.ting, a], |r| r.get::<_, bool>(0))?
+            && !sessions::active(reg, &self.ting, a)?
         {
             return Err(invalid("Actor is not a ting member"));
         }
@@ -86,8 +87,8 @@ impl Tree {
         }
         let mut current = Map::new();
         let mut q = self.db.prepare_cached(
-            "SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=0 AND target IN (?1,?2)
-             UNION ALL SELECT actor,target FROM subscriptions WHERE end_seq IS NULL AND glob=1 AND ting_match(target,?2)",
+            "SELECT actor,id FROM subscriptions WHERE end_seq IS NULL AND glob=0 AND target IN (?1,?2)
+             UNION ALL SELECT actor,id FROM subscriptions WHERE end_seq IS NULL AND glob=1 AND ting_match(target,?2)",
         )?;
         let mut rows = q.query(params![id, p])?;
         while let Some(r) = rows.next()? {
@@ -107,7 +108,7 @@ impl Tree {
                 key == id || key == p
             };
             if matches {
-                current.insert((self.actor.clone(), key.clone()), *on);
+                current.insert((self.actor.clone(), sub.id.clone()), *on);
             }
         }
         Ok(current)
@@ -139,11 +140,22 @@ impl Tree {
                 v[field] = Value::Null;
             }
         }
+        if let Some(flags) = v.get_mut("flags").and_then(Value::as_object_mut) {
+            for flag in flags.values_mut() {
+                if flag["actor"].as_str().is_some_and(|id| !self.visible(id)) {
+                    flag["actor"] = Value::Null;
+                }
+            }
+        }
         if workflow {
             v["workflow"] = json!(self.active_work(&n.id)?.map(|r| r.value(self, p)));
         }
         if subscribers {
             v["subscribers"] = json!(self.subscribers(p, n)?);
+            let automations = automation::interests(&self.db, p, &n.id)?;
+            if !automations.is_empty() {
+                v["automations"] = json!(automations)
+            }
         }
         v["id"] = json!(n.id);
         v["path"] = json!(p);
@@ -246,6 +258,9 @@ impl Tree {
                 self.create(&path, false)?;
                 self.stage(&path, Some(n.clone()))?;
             }
+            n.meta.as_object_mut().unwrap().remove("flags");
+            n.content_rev = None;
+            self.stage(&path, Some(n.clone()))?;
             self.install_file(&path, self.version(&n.id, rev)?)?;
             self.actions.push(Effect::Restore(n.id.clone()));
             n = self.node(&path)?;
@@ -280,6 +295,7 @@ impl Tree {
             return self.search(*q, &key);
         }
         match op {
+            Action::Scripts { command } => return self.scripts(command),
             Action::Structure {
                 query,
                 target,
@@ -321,6 +337,23 @@ impl Tree {
                         .ok_or_else(|| invalid("Expected KEY=VALUE"))?;
                     check_text(k, 64, "Key")?;
                     n.meta["fields"][k] = json!(v)
+                }
+                if n.meta.to_string().len() > 8192 {
+                    return Err(invalid("Metadata exceeds 8 KiB"));
+                }
+            }
+            Action::Flag { name, clear, .. } => {
+                check_text(&name, 64, "Flag name")?;
+                let rev = n
+                    .content_rev
+                    .ok_or_else(|| invalid("Flag a committed file revision"))?;
+                if clear {
+                    if let Some(flags) = n.meta.get_mut("flags").and_then(Value::as_object_mut) {
+                        flags.remove(&name);
+                    }
+                } else if n.meta["flags"][&name]["revision"] != rev {
+                    n.meta["flags"][&name] =
+                        json!({"actor":self.actor,"at":self.at,"revision":rev});
                 }
                 if n.meta.to_string().len() > 8192 {
                     return Err(invalid("Metadata exceeds 8 KiB"));

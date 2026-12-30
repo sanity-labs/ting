@@ -1,0 +1,521 @@
+use super::*;
+use std::sync::OnceLock;
+
+const DEPTH: i64 = 12;
+const FANOUT: i64 = 128;
+const RATE: i64 = 600;
+const WINDOW: i64 = 60_000;
+const ATTEMPTS: i64 = 3;
+const PER_TING: i64 = 2;
+
+// One short-lived dispatch loop per dirty ting. No task, poll or SQL work
+// on commits in tings that have never installed a definition.
+#[derive(Default, Clone)]
+pub(crate) struct Scheduler(Arc<Mutex<Map<String, State>>>);
+#[derive(Default)]
+struct State {
+    scheduled: bool,
+    dirty: bool,
+}
+impl Scheduler {
+    pub(crate) fn start(&self, app: &App, tings: Vec<String>) -> Result<()> {
+        for ting in tings {
+            let active = app.workers.run(&ting, |db| {
+                let tx = db.transaction()?;
+                rebuild(&tx)?;
+                tx.execute("UPDATE runs SET status='pending' WHERE status='running'", [])?;
+                inspect::prune(&tx)?;
+                let active = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM definitions) OR EXISTS(SELECT 1 FROM runs WHERE status='pending')",
+                    [], |r| r.get::<_, bool>(0),
+                )?;
+                tx.commit()?;
+                Ok(active)
+            })?;
+            if active {
+                self.arm(&ting);
+                self.wake(app, &ting)
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::tree) fn arm(&self, ting: &str) {
+        self.0.lock().unwrap().entry(ting.into()).or_default();
+    }
+    pub(in crate::tree) fn wake(&self, app: &App, ting: &str) {
+        let mut states = self.0.lock().unwrap();
+        let Some(state) = states.get_mut(ting) else {
+            return;
+        };
+        if state.scheduled {
+            state.dirty = true;
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        state.scheduled = true;
+        let (app, ting) = (app.clone(), ting.to_owned());
+        handle.spawn(dispatch_loop(app, ting));
+    }
+}
+
+// Never hold a SQLite writer, registry guard or HTTP permit across a VM run.
+async fn dispatch_loop(app: App, ting: String) {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_sub(2).clamp(2, 8));
+        Arc::new(Semaphore::new(threads))
+    });
+    loop {
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (a, t) = (app.clone(), ting.clone());
+        match tokio::task::spawn_blocking(move || claim(&a, &t)).await {
+            Ok(Ok(Step::Run(job))) => {
+                tokio::spawn(run_job(app.clone(), ting.clone(), *job, permit));
+            }
+            Ok(Ok(Step::More)) => continue,
+            Ok(Ok(Step::Idle)) => {
+                // Recheck while holding the same lock as wake so a notification
+                // between the last claim and retirement cannot be lost.
+                let mut states = app.automations.0.lock().unwrap();
+                let state = states.get_mut(&ting).unwrap();
+                if !std::mem::take(&mut state.dirty) {
+                    state.scheduled = false;
+                    break;
+                }
+            }
+            err => {
+                drop(permit);
+                eprintln!("Automation scheduling failed in {ting}: {err:?}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+async fn run_job(app: App, ting: String, job: Job, permit: tokio::sync::OwnedSemaphorePermit) {
+    let (worker, key) = (app.clone(), ting.clone());
+    let id = job.id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        runtime::execute(&worker, &key, &job)
+    })
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        eprintln!("Automation worker {id} interrupted: {result:?}");
+        let (a, t) = (app.clone(), ting.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            a.workers.run(&t, |db| {
+                db.execute(
+                    "UPDATE runs SET status='pending' WHERE id=? AND status='running'",
+                    [id],
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+    }
+    app.automations.wake(&app, &ting);
+}
+
+#[derive(Debug)]
+pub(super) enum Step {
+    Run(Box<Job>),
+    More,
+    Idle,
+}
+#[derive(Debug)]
+pub(in crate::tree) struct Job {
+    pub(super) id: String,
+    pub(super) source: i64,
+    pub(super) definition: i64,
+    pub(super) name: String,
+    pub(super) handler: String,
+    pub(super) resource: String,
+    pub(super) grants: Value,
+    actor: String,
+    attempt: i64,
+    epoch: i64,
+    root: i64,
+    depth: i64,
+}
+
+pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
+    app.workers.run(ting, |db| {
+        let tx = db.transaction()?;
+        let before = head(&tx)?;
+        let (epoch, running) = engine(&tx)?;
+        let cursor: i64 =
+            tx.query_row("SELECT cursor FROM automation_progress", [], |r| r.get(0))?;
+        // Bound work per turn when many handlers share a selector.
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM definitions d JOIN hooks h ON d.seq=h.definition
+            WHERE d.enabled AND (d.end_seq IS NULL OR d.end_seq>?)",
+            [cursor],
+            |r| r.get(0),
+        )?;
+        let end = if count == 0 {
+            before
+        } else {
+            before.min(cursor + (512 / count).clamp(1, 32))
+        };
+        if end > cursor && count > 0 {
+            tx.execute(
+                include_str!("queue.sql"),
+                params![cursor, end, epoch, now()],
+            )?;
+        }
+        if end > cursor {
+            tx.execute("UPDATE automation_progress SET cursor=?", [end])?;
+        }
+        let step = if running { dispatch(&tx)? } else { Step::Idle };
+        let changed = head(&tx)? > before;
+        let wake = if changed {
+            index_events(&tx, before)?
+        } else {
+            vec![]
+        };
+        tx.commit()?;
+        if changed {
+            publish(app, ting, wake)?;
+        }
+        Ok(if end < before && matches!(step, Step::Idle) {
+            Step::More
+        } else {
+            step
+        })
+    })
+}
+fn dispatch(db: &Connection) -> Result<Step> {
+    let (epoch, _) = engine(db)?;
+    let running: i64 = db.query_row(
+        "SELECT count(*) FROM runs WHERE status='running'",
+        [],
+        |r| r.get(0),
+    )?;
+    if running >= PER_TING {
+        return Ok(Step::Idle);
+    }
+    let job = db
+        .query_row(
+            "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
+                r.attempt,r.epoch,r.root,r.depth
+         FROM runs r JOIN definitions d ON d.seq=r.definition
+         WHERE r.status='pending' AND NOT EXISTS(
+           SELECT 1 FROM runs a WHERE a.status='running' AND a.resource=r.resource)
+         ORDER BY r.source LIMIT 1",
+            [],
+            |r| {
+                Ok(Job {
+                    id: r.get(0)?,
+                    source: r.get(1)?,
+                    definition: r.get(2)?,
+                    name: r.get(3)?,
+                    handler: r.get(4)?,
+                    resource: r.get(5)?,
+                    grants: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                    actor: r.get(7)?,
+                    attempt: r.get::<_, i64>(8)? + 1,
+                    epoch: r.get(9)?,
+                    root: r.get(10)?,
+                    depth: r.get(11)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(job) = job else {
+        return Ok(Step::Idle);
+    };
+    if epoch != job.epoch || !job.current(db)? || job.attempt > ATTEMPTS {
+        let why = if job.attempt > ATTEMPTS {
+            "Retry limit reached"
+        } else {
+            "Engine or authorized revision changed"
+        };
+        db.execute(
+            "UPDATE runs SET status='skipped',outcome=?,ended=? WHERE id=?",
+            params![why, now(), job.id],
+        )?;
+        inspect::log(db, &job.id, "finish", why)?;
+        return Ok(Step::More);
+    }
+    let at = now();
+    db.execute("DELETE FROM attempts WHERE at<?", [at - WINDOW])?;
+    let rate: i64 = db.query_row("SELECT count(*)+1 FROM attempts", [], |r| r.get(0))?;
+    let width: i64 = db.query_row(
+        "SELECT count(*)+1 FROM runs WHERE root=? AND attempt>0 AND id!=?",
+        params![job.root, job.id],
+        |r| r.get(0),
+    )?;
+    for (limit, value, max) in [
+        ("causal depth", job.depth, DEPTH),
+        ("fan-out", width, FANOUT),
+        ("execution rate", rate, RATE),
+    ] {
+        if value > max {
+            let root: String =
+                db.query_row("SELECT id FROM events WHERE seq=?", [job.root], |r| {
+                    r.get(0)
+                })?;
+            let reason = format!(
+                "{limit} limit exceeded ({value}/{max}) in {}.{} under {root}",
+                job.name, job.handler
+            );
+            let roots = strings(
+                db,
+                "SELECT DISTINCT e.id FROM attempts a JOIN runs r ON a.run=r.id JOIN events e ON e.seq=r.root LIMIT 5",
+                [],
+            )?;
+            let incident = json!({
+                "limit": limit,
+                "observed": value,
+                "maximum": max,
+                "run": job.id,
+                "root": root,
+                "window_ms": WINDOW,
+                "recent_roots": roots
+            });
+            control::transition(db, "system", false, Some(reason), Some(incident))?;
+            return Ok(Step::Idle);
+        }
+    }
+    db.execute("INSERT INTO attempts VALUES(?,?)", params![job.id, at])?;
+    db.execute(
+        "UPDATE runs SET status='running',attempt=?,started=? WHERE id=?",
+        params![job.attempt, at, job.id],
+    )?;
+    let trigger: String = db.query_row(
+        "SELECT type||' '||id FROM events WHERE seq=?",
+        [job.source],
+        |r| r.get(0),
+    )?;
+    inspect::log(db, &job.id, "start", &trigger)?;
+    Ok(Step::Run(Box::new(job)))
+}
+
+impl Job {
+    fn current(&self, db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM definitions d JOIN resources r ON r.id=d.resource
+            WHERE d.seq=? AND d.end_seq IS NULL AND d.enabled AND r.revision=d.revision)",
+            [self.definition],
+            |r| r.get(0),
+        )?)
+    }
+    pub(in crate::tree) fn check(&self, db: &Connection) -> Result<()> {
+        if engine(db)? != (self.epoch, true)
+            || !self.current(db)?
+            || Tree::live(db, &self.resource).is_err()
+        {
+            return Err(Error(
+                409,
+                "stale_run",
+                "Engine stopped or authorized revision changed".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(in crate::tree) fn authorize(&self, reg: &Connection, ting: &str) -> Result<()> {
+        sessions::target(reg, ting, true)?;
+        policy::require(reg.query_row("SELECT EXISTS(SELECT 1 FROM tokens WHERE id=? AND revoked_ms IS NULL AND generation=(SELECT generation FROM scope))
+            AND EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=? AND epoch=?)",params![self.grants["token"].as_str(),ting,self.actor,self.grants["membership"].as_str()],|r|r.get(0))?)
+    }
+    fn health(&self, db: &Connection, failed: bool) -> Result<()> {
+        if db.execute(
+            "UPDATE definitions SET failed=?1 WHERE seq=?2 AND end_seq IS NULL AND failed!=?1",
+            params![failed, self.definition],
+        )? != 0
+        {
+            let (kind, summary) = if failed {
+                ("automation.failed", "Handler failed")
+            } else {
+                ("automation.recovered", "Handler recovered")
+            };
+            event(
+                db,
+                kind,
+                "system",
+                &self.resource,
+                &child(DIR, &format!("{}.py", self.name)),
+                summary,
+            )?;
+        }
+        Ok(())
+    }
+    fn link(&self, db: &Connection, before: i64) -> Result<()> {
+        db.execute(
+            "INSERT INTO causes SELECT seq,? FROM events WHERE seq>?",
+            params![self.id, before],
+        )?;
+        Ok(())
+    }
+    pub(in crate::tree) fn complete(
+        &self,
+        db: &Connection,
+        before: i64,
+        base: i64,
+        out: &Value,
+    ) -> Result<()> {
+        let ids = strings(
+            db,
+            "SELECT id FROM events WHERE seq>? ORDER BY seq",
+            [before],
+        )?;
+        let outcome = if ids.is_empty() {
+            "No effects".into()
+        } else {
+            format!("Committed {} event(s)", ids.len())
+        };
+        let mut data = out.clone();
+        data["committed"] = json!(ids);
+        self.health(db, false)?;
+        self.link(db, before)?;
+        self.record(db, "succeeded", &outcome, base, &data)
+    }
+    fn record(
+        &self,
+        db: &Connection,
+        status: &str,
+        reason: &str,
+        base: i64,
+        data: &Value,
+    ) -> Result<()> {
+        let at = now();
+        let reason = &reason[..reason.floor_char_boundary(1024.min(reason.len()))];
+        if db.execute("UPDATE runs SET status=?,ended=?,outcome=?,snapshot=? WHERE id=? AND status='running' AND attempt=?",
+            params![status,at,reason,base,self.id,self.attempt])?!=1{return Err(conflict("Run already finished"))}
+        inspect::details(db, &self.id, data)?;
+        inspect::log(db, &self.id, "finish", reason)?;
+        inspect::prune(db)
+    }
+    pub(super) fn failure(
+        &self,
+        app: &App,
+        ting: &str,
+        error: Error,
+        base: i64,
+        mut data: Value,
+    ) -> Result<()> {
+        app.workers.run(ting, |db| {
+            let tx = db.transaction()?;
+            let before = head(&tx)?;
+            let stale = self.check(&tx).is_err() || error.1 == "stale_run";
+            let status = if stale {
+                "skipped"
+            } else if error.0 == 409 && self.attempt < ATTEMPTS {
+                "pending"
+            } else {
+                "failed"
+            };
+            if status == "failed" {
+                self.health(&tx, true)?;
+            }
+            self.link(&tx, before)?;
+            data["error"] = json!(error.2);
+            self.record(
+                &tx,
+                status,
+                if stale {
+                    "Engine stopped or authorized revision changed"
+                } else if status == "pending" {
+                    "Conflict, retry scheduled"
+                } else {
+                    "Execution failed"
+                },
+                base,
+                &data,
+            )?;
+            let wake = index_events(&tx, before)?;
+            tx.commit()?;
+            publish(app, ting, wake)
+        })
+    }
+}
+
+pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result {
+    if from < 1 || to < from || to - from >= 8192 {
+        return Err(invalid("Select 1–8192 events by sequence"));
+    }
+    let (epoch, on) = engine(db)?;
+    if !on && apply {
+        return Err(conflict("Start the engine before replay"));
+    }
+    let cursor: i64 = db.query_row("SELECT cursor FROM automation_progress", [], |r| r.get(0))?;
+    if to > cursor {
+        return Err(conflict("Range exceeds the automation checkpoint"));
+    }
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM runs r JOIN definitions d ON d.seq=r.definition
+        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND d.enabled AND d.end_seq IS NULL",
+        params![from, to],
+        |r| r.get(0),
+    )?;
+    if apply {
+        db.execute("UPDATE runs SET epoch=?,status='pending',ended=NULL,outcome=NULL
+            WHERE source BETWEEN ? AND ? AND status='skipped' AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
+    }
+    Ok(json!({"from":from,"to":to,"eligible":count,"submitted":if apply{count}else{0}}))
+}
+
+pub(super) struct Plan {
+    head: i64,
+    targets: Vec<(String, String, i64, String, i64, String)>,
+}
+// Matching broad selectors may visit a large tree. Only publish the plan
+// under the writer if its snapshot is still current.
+pub(super) fn plan(db: &Connection, name: Option<&str>) -> Result<Plan> {
+    let targets = db
+        .prepare(
+            "SELECT DISTINCT r.path,r.id,d.seq,d.resource,d.revision,h.handler
+         FROM definitions d JOIN hooks h ON d.seq=h.definition CROSS JOIN resources r
+         WHERE d.end_seq IS NULL AND enabled AND (?1 IS NULL OR d.name=?1)
+            AND ting_hook(h.target,r.id,r.path) LIMIT 513",
+        )?
+        .query_map([name], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if targets.len() > 512 {
+        return Err(invalid(
+            "Reconciliation exceeds 512 evaluations. Narrow the selection",
+        ));
+    }
+    Ok(Plan {
+        head: head(db)?,
+        targets,
+    })
+}
+
+pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -> Result {
+    if head(db)? != plan.head {
+        return Err(conflict("Ting changed during reconciliation. Retry"));
+    }
+    let targets = plan.targets;
+    let (epoch, on) = engine(db)?;
+    if !on && apply {
+        return Err(conflict("Start the engine before reconciliation"));
+    }
+    let count = targets.len();
+    let ranges = inspect::status(db)?["pauses"].clone();
+    if apply {
+        for (path, rid, d, resource, revision, handler) in targets {
+            db.execute("INSERT INTO events(id,type,actor_id,created_ms) VALUES(?,'automation.reconcile',?,?)",params![id("evt-",12),actor,now()])?;
+            let seq = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO reconcile_targets VALUES(?,?,?)",
+                params![seq, rid, path],
+            )?;
+            db.execute("INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status)
+                VALUES(?,?,?,?,?,?,?,?2,1,'pending')",params![id("run-",16),seq,d,resource,revision,handler,epoch])?;
+        }
+    }
+    Ok(json!({"eligible":count,"submitted":if apply{count}else{0},"pauses":ranges}))
+}

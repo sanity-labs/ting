@@ -44,7 +44,7 @@ fn participant(db: &Connection, mid: &str, actor: &str) -> Result<(String, Strin
             OR EXISTS(SELECT 1 FROM event_targets t JOIN responsibilities w ON w.resource=t.resource
               WHERE t.seq=m.seq AND w.actor=?2 AND m.seq BETWEEN w.first_seq AND w.last_seq)
             OR EXISTS(SELECT 1 FROM event_targets t JOIN subscriptions s ON s.actor=?2
-              AND s.start_seq<m.seq AND (s.end_seq IS NULL OR s.end_seq>m.seq)
+              AND ting_accepts(s.filters,m.type) AND s.start_seq<m.seq AND (s.end_seq IS NULL OR s.end_seq>m.seq)
               WHERE t.seq=m.seq AND (s.target=t.resource OR ting_match(s.target,t.path))))";
     Ok(db.query_row(sql, params![mid, actor], |row| {
         Ok((row.get(0)?, row.get(1)?))
@@ -69,7 +69,10 @@ pub(crate) fn reply_address(
     };
     policy::require(sender == actor || policy.users.allows(&sender))?;
     let mut direct: BTreeSet<_> = direct_targets(db, mid)?.into_iter().collect();
-    direct.insert(sender);
+    // A system sender has no personal inbox. Keep resource threads usable.
+    if valid(&sender, "iam-", 5) {
+        direct.insert(sender);
+    }
     direct.remove(actor);
     Ok(Address { thread, direct })
 }
@@ -77,18 +80,18 @@ pub(crate) fn reply_address(
 pub(crate) fn published(state: &App, ting: &str, sender: Option<&str>, ts: i64) -> Result<()> {
     let db = state.db()?;
     if let Some(sender) = sender {
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO participation(ting_id,agent_id,last_activity_ms) VALUES(?,?,?)
          ON CONFLICT(ting_id,agent_id) DO UPDATE SET last_activity_ms=excluded.last_activity_ms
          WHERE last_activity_ms < excluded.last_activity_ms",
-            params![ting, sender, ts],
-        )?;
+        )?
+        .execute(params![ting, sender, ts])?;
     }
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO activity VALUES(?,1)
          ON CONFLICT(ting_id) DO UPDATE SET revision=revision+1",
-        [ting],
-    )?;
+    )?
+    .execute([ting])?;
 
     Ok(())
 }
@@ -124,11 +127,24 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
                 value["workflow"]=db.prepare_cached("SELECT id,state FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?})))?;
             }
         }
+        if value["sender"].as_str().is_some_and(|a|a.starts_with("automation-") || a=="system")
+            && let Some(cause)=db.prepare_cached("SELECT c.run,src.id,root.id FROM causes c
+                JOIN runs run ON c.run=run.id JOIN events src ON src.seq=run.source
+                JOIN events root ON root.seq=run.root WHERE c.seq=?")?
+                .query_row([r.get::<_,i64>(8)?],|r|Ok(json!({"run":r.get::<_,String>(0)?,"event":r.get::<_,String>(1)?,"root":r.get::<_,String>(2)?}))).optional()?{
+            value["cause"]=cause;
+        }
         Ok(Event { value, body_id })
     })?)
 }
 
 pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
+    if let Some(id) = v["sender"].as_str()
+        && (id.starts_with("automation-") || id == "system")
+    {
+        v["sender_name"] = json!(id);
+        return Ok(());
+    }
     let name: String = reg
         .prepare_cached("SELECT display_name FROM agents WHERE agent_id=?")?
         .query_row([v["sender"].as_str().ok_or_else(unavailable)?], |r| {
