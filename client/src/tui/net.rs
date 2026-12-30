@@ -423,14 +423,23 @@ fn run_live(
                         let _ = ws.close(None);
                         return;
                     }
-                    // Check for outbound control updates.
+                    // Check for outbound control updates. Send every queued
+                    // SetViews in order so rapid A -> B -> A transitions are
+                    // not coalesced away before the server sees B.
                     let mut reconnect_anon = false;
-                    let mut views_dirty = false;
+                    let mut send_err: Option<String> = None;
                     while let Ok(msg) = rx.try_recv() {
                         match msg {
                             LiveMsg::SetViews { generation, views } => {
+                                let frame = json!({ "generation": generation, "replace": &views })
+                                    .to_string();
                                 desired_views = Some((generation, views));
-                                views_dirty = true;
+                                if !reconnect_anon
+                                    && send_err.is_none()
+                                    && let Err(e) = ws.send(Message::Text(frame.into()))
+                                {
+                                    send_err = Some(sanitize_inline(&e.to_string()));
+                                }
                             }
                             LiveMsg::UseAnonymous => {
                                 client = client.duplicate_anonymous();
@@ -450,12 +459,8 @@ fn run_live(
                         let _ = ws.close(None);
                         break None;
                     }
-                    if views_dirty && let Some((generation, views)) = &desired_views {
-                        let frame =
-                            json!({ "generation": generation, "replace": views }).to_string();
-                        if let Err(e) = ws.send(Message::Text(frame.into())) {
-                            break Some(sanitize_inline(&e.to_string()));
-                        }
+                    if let Some(err) = send_err {
+                        break Some(err);
                     }
 
                     match ws.read() {
@@ -696,8 +701,13 @@ fn run_requests(
     stop: Arc<AtomicBool>,
 ) {
     while let Ok(msg) = rx.recv() {
-        if stop.load(Ordering::Relaxed) {
-            return;
+        // On shutdown, skip read/listing work but still flush queued sends
+        // within the 2 s shutdown grace window so accepted drafts aren't lost.
+        if stop.load(Ordering::Relaxed) && !matches!(msg, ReqMsg::SendMessage { .. }) {
+            if matches!(msg, ReqMsg::Shutdown) {
+                return;
+            }
+            continue;
         }
         match msg {
             ReqMsg::Shutdown => return,
@@ -805,7 +815,7 @@ fn run_requests(
                                 generation,
                                 items,
                                 done,
-                                error: None,
+                                error: capped.then(|| "Showing first 10,000 paths".to_owned()),
                             });
                             if done {
                                 break;

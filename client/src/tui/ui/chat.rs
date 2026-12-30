@@ -132,22 +132,13 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     } else {
         1
     };
-    let notice_h = if app.notice.is_some() { 1 } else { 0 };
-
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(notice_h),
-            Constraint::Length(composer_rows),
-        ])
+        .constraints([Constraint::Min(1), Constraint::Length(composer_rows)])
         .split(area);
 
     draw_message_stream(frame, chunks[0], app, palette);
-    if notice_h > 0 {
-        draw_notice(frame, chunks[1], app, palette);
-    }
-    draw_composer(frame, chunks[2], app, palette);
+    draw_composer(frame, chunks[1], app, palette);
 }
 
 struct StreamLine {
@@ -439,22 +430,6 @@ fn draw_message_stream(frame: &mut Frame, area: Rect, app: &mut App, palette: &P
             );
         }
     }
-}
-
-fn draw_notice(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let Some(notice) = &app.notice else {
-        return;
-    };
-    let color = if notice.is_error {
-        palette.err
-    } else {
-        palette.warn
-    };
-    let text = truncate(&format!(" {}", notice.text), area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(text, on(color, palette.canvas)))),
-        area,
-    );
 }
 
 fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {

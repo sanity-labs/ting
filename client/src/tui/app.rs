@@ -230,6 +230,7 @@ pub struct App {
 
     pub outbound: Vec<NetCommand>,
     last_views: BTreeMap<String, Value>,
+    view_opened_gen: HashMap<String, u64>,
     views_generation: u64,
     view_retry_at: Option<Instant>,
     older_retry_at: Option<Instant>,
@@ -287,6 +288,7 @@ impl App {
             pending_select: None,
             outbound: Vec::new(),
             last_views: BTreeMap::new(),
+            view_opened_gen: HashMap::new(),
             views_generation: 0,
             view_retry_at: None,
             older_retry_at: None,
@@ -440,6 +442,11 @@ impl App {
             self.sync_views_force();
             changed = true;
         }
+        if let Some(deadline) = self.older_retry_at
+            && now >= deadline
+        {
+            self.older_retry_at = None;
+        }
         if self.maybe_request_older_messages() {
             changed = true;
         }
@@ -451,15 +458,10 @@ impl App {
             Some(Overlay::QuickOpen(s)) => s.search_debounce_at,
             _ => None,
         };
-        [
-            self.canvas_follow_at,
-            search_at,
-            self.view_retry_at,
-            self.older_retry_at,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        [self.canvas_follow_at, search_at, self.view_retry_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     // ── Network events ───────────────────────────────────────────────────────
@@ -551,11 +553,6 @@ impl App {
                 changes,
                 warnings,
             } => {
-                if let Some(g) = generation
-                    && g < self.views_generation
-                {
-                    return;
-                }
                 if let Some(ref t) = ting
                     && self.active_ting.as_deref() != Some(t.as_str())
                 {
@@ -570,8 +567,27 @@ impl App {
                         is_error: false,
                     });
                 }
+                // Decide per view: the server keeps unchanged views open across
+                // a `replace` and sends each change once, so only drop changes
+                // older than the generation at which that specific view was
+                // last opened or its query changed.
+                let filtered: Vec<Value> = changes
+                    .into_iter()
+                    .filter(|c| {
+                        let Some(view) = c["view"].as_str() else {
+                            return false;
+                        };
+                        let Some(g) = generation else {
+                            return true;
+                        };
+                        match self.view_opened_gen.get(view) {
+                            Some(&opened) => g >= opened,
+                            None => view == VIEW_TINGS,
+                        }
+                    })
+                    .collect();
                 let active_chat_id = self.canvas_target.chat_view_id();
-                let effect = self.model.apply_changes(&changes, &active_chat_id);
+                let effect = self.model.apply_changes(&filtered, &active_chat_id);
                 if effect.transient_view_closed && self.view_retry_at.is_none() {
                     self.view_retry_at = Some(Instant::now() + Duration::from_secs(2));
                 }
@@ -721,7 +737,7 @@ impl App {
                         self.names_pending.push(entry);
                     }
                 }
-                if done && error.is_none() {
+                if done && (!self.names_pending.is_empty() || error.is_none()) {
                     self.names_index = std::mem::take(&mut self.names_pending);
                 } else if self.names_index.is_empty() {
                     self.names_index = self.names_pending.clone();
@@ -810,6 +826,9 @@ impl App {
         let same = self.active_ting.as_deref() == Some(ting_id.as_str());
         self.overlay = None;
         if same {
+            // Allow retrying a failed join by picking the same ting again.
+            self.maybe_join_active_ting();
+            self.sync_views();
             return;
         }
         // Preserve any draft being typed in the outgoing ting.
@@ -2209,9 +2228,16 @@ impl App {
         let views = self.compute_views();
         if force || views != self.last_views {
             self.views_generation = self.views_generation.wrapping_add(1);
+            let gen_now = self.views_generation;
+            for (k, v) in &views {
+                if force || self.last_views.get(k) != Some(v) {
+                    self.view_opened_gen.insert(k.clone(), gen_now);
+                }
+            }
+            self.view_opened_gen.retain(|k, _| views.contains_key(k));
             self.last_views = views.clone();
             self.outbound.push(NetCommand::SetViews {
-                generation: self.views_generation,
+                generation: gen_now,
                 views,
             });
         }
@@ -2371,7 +2397,7 @@ mod tests {
             }
         ]);
         app.apply_net_event(NetEvent::LiveBatch {
-            generation: Some(2),
+            generation: None,
             ting: Some("t-61tyx".into()),
             changes: move_batch.as_array().unwrap().clone(),
             warnings: vec![],
@@ -3029,5 +3055,56 @@ mod tests {
         });
         assert_eq!(app.names_index.len(), 1);
         assert_eq!(app.names_index[0].path, "/only-new.md");
+    }
+
+    #[test]
+    fn older_generation_change_for_unchanged_view_is_applied() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let root_gen = app.view_opened_gen["folder:/"];
+
+        // Expand `/design` so `views_generation` advances while `folder:/` stays open.
+        app.expanded.insert("/design".into());
+        app.sync_views();
+        assert!(app.views_generation > root_gen);
+
+        // An update for `folder:/` stamped with the earlier generation must STILL be applied.
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: Some(root_gen),
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": "folder:/",
+                "upsert": [{"id": "res-added", "path": "/added.txt", "kind": "file", "messages": {"count": 0}}]
+            })],
+            warnings: vec![],
+        });
+        assert!(app.model.find_resource_by_path("/added.txt").is_some());
+    }
+
+    #[test]
+    fn expired_older_retry_does_not_spin_next_timer_deadline() {
+        let mut app = App::new(false, Some("t-61tyx".into()));
+        seed_tree(&mut app);
+        let chat_id = app.canvas_target.chat_view_id();
+        app.apply_net_event(NetEvent::LiveBatch {
+            generation: None,
+            ting: Some("t-61tyx".into()),
+            changes: vec![json!({
+                "view": chat_id,
+                "snapshot": [{"id": "m-10", "seq": 10, "tldr": "ten", "from": "a", "created_ms": 1}],
+                "more": true
+            })],
+            warnings: vec![],
+        });
+        app.apply_net_event(NetEvent::OlderMessages {
+            ting_id: "t-61tyx".into(),
+            view_id: chat_id,
+            before: 10,
+            result: Err("timeout".into()),
+        });
+        assert!(app.next_timer_deadline().is_none());
+        let future = Instant::now() + Duration::from_secs(10);
+        app.tick(future);
+        assert!(app.older_retry_at.is_none());
     }
 }
