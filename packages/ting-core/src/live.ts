@@ -1247,7 +1247,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     // Stay `connecting` (initial `after`) or `reconnecting` (caught-up burst or reconnect replay)
     // until the final append arrives with `more: false`.
     const nextStatus: LiveViewStatus = forwardMore
-      ? view.hasSynced
+      ? view.hasSynced || view.status === "reconnecting"
         ? "reconnecting"
         : "connecting"
       : "live";
@@ -1330,6 +1330,13 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
     // 5) Edit validation error (malformed query / unknown slug / etc.) leaves the socket open.
     if (pendingEdits.length > 0) {
       const failedEdit = pendingEdits.shift()!;
+      // Known edit rejection (not pre-batch `forbidden`, which could also be a relay login rejection
+      // immediately followed by socket close): clear `lastTopLevelError` BEFORE sending any close or
+      // retry frames so a subsequent socket drop during retries reconnects instead of terminating
+      // surviving views with the malformed sibling's error.
+      if (socketReceivedBatch || code !== "forbidden") {
+        lastTopLevelError = null;
+      }
 
       // Flush any pending closes synchronously BEFORE retrying individual opens so tingd
       // never hits the 64-view limit because of rolled-back closes.
@@ -1358,15 +1365,8 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       // If a multi-open edit shrank to 1 remaining view (because the bad sibling unsubscribed),
       // re-send the surviving view individually so it is not falsely blamed.
       if (failedEdit.opened.length === 1 && stillOpen.length === 1) {
-        if (socketReceivedBatch || code !== "forbidden") {
-          lastTopLevelError = null;
-        }
         closeViewTerminally(stillOpen[0]!, err, true);
         return;
-      }
-
-      if (socketReceivedBatch) {
-        lastTopLevelError = null;
       }
 
       if (stillOpen.length > 0) {
@@ -1542,6 +1542,9 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
           settled = true;
           inFlight.waiters = Math.max(0, inFlight.waiters - 1);
           if (inFlight.waiters === 0) {
+            if (view.loadOlderInFlight === inFlight) {
+              view.loadOlderInFlight = null;
+            }
             inFlight.controller.abort();
           }
           reject(makeAbortedError(signal.reason));
@@ -1566,7 +1569,7 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
       });
     };
 
-    if (view.loadOlderInFlight !== null) {
+    if (view.loadOlderInFlight !== null && !view.loadOlderInFlight.controller.signal.aborted) {
       return attachWaiter(view.loadOlderInFlight, options?.signal);
     }
 
@@ -1616,6 +1619,10 @@ export function createLiveManager(config: CreateLiveManagerOptions): {
               message: "Live view is closed",
             })
           );
+        }
+        // Ignore a late resolution from a superseded or aborted HTTP request.
+        if (view.loadOlderInFlight !== inFlight || controller.signal.aborted) {
+          return;
         }
 
         const fallbackTing = view.resolvedTing ?? (view.query as { ting?: string }).ting;

@@ -1424,4 +1424,201 @@ describe("live views unit state machine", () => {
     for (const s of reentrantStops) s();
     stop2();
   });
+
+  it("reconnects valid views when the socket drops during malformed-edit fallback retries", async () => {
+    const h = makeHarness({ closeDelayMs: 0, reconnectBaseMs: 50 });
+    const good = h.manager.live({ type: "tings" });
+    const bad = h.manager.live({ type: "tings", limit: 0 });
+    const stopGood = good.subscribe(() => {});
+    const stopBad = bad.subscribe(() => {});
+
+    const sock1 = await h.acceptNextSocket();
+    assert.equal(sock1.sent.length, 1);
+
+    // Server rejects initial 2-view replace; client sends 2 individual opens.
+    sock1.emitMessage({ error: "invalid_input", message: "Limit must be 1-500" });
+    assert.equal(sock1.sent.length, 3);
+
+    // Socket drops BEFORE either individual retry receives a batch (e.g. daemon restart).
+    sock1.emitClose(1006, "daemon restarted during fallback");
+
+    // Neither view may be closed terminally with the stale invalid_input error!
+    assert.equal(good.status, "reconnecting");
+    assert.equal(bad.status, "reconnecting");
+    assert.equal(good.error?.code, "network");
+
+    // Advance backoff -> reconnect socket opens and isolates the malformed view cleanly.
+    await h.clock.advance(100);
+    const sock2 = await h.acceptNextSocket();
+    assert.equal(sock2.sent.length, 1);
+    sock2.emitMessage({ error: "invalid_input", message: "Limit must be 1-500" });
+    assert.equal(sock2.sent.length, 3);
+
+    const retries = sock2.sent.slice(1) as {
+      generation: number;
+      open: Record<string, { limit?: number }>;
+    }[];
+    for (const frame of retries) {
+      const [id, q] = Object.entries(frame.open)[0]!;
+      if (q.limit === 0) {
+        sock2.emitMessage({ error: "invalid_input", message: "Limit must be 1-500" });
+      } else {
+        sock2.emitMessage({
+          generation: frame.generation,
+          changes: [{ view: id, snapshot: [], more: false }],
+        });
+      }
+    }
+
+    assert.equal(good.status, "live");
+    assert.equal(good.error, null);
+    assert.equal(bad.status, "closed");
+    assert.equal(bad.error?.code, "invalid_input");
+
+    stopGood();
+    stopBad();
+  });
+
+  it("starts a fresh loadOlder immediately after aborting the previous caller and ignores late resolution of the superseded task", async () => {
+    const calls: {
+      signal?: AbortSignal;
+      resolve: (res: QueryResult<QueryRow<TingQuery>>) => void;
+    }[] = [];
+
+    const h = makeHarness({ closeDelayMs: 0 }, async (_q, opts) => {
+      return new Promise((resolve) => {
+        calls.push({ signal: opts?.signal, resolve });
+      });
+    });
+
+    const v = h.manager.live({ type: "messages", ting: "t-12345", after: 10 });
+    let notifications = 0;
+    const stop = v.subscribe(() => {
+      notifications += 1;
+    });
+
+    const ac = new AbortController();
+    const p1 = v.loadOlder({ signal: ac.signal });
+    assert.equal(calls.length, 1);
+
+    // Abort first caller and catch its rejection.
+    ac.abort();
+    await assert.rejects(() => p1, (e: unknown) => e instanceof TingError && e.code === "aborted");
+    assert.equal(calls[0]!.signal?.aborted, true);
+
+    // Immediately retry with no signal -> must issue a SECOND HTTP call, NOT inherit old abort!
+    const p2 = v.loadOlder();
+    assert.equal(calls.length, 2, "Fresh loadOlder must start a new HTTP request");
+    assert.equal(calls[1]!.signal?.aborted, false);
+
+    // Resolve the second (active) call first.
+    notifications = 0;
+    calls[1]!.resolve({
+      items: [
+        { id: "m9", seq: 9, ting: "t-12345", tldr: "9" },
+        { id: "m10", seq: 10, ting: "t-12345", tldr: "10" },
+      ] as QueryRow<TingQuery>[],
+      more: true,
+      through: 10,
+    });
+    await p2;
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [9, 10],
+    );
+    assert.equal(v.more, true);
+    assert.equal(notifications, 1);
+
+    // Now the superseded first transport resolves late (ignoring abort) with stale data and more: false.
+    calls[0]!.resolve({
+      items: [{ id: "m1", seq: 1, ting: "t-12345", tldr: "stale" }] as QueryRow<TingQuery>[],
+      more: false,
+      through: 10,
+    });
+    await h.clock.flushMicrotasks();
+
+    // Must NOT corrupt rows, more, or fire extra notifications!
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [9, 10],
+    );
+    assert.equal(v.more, true);
+    assert.equal(notifications, 1);
+
+    stop();
+  });
+
+  it("preserves reconnecting status across an interrupted initial after-replay until caught up", async () => {
+    const h = makeHarness({ closeDelayMs: 0, reconnectBaseMs: 50 });
+    const v = h.manager.live({ type: "messages", ting: "t-12345", after: 0 });
+    const stop = v.subscribe(() => {});
+
+    const sock1 = await h.acceptNextSocket();
+    const id1 = Object.keys((sock1.sent[0] as { replace: Record<string, unknown> }).replace)[0]!;
+
+    // First half of initial after-replay arrives with more: true -> stays connecting.
+    sock1.emitMessage({
+      generation: 1,
+      ting: "t-12345",
+      changes: [
+        {
+          view: id1,
+          append: [{ id: "m1", seq: 1, ting: "t-12345", tldr: "1" }],
+          through: 1,
+          more: true,
+        },
+      ],
+    });
+    assert.equal(v.status, "connecting");
+    assert.equal(v.error, null);
+
+    // Socket drops before initial replay ever reached more: false.
+    sock1.emitClose(1006, "dropped mid initial replay");
+    assert.equal(v.status, "reconnecting");
+    assert.equal((v.error as TingError | null)?.code, "network");
+
+    // Reconnect resumes from after: 1; intermediate append with more: true must STAY reconnecting!
+    await h.clock.advance(100);
+    const sock2 = await h.acceptNextSocket();
+    const rep2 = (sock2.sent[0] as { replace: Record<string, Record<string, unknown>> }).replace;
+    const id2 = Object.keys(rep2)[0]!;
+    assert.equal(rep2[id2]!.after, 1);
+
+    sock2.emitMessage({
+      generation: 2,
+      ting: "t-12345",
+      changes: [
+        {
+          view: id2,
+          append: [{ id: "m2", seq: 2, ting: "t-12345", tldr: "2" }],
+          through: 2,
+          more: true,
+        },
+      ],
+    });
+    assert.equal(v.status, "reconnecting", "Must preserve reconnecting instead of reverting to connecting");
+    assert.equal((v.error as TingError | null)?.code, "network");
+
+    // Final append with more: false -> becomes live and clears error.
+    sock2.emitMessage({
+      generation: 2,
+      ting: "t-12345",
+      changes: [
+        {
+          view: id2,
+          append: [{ id: "m3", seq: 3, ting: "t-12345", tldr: "3" }],
+          through: 3,
+          more: false,
+        },
+      ],
+    });
+    assert.equal(v.status, "live");
+    assert.equal(v.error, null);
+    assert.deepEqual(
+      v.rows.map((r) => r.seq),
+      [1, 2, 3],
+    );
+
+    stop();
+  });
 });
