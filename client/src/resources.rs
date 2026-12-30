@@ -89,6 +89,12 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
     };
     let scripts = matches!(op, Action::Scripts { command: None });
     let is_meta = matches!(op, Action::Meta { .. });
+    let workflow_list = matches!(
+        op,
+        Action::Workflow {
+            query: ting_skills::workflow::Workflow::List { .. }
+        }
+    );
     let mut v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
     if is_meta {
         provenance::attach(c, &mut v)
@@ -108,6 +114,9 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
     }
     if !json && scripts && v["items"].as_array().is_some_and(Vec::is_empty) {
         eprintln!("No custom commands. See skill resources.")
+    }
+    if !json && workflow_list && v["items"].as_array().is_some_and(Vec::is_empty) {
+        eprintln!("No active workflows. See skill workflow.")
     }
     if json {
         println!(

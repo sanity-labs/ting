@@ -351,15 +351,15 @@ impl Tree {
                     )?.execute(params![mid, self.actor, at, thread, reply, tldr, resources.first()])?;
                     let seq = tx.last_insert_rowid();
                     for actor in direct {
-                        if resources.is_empty() {
-                            if !sessions::active(reg, &self.ting, actor)? {
-                                return Err(invalid(format!(
-                                    "{actor} is not an active ting member"
-                                )));
+                        // A joined member is reachable at once and the message waits
+                        // in its feed. Non-members and closed actors are refused.
+                        self.check_actor(reg, actor).map_err(|e| {
+                            if e.1 == "invalid_input" {
+                                invalid(format!("{actor} is not a member of this ting"))
+                            } else {
+                                e
                             }
-                        } else {
-                            self.check_actor(reg, actor)?;
-                        }
+                        })?;
                         tx.prepare_cached(
                             "INSERT INTO event_recipients(event_seq,actor_id) VALUES(?,?)",
                         )?

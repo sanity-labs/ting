@@ -14,6 +14,8 @@ ting status
 Expect one native brief on each connection, even when caught up. It includes
 ting welcomes, current assignments and recent handoffs or endings. `ting status`
 repeats current work without consuming events. A new join adds orientation.
+The `Connector` line says whether a connector is running now; joining a ting
+does not start one, and messages wait in your feed until it does.
 
 Live notices aggregate for up to 60 seconds from the first event. An explicit
 address, a post to a resource you own or are assigned, or a change in your

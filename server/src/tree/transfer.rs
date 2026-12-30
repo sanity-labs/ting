@@ -118,7 +118,17 @@ impl Tree {
         files: Option<&[FileData]>,
         parents: bool,
     ) -> Result<()> {
-        if parents && p != "/" && !virtual_path(p) && self.get(parent(p))?.is_none() {
+        if p != "/" && !virtual_path(p) && self.get(parent(p))?.is_none() {
+            if !parents {
+                let up = parent(p);
+                return Err(Error(
+                    404,
+                    "not_found",
+                    format!(
+                        "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}'), or add --parents to ting cp."
+                    ),
+                ));
+            }
             self.mkdir(parent(p), true)?;
         }
         self.import(p, entries, files)

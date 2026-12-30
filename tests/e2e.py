@@ -1133,6 +1133,74 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         got = self.call("feed", "poll", "--wait", "0", actor="c")
         self.assertIn("note", [e["tldr"] for e in got["events"]])
 
+    def test_dm_reaches_a_joined_actor_that_never_connected(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        sent = self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "welcome", actor="a")
+        self.assertEqual([x["id"] for x in sent["notified"]["actors"]], [b])
+        got = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["tldr"] for e in got], ["welcome"])
+        # Non-members and closed actors are still refused.
+        c = self.call("iam", "--name", "Carol", env={"TING_IDENTITY": "agent:c"})["actor_id"]
+        err = self.call("send", "--in", self.ting_id, "--to", c, "--tldr", "x", actor="a",
+                        error="not a member of this ting")
+        self.assertIn("--request-id", err)
+        self.call("iam", "close", actor="b")
+        self.call("send", "--in", self.ting_id, "--to", b, "--tldr", "x", actor="a", error="closed")
+
+    def test_unjoined_ting_says_to_join(self):
+        self.call("join", self.ting_id, actor="a")
+        other = self.call("create", "--title", "Other", "--slug", "other")["id"]
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a", error="You have not joined")
+        self.assertIn(f"ting join {other}", err)
+        self.assertNotIn("Credential does not permit", err)
+        self.assertIn("Not sent (HTTP 403", err)
+        # A credential that does not cover the ting keeps the permission error.
+        narrow = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["message.send"], users="*")
+        err = self.call("send", "--in", other, "--to", "/x", "--tldr", "x", actor="a",
+                        env={"TING_TOKEN": narrow}, error="Credential does not permit")
+        self.assertNotIn("You have not joined", err)
+
+    def test_bad_target_and_reply_errors_are_specific(self):
+        self.call("join", self.ting_id, actor="a")
+        err = self.call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x", actor="a", error="not a resource")
+        self.assertNotIn("try /", err)
+        self.assertIn("Not sent (HTTP 422", err)
+        self.assertIn("--request-id", err)
+        err = self.call("send", "--in", self.ting_id, "--reply", "99", "--tldr", "x", actor="a",
+                        error="Feed item 99 does not exist")
+        self.assertNotIn("HTTP 404", err)
+
+    def test_messages_alias_empty_hints_and_exec_parent_hint(self):
+        self.call("join", self.ting_id, actor="a")
+        p = self.text_call("messages", "--in", self.ting_id, actor="a")
+        self.assertIn("No messages match.", p.stderr)
+        p = self.text_call("workflow", "list", "--in", self.ting_id, actor="a")
+        self.assertIn("No active workflows.", p.stderr)
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, actor="a")
+        sent = self.send("/doc", "hello there")
+        ref = sent["reference"]
+        by_read = self.text_call("read", ref, actor="a").stdout
+        by_messages = self.text_call("messages", ref, actor="a").stdout
+        self.assertEqual(by_messages, by_read)
+        self.assertIn("hello there", by_messages)
+        short = self.text_call("messages", "--in", self.ting_id, ref.split(".")[1], actor="a").stdout
+        self.assertEqual(short, by_read)
+        p = self.text_call("messages", ref, "--search", "x", actor="a")
+        self.assertNotEqual(p.returncode, 0)
+        p = self.text_call("exec", "echo x >/nope/a.md", "--in", self.ting_id, actor="a")
+        self.assertIn("mkdir -p /nope", p.stderr + p.stdout)
+        self.assertNotIn("--parents", p.stderr + p.stdout)
+
+    def test_structure_reports_inline_binding_keys_in_one_pass(self):
+        self.call("join", self.ting_id, actor="a")
+        script = "mkdir -p /.config/structure\ncat > /.config/structure/root.yaml <<'EOF'\nnotes/:\n  \"{slug}.md\": {$bogus: 1}\ndata.md:\n  $other: 2\nEOF\n"
+        p = self.text_call("exec", "--in", self.ting_id, actor="a", data=script)
+        out = p.stdout + p.stderr
+        self.assertIn("Define slug in patterns.yaml", out)
+        self.assertIn("$bogus", out)
+        self.assertIn("$other", out)
+
     def test_selector_free_join_and_connect_are_refused_by_the_server(self):
         self.http("PUT", f"tings/{self.ting_id}/join", {}, code=404)
         self.http("POST", "connect", {"instance": "x"}, code=404)
@@ -1880,7 +1948,7 @@ PY""")
         receipt = self.call("iam", "close", "--reason", "Review complete", env={"TING_TOKEN": token})
         self.assertEqual((receipt["actor_id"], receipt["reason"]), (b, "Review complete"))
         self.assertNotEqual(listener.wait(timeout=4), 0)
-        self.call("status", actor="b", error="no_identity")
+        self.assertIsNone(self.call("status", actor="b")["identity"])
         self.call("join", t, actor="b", env=old, error="identity_closed")
         self.call("send", "--to", c, "--to", b, "--tldr", "group", actor="a", error="identity_closed")
         self.call("send", "--reply", original["reference"], "--tldr", "reply", actor="a", error="identity_closed")
@@ -1948,22 +2016,37 @@ PY""")
 
     def test_identity_guidance(self):
         p = self.text("status")
-        self.assertEqual(p.returncode, 1)
+        # Status reports what it can: server, token, then no identity yet.
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("reachable", p.stdout)
+        self.assertIn("Token        accepted", p.stdout)
+        self.assertIn("Identity     none yet", p.stdout)
         self.assertIn("export TING_IDENTITY", p.stderr)
-        self.assertIn("no_identity", p.stderr)
         self.assertNotIn("HTTP 404", p.stderr)
         self.assertNotIn("SPINOR_SESSION_ID is not", p.stderr)
         p = self.text("status", env={"SPINOR_SCRATCH": "x"})
         self.assertIn("SPINOR_SESSION_ID is not", p.stderr)
         self.assertIn("too old", p.stderr)
         p = self.text("status", env={"TING_IDENTITY": "agent:ghost"})
-        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("identity from TING_IDENTITY is not registered", p.stderr)
-        self.assertIn("no_identity", p.stderr)
         self.assertNotIn("agent:ghost", p.stderr)
         self.assertNotIn("HTTP 404", p.stderr)
-        # The wire contract is unchanged.
-        self.call("status", error="no_identity")
+        shown = self.call("status")
+        self.assertIsNone(shown["identity"])
+        self.assertTrue(shown["server"]["reachable"] and shown["token"]["valid"])
+        self.assertIn("no_identity", shown["no_identity"])
+        # A rejected token is the only other failure besides an unreachable server.
+        p = self.text("status", env={"TING_TOKEN": "bad-token"})
+        self.assertNotEqual(p.returncode, 0)
+        # Other commands still need an identity on the wire.
+        self.call("feed", error="no_identity")
+        # A registered identity shows the connector line and the server line.
+        self.call("join", self.ting_id, actor="a")
+        p = self.text("status", actor="a")
+        self.assertIn("reachable, token accepted", p.stdout)
+        self.assertIn("Connector    none", p.stdout)
+        self.assertNotIn("Disconnected", p.stdout)
 
     def test_identity_is_created_explicitly(self):
         for args in (("join", self.ting_id), ("connect",), ("join", self.ting_id, "--name", "X")):
@@ -2077,8 +2160,9 @@ PY""")
         self.assertIn("ting join", err)
         self.call("create", "--title", "Elsewhere", "--slug", "elsewhere")
         self.call("join", "elsewhere", actor="a")
-        err = self.call("send", "--in", "elsewhere", "--to", b, "--tldr", "hi", actor="a", error="not an active ting member")
+        err = self.call("send", "--in", "elsewhere", "--to", b, "--tldr", "hi", actor="a", error="not a member of this ting")
         self.assertIn("ting list actors --in", err)
+        self.assertIn("--request-id", err)
 
     def test_cp_records_upload_provenance(self):
         a = self.call("join", self.ting_id, actor="a")["actor_id"]
@@ -3363,7 +3447,7 @@ echo "$@" >> "$DELIVERIES"
     def test_identity_and_subscriptions(self):
         u = self.ting_id
         v = self.call("create", "--title", "Other")["id"]
-        self.call("status", actor="a", error="no_identity")
+        self.assertIsNone(self.call("status", actor="a")["identity"])
         self.call(
             "status",
             actor="a",
@@ -4268,8 +4352,10 @@ echo text >'/docs/[draft].md'
             ],
             b,
         )
-        self.send(b, error="422")
-        self.assertEqual(len(self.call("feed", "--in", u, "--after", "2", actor="b")["items"]), 10)
+        # Inactive only affects the default actor list. A joined member still gets DMs.
+        self.send(b, "still joined")
+        polled = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual(polled[-1]["tldr"], "still joined")
 
 
 if __name__ == "__main__":

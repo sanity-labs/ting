@@ -147,14 +147,15 @@ fn attribution(v: &Value) -> String {
     ting_skills::actor(text(&v["actor_id"]), v["name"].as_str())
 }
 fn status(v: &Value) -> String {
-    let state = if v["connected"] == true {
-        "Connected"
+    // The state is the live connector, not membership of a ting.
+    let connector = if v["connected"] == true {
+        "running"
     } else {
-        "Disconnected"
+        "none. Messages wait in your feed. See skill connect."
     };
     let desc = safe(&v["description"]);
     let mut s = format!(
-        "{state:<13}{}\nDescription  {}",
+        "{}\nConnector    {connector}\nDescription  {}",
         attribution(v),
         if desc.is_empty() { "(none)" } else { &desc }
     );
@@ -409,7 +410,15 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let delete = |path: &str| client.call("DELETE", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
-            let row = get(&format!("feed/{n}?view=reference"))?;
+            let row = get(&format!("feed/{n}?view=reference")).map_err(|e| {
+                if e.downcast_ref::<http::HttpError>()
+                    .is_some_and(|h| h.code == 404)
+                {
+                    anyhow::anyhow!("Feed item {n} does not exist. See ting feed.")
+                } else {
+                    e
+                }
+            })?;
             Ok(row["reference"]
                 .as_str()
                 .context("Expected message reference")?
@@ -573,7 +582,32 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             Ok(out)
         }
         Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
-        Cmd::Status => get("status"),
+        Cmd::Status => match get("status") {
+            // Reaching the identity check proves the server is up and the token works.
+            Err(e)
+                if e.downcast_ref::<http::HttpError>()
+                    .is_some_and(|h| h.kind == "no_identity") =>
+            {
+                let guidance = detection.explain();
+                let guidance = guidance.strip_prefix("Error: ").unwrap_or(&guidance);
+                if cli.json {
+                    println!(
+                        "{}",
+                        json!({"server":{"url":client.base(),"reachable":true},
+                            "token":{"valid":true},"identity":null,
+                            "no_identity":guidance,"harness_detection":detection.json()})
+                    );
+                } else {
+                    println!(
+                        "Server       {} reachable\nToken        accepted\nIdentity     none yet",
+                        client.base()
+                    );
+                    eprintln!("{guidance}");
+                }
+                return Ok(());
+            }
+            other => other,
+        },
         Cmd::Iam {
             action: Some(IdentityAction::Close { reason }),
             ..
@@ -657,21 +691,28 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             client
                 .send(&format!("{target}/messages"), b, &key)
                 .map_err(|e| {
-                    let not_member = e.downcast_ref::<http::HttpError>().is_some_and(|h| {
-                        h.code == 422 && h.msg.contains("not an active ting member")
-                    });
-                    if not_member {
-                        e.context(
-                            "Send failed. Find tings you share with ting list actors --in <TING>.",
-                        )
-                    } else {
-                        e.context(format!(
-                            "Send failed. Retry the same message with --request-id {key}"
-                        ))
+                    let Some(h) = e.downcast_ref::<http::HttpError>() else {
+                        return e;
+                    };
+                    // Identity and structure errors keep their own rendering.
+                    if h.kind == "no_identity" || h.kind == "structure" {
+                        return e;
                     }
+                    let hint = if h.msg.contains("is not a member of this ting") {
+                        " Find tings you share with ting list actors --in <TING>."
+                    } else {
+                        ""
+                    };
+                    anyhow::anyhow!(
+                        "Not sent (HTTP {} {}): {}.{hint} Fix the command and rerun with --request-id {key} to reuse the stored message.",
+                        h.code,
+                        h.kind,
+                        h.msg.trim_end_matches('.')
+                    )
                 })
         }
         Cmd::Messages {
+            reference,
             ting,
             from,
             to,
@@ -683,7 +724,23 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             after,
             limit,
             bodies,
-        } => {
+        } => 'messages: {
+            if let Some(reference) = reference {
+                ensure!(
+                    reference.parse::<u64>().is_err(),
+                    "For a feed ordinal use ting feed show {reference}"
+                );
+                let full = if reference.contains('.') {
+                    reference
+                } else {
+                    format!(
+                        "{}.{reference}",
+                        resources::select(&client, ting.as_deref())?
+                    )
+                };
+                let (ting_id, mid) = qualified(&full)?;
+                break 'messages get(&format!("{}/events/{mid}", ting_path(ting_id)?));
+            }
             let named = to.as_deref().and_then(qualifier);
             let ting_id = resources::select(&client, ting.as_deref().into_iter().chain(named))?;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -711,6 +768,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                     eprintln!("More with --before {}", page["items"][0]["seq"]);
                 }
             }
+            empty_hint = "No messages match.";
             Ok(page)
         }
         Cmd::Feed {
@@ -804,7 +862,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             out["harness"] = json!(client.harness)
         }
         if is_status {
-            out["harness_detection"] = detection.json()
+            out["harness_detection"] = detection.json();
+            out["server"] = json!({"url":client.base(),"reachable":true});
+            out["token"] = json!({"valid":true});
         }
     }
     if !cli.json {
@@ -813,6 +873,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     if cli.json {
         println!("{out}")
     } else {
+        if is_status && out["server"].is_object() {
+            println!("Server       {} reachable, token accepted", client.base());
+        }
         if identity {
             if out["protected"] == false {
                 eprintln!("Legacy identity. No signing key is registered.");

@@ -154,9 +154,21 @@ struct Tree {
 fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
     auth::user(reg, req)?;
     let p = req.access(reg, Some(a))?;
+    let joined = sessions::joined(reg, a)?.iter().any(|s| s == ting);
+    // Say so when the only thing missing is a join. A credential that does not
+    // cover the ting keeps the plain permission error.
+    let covered = matches!(req.auth.policy.tings, policy::Selector::Subscribed)
+        || req.auth.policy.tings.allows(ting);
+    if !joined && covered && sessions::target(reg, ting, true).is_ok() {
+        return Err(Error(
+            403,
+            "forbidden",
+            format!("You have not joined {ting}. Run ting join {ting} first."),
+        ));
+    }
     p.ting(ting)?;
     sessions::target(reg, ting, true)?;
-    policy::require(sessions::joined(reg, a)?.iter().any(|s| s == ting))?;
+    policy::require(joined)?;
     Ok(p.into_owned())
 }
 impl Tree {
@@ -241,7 +253,7 @@ impl Tree {
         }
         if !valid(s, "res-", 8) {
             return Err(invalid(format!(
-                "Expected resource ID or absolute path (try /{s})"
+                "{s} is not a resource. Use an absolute path starting with / or a res- ID"
             )));
         }
         if let Some((p, _)) = self
@@ -460,7 +472,7 @@ impl Tree {
                 404,
                 "not_found",
                 format!(
-                    "Parent folder {up} not found or inaccessible. Create it first (ting exec 'mkdir -p {up}'), or add --parents to ting cp."
+                    "Parent folder {up} not found or inaccessible. Create it first with mkdir -p {up}."
                 ),
             ));
         };

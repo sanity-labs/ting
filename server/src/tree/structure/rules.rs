@@ -348,9 +348,14 @@ fn definition(
         }
         let (regex, captures, example) = match pattern(&key, patterns) {
             Ok(p) => p,
+            // Keep checking the entry itself so one pass reports every problem.
             Err(e) => {
                 error(items, e);
-                continue;
+                if key.starts_with('$') {
+                    // A mistyped keyword has no entry to check.
+                    continue;
+                }
+                (None, vec![], None)
             }
         };
         let sub = format!(

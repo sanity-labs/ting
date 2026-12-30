@@ -231,6 +231,9 @@ impl Client {
         )?;
         Ok(client)
     }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
     /// Tell the user how to reuse an identity created by `ting iam`.
     pub fn identity_notice(&self, identity: &str) {
         eprintln!(
