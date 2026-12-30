@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "ting"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "ting-proof"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "ting-skills"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "tingd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
