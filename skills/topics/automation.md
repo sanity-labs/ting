@@ -7,6 +7,7 @@ Discovery parses the file without running it.
 
 ```python
 """Start work once the current design has approval."""
+from pathlib import Path
 from ting import subscribe, resource, workflow
 
 @subscribe("/project/design.md", events="resource")
@@ -14,8 +15,9 @@ def check(event):
     """Check the current file after a change."""
     design = resource("/project/design.md")
     if design and design.approved:
+        title = Path(design.path).read_text().split("\n", 1)[0].lstrip("# ")
         workflow.ensure_task(resource("/project"), key="implement",
-                             description="Implement design")
+                             description=f"Implement {title[:120] or 'design'}")
     else:
         print("Waiting for design approval")
 ```
