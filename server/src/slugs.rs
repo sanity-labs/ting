@@ -156,20 +156,20 @@ impl Resolver {
                 }
             }
             "query" => self.query(app, req, &mut body)?,
-            path if path.starts_with("tings/") => match path.rsplit('/').next() {
-                Some("messages") => {
+            path => match path.split('/').collect::<Vec<_>>().as_slice() {
+                ["tings", _, "messages"] => {
                     if let Some(Value::String(reply)) = body.get_mut("reply_to") {
                         self.reference(app, req, reply, true)?;
                     }
                     self.fields(app, req, &mut body, &["to"])?;
                 }
-                Some("subscriptions") => {
+                ["tings", _, "subscriptions"] => {
                     if let Some(Value::String(id)) = body.get_mut("id") {
                         self.reference(app, req, id, true)?;
                     }
                     self.fields(app, req, &mut body, &["target"])?;
                 }
-                Some("resources") => {
+                ["tings", _, "resources"] => {
                     self.fields(app, req, &mut body, &["target", "dest", "scope", "terms"])?;
                     if let Some(q) = body.get_mut("query") {
                         self.fields(app, req, q, &["target", "id", "glob"])?;
@@ -177,7 +177,6 @@ impl Resolver {
                 }
                 _ => {}
             },
-            _ => {}
         }
         req.body = body;
         Ok(())

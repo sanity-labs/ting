@@ -72,6 +72,9 @@ pub struct Call {
     pub session: String,
     pub lease: String,
     pub key: String,
+    pub if_match: Option<String>,
+    pub if_none_match: Option<String>,
+    pub digest: Option<String>,
     pub body: Value,
     pub(crate) query: BTreeMap<String, String>,
 }
@@ -88,6 +91,9 @@ impl Call {
             session: String::new(),
             lease: String::new(),
             key: String::new(),
+            if_match: None,
+            if_none_match: None,
+            digest: None,
             body: json!({}),
             query: BTreeMap::new(),
         }
@@ -140,7 +146,11 @@ pub async fn handle(
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
     // Queue manual shells before they can occupy all HTTP dispatch slots.
     static SHELLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let _shell = if req.path.ends_with("/exec") {
+    let _shell = if req.method == "POST"
+        && matches!(
+            req.path.split('/').collect::<Vec<_>>().as_slice(),
+            ["tings", _, "exec"]
+        ) {
         Some(SHELLS.acquire().await.map_err(|_| unavailable())?)
     } else {
         None
@@ -224,6 +234,29 @@ pub(crate) fn parse(
     query: BTreeMap<String, String>,
     bytes: &[u8],
 ) -> Result<Call> {
+    parse_inner(app, method, uri, headers, query, bytes, true)
+}
+
+pub(crate) fn parse_raw(
+    app: &App,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    query: BTreeMap<String, String>,
+    bytes: &[u8],
+) -> Result<Call> {
+    parse_inner(app, method, uri, headers, query, bytes, false)
+}
+
+fn parse_inner(
+    app: &App,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    query: BTreeMap<String, String>,
+    bytes: &[u8],
+    parse_json: bool,
+) -> Result<Call> {
     let header = |key: &str| {
         headers
             .get(key)
@@ -231,11 +264,22 @@ pub(crate) fn parse(
             .unwrap_or_default()
             .to_owned()
     };
+    let opt_header = |key: &str| {
+        headers
+            .get(key)
+            .and_then(|s| s.to_str().ok())
+            .map(str::to_owned)
+    };
     let token = header("authorization")
         .strip_prefix("Bearer ")
         .unwrap_or_default()
         .to_owned();
-    let body: Value = if bytes.is_empty() {
+    let path = uri
+        .path()
+        .strip_prefix("/v1/")
+        .ok_or_else(missing)?
+        .to_owned();
+    let body: Value = if !parse_json || bytes.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
@@ -243,12 +287,7 @@ pub(crate) fn parse(
     if !body.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
-    let path = uri
-        .path()
-        .strip_prefix("/v1/")
-        .ok_or_else(missing)?
-        .to_owned();
-    if path == "tokens/restrict" && !bytes.is_empty() {
+    if parse_json && path == "tokens/restrict" && !bytes.is_empty() {
         // Typed deserialization detects duplicate fields before the JSON
         // object used for signing has a chance to collapse them.
         serde_json::from_slice::<policy::Policy>(bytes)
@@ -268,6 +307,15 @@ pub(crate) fn parse(
                 .is_some_and(|s| s.to_str().is_err() || s.is_empty())
         {
             return Err(invalid("Invalid or duplicate selector header"));
+        }
+    }
+    for key in ["if-match", "if-none-match"] {
+        if headers.get_all(key).iter().count() > 1
+            || headers
+                .get(key)
+                .is_some_and(|s| s.to_str().is_err() || s.is_empty())
+        {
+            return Err(invalid("Invalid or duplicate condition header"));
         }
     }
     let mut identity = header("x-ting-identity");
@@ -299,7 +347,7 @@ pub(crate) fn parse(
     if auth.policy.identity.is_none() {
         policy::require(identity.is_empty() && session.is_empty())?
     }
-    if body.get("body_id").is_some() {
+    if parse_json && body.get("body_id").is_some() {
         return Err(invalid("Body IDs are private"));
     }
     let mut call = Call {
@@ -312,6 +360,9 @@ pub(crate) fn parse(
         session,
         lease: header("x-ting-lease"),
         key: header("idempotency-key"),
+        if_match: opt_header("if-match"),
+        if_none_match: opt_header("if-none-match"),
+        digest: None,
         body,
         query,
     };
@@ -393,7 +444,7 @@ fn dispatch(
             [
                 "tings",
                 ting_id,
-                kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages"),
+                kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages" | "files"),
             ],
         ) => tree::request(app, req, ting_id, &a, kind),
         ("POST", ["tings", ting_id, "automation"]) => {

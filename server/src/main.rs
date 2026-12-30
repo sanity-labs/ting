@@ -155,6 +155,25 @@ impl IntoResponse for Error {
                 .join(", ");
             return (StatusCode::CONFLICT,Json(json!({"error":self.1,"message":format!("Conflict. No changes committed. Changed paths: {names}"),"conflicts":changes}))).into_response();
         }
+        if self.1 == "precondition_failed" {
+            let failed = serde_json::from_str::<Value>(&self.2).unwrap_or_default();
+            let names = failed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["path"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({
+                    "error": self.1,
+                    "message": format!("Precondition failed. No changes committed. Failed paths: {names}"),
+                    "failed": failed,
+                })),
+            )
+                .into_response();
+        }
         (
             StatusCode::from_u16(self.0).unwrap(),
             Json(json!({"error":self.1,"message":self.2})),
@@ -354,6 +373,18 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .route(
             "/v1/tings/{ting}/transfers/{id}/data",
             axum::routing::get(tree::raw).patch(tree::raw),
+        )
+        .route(
+            "/v1/tings/{ting}/files/{*path}",
+            axum::routing::get(tree::file)
+                .put(tree::file)
+                .delete(tree::file),
+        )
+        .route(
+            "/v1/tings/{ting}/files/",
+            axum::routing::get(tree::file)
+                .put(tree::file)
+                .delete(tree::file),
         )
         .route("/v1/live", axum::routing::get(live::upgrade))
         .fallback(api::handle)
