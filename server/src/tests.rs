@@ -106,9 +106,11 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
         admin: [0; 32],
         live: Default::default(),
+        live_connections: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
+        shells: Arc::new(Semaphore::new(8)),
         dispatch: Arc::new(Semaphore::new(1)),
         shutdown: Default::default(),
     };

@@ -95,8 +95,10 @@ struct App {
     routers: workers::Pool,
     admin: [u8; 32],
     live: live::Signals,
+    live_connections: live::Connections,
     waits: api::Waits,
     transfers: tree::Transfers,
+    shells: Arc<Semaphore>,
     dispatch: Arc<Semaphore>,
     automations: tree::automation::Scheduler,
     shutdown: shutdown::Shutdown,
@@ -341,9 +343,11 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
         admin: hash(&token),
         live: Default::default(),
+        live_connections: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
+        shells: Arc::new(Semaphore::new(8)),
         dispatch: Arc::new(Semaphore::new(32)),
         shutdown: Default::default(),
     };
@@ -376,27 +380,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Automation recovery: {e:?}"))?;
     app.transfers.start(&app.workers, app.shutdown.clone())?;
     let (shutdown, waits) = (app.shutdown.clone(), app.waits.clone());
-    let router = Router::new()
-        .route(
-            "/v1/tings/{ting}/transfers/{id}/data",
-            axum::routing::get(tree::raw).patch(tree::raw),
-        )
-        .route(
-            "/v1/tings/{ting}/files/{*path}",
-            axum::routing::get(tree::file)
-                .put(tree::file)
-                .delete(tree::file),
-        )
-        .route(
-            "/v1/tings/{ting}/files/",
-            axum::routing::get(tree::file)
-                .put(tree::file)
-                .delete(tree::file),
-        )
-        .route("/v1/live", axum::routing::get(live::upgrade))
-        .fallback(api::handle)
-        .layer(DefaultBodyLimit::max(args.max_request_bytes))
-        .with_state(app);
+    let router = http_router(app, args.max_request_bytes);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!("tingd listening on http://{}", listener.local_addr()?);
     let stop = shutdown.clone();
@@ -421,6 +405,32 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn http_router(app: App, max_request_bytes: usize) -> Router {
+    Router::new()
+        .route(
+            "/v1/tings/{ting}/transfers/{id}/data",
+            axum::routing::get(tree::raw).patch(tree::raw),
+        )
+        .route(
+            "/v1/tings/{ting}/files/{*path}",
+            axum::routing::get(tree::file)
+                .put(tree::file)
+                .delete(tree::file),
+        )
+        .route(
+            "/v1/tings/{ting}/files/",
+            axum::routing::get(tree::file)
+                .put(tree::file)
+                .delete(tree::file),
+        )
+        .route("/v1/live", axum::routing::get(live::upgrade))
+        .fallback(api::handle)
+        .layer(DefaultBodyLimit::max(max_request_bytes))
+        .with_state(app)
+}
+
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests;
 

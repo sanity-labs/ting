@@ -13,27 +13,86 @@ use tokio::{
 // Only pending long polls need registrations. One permit coalesces a burst,
 // including a send racing the initial check. Dropping a cancelled HTTP
 // request unregisters the wait for that actor.
-#[derive(Clone, Default)]
-pub struct Waits(Arc<Mutex<HashMap<String, Vec<Arc<Notify>>>>>);
+const MAX_WAITS_PER_ACTOR: usize = 16;
+const MAX_WAITS_PER_TOKEN: usize = 2048;
+const MAX_WAITS_GLOBAL: usize = 8192;
+
+#[derive(Clone, Copy)]
+pub struct WaitLimits {
+    pub per_actor: usize,
+    pub per_token: usize,
+    pub global: usize,
+}
+impl Default for WaitLimits {
+    fn default() -> Self {
+        Self {
+            per_actor: MAX_WAITS_PER_ACTOR,
+            per_token: MAX_WAITS_PER_TOKEN,
+            global: MAX_WAITS_GLOBAL,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WaitState {
+    by_actor: HashMap<String, Vec<Arc<Notify>>>,
+    by_token: HashMap<String, usize>,
+    total: usize,
+}
+
+#[derive(Clone)]
+pub struct Waits {
+    state: Arc<Mutex<WaitState>>,
+    limits: WaitLimits,
+}
+impl Default for Waits {
+    fn default() -> Self {
+        Self::with_limits(WaitLimits::default())
+    }
+}
 struct Wait {
     waits: Waits,
+    token: String,
     actor: String,
     signal: Arc<Notify>,
 }
 impl Waits {
-    fn listen(&self, actor: &str) -> Result<Wait> {
+    pub fn with_limits(limits: WaitLimits) -> Self {
+        Self {
+            state: Default::default(),
+            limits,
+        }
+    }
+    fn listen(&self, token: &str, actor: &str) -> Result<Wait> {
         let signal = Arc::new(Notify::new());
-        let mut map = self.0.lock().map_err(|_| unavailable())?;
-        map.entry(actor.into()).or_default().push(signal.clone());
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.total >= self.limits.global
+            || state.by_token.get(token).copied().unwrap_or(0) >= self.limits.per_token
+            || state.by_actor.get(actor).map_or(0, Vec::len) >= self.limits.per_actor
+        {
+            return Err(Error(
+                429,
+                "busy",
+                "Too many concurrent poll requests. Retry shortly.".into(),
+            ));
+        }
+        state
+            .by_actor
+            .entry(actor.into())
+            .or_default()
+            .push(signal.clone());
+        *state.by_token.entry(token.into()).or_default() += 1;
+        state.total += 1;
         Ok(Wait {
             waits: self.clone(),
+            token: token.into(),
             actor: actor.into(),
             signal,
         })
     }
     pub fn wake(&self, key: &str) {
-        if let Ok(map) = self.0.lock()
-            && let Some(list) = map.get(key)
+        if let Ok(state) = self.state.lock()
+            && let Some(list) = state.by_actor.get(key)
         {
             for signal in list {
                 signal.notify_one()
@@ -41,22 +100,33 @@ impl Waits {
         }
     }
     pub fn all(&self) {
-        if let Ok(map) = self.0.lock() {
-            for signal in map.values().flatten() {
+        if let Ok(state) = self.state.lock() {
+            for signal in state.by_actor.values().flatten() {
                 signal.notify_one()
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.state.lock().unwrap().total
+    }
 }
 impl Drop for Wait {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.waits.0.lock()
-            && let Some(list) = map.get_mut(&self.actor)
-        {
-            list.retain(|s| !Arc::ptr_eq(s, &self.signal));
-            if list.is_empty() {
-                map.remove(&self.actor);
+        if let Ok(mut state) = self.waits.state.lock() {
+            if let Some(list) = state.by_actor.get_mut(&self.actor) {
+                list.retain(|s| !Arc::ptr_eq(s, &self.signal));
+                if list.is_empty() {
+                    state.by_actor.remove(&self.actor);
+                }
             }
+            if let Some(n) = state.by_token.get_mut(&self.token) {
+                *n -= 1;
+                if *n == 0 {
+                    state.by_token.remove(&self.token);
+                }
+            }
+            state.total -= 1;
         }
     }
 }
@@ -144,17 +214,10 @@ pub async fn handle(
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
-    // Queue manual shells before they can occupy all HTTP dispatch slots.
-    static SHELLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let _shell = if req.method == "POST"
-        && matches!(
-            req.path.split('/').collect::<Vec<_>>().as_slice(),
-            ["tings", _, "exec"]
-        ) {
-        Some(SHELLS.acquire().await.map_err(|_| unavailable())?)
-    } else {
-        None
-    };
+    // Queue manual shells and synchronous automation test runs before they can
+    // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
+    // alongside the dispatch permit so client cancellation cannot release it early.
+    let mut shell = acquire_shell(&app.shells, needs_shell(&req)).await?;
     let mut slugs = slugs::Resolver::default();
 
     let wait = if matches!(
@@ -169,49 +232,43 @@ pub async fn handle(
     } else {
         0
     };
+    debug_assert!(shell.is_none() || wait == 0);
     let mut until = Instant::now() + Duration::from_secs(wait);
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
     loop {
-        // Bound active SQLite work, never the number of sleeping listeners.
-        let permit = app
-            .dispatch
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable())?;
         let a = app.clone();
-        let (q, resolved, result, listener, deadline) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut listener = None;
-            let mut deadline = None;
-            let result = slugs.request(&a, &mut req).and_then(|()| {
-                let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
-                if req.method == "PATCH" {
-                    slugs.renamed(&result);
-                }
-                // Send warnings travel as headers, like deprecated slugs.
-                if req.method == "POST"
-                    && req.path.ends_with("/messages")
-                    && let Some(list) = result.as_object_mut().and_then(|o| o.remove("warnings"))
-                {
-                    slugs.extend(
-                        list.as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str),
-                    );
-                }
-                if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
-                    messages::with_names(&a, &mut result)?;
-                }
-                Ok(Json(result))
-            });
-            (req, slugs, result, listener, deadline)
-        })
-        .await
-        .map_err(|_| unavailable())?;
+        let (q, resolved, result, listener, deadline) =
+            run_admitted(&app.dispatch, &mut shell, move || {
+                let mut listener = None;
+                let mut deadline = None;
+                let result = slugs.request(&a, &mut req).and_then(|()| {
+                    let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
+                    if req.method == "PATCH" {
+                        slugs.renamed(&result);
+                    }
+                    // Send warnings travel as headers, like deprecated slugs.
+                    if req.method == "POST"
+                        && req.path.ends_with("/messages")
+                        && let Some(list) =
+                            result.as_object_mut().and_then(|o| o.remove("warnings"))
+                    {
+                        slugs.extend(
+                            list.as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        );
+                    }
+                    if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
+                        messages::with_names(&a, &mut result)?;
+                    }
+                    Ok(Json(result))
+                });
+                (req, slugs, result, listener, deadline)
+            })
+            .await?;
         req = q;
         slugs = resolved;
         let Some(listener) = listener.filter(|_| result.as_ref().is_ok_and(|v| v.0.is_null()))
@@ -403,7 +460,7 @@ fn dispatch(
         return auth::admin(app, req, rest);
     }
     let op = (req.method.as_str(), path.as_slice());
-    let a = {
+    let (token_id, a) = {
         let mut db = app.db()?;
         let parent = auth::user(&db, req)?;
         match op {
@@ -444,15 +501,15 @@ fn dispatch(
             _ => {
                 let a = sessions::resolve(&db, req, false)?.0;
                 if wait {
-                    *listener = Some(app.waits.listen(&a)?);
+                    *listener = Some(app.waits.listen(&parent, &a)?);
                 }
-                a
+                (parent, a)
             }
         }
     };
     match op {
         ("POST" | "DELETE", ["tings", ting_id, "transfers", rest @ ..]) => {
-            tree::control(app, req, ting_id, &a, rest)
+            tree::control(app, req, ting_id, &token_id, &a, rest)
         }
         (
             "POST",
@@ -478,14 +535,64 @@ fn dispatch(
     }
 }
 
+fn needs_shell(req: &Call) -> bool {
+    if req.method != "POST" {
+        return false;
+    }
+    match req.path.split('/').collect::<Vec<_>>().as_slice() {
+        ["tings", _, "exec"] => true,
+        ["tings", _, "automation"] => req.body.get("op").and_then(Value::as_str) == Some("test"),
+        _ => false,
+    }
+}
+
+async fn acquire_shell(
+    shells: &Arc<Semaphore>,
+    needed: bool,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    if needed {
+        Ok(Some(
+            shells
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| unavailable())?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn run_admitted<T: Send + 'static>(
+    dispatch: &Arc<Semaphore>,
+    shell: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    // Bound active SQLite work, never the number of sleeping listeners.
+    let permit = dispatch
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| unavailable())?;
+    let shell_permit = shell.take();
+    tokio::task::spawn_blocking(move || {
+        // Declared after _shell so _permit drops before _shell on exit.
+        let _shell = shell_permit;
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| unavailable())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
     async fn notifications_are_targeted_coalesced_and_cleaned_up() {
         let waits = Waits::default();
-        let a = waits.listen("iam-abcde").unwrap();
-        let b = waits.listen("iam-other").unwrap();
+        let a = waits.listen("tok-1", "iam-abcde").unwrap();
+        let b = waits.listen("tok-1", "iam-other").unwrap();
         // Both signal before the caller has even entered its async wait.
         waits.wake("iam-abcde");
         waits.wake("iam-abcde");
@@ -499,6 +606,118 @@ mod tests {
         waits.wake("iam-other");
         assert!(ready(&b));
         drop((a, b));
-        assert!(waits.0.lock().unwrap().is_empty());
+        let state = waits.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.by_actor.is_empty());
+        assert!(state.by_token.is_empty());
+    }
+
+    #[test]
+    fn wait_limits_isolate_actors_tokens_and_release_on_drop() {
+        let waits = Waits::with_limits(WaitLimits {
+            per_actor: 2,
+            per_token: 3,
+            global: 4,
+        });
+        let a1 = waits.listen("tok-1", "iam-a").unwrap();
+        let a2 = waits.listen("tok-1", "iam-a").unwrap();
+        // Per-actor cap reached for iam-a; iam-b on same token still succeeds.
+        let err = waits.listen("tok-1", "iam-a").err().unwrap();
+        assert_eq!((err.0, err.1), (429, "busy"));
+        let b1 = waits.listen("tok-1", "iam-b").unwrap();
+        // Per-token cap (3) reached for tok-1; tok-2 still succeeds.
+        assert_eq!(waits.listen("tok-1", "iam-b").err().unwrap().0, 429);
+        let c1 = waits.listen("tok-2", "iam-c").unwrap();
+        // Global cap (4) reached.
+        assert_eq!(waits.listen("tok-3", "iam-d").err().unwrap().0, 429);
+        // Dropping releases capacity.
+        drop(a1);
+        let a3 = waits.listen("tok-1", "iam-a").unwrap();
+        drop((a2, a3, b1, c1));
+        let state = waits.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.by_actor.is_empty());
+        assert!(state.by_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shell_permit_survives_handler_cancellation_until_worker_finishes() {
+        let shells = Arc::new(Semaphore::new(1));
+        let dispatch = Arc::new(Semaphore::new(3));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        // 1. Cancellation after blocking handoff keeps the shell permit held until work ends.
+        let (s1, d1, e1, r1) = (
+            shells.clone(),
+            dispatch.clone(),
+            entered.clone(),
+            release.clone(),
+        );
+        let handler = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s1, true).await.unwrap();
+            run_admitted(&d1, &mut shell, move || {
+                e1.wait();
+                r1.wait();
+            })
+            .await
+            .unwrap();
+        });
+
+        // Wait until the blocking worker owns both permits.
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        assert_eq!(shells.available_permits(), 0);
+        assert_eq!(dispatch.available_permits(), 2);
+
+        // Cancel the HTTP handler future while the blocking script is still running.
+        handler.abort();
+        let _ = handler.await;
+
+        // Both permits stay held by the detached worker; queued shell work cannot bypass it.
+        assert_eq!(shells.available_permits(), 0);
+        assert_eq!(dispatch.available_permits(), 2);
+
+        let (s2, d2) = (shells.clone(), dispatch.clone());
+        let queued = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s2, true).await.unwrap();
+            run_admitted(&d2, &mut shell, || 7usize).await.unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        assert_eq!(dispatch.available_permits(), 2);
+
+        // Unrelated non-shell work still runs immediately on the remaining dispatch permits.
+        assert_eq!(
+            run_admitted(&dispatch, &mut None, || 42usize)
+                .await
+                .unwrap(),
+            42
+        );
+
+        // Release the blocked worker; queued shell now runs and all permits return.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        assert_eq!(queued.await.unwrap(), 7);
+        assert_eq!(shells.available_permits(), 1);
+        assert_eq!(dispatch.available_permits(), 3);
+
+        // 2. Cancellation before blocking handoff (waiting on dispatch) releases shell promptly.
+        let held = dispatch.clone().acquire_many_owned(3).await.unwrap();
+        let (s3, d3) = (shells.clone(), dispatch.clone());
+        let waiting = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s3, true).await.unwrap();
+            run_admitted(&d3, &mut shell, || ()).await.unwrap();
+        });
+        while shells.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(shells.available_permits(), 1);
+        drop(held);
+        assert_eq!(dispatch.available_permits(), 3);
     }
 }

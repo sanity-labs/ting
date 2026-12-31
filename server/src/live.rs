@@ -9,11 +9,175 @@ use axum::{
 };
 use query::{Page, Query};
 use serde::Deserialize;
-use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::collections::{BTreeMap as Map, BTreeSet as Set, HashMap};
+use std::hash::Hash;
 use tokio::{
     sync::broadcast,
     time::{sleep, timeout},
 };
+
+const MAX_LIVE_PER_CLIENT: usize = 32;
+const MAX_LIVE_PER_TOKEN: usize = 1024;
+const MAX_LIVE_GLOBAL: usize = 4096;
+const MAX_LIVE_PENDING: usize = 64;
+
+#[derive(Clone, Copy)]
+pub struct LiveLimits {
+    pub per_client: usize,
+    pub per_token: usize,
+    pub global: usize,
+    pub pending: usize,
+}
+impl Default for LiveLimits {
+    fn default() -> Self {
+        Self {
+            per_client: MAX_LIVE_PER_CLIENT,
+            per_token: MAX_LIVE_PER_TOKEN,
+            global: MAX_LIVE_GLOBAL,
+            pending: MAX_LIVE_PENDING,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Client {
+    Actor(String),
+    Anonymous(String),
+}
+
+#[derive(Default)]
+struct LiveState {
+    total: usize,
+    pending: usize,
+    by_token: HashMap<String, usize>,
+    by_client: HashMap<Client, usize>,
+}
+
+fn dec_map<K: Eq + Hash>(map: &mut HashMap<K, usize>, key: &K) {
+    if let Some(n) = map.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
+}
+
+fn live_busy() -> Error {
+    Error(
+        429,
+        "busy",
+        "Too many live connections. Retry shortly.".into(),
+    )
+}
+
+#[derive(Clone)]
+pub struct Connections {
+    state: Arc<Mutex<LiveState>>,
+    limits: LiveLimits,
+}
+impl Default for Connections {
+    fn default() -> Self {
+        Self::with_limits(LiveLimits::default())
+    }
+}
+
+enum GuardState {
+    Pending,
+    Authenticated { token: String, client: Client },
+}
+
+pub(crate) struct Guard {
+    connections: Connections,
+    state: GuardState,
+}
+
+impl Connections {
+    pub fn with_limits(limits: LiveLimits) -> Self {
+        Self {
+            state: Default::default(),
+            limits,
+        }
+    }
+
+    pub(crate) fn acquire_pending(&self) -> Result<Guard> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        if s.pending >= self.limits.pending || s.total >= self.limits.global {
+            return Err(live_busy());
+        }
+        s.pending += 1;
+        s.total += 1;
+        Ok(Guard {
+            connections: self.clone(),
+            state: GuardState::Pending,
+        })
+    }
+
+    pub(crate) fn acquire(&self, token: String, client: Client) -> Result<Guard> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        if s.total >= self.limits.global
+            || s.by_token.get(&token).copied().unwrap_or(0) >= self.limits.per_token
+            || s.by_client.get(&client).copied().unwrap_or(0) >= self.limits.per_client
+        {
+            return Err(live_busy());
+        }
+        s.total += 1;
+        *s.by_token.entry(token.clone()).or_default() += 1;
+        *s.by_client.entry(client.clone()).or_default() += 1;
+        Ok(Guard {
+            connections: self.clone(),
+            state: GuardState::Authenticated { token, client },
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let s = self.state.lock().unwrap();
+        (s.total, s.pending)
+    }
+}
+
+impl Guard {
+    fn authenticate(&mut self, token: String, client: Client) -> Result<()> {
+        let mut s = self.connections.state.lock().map_err(|_| unavailable())?;
+        debug_assert!(matches!(self.state, GuardState::Pending));
+        // `total` already accounts for this upgraded socket.
+        if s.by_token.get(&token).copied().unwrap_or(0) >= self.connections.limits.per_token
+            || s.by_client.get(&client).copied().unwrap_or(0) >= self.connections.limits.per_client
+        {
+            return Err(live_busy());
+        }
+        s.pending -= 1;
+        *s.by_token.entry(token.clone()).or_default() += 1;
+        *s.by_client.entry(client.clone()).or_default() += 1;
+        self.state = GuardState::Authenticated { token, client };
+        Ok(())
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.connections.state.lock() {
+            s.total -= 1;
+            match &self.state {
+                GuardState::Pending => s.pending -= 1,
+                GuardState::Authenticated { token, client } => {
+                    dec_map(&mut s.by_token, token);
+                    dec_map(&mut s.by_client, client);
+                }
+            }
+        }
+    }
+}
+
+fn authenticate(app: &App, req: &api::Call) -> Result<(String, Client)> {
+    let db = app.db()?;
+    let token = auth::user(&db, req)?;
+    let client = match sessions::optional(&db, req)? {
+        Some(actor) => Client::Actor(actor),
+        None => Client::Anonymous(token.clone()),
+    };
+    Ok((token, client))
+}
 
 #[derive(Clone)]
 pub struct Signals(broadcast::Sender<Option<String>>);
@@ -51,7 +215,7 @@ pub async fn upgrade(
     if uri.query().is_some() {
         return Err(invalid("Use Authorization or a first login frame"));
     }
-    let req = if headers.contains_key("authorization") {
+    let (req, mut guard) = if headers.contains_key("authorization") {
         let req = api::parse(
             &app,
             Method::GET,
@@ -60,16 +224,17 @@ pub async fn upgrade(
             Map::new(),
             &[],
         )?;
-        auth::user(&*app.db()?, &req)?;
-        Some(req)
+        let (token, client) = authenticate(&app, &req)?;
+        let guard = app.live_connections.acquire(token, client)?;
+        (Some(req), guard)
     } else {
-        None
+        (None, app.live_connections.acquire_pending()?)
     };
     Ok(ws
         .max_message_size(128 * 1024)
         .max_frame_size(128 * 1024)
         .on_upgrade(move |mut socket| async move {
-            if let Err(e) = run(&app, &mut socket, req, headers, uri).await {
+            if let Err(e) = run(&app, &mut socket, req, &mut guard, headers, uri).await {
                 let _ = send(&mut socket, json!({"error":e.1,"message":e.2})).await;
             }
             // 1012 Service Restart tells clients to reconnect to the next process.
@@ -78,6 +243,7 @@ pub async fn upgrade(
                 reason: "Server restarting".into(),
             });
             let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(frame))).await;
+            drop(guard);
         }))
 }
 
@@ -372,10 +538,10 @@ async fn run(
     app: &App,
     ws: &mut WebSocket,
     req: Option<api::Call>,
+    guard: &mut Guard,
     mut headers: HeaderMap,
     uri: Uri,
 ) -> Result<()> {
-    let mut rx = app.live.0.subscribe();
     let req = if let Some(req) = req {
         req
     } else {
@@ -406,9 +572,11 @@ async fn run(
             );
         }
         let req = api::parse(app, Method::GET, uri, headers, Map::new(), &[])?;
-        auth::user(&*app.db()?, &req)?;
+        let (token, client) = authenticate(app, &req)?;
+        guard.authenticate(token, client)?;
         req
     };
+    let mut rx = app.live.0.subscribe();
     let req = Arc::new(req);
     // Live sockets end at shutdown; clients reconnect and catch up from SQLite.
     let Some(_guard) = app.shutdown.guard() else {
@@ -486,5 +654,72 @@ async fn run(
         for packet in packets {
             send(ws, packet).await?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_connection_limits_isolate_clients_tokens_and_release_on_drop() {
+        let conns = Connections::with_limits(LiveLimits {
+            per_client: 2,
+            per_token: 3,
+            global: 4,
+            pending: 2,
+        });
+        let a1 = conns
+            .acquire("tok-1".into(), Client::Actor("iam-a".into()))
+            .unwrap();
+        let a2 = conns
+            .acquire("tok-1".into(), Client::Actor("iam-a".into()))
+            .unwrap();
+        // Per-client limit reached for iam-a; iam-b on the same token still connects.
+        let err = conns
+            .acquire("tok-1".into(), Client::Actor("iam-a".into()))
+            .err()
+            .unwrap();
+        assert_eq!((err.0, err.1), (429, "busy"));
+        let b1 = conns
+            .acquire("tok-1".into(), Client::Actor("iam-b".into()))
+            .unwrap();
+        // Per-token limit (3) reached for tok-1; tok-2 still connects up to global (4).
+        let err = conns
+            .acquire("tok-1".into(), Client::Actor("iam-b".into()))
+            .err()
+            .unwrap();
+        assert_eq!((err.0, err.1), (429, "busy"));
+        let c1 = conns
+            .acquire("tok-2".into(), Client::Anonymous("tok-2".into()))
+            .unwrap();
+        // Global limit (4) reached; even pending upgrade is refused.
+        assert_eq!(conns.acquire_pending().err().unwrap().0, 429);
+
+        // Release one slot from tok-1 and test pending -> authenticated promotion + refusal.
+        drop(a1);
+        let mut p1 = conns.acquire_pending().unwrap();
+        // Promoting p1 into tok-1 fails because tok-1 is at 2 (wait: tok-1 has a2, b1 = 2, so iam-a has 1 -> succeeds!).
+        p1.authenticate("tok-1".into(), Client::Actor("iam-a".into()))
+            .unwrap();
+        // Now tok-1 is back at 3 (a2, b1, p1), global at 4. Drop b1 and test refused promotion.
+        drop(b1);
+        let mut p2 = conns.acquire_pending().unwrap();
+        // iam-a already has 2 (a2, p1), so promoting p2 as iam-a fails with 429 busy.
+        assert_eq!(
+            p2.authenticate("tok-1".into(), Client::Actor("iam-a".into()))
+                .unwrap_err()
+                .0,
+            429
+        );
+        // Dropping p2 releases the pending and global counts cleanly.
+        drop(p2);
+        drop((a2, c1, p1));
+
+        let s = conns.state.lock().unwrap();
+        assert_eq!(s.total, 0);
+        assert_eq!(s.pending, 0);
+        assert!(s.by_token.is_empty());
+        assert!(s.by_client.is_empty());
     }
 }

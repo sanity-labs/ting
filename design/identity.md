@@ -80,7 +80,7 @@ Use a fixed [HTTP Message Signatures](https://www.rfc-editor.org/rfc/rfc9421.htm
 
 ### Replay protection
 
-One `tingd` process owns the data directory. All its workers share a [bounded nonce cache](../server/src/identity.rs) in memory. After verifying the signature and token, atomically check and reserve the nonce through the last valid second of the proof (`created + 60`). A duplicate request gets HTTP 403. Waking a long poll or refreshing a live subscription continues the original request. The daemon periodically removes expired entries and returns HTTP 503 at capacity instead of evicting live entries.
+One `tingd` process owns the data directory. All its workers share a [bounded nonce cache](../server/src/identity.rs) in memory. After verifying the signature and token, atomically check and reserve the nonce through the last valid second of the proof (`created + 60`). A duplicate request gets HTTP 403. Waking a long poll or refreshing a live subscription continues the original request. The daemon enforces per-key (25,000, or per restricted token when its identity is absent or fixed), per-token (250,000) and global (1,000,000) limits, clearing expired entries periodically and on demand without ever evicting live entries. Per-key and per-token refusals return HTTP 429 `busy`; global capacity returns HTTP 503.
 
 We accept that a restart clears this cache. A captured request with a still-valid timestamp, credential and identity can execute again after restart. Restarting never extends the signed deadline or reopens a closed identity. Operations that need durable deduplication must provide it separately. See the [storage measurements](../research/identity-performance.md).
 

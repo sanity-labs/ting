@@ -6,26 +6,148 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_NONCES: usize = 1_000_000;
+const MAX_NONCES_PER_TOKEN: usize = 250_000;
+const MAX_NONCES_PER_KEY: usize = 25_000;
+
+#[derive(Clone, Copy)]
+pub struct NonceLimits {
+    pub per_key: usize,
+    pub per_token: usize,
+    pub global: usize,
+}
+impl Default for NonceLimits {
+    fn default() -> Self {
+        Self {
+            per_key: MAX_NONCES_PER_KEY,
+            per_token: MAX_NONCES_PER_TOKEN,
+            global: MAX_NONCES,
+        }
+    }
+}
+
+struct NonceEntry {
+    expires: u64,
+    token: [u8; 16],
+    key: [u8; 16],
+}
+
+fn tag(prefix: &[u8], value: &[u8]) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(prefix);
+    h.update(value);
+    h.finalize()[..16].try_into().unwrap()
+}
+
+fn dec(counts: &mut HashMap<[u8; 16], usize>, key: [u8; 16]) {
+    if let Some(n) = counts.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(&key);
+        }
+    }
+}
+
+fn nonce_busy() -> Error {
+    Error(
+        429,
+        "busy",
+        "Too many recent signed requests. Retry shortly.".into(),
+    )
+}
 
 // One cache per daemon. A restart forgets nonces but never extends proof validity.
-#[derive(Default)]
-pub struct Nonces(HashMap<[u8; 16], u64>);
+pub struct Nonces {
+    entries: HashMap<[u8; 16], NonceEntry>,
+    by_token: HashMap<[u8; 16], usize>,
+    by_key: HashMap<[u8; 16], usize>,
+    // Lower bound on all live entry expirations; prevents repeated O(n) scans within one second.
+    next_expiry: u64,
+    limits: NonceLimits,
+}
+
+impl Default for Nonces {
+    fn default() -> Self {
+        Self::with_limits(NonceLimits::default())
+    }
+}
 
 impl Nonces {
-    fn reserve(&mut self, nonce: [u8; 16], expires: u64, at: u64, limit: usize) -> Result<()> {
-        if expires < at || self.0.get(&nonce).is_some_and(|&until| until >= at) {
+    pub fn with_limits(limits: NonceLimits) -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_token: HashMap::new(),
+            by_key: HashMap::new(),
+            next_expiry: u64::MAX,
+            limits,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        nonce: [u8; 16],
+        token: [u8; 16],
+        key: [u8; 16],
+        expires: u64,
+        at: u64,
+    ) -> Result<()> {
+        if expires < at {
             return Err(proof_error());
         }
-        // Never evict live entries to make room for a new request.
-        if self.0.len() >= limit {
-            return Err(unavailable());
+        if let Some(existing) = self.entries.get(&nonce) {
+            if existing.expires >= at {
+                return Err(proof_error());
+            }
+            let old = self.entries.remove(&nonce).unwrap();
+            dec(&mut self.by_token, old.token);
+            dec(&mut self.by_key, old.key);
         }
-        self.0.insert(nonce, expires);
+        let limits = self.limits;
+        let key_full = |s: &Self| s.by_key.get(&key).copied().unwrap_or(0) >= limits.per_key;
+        let token_full =
+            |s: &Self| s.by_token.get(&token).copied().unwrap_or(0) >= limits.per_token;
+        let global_full = |s: &Self| s.entries.len() >= limits.global;
+        if key_full(self) || token_full(self) || global_full(self) {
+            // Reclaim expired entries on demand, but never evict live ones.
+            self.expire(at);
+            if key_full(self) || token_full(self) {
+                return Err(nonce_busy());
+            }
+            if global_full(self) {
+                return Err(unavailable());
+            }
+        }
+        self.entries.insert(
+            nonce,
+            NonceEntry {
+                expires,
+                token,
+                key,
+            },
+        );
+        *self.by_token.entry(token).or_default() += 1;
+        *self.by_key.entry(key).or_default() += 1;
+        self.next_expiry = self.next_expiry.min(expires);
         Ok(())
     }
 
     pub fn expire(&mut self, at: u64) {
-        self.0.retain(|_, until| *until >= at);
+        if at <= self.next_expiry {
+            return;
+        }
+        let by_token = &mut self.by_token;
+        let by_key = &mut self.by_key;
+        let mut next = u64::MAX;
+        self.entries.retain(|_, entry| {
+            if entry.expires >= at {
+                next = next.min(entry.expires);
+                true
+            } else {
+                dec(by_token, entry.token);
+                dec(by_key, entry.key);
+                false
+            }
+        });
+        self.next_expiry = next;
     }
 }
 
@@ -34,21 +156,23 @@ impl Nonces {
 pub struct Proof {
     nonces: Arc<Mutex<Nonces>>,
     pub(super) keys: String,
+    key_id: [u8; 16],
     nonce: [u8; 16],
     expires: u64,
     admitted: AtomicBool,
 }
 impl Proof {
     // auth::user holds the registry lock across first admission for this request.
-    pub fn admit(&self) -> Result<()> {
+    pub fn admit(&self, token_id: &str) -> Result<()> {
         if self.admitted.load(Ordering::Relaxed) {
             return Ok(());
         }
         self.nonces.lock().map_err(|_| unavailable())?.reserve(
             self.nonce,
+            tag(b"token:", token_id.as_bytes()),
+            self.key_id,
             self.expires,
             now() as u64 / 1000,
-            MAX_NONCES,
         )?;
         self.admitted.store(true, Ordering::Relaxed);
         Ok(())
@@ -106,9 +230,16 @@ pub fn verify(
     let time = now() as u64 / 1000;
     let (expires, nonce) = request.verify(get, time).ok_or_else(proof_error)?;
     let keys = get("x-ting-keys").ok_or_else(proof_error)?;
+    // A restricted token that cannot choose arbitrary identities shares one per-caller bucket
+    // so it cannot bypass its per-key quota by signing non-actor routes with throwaway keys.
+    let key_id = match req.auth.fingerprint {
+        Some(fp) if req.auth.policy.identity.as_deref() != Some("*") => tag(b"restricted:", &fp),
+        _ => tag(b"keys:", keys.as_bytes()),
+    };
     Ok(Some(Arc::new(Proof {
         nonces: app.nonces.clone(),
         keys: keys.into(),
+        key_id,
         nonce: u128::from_str_radix(nonce, 16)
             .map_err(|_| proof_error())?
             .to_be_bytes(),
@@ -250,16 +381,76 @@ mod tests {
 
     #[test]
     fn nonce_expiration_is_inclusive_and_capacity_preserves_live_entries() {
-        let mut seen = Nonces::default();
+        let mut seen = Nonces::with_limits(NonceLimits {
+            per_key: 2,
+            per_token: 2,
+            global: 1,
+        });
         let a = [1; 16];
         let b = [2; 16];
-        seen.reserve(a, 60, 0, 1).unwrap();
+        let t1 = tag(b"token:", b"tok-1");
+        let t2 = tag(b"token:", b"tok-2");
+        let k1 = tag(b"keys:", b"key-1");
+        let k2 = tag(b"keys:", b"key-2");
+        seen.reserve(a, t1, k1, 60, 0).unwrap();
         seen.expire(60);
-        assert_eq!(seen.reserve(a, 90, 60, 1).unwrap_err().0, 403);
-        assert_eq!(seen.reserve(b, 90, 60, 1).unwrap_err().0, 503);
-        assert_eq!(seen.reserve(a, 90, 60, 1).unwrap_err().0, 403);
-        seen.expire(61);
-        assert_eq!(seen.reserve(a, 60, 61, 1).unwrap_err().0, 403);
-        seen.reserve(b, 90, 61, 1).unwrap();
+        // Inclusive expiry: still live at t=60, so replay is 403 and global cap is 503.
+        assert_eq!(seen.reserve(a, t1, k1, 90, 60).unwrap_err().0, 403);
+        assert_eq!(seen.reserve(b, t2, k2, 90, 60).unwrap_err().0, 503);
+        assert_eq!(seen.reserve(a, t1, k1, 90, 60).unwrap_err().0, 403);
+        // On-demand expiry at t=61 reclaims the expired entry without calling expire() first.
+        assert_eq!(seen.reserve(a, t1, k1, 60, 61).unwrap_err().0, 403);
+        seen.reserve(b, t2, k2, 90, 61).unwrap();
+        assert_eq!(seen.entries.len(), 1);
+        assert_eq!(seen.by_token.get(&t1), None);
+        assert_eq!(seen.by_token.get(&t2), Some(&1));
+    }
+
+    #[test]
+    fn nonce_quotas_isolate_keys_and_tokens_without_evicting_live_entries() {
+        let mut seen = Nonces::with_limits(NonceLimits {
+            per_key: 2,
+            per_token: 3,
+            global: 5,
+        });
+        let t1 = tag(b"token:", b"tok-1");
+        let t2 = tag(b"token:", b"tok-2");
+        let k1 = tag(b"keys:", b"key-1");
+        let k2 = tag(b"keys:", b"key-2");
+        let k3 = tag(b"keys:", b"key-3");
+
+        // Key k1 fills its per-key quota (2).
+        seen.reserve([1; 16], t1, k1, 60, 10).unwrap();
+        seen.reserve([2; 16], t1, k1, 60, 10).unwrap();
+        let err = seen.reserve([3; 16], t1, k1, 60, 10).unwrap_err();
+        assert_eq!((err.0, err.1), (429, "busy"));
+        // Live entries are never evicted: replaying [1; 16] still returns 403.
+        assert_eq!(seen.reserve([1; 16], t1, k1, 90, 10).unwrap_err().0, 403);
+
+        // Teammate k2 on the SAME token t1 still gets served up to per_token (3).
+        seen.reserve([4; 16], t1, k2, 60, 10).unwrap();
+        // Now token t1 is at per_token (3); another key k2 cannot exceed t1's budget.
+        let err = seen.reserve([5; 16], t1, k2, 60, 10).unwrap_err();
+        assert_eq!((err.0, err.1), (429, "busy"));
+
+        // Different token t2 still gets served cleanly.
+        seen.reserve([6; 16], t2, k3, 70, 10).unwrap();
+        seen.reserve([7; 16], t2, k3, 70, 10).unwrap();
+
+        // At t=61, t1's entries expired while t2's (expires=70) remain live.
+        // On-demand expiry frees t1's slots while keeping t2's live nonces protected!
+        seen.reserve([8; 16], t1, k1, 120, 61).unwrap();
+        assert_eq!(seen.reserve([6; 16], t2, k3, 120, 61).unwrap_err().0, 403);
+        assert_eq!(seen.by_token.get(&t1), Some(&1));
+        assert_eq!(seen.by_key.get(&k1), Some(&1));
+        assert_eq!(seen.by_key.get(&k2), None);
+        assert_eq!(seen.by_token.get(&t2), Some(&2));
+
+        // After everything expires, all tracking maps are completely empty.
+        seen.expire(121);
+        assert!(seen.entries.is_empty());
+        assert!(seen.by_token.is_empty());
+        assert!(seen.by_key.is_empty());
+        assert_eq!(seen.next_expiry, u64::MAX);
     }
 }

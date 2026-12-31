@@ -306,7 +306,7 @@ Bound concurrency per automation and per ting to protect the shared worker pool.
 
 An authorized operator can inspect `status`, trace the chain, fix or disable the relevant automation and explicitly start the engine. The engine stays stopped until then. Prefer conditional writes, transition signals and idempotent stage keys so stable inputs settle without another event. Deduplicating one source event alone cannot stop a handler that keeps generating fresh events.
 
-Initial ceilings are 12 levels, 128 invocations per root and 600 attempts per rolling minute per ting. A large import can exceed the rate budget. Pause first and reconcile in batches. The scheduler admits one invocation per automation, two per ting and two to eight globally according to host parallelism. Manual executions have a separate eight-slot admission limit before HTTP dispatch. See the [parallelism benchmark](../tests/automation_benchmark.py).
+Initial ceilings are 12 levels, 128 invocations per root and 600 attempts per rolling minute per ting. A large import can exceed the rate budget. Pause first and reconcile in batches. The scheduler admits one invocation per automation, two per ting and two to eight globally according to host parallelism. Manual executions and synchronous `automation test` runs share a separate eight-slot admission limit before HTTP dispatch. See the [parallelism benchmark](../tests/automation_benchmark.py).
 
 ## Acceptance scenarios
 

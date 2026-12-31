@@ -7,7 +7,7 @@ pub fn denied() -> Error {
 pub fn user(db: &Connection, req: &api::Call) -> Result<String> {
     let id = user_token(db, req)?;
     if let Some(proof) = &req.proof {
-        proof.admit()?
+        proof.admit(&id)?
     }
     Ok(id)
 }

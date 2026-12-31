@@ -51,7 +51,7 @@ Apply each `{generation,ting?,changes}` batch together. Each change carries
 `id`. An unchanged result is silent. Generation is an optional integer echoed
 for the active set. Process frames in order. Drop a view on `closed:true`,
 inspect `error` and `message`. Malformed edits return a top-level error.
-Reopen on disconnect. Up to 64 views, 128 KiB per incoming frame, 32 MiB of retained rows.
+Reopen on disconnect. Up to 64 views, 128 KiB per incoming frame, 32 MiB of retained rows, and up to 32 live sockets per actor (or anonymous token reader), 1,024 per user token, 4,096 globally and 64 pending login upgrades (`busy` when full).
 Narrow large queries. A response batch for one ting can hold 32 MiB.
 
 ## Query fields

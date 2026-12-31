@@ -132,7 +132,11 @@ A bounded in-memory broadcast carries registry and ting wakeups. Each socket
 coalesces for 10 ms and groups affected views by source. A lagged receiver
 refreshes from durable state. Each ting group shares one reader transaction.
 The first implementation compares bounded state windows per socket. Repeated
-queries across sockets can be shared later if measurement warrants it.
+queries across sockets can be shared later if measurement warrants it. Live
+sockets are capped at 32 per enrolled actor (or anonymous reader per token),
+1,024 per user token, 4,096 globally and 64 pending pre-login upgrades,
+returning `busy` (HTTP 429 or an error frame before close) when full. Long-poll
+waiters are capped at 16 per actor, 2,048 per user token and 8,192 globally.
 
 The registry owns presence and saved joins. Activity means committed messages,
 workflow transitions and resource operations. There is no in-flight operation
