@@ -11,7 +11,7 @@ code 2. Global options such as `--identity` work with bare `ting`; if
 `ting --help` without entering the alternate screen. The only write it offers is sending messages. It never edits
 files, changes workflows, manages subscriptions or moves the feed read mark.
 
-It follows the visual language of [Spinor's TUI](https://github.com/sanity-labs/spinor/blob/main/design/tui-design.md):
+It follows the visual language of Spinor's TUI:
 background-filled panels instead of borders, dim secondary text, state as a
 glyph plus words, and a single status line. Colors come from one fixed truecolor
 palette per light or dark theme.
@@ -19,7 +19,7 @@ palette per light or dark theme.
 ## Screen
 
 ```
- release-review  Release review                                 3 online · Simen
+ release-review  Release review                                 3 online · Ada  
  ▾ design             ✉ 4  ◐ 2  │ /design/review.md                 Chat   File
    ▸ api              ✉ 1       │ ◐ in progress · Luca · Check the examples
  › review.md          ✉ 12 ◐    │

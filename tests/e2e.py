@@ -2332,7 +2332,7 @@ PY""")
         self.assertEqual(out.read_text(), "x\n")
         feed = self.text("feed", actor="a")
         self.assertIn("No deliveries yet", feed.stderr)
-        # workflow update prints one row, not two (FB-0015 regression guard).
+        # workflow update prints one row, not two.
         work = self.call("workflow", "create", "/task", "--in", "second", "--assign", "me", actor="a", data="body")
         update = self.text("workflow", "update", work["id"], "--in", "second", "--description", "again", actor="a")
         self.assertEqual(update.returncode, 0, update.stderr)
@@ -2534,7 +2534,7 @@ PY""")
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='workflow.updated' AND tldr LIKE '%identity closed%'").fetchone()[0], 1)
 
     def test_identity_grants(self):
-        identity = "cottn:agent:1234"
+        identity = "acme:agent:1234"
         token = self.restrict(
             identity=identity, name="Luca", description="Monitor", tings=[self.ting_id]
         )

@@ -232,9 +232,9 @@ Run `ting iam` to inspect the selected identity. Pass fields to update it. All k
 Use a regular user token to provision subscriptions. Launch a worker under the same identity with a restricted credential.
 
 ```sh
-ting --identity cottn:agent:1234 join t-12345 --name Luca
-ting --identity cottn:agent:1234 feed subscribe t-12345:/alerts
-ting restricted --identity cottn:agent:1234 --name Luca \
+ting --identity acme:agent:1234 join t-12345 --name Luca
+ting --identity acme:agent:1234 feed subscribe t-12345:/alerts
+ting restricted --identity acme:agent:1234 --name Luca \
   --ting subscribed --action resource.read --users iam-7h2k9 \
   --action message.send --expires 24h -- claude
 ```
@@ -394,3 +394,7 @@ For a local preview, use the `dist` version in [dist-workspace.toml](dist-worksp
 and run `dist plan`. Run `dist generate` after changing release configuration
 and commit the generated workflow. To test all four builds without publishing,
 run the Release workflow on GitHub with its default `dry-run` input.
+
+## License
+
+Ting is licensed under the [Apache License 2.0](LICENSE).
