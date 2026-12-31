@@ -9,6 +9,20 @@ mod tasks;
 pub(crate) use tasks::status;
 
 const MINUTE: i64 = 60_000;
+
+fn cooldown_ms() -> i64 {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Some(ms) = std::env::var("TING_TEST_BRIEF_COOLDOWN_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+        {
+            return ms.min(MINUTE);
+        }
+    }
+    MINUTE
+}
 type Epochs = BTreeMap<String, String>;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -47,9 +61,6 @@ pub(crate) fn seed_from_resume(value: &Value) -> Result<String> {
         serde_json::from_value(value.clone()).map_err(|_| invalid("Invalid brief_resume"))?;
     if resume.v != 1 {
         return Err(invalid("Unsupported brief_resume version"));
-    }
-    if resume.joined.len() > 1000 {
-        return Err(invalid("Too many brief_resume entries"));
     }
     for (ting_id, epoch) in &resume.joined {
         if !valid(ting_id, "t-", 5)
@@ -107,16 +118,11 @@ impl Schedule {
         Ok(())
     }
     fn confirm(&mut self, through: i64, at: i64) -> Result<()> {
-        let reoffered = self
-            .offer
-            .as_ref()
-            .and_then(|v| v["reoffered"].as_bool())
-            .unwrap_or(false);
         if self.offer.as_ref().and_then(|v| v["through"].as_i64()) != Some(through) {
             return Err(conflict("Confirm the exact end of the offered brief"));
         }
         self.clock = Clock {
-            cooldown: if reoffered { 0 } else { at + MINUTE },
+            cooldown: at + cooldown_ms(),
             inspected: through,
             ..Default::default()
         };
@@ -438,7 +444,33 @@ mod tests {
             assert!(seed_from_resume(&bad).is_err(), "expected error for {bad}");
         }
 
-        // Confirming a re-offered range requires the exact bound and does not start cooldown.
+        // Round-trip >1,000 joined epochs without an asymmetric cap rejecting valid continuations.
+        let mut many = Epochs::new();
+        for i in 0..1205u32 {
+            let mut n = i;
+            let mut suffix = [b'a'; 5];
+            for ch in suffix.iter_mut().rev() {
+                let d = (n % 36) as u8;
+                *ch = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+                n /= 36;
+            }
+            let ting_id = format!("t-{}", std::str::from_utf8(&suffix).unwrap());
+            many.insert(ting_id, format!("ep{i:04}"));
+        }
+        let large_resume = BriefResume {
+            v: 1,
+            joined: many.clone(),
+            once: false,
+            through: Some(99),
+        };
+        let large_val = serde_json::to_value(&large_resume).unwrap();
+        let large_seed = seed_from_resume(&large_val).unwrap();
+        let large_sched: Schedule = serde_json::from_str(&large_seed).unwrap();
+        assert_eq!(large_sched.joined.as_ref().map(BTreeMap::len), Some(1205));
+        assert_eq!(large_sched.reconcile_through, Some(99));
+
+        // First acceptance of a re-offered range requires the exact bound and begins
+        // ordinary cooldown (duplicate confirmations return early in advance() before confirm()).
         let mut s = Schedule {
             offer: Some(json!({"through": 42, "reoffered": true})),
             ..Default::default()
@@ -446,7 +478,7 @@ mod tests {
         assert!(s.confirm(41, 10_000).is_err());
         assert!(s.confirm(43, 10_000).is_err());
         s.confirm(42, 10_000).unwrap();
-        assert_eq!(s.clock.cooldown, 0);
+        assert_eq!(s.clock.cooldown, 10_000 + MINUTE);
         assert_eq!(s.clock.inspected, 42);
         assert!(s.offer.is_none());
     }
