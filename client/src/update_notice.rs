@@ -10,7 +10,7 @@ use crate::cli::{Cli, Cmd};
 use crate::self_update;
 use axoupdater::Version;
 use std::env;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -134,16 +134,16 @@ fn try_claim_daily_check(expected_path: &Path, now_secs: u64) -> bool {
         return false;
     };
     let state_path = dir.join(CHECK_STATE_FILENAME);
-    let Ok(mut file) = open_state_file(&state_path) else {
+    let Ok(file) = open_state_file(&state_path) else {
         return false;
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return false;
     }
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock | TryLockError::Error(_)) => return false,
-    }
+    let Ok(mut lock) = crate::self_update::FileLock::try_acquire(file) else {
+        return false;
+    };
+    let file = lock.file();
 
     let mut buf = [0u8; 64];
     let Ok(n) = file.read(&mut buf) else {

@@ -12,9 +12,24 @@ struct Transfer<'a> {
     url: String,
 }
 impl<'a> Transfer<'a> {
-    fn start(client: &'a Client, ting_id: &str, body: Value) -> Result<(Self, Value)> {
+    fn start(
+        client: &'a Client,
+        ting_id: &str,
+        body: Value,
+        check_hint: &str,
+    ) -> Result<(Self, Value)> {
         let url = format!("tings/{ting_id}/transfers");
-        let v = client.call("POST", &url, body)?;
+        let body_str = body.to_string();
+        let v = client.call_write(
+            "POST",
+            &url,
+            Some(&body_str),
+            None,
+            retry::ReplayClass::ProvenPreSendOnly,
+            "start transfer",
+            check_hint,
+            retry::ResponseValidation::always(&retry::require_transfer_start_receipt),
+        )?;
         let id = part(v["id"].as_str().context("Missing transfer ID")?)?;
         Ok((
             Self {
@@ -38,21 +53,53 @@ impl<'a> Transfer<'a> {
     }
     fn commit(mut self, size: u64, digests: &[String]) -> Result<Value> {
         let id = key();
-        let send = || {
-            self.client.send(
-                &format!("{}/commit", self.url),
-                json!({"size":size,"digests":digests}),
-                &id,
-            )
-        };
-        let result = match send() {
-            Err(e) if !e.is::<http::HttpError>() => send(),
-            result => result,
-        };
-        if result.is_ok() {
-            self.url.clear();
+        let body = json!({"size": size, "digests": digests}).to_string();
+        let result = self.client.execute_json_with_policy(
+            "POST",
+            &format!("{}/commit", self.url),
+            Some(&body),
+            Some(&id),
+            retry::ReplayClass::KeyedWrite,
+            None,
+            retry::ResponseValidation::always(&retry::require_commit_receipt),
+        );
+        match result {
+            Ok(v) => {
+                self.url.clear();
+                Ok(v)
+            }
+            Err(fail) => {
+                let missing_staging = matches!(
+                    &fail.error,
+                    retry::ExchangeError::Http(h)
+                        if h.code == 404 && h.recognized && h.kind == "not_found"
+                );
+                if missing_staging {
+                    self.url.clear();
+                    if fail.may_have_committed {
+                        return Err(retry::OutcomeUnknown::new(
+                            "commit transfer",
+                            fail.error.to_string(),
+                            "Staging is no longer present on the server, but an earlier commit attempt may have succeeded. Inspect the destination before copying again.",
+                        )
+                        .into());
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Transfer interrupted: server staging is no longer available ({}). Restart the copy with a fresh source.",
+                        fail.error
+                    ));
+                }
+                if fail.may_have_committed {
+                    return Err(retry::OutcomeUnknown::new(
+                        "commit transfer",
+                        fail.error.to_string(),
+                        "Inspect the destination before copying again.",
+                    )
+                    .into());
+                }
+                Err(fail.error.into_anyhow())
+            }
         }
-        result
     }
 }
 impl Drop for Transfer<'_> {
@@ -410,16 +457,27 @@ pub fn run(
                 !parents,
                 "--parents is not supported for copies within a ting. Create the folder first with ting exec 'mkdir -p'"
             );
-            return c.send(
+            let body = json!({"source":p,"dest":d,"recursive":recursive,"at":at}).to_string();
+            let req_key = key();
+            return c.call_write(
+                "POST",
                 &format!("tings/{ting_id}/copy"),
-                json!({"source":p,"dest":d,"recursive":recursive,"at":at}),
-                &key(),
+                Some(&body),
+                Some(&req_key),
+                retry::ReplayClass::KeyedWrite,
+                "copy",
+                "Inspect the destination before copying again.",
+                retry::ResponseValidation::both(
+                    &retry::require_copy_result,
+                    &retry::require_commit_receipt,
+                ),
             );
         }
         let (transfer, v) = Transfer::start(
             c,
             &ting_id,
             json!({"source":p,"recursive":recursive,"at":at}),
+            "Retry the copy; any orphaned server transfer expires automatically.",
         )?;
         name = v["name"].as_str().context("Missing name")?.into();
         entries = serde_json::from_value(v["entries"].clone())?;
@@ -464,6 +522,7 @@ pub fn run(
         c,
         &ting_id,
         json!({"name":name,"dest":p,"entries":entries,"parents":parents}),
+        "Inspect the destination and retry the copy.",
     )?;
     let mut offset = 0;
     let mut attempts = 0;

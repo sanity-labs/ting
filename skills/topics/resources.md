@@ -55,14 +55,25 @@ ting cp --in t-12345 :/report.pdf t-abc12:/report.pdf
 
 For multiline scripts use `ting exec` with a quoted heredoc. Success commits
 edits and sends together. A nonzero final status or conflict discards them.
-Reread changed paths before retrying. After an uncertain response retry with
-the identical `--request-id` and input. Use `/tmp` for private scratch data.
-Redirect outside the script to save output locally.
+One-shot `ting exec`, keyed resource/subscription edits and within-ting copies
+automatically retry transient daemon restarts with the same request key. If an
+effectful `ting exec` stays ambiguous after retries, `ting` reports `Outcome
+unknown` with its resolved `--in <TING>` and `--request-id` instead of claiming
+rollback: inspect history or resources in that ting, or retry the identical
+script with that `--in <TING>` and `--request-id` (and the same actor,
+credentials, arguments and input). Reread
+changed paths before retrying after a confirmed conflict. Use `/tmp` for
+private scratch data. Redirect outside the script to save output locally.
 
 Use `ting cp` for binary and large files. A single `-` streams stdin or stdout.
-A recursive upload commits together. Each copy supports 8,192 entries,
-8 MiB of inline text and up to 1 TiB per upload. Local downloads install
-each verified file individually. Overwrites preserve destination IDs.
+A recursive upload commits together and its keyed commit retries across brief
+restarts (recovering a saved receipt even if server staging vanished after
+commit). If staging vanishes before any ambiguous commit, `ting cp` reports an
+interrupted transfer so you can restart with a fresh source; if commit was
+already ambiguous, it reports `Outcome unknown` so you inspect the destination
+first. Each copy supports 8,192 entries, 8 MiB of inline text and up to 1 TiB
+per upload. Local downloads install each verified file individually. Overwrites
+preserve destination IDs.
 
 Every upload from a local path or stdin records provenance on each uploaded
 file, in the custom metadata field `provenance` (one JSON document, committed

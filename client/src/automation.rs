@@ -5,8 +5,42 @@ use ting_skills::automation::Automation;
 pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool) -> Result<()> {
     let ting = resources::select(c, ting.as_deref())?;
     let endpoint = format!("tings/{ting}/automation");
+    let replay = retry::automation_replay(&action);
     loop {
-        let v = c.call("POST", &endpoint, json!(action))?;
+        let v = match replay {
+            retry::ReplayClass::SafeRead => c.call_read("POST", &endpoint, json!(action))?,
+            retry::ReplayClass::None => c.call("POST", &endpoint, json!(action))?,
+            other => {
+                let body = json!(action).to_string();
+                let op_name = automation_op_name(&action);
+                let validate_shape = |v: &Value| retry::require_automation_write_result(&action, v);
+                let res = c.call_write(
+                    "POST",
+                    &endpoint,
+                    Some(&body),
+                    None,
+                    other,
+                    op_name,
+                    "Check with ting automation status, list, or runs before applying again.",
+                    retry::ResponseValidation::always(&validate_shape),
+                );
+                match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if matches!(action, Automation::Test { apply: true, .. })
+                            && e.downcast_ref::<http::HttpError>()
+                                .is_some_and(|h| h.code == 401 || h.code == 403)
+                        {
+                            let ting_clean = ting_skills::escape(&ting);
+                            return Err(e.context(format!(
+                                "Note: automation test --apply in {ting_clean} may already have run and committed handler effects before access was rechecked. After restoring access, inspect ting automation runs --in {ting_clean} and resources."
+                            )));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        };
         if let Automation::Logs {
             follow,
             after,
@@ -110,6 +144,18 @@ pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool)
             }
             return Ok(());
         }
+    }
+}
+fn automation_op_name(action: &Automation) -> &'static str {
+    match action {
+        Automation::Stop { .. } => "automation stop",
+        Automation::Start { .. } => "automation start",
+        Automation::Enable { .. } => "automation enable",
+        Automation::Disable { .. } => "automation disable",
+        Automation::Test { .. } => "automation test --apply",
+        Automation::Replay { .. } => "automation replay --apply",
+        Automation::Reconcile { .. } => "automation reconcile --apply",
+        _ => "automation action",
     }
 }
 /// A dry run whose handler raised, or an applied run that did not succeed.

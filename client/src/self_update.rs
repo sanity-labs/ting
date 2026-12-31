@@ -469,7 +469,30 @@ fn verify_receipt_version(
 ///
 /// The lock file is intentionally left in place; closing the returned `File`
 /// releases the OS lock via ordinary RAII.
-fn acquire_update_lock(expected_path: &Path) -> Result<File> {
+/// An exclusively locked file that unlocks explicitly on drop. Closing alone is
+/// not enough: a child process being spawned on another thread can briefly hold
+/// an inherited copy of the descriptor, which would keep the lock alive.
+#[derive(Debug)]
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    pub(crate) fn try_acquire(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn file(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_update_lock(expected_path: &Path) -> Result<FileLock> {
     let lock_dir = expected_path
         .parent()
         .context("install target has no parent directory")?;
@@ -481,8 +504,8 @@ fn acquire_update_lock(expected_path: &Path) -> Result<File> {
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("cannot open update lock {}", lock_path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
+    match FileLock::try_acquire(file) {
+        Ok(lock) => Ok(lock),
         Err(TryLockError::WouldBlock) => {
             bail!(
                 "another `{APP_NAME} self-update` is already running for {}; try again once it finishes",
@@ -1149,15 +1172,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn verify_installed_binary_checks_exit_and_exact_version() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("ting");
         let write_script = |body: &str| {
-            fs::write(&bin, body).unwrap();
-            let mut perms = fs::metadata(&bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&bin, perms).unwrap();
+            // Written by a child process: a process spawned by a parallel test
+            // could inherit our descriptor open for writing, and running the
+            // script would then fail with ETXTBSY on Linux.
+            let status = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"printf %s "$1" > "$2" && chmod 755 "$2""#,
+                    "sh",
+                    body,
+                ])
+                .arg(&bin)
+                .status()
+                .unwrap();
+            assert!(status.success());
         };
 
         write_script("#!/bin/sh\necho 'ting 0.2.1'\n");

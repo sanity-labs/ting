@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from automations import AutomationTests
-from restart_tests import ConnectRestarts  # noqa: F401
+from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
@@ -181,10 +181,15 @@ class Unreachable(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
             env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential", TING_IDENTITY="agent:x")
-            # One-shot commands fail promptly with a safe endpoint diagnostic.
+            # One-shot commands retry within their budget, then fail with a safe endpoint diagnostic.
+            short_env = dict(
+                env,
+                TING_TEST_ONE_SHOT_BUDGET_MS="500",
+                TING_TEST_ONE_SHOT_BACKOFF_MS="50",
+            )
             result = subprocess.run(
                 [BIN / "ting", "--json", "list"],
-                env=env,
+                env=short_env,
                 check=False,
                 capture_output=True,
                 text=True,

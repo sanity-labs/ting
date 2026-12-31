@@ -404,7 +404,10 @@ fn main() -> Result<()> {
 
 /// `ting status` when the identity could not even be selected locally.
 fn status_without_actor(cli: &Cli, detection: &http::Detection, why: anyhow::Error) -> Result<()> {
-    let probe = Client::endpoint_only(cli).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    let mut probe = Client::endpoint_only(cli).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    probe.enable_one_shot(std::sync::Arc::new(std::sync::Mutex::new(
+        retry::OneShotBudget::new(retry::OneShotConfig::for_cli()),
+    )));
     probe.probe()?;
     let reason = format!("{why:#}");
     if cli.json {
@@ -472,7 +475,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         | Cmd::Update { .. } => false,
         _ => true,
     };
-    let client = match Client::new(&cli, admin, needs_identity) {
+    let mut client = match Client::new(&cli, admin, needs_identity) {
         Ok(c) => c,
         // Selecting an identity failed, but the server and token can still be reported.
         Err(e) if matches!(cli.cmd, Some(Cmd::Status)) => {
@@ -480,9 +483,24 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
         Err(e) => return Err(e),
     };
-    let get = |path: &str| client.call("GET", path, Value::Null);
-    let post = |path: &str, b: Value| client.call("POST", path, b);
-    let delete = |path: &str| client.call("DELETE", path, Value::Null);
+    let enable_one_shot = !matches!(
+        cmd_ref,
+        Cmd::Connect { .. }
+            | Cmd::Tui { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::SelfUpdate { .. }
+            | Cmd::Skill { .. }
+            | Cmd::Automation {
+                action: ting_skills::automation::Automation::Logs { follow: true, .. },
+                ..
+            }
+    );
+    if enable_one_shot {
+        client.enable_one_shot(std::sync::Arc::new(std::sync::Mutex::new(
+            retry::OneShotBudget::new(retry::OneShotConfig::for_cli()),
+        )));
+    }
+    let get = |path: &str| client.call_read("GET", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
             let row = get(&format!("feed/{n}?view=reference")).map_err(|e| {
@@ -556,7 +574,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 host_ting.is_none(),
                 "Use --in only when archiving a resource"
             );
-            post(&format!("{}/archive", ting_path(&target)?), json!({}))
+            client.call_write(
+                "POST",
+                &format!("{}/archive", ting_path(&target)?),
+                Some("{}"),
+                None,
+                retry::ReplayClass::RepeatableWrite,
+                "archive ting",
+                "Check with ting list --archived.",
+                retry::ResponseValidation::always(&retry::require_archive_ting_receipt),
+            )
         }
         Cmd::Resource(action) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
@@ -565,7 +592,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Mcp { queries: true } => {
             return Ok(ting_skills::serve_queries(
                 Audience::Client,
-                Some(&|q| post("query", q).map_err(|e| format!("{e:#}"))),
+                Some(&|q| {
+                    client
+                        .call("POST", "query", q)
+                        .map_err(|e| format!("{e:#}"))
+                }),
             )?);
         }
         Cmd::Mcp { queries: false } | Cmd::SelfUpdate { .. } => unreachable!(),
@@ -575,7 +606,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             } else {
                 serde_json::from_str(&query)?
             };
-            println!("{}", post("query", body)?);
+            println!("{}", client.call_read("POST", "query", body)?);
             return Ok(());
         }
         Cmd::Tui { ting } => {
@@ -588,13 +619,53 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {
-            Token::Mint { label } => post("admin/tokens", json!({"label":label})),
+            Token::Mint { label } => {
+                let body = json!({"label": label}).to_string();
+                client.call_write(
+                    "POST",
+                    "admin/tokens",
+                    Some(&body),
+                    None,
+                    retry::ReplayClass::ProvenPreSendOnly,
+                    "mint token",
+                    "Check with ting token list before minting again.",
+                    retry::ResponseValidation::always(&retry::require_mint_token_receipt),
+                )
+            }
             Token::List(_) => get("admin/tokens"),
-            Token::Revoke { id } => delete(&format!("admin/tokens/{}", part(&id)?)),
-            Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
+            Token::Revoke { id } => client.call_write(
+                "DELETE",
+                &format!("admin/tokens/{}", part(&id)?),
+                None,
+                None,
+                retry::ReplayClass::RepeatableWrite,
+                "revoke token",
+                "Check with ting token list.",
+                retry::ResponseValidation::always(&retry::require_revoke_token_receipt),
+            ),
+            Token::RevokeAll => client.call_write(
+                "POST",
+                "admin/tokens/revoke-all",
+                Some("{}"),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "revoke all tokens",
+                "Check with ting token list before revoking again.",
+                retry::ResponseValidation::always(&retry::require_revoke_all_receipt),
+            ),
         },
         Cmd::Create(details) => {
-            let out = post("tings", details.body())?;
+            let body = details.body().to_string();
+            let out = client.call_write(
+                "POST",
+                "tings",
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "create ting",
+                "Check with ting list before creating again.",
+                retry::ResponseValidation::always(&retry::require_ting_record),
+            )?;
             if !cli.json {
                 let (id, slug) = (safe(&out["id"]), safe(&out["slug"]));
                 let handle = if slug.is_empty() { &id } else { &slug };
@@ -650,7 +721,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             if let Some(w) = welcome {
                 body["welcome"] = json!(w)
             }
-            client.call("PATCH", &ting_path(&id)?, body)
+            let body = body.to_string();
+            client.call_write(
+                "PATCH",
+                &ting_path(&id)?,
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "update ting",
+                &format!("Check with ting read {}.", ting_skills::escape(&id)),
+                retry::ResponseValidation::always(&retry::require_ting_record),
+            )
         }
         Cmd::Connect {
             tings,
@@ -659,7 +740,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             bodies,
         } => return delivery::connect(client, tings, profile.body(), deliver, bodies, cli.json),
         Cmd::Join { id, profile } => {
-            let out = client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())?;
+            let body = profile.body().to_string();
+            let out = client.call_write(
+                "PUT",
+                &format!("{}/join", ting_path(&id)?),
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "join ting",
+                "Check with ting status.",
+                retry::ResponseValidation::always(&retry::require_actor_snapshot),
+            )?;
             if !cli.json
                 && let Some(item) = out["joined"].as_array().and_then(|rows| {
                     rows.iter()
@@ -670,7 +761,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
             Ok(out)
         }
-        Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
+        Cmd::Leave { id } => client.call_write(
+            "DELETE",
+            &format!("{}/join", ting_path(&id)?),
+            None,
+            None,
+            retry::ReplayClass::ProvenPreSendOnly,
+            "leave ting",
+            "Check with ting status.",
+            retry::ResponseValidation::always(&retry::require_actor_snapshot),
+        ),
         Cmd::Status => {
             // (a) the server and (b) the token first, independent of any actor.
             if let Err(e) = client.probe() {
@@ -693,13 +793,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 }
                 return Err(e);
             }
-            match get("status") {
+            match client.call_read_validated(
+                "GET",
+                "status",
+                Value::Null,
+                &retry::require_actor_snapshot,
+            ) {
                 Err(e) => {
                     let h = e.downcast_ref::<http::HttpError>();
                     let Some(h) = h.filter(|h| {
-                        h.recognized
-                            && (400..500).contains(&h.code)
-                            && !matches!(h.code, 401 | 408 | 429)
+                        retry::is_status_identity_error(h, client.has_legacy_session())
                     }) else {
                         return Err(e);
                     };
@@ -755,12 +858,39 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         } => {
             let body = p.body();
             if body == json!({}) {
-                get("status")
+                client.call_read_validated(
+                    "GET",
+                    "status",
+                    Value::Null,
+                    &retry::require_actor_snapshot,
+                )
             } else {
-                post("iam", body)
+                let body_str = body.to_string();
+                client.call_write(
+                    "POST",
+                    "iam",
+                    Some(&body_str),
+                    None,
+                    retry::ReplayClass::ProvenPreSendOnly,
+                    "register or update identity",
+                    "Check with ting status.",
+                    retry::ResponseValidation::always(&retry::require_actor_snapshot),
+                )
             }
         }
-        Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
+        Cmd::Profile(Edit::Set(p)) => {
+            let body_str = p.body().to_string();
+            client.call_write(
+                "PATCH",
+                "me",
+                Some(&body_str),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "update profile",
+                "Check with ting status.",
+                retry::ResponseValidation::always(&retry::require_actor_snapshot),
+            )
+        }
         Cmd::Send {
             ting,
             to,
@@ -778,7 +908,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 eprintln!("TLDR exceeds the recommended 512 characters")
             }
             let mut b = json!({"tldr":tldr});
-            let target = if let Some(r) = reply {
+            let (resolved_ting, target) = if let Some(r) = reply {
                 let r = resolve(r)?;
                 let (ting_id, _) = qualified(&r)?;
                 if let Some(chosen) = &ting {
@@ -790,7 +920,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                     );
                 }
                 b["reply_to"] = json!(r);
-                ting_path(ting_id)?
+                (ting_id.to_owned(), ting_path(ting_id)?)
             } else {
                 let refs = to.iter().filter_map(|s| qualifier(s));
                 let id = resources::select(&client, ting.as_deref().into_iter().chain(refs))
@@ -806,52 +936,124 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                         }
                     })?;
                 b["to"] = json!(to);
-                ting_path(&id)?
+                (id.clone(), ting_path(&id)?)
             };
             let retry = request_id.is_some();
             let key = request_id.unwrap_or_else(key);
             let scope = client.draft_scope();
             part(&key)?;
             let mut text = body_input(body)?;
+            let existing_draft = if retry {
+                keys::load_draft(&scope, &key)
+            } else {
+                None
+            };
+            if let Some(draft) = &existing_draft
+                && let Some(orig_ting) = &draft.ting
+            {
+                let same_ting = orig_ting == &resolved_ting
+                    || match (
+                        resources::canonical(&client, orig_ting),
+                        resources::canonical(&client, &resolved_ting),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    };
+                if !same_ting && (draft.ambiguous || text.is_none()) {
+                    let orig_clean = ting_skills::escape(orig_ting);
+                    let cur_clean = ting_skills::escape(&resolved_ting);
+                    if draft.ambiguous {
+                        bail!(
+                            "Refusing to reuse --request-id {key} in {cur_clean}: the previous ambiguous send targeted {orig_clean}. Rerun with --in {orig_clean} --request-id {key} (with the same actor, credentials, arguments and input) to retry safely, or use a fresh --request-id for a new message."
+                        );
+                    }
+                    bail!(
+                        "Saved draft for --request-id {key} belongs to {orig_clean}, not {cur_clean}. Rerun with --in {orig_clean} --request-id {key} to reuse the saved body, or use a fresh --request-id for a different ting."
+                    );
+                }
+            }
             // A retry with the same request ID reuses the body kept from the failed attempt.
-            if text.is_none() && retry {
-                text = keys::load_draft(&scope, &key);
+            if text.is_none()
+                && let Some(draft) = &existing_draft
+            {
+                text = draft.body.clone();
             }
             if let Some(body) = &text {
                 b["body"] = json!(body)
             }
+            let prior_ambiguous = existing_draft.as_ref().is_some_and(|d| d.ambiguous);
             let mut saved = false;
-            let sent = client.send(&format!("{target}/messages"), b, &key);
+            let body_json = b.to_string();
+            let sent = client.execute_json_with_policy(
+                "POST",
+                &format!("{target}/messages"),
+                Some(&body_json),
+                Some(&key),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                retry::ResponseValidation::always(&retry::require_send_receipt),
+            );
             match &sent {
                 Ok(_) => keys::remove_draft(&scope, &key),
-                Err(e) => {
-                    let skip = e
-                        .downcast_ref::<http::HttpError>()
-                        .is_some_and(|h| h.kind == "no_identity" || h.kind == "structure");
-                    if !skip && let Some(body) = &text {
-                        saved = keys::save_draft(&scope, &key, body)
+                Err(fail) => {
+                    let skip = !fail.may_have_committed
+                        && matches!(
+                            &fail.error,
+                            retry::ExchangeError::Http(h)
+                                if h.recognized && (h.kind == "no_identity" || h.kind == "structure")
+                        );
+                    if prior_ambiguous {
+                        // Preserve the original ambiguous draft untouched until a valid receipt
+                        // confirms the send, even if this manual retry failed or passed a
+                        // different body.
+                        saved = existing_draft.as_ref().is_some_and(|d| d.body.is_some());
+                    } else if !skip && (text.is_some() || fail.may_have_committed) {
+                        let ok = keys::save_draft(
+                            &scope,
+                            &key,
+                            text.as_deref(),
+                            Some(&resolved_ting),
+                            fail.may_have_committed,
+                        );
+                        saved = ok && text.is_some();
                     }
                 }
             }
-            sent.map_err(|e| {
+            sent.map_err(|fail| {
+                let had_body = if prior_ambiguous {
+                    existing_draft.as_ref().is_some_and(|d| d.body.is_some())
+                } else {
+                    text.is_some()
+                };
                 let kept = if saved {
                     " The body is kept and reused if you omit --body and stdin."
-                } else if text.is_some() {
+                } else if had_body {
                     " The body could not be saved. Supply it again with --body or stdin."
                 } else {
                     ""
                 };
-                match e.downcast_ref::<http::HttpError>() {
-                    // Identity and structure errors keep their own rendering.
-                    Some(h) if h.recognized && (h.kind == "no_identity" || h.kind == "structure") => {
-                        e
-                    }
-                    Some(h)
-                        if (h.recognized
-                            && h.code < 500
-                            && !matches!(h.code, 408 | 429))
-                            || h.code == 413 =>
+                // Sticky uncertainty: any earlier ambiguous attempt (in this invocation
+                // or recorded in the saved draft for this key) means a later refusal or
+                // pre-send error never proves the earlier send failed.
+                if fail.may_have_committed || prior_ambiguous {
+                    let pinned = existing_draft
+                        .as_ref()
+                        .and_then(|d| d.ting.as_deref())
+                        .unwrap_or(&resolved_ting);
+                    let resolved = ting_skills::escape(pinned);
+                    return anyhow::anyhow!(
+                        "Outcome unknown: {}. The message may have been sent. Rerun the same command with --in {resolved} --request-id {key} (with the same actor, credentials, arguments and input) to retry safely.{kept}",
+                        fail.error
+                    );
+                }
+                match &fail.error {
+                    // Identity and structure errors keep their own rendering when definitely unsent.
+                    retry::ExchangeError::Http(h)
+                        if h.recognized && (h.kind == "no_identity" || h.kind == "structure") =>
                     {
+                        fail.error.into_anyhow()
+                    }
+                    retry::ExchangeError::Http(h) if fail.error.is_recognized_refusal() => {
                         let hint = if h.msg.contains("is not a member of this ting") {
                             " Find tings you share with ting list actors --in <TING>."
                         } else {
@@ -864,20 +1066,13 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                         )
                     }
                     // Proven pre-send transport/local failure: request bytes never reached the server.
-                    _ if e
-                        .downcast_ref::<retry::ExchangeError>()
-                        .is_some_and(|ex| !ex.may_have_acted()) =>
-                    {
-                        let rendered = format!("{e:#}");
+                    _ => {
+                        let rendered = fail.error.to_string();
                         anyhow::anyhow!(
                             "Not sent ({}). Fix the problem and rerun with --request-id {key}.{kept}",
                             rendered.trim_end_matches('.')
                         )
                     }
-                    // A server error, unrecognized response, or lost connection: the message may have been committed.
-                    _ => anyhow::anyhow!(
-                        "Outcome unknown: {e:#}. The message may have been sent. Rerun the same command with --request-id {key} to retry safely.{kept}"
-                    ),
                 }
             })
         }

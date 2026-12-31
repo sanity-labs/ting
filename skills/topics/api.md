@@ -7,6 +7,14 @@ profile. See `design/identity.md` and `tests/proof.mjs` for the wire format.
 The CLI manages signatures and local keys automatically. Sign each retry
 with a new nonce. Reuse the same idempotency key where supported. A restart
 clears the server's nonce cache, so a still-fresh request can run again.
+One-shot CLI commands share a 95-second retry budget across buffered JSON calls:
+safe reads, keyed tree writes (with the same `Idempotency-Key`, body, actor,
+credential and target; a replay after ambiguity requires a `commit` receipt),
+and inherently repeatable writes (`iam/close` with the original keys,
+`DELETE admin/tokens/{id}`, and `POST tings/{ting}/archive`) retry transient
+failures automatically. Other buffered writes retry only proven pre-send
+failures and stop with `Outcome unknown` and a check command if a response is
+ambiguous; file byte streams remain independent of the JSON retry budget.
 
 - `POST /v1/iam/close` permanently closes the signing IAM. Send `{}` or
   a single-line `reason` of up to 1024 characters. Addressing a closed IAM

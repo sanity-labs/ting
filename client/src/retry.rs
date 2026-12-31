@@ -3,7 +3,15 @@ use crate::http::HttpError;
 use rand::{Rng, rngs::OsRng};
 #[cfg(any(test, debug_assertions))]
 use std::env;
-use std::{fmt, io, time::Duration};
+use std::{
+    fmt, io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Default connector retry timings (production values).
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
@@ -17,6 +25,14 @@ pub const DEFAULT_NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_SLEEP_GRANULARITY: Duration = Duration::from_millis(50);
 /// Upper bound on parsed numeric `Retry-After` values so sleeps can never overflow `Instant`.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// Default one-shot CLI retry timings (production values).
+pub const DEFAULT_ONE_SHOT_BUDGET: Duration = Duration::from_secs(95);
+pub const DEFAULT_ONE_SHOT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+pub const DEFAULT_ONE_SHOT_MAX_BACKOFF: Duration = Duration::from_secs(3);
+pub const DEFAULT_ONE_SHOT_JSON_TIMEOUT: Duration = Duration::from_secs(40);
+pub const DEFAULT_ONE_SHOT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_ONE_SHOT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Strip query/fragment from a relative `/v1/...` path and escape control characters
 /// so error diagnostics never leak query parameters (such as `request=`, `cursor=`)
@@ -809,6 +825,671 @@ impl OutageState {
     }
 }
 
+/// Timing configuration for bounded one-shot CLI command retries.
+#[derive(Debug, Clone, Copy)]
+pub struct OneShotConfig {
+    pub total_budget: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub json_timeout: Duration,
+    pub probe_timeout: Duration,
+    pub dial_timeout: Duration,
+    pub sleep_granularity: Duration,
+}
+
+impl Default for OneShotConfig {
+    fn default() -> Self {
+        Self {
+            total_budget: DEFAULT_ONE_SHOT_BUDGET,
+            initial_backoff: DEFAULT_ONE_SHOT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_ONE_SHOT_MAX_BACKOFF,
+            json_timeout: DEFAULT_ONE_SHOT_JSON_TIMEOUT,
+            probe_timeout: DEFAULT_ONE_SHOT_PROBE_TIMEOUT,
+            dial_timeout: DEFAULT_ONE_SHOT_DIAL_TIMEOUT,
+            sleep_granularity: DEFAULT_SLEEP_GRANULARITY,
+        }
+    }
+}
+
+impl OneShotConfig {
+    /// Load one-shot retry timings. In debug/test builds, honors internal test-only
+    /// millisecond overrides (bounded to prevent timer overflow); release builds
+    /// always use production defaults.
+    pub fn for_cli() -> Self {
+        #[allow(unused_mut)]
+        let mut cfg = Self::default();
+        #[cfg(any(test, debug_assertions))]
+        {
+            const MAX_TEST_MS: u64 = 86_400_000;
+            let ms = |name: &str| {
+                env::var(name)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .map(|v| Duration::from_millis(v.min(MAX_TEST_MS)))
+            };
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_BUDGET_MS") {
+                cfg.total_budget = d;
+            }
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_BACKOFF_MS") {
+                cfg.initial_backoff = d;
+                cfg.max_backoff = d
+                    .saturating_mul(12)
+                    .min(DEFAULT_ONE_SHOT_MAX_BACKOFF)
+                    .max(d);
+            }
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_MAX_BACKOFF_MS") {
+                cfg.max_backoff = d.max(cfg.initial_backoff);
+            }
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_TIMEOUT_MS") {
+                cfg.json_timeout = d;
+            }
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_PROBE_TIMEOUT_MS") {
+                cfg.probe_timeout = d;
+            }
+            if let Some(d) = ms("TING_TEST_ONE_SHOT_DIAL_TIMEOUT_MS") {
+                cfg.dial_timeout = d;
+            }
+        }
+        cfg
+    }
+}
+
+/// Explicit replay safety class for a buffered HTTP operation.
+/// Deny by default (`Default` is `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayClass {
+    /// Never automatically retry (default for unclassified or non-one-shot calls).
+    #[default]
+    None,
+    /// Pure read or dry-run: retry any transient failure, including ambiguous post-send failures.
+    SafeRead,
+    /// Keyed mutation backed by a durable server receipt (`(actor, request)` + digest check).
+    /// Safe to retry any transient failure ONLY when a nonempty `Idempotency-Key` is supplied
+    /// with unchanged body, credentials, and resolved target. Without a key, degrades to
+    /// `ProvenPreSendOnly`.
+    KeyedWrite,
+    /// Narrow inherently repeatable mutation without an idempotency key:
+    /// `POST iam/close` (same original signing identity), `DELETE admin/tokens/{id}`,
+    /// and `POST tings/{ting}/archive`.
+    RepeatableWrite,
+    /// Unproven buffered write: retry ONLY proven pre-send transient failures (`Dns`,
+    /// `ConnectTransient`) on an unpooled connection with redirects disabled.
+    ProvenPreSendOnly,
+}
+
+impl ReplayClass {
+    /// True for any mutating replay class that must track sticky `may_have_committed`.
+    pub fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::KeyedWrite | Self::RepeatableWrite | Self::ProvenPreSendOnly
+        )
+    }
+
+    /// Resolve the effective replay class given whether a nonempty `Idempotency-Key` is present.
+    /// `KeyedWrite` without a key safely degrades to `ProvenPreSendOnly`.
+    pub fn effective(self, has_nonempty_key: bool) -> Self {
+        if self == Self::KeyedWrite && !has_nonempty_key {
+            Self::ProvenPreSendOnly
+        } else {
+            self
+        }
+    }
+
+    /// Whether `err` may be retried automatically under this replay class.
+    pub fn can_retry(self, err: &ExchangeError, has_nonempty_key: bool) -> bool {
+        if !err.is_transient() {
+            return false;
+        }
+        match self.effective(has_nonempty_key) {
+            Self::None => false,
+            Self::SafeRead | Self::KeyedWrite | Self::RepeatableWrite => true,
+            Self::ProvenPreSendOnly => err.is_proven_pre_send_transient(),
+        }
+    }
+}
+
+/// Exhaustive replay classification for `POST tings/{ting}/resources`.
+pub fn resource_action_replay(op: &ting_skills::resources::Action) -> ReplayClass {
+    use ting_skills::{resources::Action, structure::Query as StructureQuery, workflow::Workflow};
+    match op {
+        Action::Scripts { .. } | Action::Search(_) | Action::History { .. } => {
+            ReplayClass::SafeRead
+        }
+        Action::Meta { set, owner, .. } => {
+            if set.is_empty() && owner.is_none() {
+                ReplayClass::SafeRead
+            } else {
+                ReplayClass::KeyedWrite
+            }
+        }
+        Action::Structure { query, .. } => match query {
+            None
+            | Some(
+                StructureQuery::Type { .. }
+                | StructureQuery::Templates { .. }
+                | StructureQuery::Template { .. }
+                | StructureQuery::Validate {},
+            )
+            | Some(StructureQuery::Create { dry_run: true, .. }) => ReplayClass::SafeRead,
+            Some(StructureQuery::Create { dry_run: false, .. }) => ReplayClass::KeyedWrite,
+        },
+        Action::Workflow { query } => match query {
+            Workflow::Show { .. } | Workflow::List { .. } => ReplayClass::SafeRead,
+            Workflow::Create { .. }
+            | Workflow::Start { .. }
+            | Workflow::Update { .. }
+            | Workflow::Claim { .. } => ReplayClass::KeyedWrite,
+        },
+        Action::Flag { .. } | Action::Archive { .. } | Action::Restore { .. } => {
+            ReplayClass::KeyedWrite
+        }
+    }
+}
+
+/// Exhaustive replay classification for `POST tings/{ting}/automation`.
+pub fn automation_replay(action: &ting_skills::automation::Automation) -> ReplayClass {
+    use ting_skills::automation::Automation;
+    match action {
+        Automation::Status
+        | Automation::List
+        | Automation::Show { .. }
+        | Automation::Subscriptions { .. }
+        | Automation::Explain { .. }
+        | Automation::Runs { .. }
+        | Automation::Trace { .. }
+        | Automation::Logs { follow: false, .. }
+        | Automation::Test { apply: false, .. }
+        | Automation::Replay { apply: false, .. }
+        | Automation::Reconcile { apply: false, .. } => ReplayClass::SafeRead,
+        Automation::Logs { follow: true, .. } => ReplayClass::None,
+        Automation::Stop { .. }
+        | Automation::Start { .. }
+        | Automation::Enable { .. }
+        | Automation::Disable { .. }
+        | Automation::Test { apply: true, .. }
+        | Automation::Replay { apply: true, .. }
+        | Automation::Reconcile { apply: true, .. } => ReplayClass::ProvenPreSendOnly,
+    }
+}
+
+fn has_error_envelope(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn nonempty_str(v: &serde_json::Value, field: &str) -> bool {
+    v.get(field)
+        .and_then(|f| f.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Validator for a parsed 2xx JSON response.
+pub type ResponseValidator<'a> = &'a dyn Fn(&serde_json::Value) -> std::result::Result<(), String>;
+
+/// Separate always-on shape validation and post-ambiguity receipt validation.
+#[derive(Clone, Copy, Default)]
+pub struct ResponseValidation<'a> {
+    /// Runs on every 2xx JSON response before reporting success, mutating local
+    /// state, or printing output. On writes, failure is terminal and treated as
+    /// potentially post-send (`may_have_committed = true`).
+    pub always: Option<ResponseValidator<'a>>,
+    /// Runs only when an earlier attempt was already ambiguous (`may_have_committed`),
+    /// so valid receiptless first responses (e.g. no-ops or definitive shell exit)
+    /// are preserved while replays after ambiguity require a durable receipt.
+    pub after_ambiguity: Option<ResponseValidator<'a>>,
+}
+
+impl<'a> ResponseValidation<'a> {
+    pub const fn always(validator: ResponseValidator<'a>) -> Self {
+        Self {
+            always: Some(validator),
+            after_ambiguity: None,
+        }
+    }
+
+    pub const fn both(
+        always: ResponseValidator<'a>,
+        after_ambiguity: ResponseValidator<'a>,
+    ) -> Self {
+        Self {
+            always: Some(always),
+            after_ambiguity: Some(after_ambiguity),
+        }
+    }
+}
+
+/// Validator for keyed writes replayed after an earlier ambiguous attempt (and
+/// always-on for upload commit): requires a nonempty `commit` receipt and no error envelope.
+pub fn require_commit_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx response".to_owned());
+    }
+    if nonempty_str(v, "commit") {
+        Ok(())
+    } else {
+        Err("No commit receipt returned".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/messages` (`ting send`).
+pub fn require_send_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx send response".to_owned());
+    }
+    if nonempty_str(v, "commit") && nonempty_str(v, "id") && nonempty_str(v, "reference") {
+        Ok(())
+    } else {
+        Err("Invalid send receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/exec`. Preserves valid receiptless
+/// no-ops and definitive nonzero shell exits on a clean first attempt.
+pub fn require_exec_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx exec response".to_owned());
+    }
+    if v.is_object()
+        && v["exit_code"].is_i64()
+        && v["stdout"].is_string()
+        && v["stderr"].is_string()
+    {
+        Ok(())
+    } else {
+        Err("Invalid exec response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/copy`.
+pub fn require_copy_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx copy response".to_owned());
+    }
+    if nonempty_str(v, "reference") {
+        Ok(())
+    } else {
+        Err("Invalid copy response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/subscriptions`.
+pub fn require_subscription_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx subscription response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "reference") && nonempty_str(v, "target") {
+        Ok(())
+    } else {
+        Err("Invalid subscription response".to_owned())
+    }
+}
+
+/// Always-on validator for mutating `POST tings/{ting}/resources` actions.
+pub fn require_resource_write_result(
+    op: &ting_skills::resources::Action,
+    v: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    use ting_skills::resources::Action;
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx resource response".to_owned());
+    }
+    let ok = match op {
+        Action::Meta { .. }
+        | Action::Flag { .. }
+        | Action::Archive { .. }
+        | Action::Restore { .. } => {
+            nonempty_str(v, "id") && nonempty_str(v, "path") && nonempty_str(v, "reference")
+        }
+        Action::Structure { .. } => v["structure"] == "create" && nonempty_str(v, "path"),
+        Action::Workflow { .. } => {
+            nonempty_str(v, "id") && nonempty_str(v, "state") && nonempty_str(v, "reference")
+        }
+        _ => v.is_object() && !v.as_object().is_some_and(|o| o.is_empty()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Invalid resource response".to_owned())
+    }
+}
+
+/// Always-on validator for mutating `POST tings/{ting}/automation` actions.
+pub fn require_automation_write_result(
+    op: &ting_skills::automation::Automation,
+    v: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    use ting_skills::automation::Automation;
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx automation response".to_owned());
+    }
+    let ok = match op {
+        Automation::Stop { .. } | Automation::Start { .. } => {
+            nonempty_str(v, "state") && v["seq"].is_i64()
+        }
+        Automation::Enable { .. } | Automation::Disable { .. } => {
+            nonempty_str(v, "name") && v["enabled"].is_boolean()
+        }
+        Automation::Test { apply: true, .. } => {
+            nonempty_str(v, "run") && nonempty_str(v, "status") && v["committed"].is_boolean()
+        }
+        Automation::Replay { apply: true, .. } | Automation::Reconcile { apply: true, .. } => {
+            v["eligible"].is_i64() && v["submitted"].is_i64()
+        }
+        _ => v.is_object() && !v.as_object().is_some_and(|o| o.is_empty()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Invalid automation response".to_owned())
+    }
+}
+
+/// Always-on validator for `GET /v1/status`, `PUT/DELETE tings/{id}/join`,
+/// `POST /v1/iam`, and `PATCH /v1/me` actor snapshots.
+pub fn require_actor_snapshot(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx status response".to_owned());
+    }
+    if nonempty_str(v, "actor_id") && v["joined"].is_array() {
+        Ok(())
+    } else {
+        Err("Invalid status snapshot response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings` and `PATCH /v1/tings/{id}`.
+pub fn require_ting_record(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx ting response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "state") {
+        Ok(())
+    } else {
+        Err("Invalid ting response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings/{ting}/archive`.
+pub fn require_archive_ting_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx archive response".to_owned());
+    }
+    if v["state"] == "archived" && nonempty_str(v, "id") {
+        Ok(())
+    } else {
+        Err("Invalid archive receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/iam/close`.
+pub fn require_close_iam_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx close receipt".to_owned());
+    }
+    if v["closed_ms"].is_i64() && nonempty_str(v, "actor_id") {
+        Ok(())
+    } else {
+        Err("Invalid closure receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/admin/tokens`.
+pub fn require_mint_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx token mint response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "token") {
+        Ok(())
+    } else {
+        Err("Invalid token mint response".to_owned())
+    }
+}
+
+/// Always-on validator for `DELETE /v1/admin/tokens/{id}`.
+pub fn require_revoke_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx revoke response".to_owned());
+    }
+    if nonempty_str(v, "revoked") {
+        Ok(())
+    } else {
+        Err("Invalid revoke receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/admin/tokens/revoke-all`.
+pub fn require_revoke_all_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx revoke-all response".to_owned());
+    }
+    if v["revoked"].is_u64() {
+        Ok(())
+    } else {
+        Err("Invalid revoke-all response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tokens/restrict`.
+pub fn require_restricted_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx restricted token response".to_owned());
+    }
+    if nonempty_str(v, "token") {
+        Ok(())
+    } else {
+        Err("Invalid restricted token response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings/{ting}/transfers` (transfer start).
+pub fn require_transfer_start_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx transfer start response".to_owned());
+    }
+    if nonempty_str(v, "id") {
+        Ok(())
+    } else {
+        Err("Invalid transfer start response".to_owned())
+    }
+}
+
+/// Narrow allowlist of genuine Ting identity-resolution/degradation errors on
+/// `GET /v1/status` after `probe()` already confirmed reachability and token validity.
+/// Rejects arbitrary proxy/gateway 4xx error envelopes (e.g. `404 not_found` with
+/// unknown route or `403 access_denied`).
+pub fn is_status_identity_error(h: &HttpError, has_legacy_session: bool) -> bool {
+    if !h.recognized {
+        return false;
+    }
+    match (h.code, h.kind.as_str()) {
+        (404, "no_identity")
+        | (403, "identity_proof")
+        | (410, "identity_closed")
+        | (403, "forbidden") => true,
+        (404, "not_found") if has_legacy_session && h.msg == "Not found or inaccessible" => true,
+        _ => false,
+    }
+}
+
+/// Shared retry budget across all buffered HTTP calls of one CLI invocation.
+/// Tracks elapsed time spent in buffered HTTP attempts, response parsing, and
+/// retry sleeps while excluding user think time, stdin reads, and byte streams.
+#[derive(Debug)]
+pub struct OneShotBudget {
+    config: OneShotConfig,
+    spent: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl OneShotBudget {
+    pub fn new(config: OneShotConfig) -> Self {
+        Self::with_cancel(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_cancel(config: OneShotConfig, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            config,
+            spent: Duration::ZERO,
+            cancelled,
+        }
+    }
+
+    pub fn config(&self) -> OneShotConfig {
+        self.config
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.config.total_budget.saturating_sub(self.spent)
+    }
+
+    pub fn spend(&mut self, elapsed: Duration) {
+        self.spent = self.spent.saturating_add(elapsed);
+    }
+
+    /// Compute `(request_timeout, dial_timeout)` clamped to remaining budget and
+    /// operation caps, or `None` if cancelled or exhausted.
+    pub fn attempt_timeouts(&self, op_cap: Duration) -> Option<(Duration, Duration)> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let rem = self.remaining();
+        if rem.is_zero() {
+            return None;
+        }
+        let req_timeout = rem.min(op_cap);
+        let dial_timeout = rem.min(self.config.dial_timeout).min(req_timeout);
+        Some((req_timeout, dial_timeout))
+    }
+
+    /// Compute the next backoff delay (50–100% jitter on 250ms..3s exponential
+    /// backoff, honoring numeric `Retry-After` up to remaining budget).
+    /// Returns `None` if cancelled or if waiting `delay` would leave no budget
+    /// for another attempt.
+    pub fn compute_delay(
+        &self,
+        step: u32,
+        retry_after: Option<Duration>,
+        jitter_unit: f64,
+    ) -> Option<Duration> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let shift = step.min(16);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self
+            .config
+            .initial_backoff
+            .saturating_mul(mult)
+            .min(self.config.max_backoff);
+        let factor = 0.5 + 0.5 * jitter_unit.clamp(0.0, 1.0);
+        let jittered_ms = ((base.as_millis() as f64) * factor).round().max(1.0) as u64;
+        let base_delay = Duration::from_millis(jittered_ms);
+        let delay = match retry_after {
+            Some(hint) => base_delay.max(hint.min(MAX_RETRY_AFTER)),
+            None => base_delay,
+        };
+        let rem = self.remaining();
+        if delay >= rem {
+            return None;
+        }
+        Some(delay)
+    }
+
+    pub fn next_delay_random(&self, step: u32, retry_after: Option<Duration>) -> Option<Duration> {
+        let unit: f64 = OsRng.r#gen();
+        self.compute_delay(step, retry_after, unit)
+    }
+
+    /// Sleep up to `delay`, checking cancellation every `sleep_granularity` and
+    /// accounting actual elapsed time to this budget. Returns `true` if the full
+    /// sleep completed without cancellation or exhaustion.
+    pub fn sleep(&mut self, delay: Duration) -> bool {
+        if self.is_cancelled() || self.remaining().is_zero() {
+            return false;
+        }
+        let start = Instant::now();
+        let gran = self.config.sleep_granularity.max(Duration::from_millis(1));
+        while !self.is_cancelled() {
+            let elapsed = start.elapsed();
+            if elapsed >= delay {
+                break;
+            }
+            let left = delay.saturating_sub(elapsed);
+            let budget_left = self.remaining().saturating_sub(elapsed);
+            if budget_left.is_zero() {
+                self.spend(start.elapsed());
+                return false;
+            }
+            thread::sleep(left.min(budget_left).min(gran));
+        }
+        self.spend(start.elapsed());
+        !self.is_cancelled() && !self.remaining().is_zero()
+    }
+}
+
+/// Typed failure returned by one-shot retry orchestration, carrying sticky
+/// `may_have_committed` across attempts.
+#[derive(Debug)]
+pub struct OneShotFailure {
+    pub error: ExchangeError,
+    pub may_have_committed: bool,
+    #[allow(dead_code)]
+    pub cancelled: bool,
+}
+
+/// User-facing diagnostic when a buffered write failed with an ambiguous outcome.
+/// Deliberately does NOT expose an inner `HttpError` source so outer handlers
+/// (such as `structure` rejection / "rolled back" formatting) never mask uncertainty.
+#[derive(Debug, Clone)]
+pub struct OutcomeUnknown {
+    pub operation: String,
+    pub cause: String,
+    pub check: String,
+}
+
+impl OutcomeUnknown {
+    pub fn new(
+        operation: impl Into<String>,
+        cause: impl Into<String>,
+        check: impl Into<String>,
+    ) -> Self {
+        Self {
+            operation: operation.into(),
+            cause: cause.into(),
+            check: check.into(),
+        }
+    }
+}
+
+impl fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let op = ting_skills::escape(self.operation.trim());
+        let cause = ting_skills::escape(self.cause.trim());
+        let check = ting_skills::escape(self.check.trim());
+        let cause_clean = cause.trim_end_matches('.');
+        if op.is_empty() {
+            write!(f, "Outcome unknown: {cause_clean}. {check}")
+        } else {
+            write!(f, "Outcome unknown ({op}): {cause_clean}. {check}")
+        }
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,5 +2023,581 @@ mod tests {
             s.next_delay(Duration::from_secs(t + 20), None, None, 1.0),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn one_shot_default_timings_match_contract() {
+        let cfg = OneShotConfig::default();
+        assert_eq!(cfg.total_budget, Duration::from_secs(95));
+        assert_eq!(cfg.initial_backoff, Duration::from_millis(250));
+        assert_eq!(cfg.max_backoff, Duration::from_secs(3));
+        assert_eq!(cfg.json_timeout, Duration::from_secs(40));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(10));
+        assert_eq!(cfg.dial_timeout, Duration::from_secs(5));
+        assert!(cfg.sleep_granularity <= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn replay_class_matrix_and_deny_by_default() {
+        assert_eq!(ReplayClass::default(), ReplayClass::None);
+
+        let dns = ExchangeError::Transport {
+            kind: TransportKind::Dns,
+            method: "POST".into(),
+            route: "/v1/tings".into(),
+            base: "http://127.0.0.1:7744".into(),
+            hint: "dns".into(),
+        };
+        let refused = ExchangeError::Transport {
+            kind: TransportKind::ConnectTransient,
+            method: "POST".into(),
+            route: "/v1/tings".into(),
+            base: "http://127.0.0.1:7744".into(),
+            hint: "refused".into(),
+        };
+        let io_reset = ExchangeError::Transport {
+            kind: TransportKind::IoTransient,
+            method: "POST".into(),
+            route: "/v1/tings".into(),
+            base: "http://127.0.0.1:7744".into(),
+            hint: "reset".into(),
+        };
+        let bad_gw = http_err(502, "", "", false);
+        let bare_404 = http_err(404, "", "", false);
+        let stale_409 = http_err(409, "stale_lease", "stale", true);
+        let conflict_409 = http_err(409, "conflict", "conflict", true);
+        let auth_401 = http_err(401, "unauthorized", "bad token", true);
+        let trunc = ExchangeError::Response {
+            kind: ResponseErrorKind::TruncatedOrIo,
+            method: "POST".into(),
+            route: "/v1/tings".into(),
+            message: "eof".into(),
+        };
+        let malformed = ExchangeError::Response {
+            kind: ResponseErrorKind::MalformedJson,
+            method: "POST".into(),
+            route: "/v1/tings".into(),
+            message: "bad json".into(),
+        };
+
+        // Default None never retries anything
+        for e in [&dns, &refused, &io_reset, &bad_gw, &bare_404, &trunc] {
+            assert!(!ReplayClass::None.can_retry(e, true));
+            assert!(!ReplayClass::None.can_retry(e, false));
+        }
+
+        // SafeRead & RepeatableWrite retry all transient failures, never fatal/409
+        for class in [ReplayClass::SafeRead, ReplayClass::RepeatableWrite] {
+            for e in [&dns, &refused, &io_reset, &bad_gw, &bare_404, &trunc] {
+                assert!(class.can_retry(e, false), "{class:?} should retry {e:?}");
+            }
+            for e in [&stale_409, &conflict_409, &auth_401, &malformed] {
+                assert!(!class.can_retry(e, false), "{class:?} must not retry {e:?}");
+            }
+        }
+
+        // KeyedWrite retries ambiguous transient ONLY with nonempty key; degrades without key
+        for e in [&dns, &refused, &io_reset, &bad_gw, &bare_404, &trunc] {
+            assert!(ReplayClass::KeyedWrite.can_retry(e, true));
+        }
+        assert!(ReplayClass::KeyedWrite.can_retry(&dns, false));
+        assert!(ReplayClass::KeyedWrite.can_retry(&refused, false));
+        for e in [&io_reset, &bad_gw, &bare_404, &trunc] {
+            assert!(!ReplayClass::KeyedWrite.can_retry(e, false));
+        }
+        for e in [&stale_409, &conflict_409, &auth_401, &malformed] {
+            assert!(!ReplayClass::KeyedWrite.can_retry(e, true));
+        }
+
+        // ProvenPreSendOnly retries ONLY proven pre-send transient (Dns, ConnectTransient)
+        assert!(ReplayClass::ProvenPreSendOnly.can_retry(&dns, false));
+        assert!(ReplayClass::ProvenPreSendOnly.can_retry(&refused, false));
+        for e in [
+            &io_reset,
+            &bad_gw,
+            &bare_404,
+            &trunc,
+            &stale_409,
+            &conflict_409,
+            &auth_401,
+            &malformed,
+        ] {
+            assert!(!ReplayClass::ProvenPreSendOnly.can_retry(e, false));
+        }
+    }
+
+    #[test]
+    fn resource_and_automation_variant_table() {
+        use ting_skills::{
+            automation::Automation,
+            resources::{Action, History, Range},
+            structure::Query as SQ,
+            workflow::{StartOptions, Workflow},
+        };
+
+        // Resource Actions
+        let resource_cases: Vec<(Action, ReplayClass)> = vec![
+            (Action::Scripts { command: None }, ReplayClass::SafeRead),
+            (Action::Search(Box::default()), ReplayClass::SafeRead),
+            (
+                Action::History {
+                    query: Some(History::Current {}),
+                    target: None,
+                    revision: None,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::History {
+                    query: Some(History::Diff(Range {
+                        glob: "/a".into(),
+                        since: 0,
+                        until: None,
+                    })),
+                    target: None,
+                    revision: None,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Meta {
+                    target: "/a".into(),
+                    set: vec![],
+                    owner: None,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Meta {
+                    target: "/a".into(),
+                    set: vec!["k=v".into()],
+                    owner: None,
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Meta {
+                    target: "/a".into(),
+                    set: vec![],
+                    owner: Some("me".into()),
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Structure {
+                    target: None,
+                    schema: false,
+                    query: None,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Structure {
+                    target: None,
+                    schema: false,
+                    query: Some(SQ::Validate {}),
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Structure {
+                    target: None,
+                    schema: false,
+                    query: Some(SQ::Create {
+                        name: "t".into(),
+                        target: "/x".into(),
+                        template: None,
+                        dry_run: true,
+                        parameters: vec![],
+                    }),
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Structure {
+                    target: None,
+                    schema: false,
+                    query: Some(SQ::Create {
+                        name: "t".into(),
+                        target: "/x".into(),
+                        template: None,
+                        dry_run: false,
+                        parameters: vec![],
+                    }),
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::List {
+                        glob: None,
+                        all: false,
+                        state: None,
+                        assigned_to: None,
+                        unassigned: false,
+                    },
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::Show {
+                        id: "wf-12345678".into(),
+                    },
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::Create {
+                        target: "/t.md".into(),
+                        content: "hi".into(),
+                        options: StartOptions::default(),
+                    },
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::Start {
+                        target: "/t.md".into(),
+                        options: StartOptions::default(),
+                    },
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::Update {
+                        id: "wf-12345678".into(),
+                        assign: None,
+                        state: Some("completed".into()),
+                        description: None,
+                    },
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Workflow {
+                    query: Workflow::Claim {
+                        id: "wf-12345678".into(),
+                    },
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Flag {
+                    target: "/a".into(),
+                    name: "approved".into(),
+                    clear: false,
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Archive {
+                    target: "/a".into(),
+                },
+                ReplayClass::KeyedWrite,
+            ),
+            (
+                Action::Restore {
+                    target: "/a".into(),
+                    revision: 1,
+                    dest: None,
+                },
+                ReplayClass::KeyedWrite,
+            ),
+        ];
+        for (action, expected) in resource_cases {
+            assert_eq!(resource_action_replay(&action), expected);
+        }
+
+        // All Automation variants
+        let auto_cases: Vec<(Automation, ReplayClass)> = vec![
+            (Automation::Status, ReplayClass::SafeRead),
+            (Automation::List, ReplayClass::SafeRead),
+            (Automation::Show { name: "a".into() }, ReplayClass::SafeRead),
+            (
+                Automation::Subscriptions { matching: None },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Explain {
+                    target: "/a".into(),
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Runs {
+                    name: None,
+                    since: None,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Trace { id: "run-1".into() },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Logs {
+                    name: None,
+                    handler: None,
+                    run: None,
+                    since: None,
+                    tail: 50,
+                    after: None,
+                    follow: false,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Logs {
+                    name: None,
+                    handler: None,
+                    run: None,
+                    since: None,
+                    tail: 50,
+                    after: None,
+                    follow: true,
+                },
+                ReplayClass::None,
+            ),
+            (
+                Automation::Test {
+                    name: "a".into(),
+                    event: "1".into(),
+                    handler: None,
+                    apply: false,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Replay {
+                    from: 1,
+                    to: 2,
+                    apply: false,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Reconcile {
+                    name: None,
+                    apply: false,
+                },
+                ReplayClass::SafeRead,
+            ),
+            (
+                Automation::Stop { because: None },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Start { because: None },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Enable {
+                    name: "a".into(),
+                    because: None,
+                    allow: vec![],
+                    revision: None,
+                },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Disable {
+                    name: "a".into(),
+                    because: None,
+                },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Test {
+                    name: "a".into(),
+                    event: "1".into(),
+                    handler: None,
+                    apply: true,
+                },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Replay {
+                    from: 1,
+                    to: 2,
+                    apply: true,
+                },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+            (
+                Automation::Reconcile {
+                    name: None,
+                    apply: true,
+                },
+                ReplayClass::ProvenPreSendOnly,
+            ),
+        ];
+        for (action, expected) in auto_cases {
+            assert_eq!(automation_replay(&action), expected);
+        }
+    }
+
+    #[test]
+    fn one_shot_budget_backoff_clamping_retry_after_and_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut b = OneShotBudget::with_cancel(OneShotConfig::default(), Arc::clone(&cancel));
+
+        // Exponential backoff 250ms, 500ms, 1s, 2s, 3s cap with 50-100% jitter
+        let expected = [250u64, 500, 1000, 2000, 3000, 3000];
+        for (step, ms) in expected.iter().enumerate() {
+            assert_eq!(
+                b.compute_delay(step as u32, None, 0.0),
+                Some(Duration::from_millis(ms / 2))
+            );
+            assert_eq!(
+                b.compute_delay(step as u32, None, 1.0),
+                Some(Duration::from_millis(*ms))
+            );
+        }
+
+        // Retry-After honored up to remaining time, never busy-loops on 0
+        assert_eq!(
+            b.compute_delay(0, Some(Duration::from_secs(0)), 1.0),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            b.compute_delay(0, Some(Duration::from_secs(12)), 1.0),
+            Some(Duration::from_secs(12))
+        );
+        // Retry-After exceeding remaining budget stops without sleeping past budget
+        assert_eq!(
+            b.compute_delay(0, Some(Duration::from_secs(100)), 1.0),
+            None
+        );
+
+        // Shared deadline clamps request timeout (40s JSON, 10s probe) and dial (5s)
+        assert_eq!(
+            b.attempt_timeouts(Duration::from_secs(40)),
+            Some((Duration::from_secs(40), Duration::from_secs(5)))
+        );
+        assert_eq!(
+            b.attempt_timeouts(Duration::from_secs(10)),
+            Some((Duration::from_secs(10), Duration::from_secs(5)))
+        );
+        // Spend 92s -> 3s remaining -> both request and dial clamp to 3s!
+        b.spend(Duration::from_secs(92));
+        assert_eq!(
+            b.attempt_timeouts(Duration::from_secs(40)),
+            Some((Duration::from_secs(3), Duration::from_secs(3)))
+        );
+        assert_eq!(
+            b.attempt_timeouts(Duration::from_secs(10)),
+            Some((Duration::from_secs(3), Duration::from_secs(3)))
+        );
+        // Step 4 delay (3s at unit=1.0) >= 3s remaining -> no retry
+        assert_eq!(b.compute_delay(4, None, 1.0), None);
+        // Step 0 delay (250ms) < 3s remaining -> allowed
+        assert_eq!(
+            b.compute_delay(0, None, 1.0),
+            Some(Duration::from_millis(250))
+        );
+
+        // Cancellation immediately stops attempts and delays
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(b.attempt_timeouts(Duration::from_secs(40)), None);
+        assert_eq!(b.compute_delay(0, None, 1.0), None);
+        assert!(!b.sleep(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn outcome_unknown_formatting_and_receipt_check() {
+        let u = OutcomeUnknown::new(
+            "mint token",
+            "HTTP 502 on POST /v1/admin/tokens (unrecognized response).",
+            "Check with ting token list before minting another token.",
+        );
+        assert_eq!(
+            u.to_string(),
+            "Outcome unknown (mint token): HTTP 502 on POST /v1/admin/tokens (unrecognized response). Check with ting token list before minting another token."
+        );
+        assert!(require_commit_receipt(&json!({"commit": "cmt-123"})).is_ok());
+        assert!(
+            require_commit_receipt(&json!({"commit": "cmt-123", "error": "upstream"})).is_err()
+        );
+        assert!(require_commit_receipt(&json!({"commit": ""})).is_err());
+        assert!(require_commit_receipt(&json!({"exit_code": 0})).is_err());
+        assert!(require_commit_receipt(&json!({"committed": false, "exit_code": 1})).is_err());
+
+        // Always-on validators reject 200 error envelopes and empty objects while
+        // preserving valid receiptless shapes (no-ops and definitive shell exits).
+        let proxy_err = json!({"error": "upstream unavailable"});
+        let empty = json!({});
+        assert!(require_send_receipt(&proxy_err).is_err());
+        assert!(require_send_receipt(&empty).is_err());
+        assert!(
+            require_send_receipt(
+                &json!({"commit": "cmt-1", "id": "msg-1", "reference": "t-1.msg-1"})
+            )
+            .is_ok()
+        );
+        assert!(require_exec_result(&proxy_err).is_err());
+        assert!(require_exec_result(&empty).is_err());
+        assert!(require_exec_result(&json!({"stdout": "", "stderr": "", "exit_code": 0})).is_ok());
+        assert!(
+            require_exec_result(
+                &json!({"stdout": "", "stderr": "boom", "exit_code": 2, "committed": false})
+            )
+            .is_ok()
+        );
+        assert!(require_actor_snapshot(&empty).is_err());
+        assert!(require_actor_snapshot(&proxy_err).is_err());
+        assert!(require_actor_snapshot(&json!({"actor_id": "iam-1", "joined": []})).is_ok());
+
+        // Narrow allowlist for /v1/status identity errors rejects proxy 404/403 envelopes.
+        let mk = |code: u16, kind: &str, msg: &str, recognized: bool| HttpError {
+            code,
+            kind: kind.to_owned(),
+            details: json!({}),
+            msg: msg.to_owned(),
+            recognized,
+            retry_after: None,
+            method: "GET".to_owned(),
+            route: "/v1/status".to_owned(),
+            warnings: vec![],
+        };
+        assert!(is_status_identity_error(
+            &mk(404, "no_identity", "No identity", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(403, "identity_proof", "Proof invalid", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(410, "identity_closed", "Closed", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(403, "forbidden", "Forbidden", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(404, "not_found", "Not found or inaccessible", true),
+            true
+        ));
+        assert!(!is_status_identity_error(
+            &mk(404, "not_found", "Not found or inaccessible", true),
+            false
+        ));
+        assert!(!is_status_identity_error(
+            &mk(404, "not_found", "unknown route", true),
+            true
+        ));
+        assert!(!is_status_identity_error(
+            &mk(403, "access_denied", "proxy denied", true),
+            false
+        ));
+        assert!(!is_status_identity_error(
+            &mk(403, "forbidden", "unrecognized", false),
+            false
+        ));
     }
 }

@@ -32,7 +32,16 @@ Reply with a feed ordinal or `t-12345.msg-123456789abc`. Replies retain
 the root thread and resource IDs through moves, reaching current subscribers, the previous sender
 and explicit recipients except yourself. See `ting skill messages` to browse history.
 
-After an uncertain send, retry with the reported `--request-id`, identical
-arguments and identical input. Use a fresh ID for a different message.
+`ting send` automatically retries transient daemon restarts and network or proxy
+faults for up to 95 seconds using the same `--request-id`, identical body and
+credentials, and a fresh signature each attempt, so a lost success response
+recovers the original receipt without duplicating the message. If retries still
+leave the result unresolved, `ting` reports `Outcome unknown` (or `Not sent`
+when the request never reached the server) and keeps the body draft for 7 days.
+Retry with the reported `--in <TING>` and `--request-id`, the same actor and
+credentials, identical arguments, and identical input (or omit `--body` and
+stdin to reuse the kept draft in that same ting). Saved drafts are bound to
+their original ting and will not be reused against another ting. Use a fresh ID
+for a different message.
 
 See `ting skill resources` for patterns and atomic sends.

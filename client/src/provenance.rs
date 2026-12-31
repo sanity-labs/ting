@@ -282,7 +282,7 @@ pub fn attach(c: &Client, meta: &mut Value) {
         .as_str()
         .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .map(str::to_owned)
-        && let Ok(actors) = c.call("GET", &format!("actors?filter=all&id={id}"), Value::Null)
+        && let Ok(actors) = c.call_read("GET", &format!("actors?filter=all&id={id}"), Value::Null)
         && let Some(name) = actors["items"][0]["name"]
             .as_str()
             .filter(|n| !n.is_empty())
