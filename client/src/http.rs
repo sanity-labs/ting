@@ -85,7 +85,7 @@ fn build_one_shot_agent(dial_timeout: Duration, cancel: Arc<AtomicBool>) -> ureq
 pub struct Client {
     http: ureq::Agent,
     keys: Option<Arc<keys::Keys>>,
-    manual: bool,
+    pub(crate) manual: bool,
     base: String,
     token: String,
     pub identity: String,

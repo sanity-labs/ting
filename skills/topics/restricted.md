@@ -27,7 +27,7 @@ the matching local keys. Grant `--action identity.close` only to allow
 permanent IAM closure across every ting. Wildcard actions include closure.
 An identity grant follows the selector if it is reused. A user allowlist
 names specific IAMs and does not transfer to their successors. Profile locks must match
-stored values. Catalog management, subscription management and content access
+stored values; renaming an IAM invalidates tokens locked to the old name. Catalog management, subscription management and content access
 are separate grants. Only regular tokens can issue restricted tokens.
 
 Resource commands require a joined identity, ting visibility and

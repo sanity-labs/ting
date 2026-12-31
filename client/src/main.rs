@@ -531,6 +531,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let is_status = matches!(cmd, Cmd::Status);
     let mut empty_hint = "";
     let mut footer = "";
+    let mut renamed_from: Option<String> = None;
     let mut out = match cmd {
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);
@@ -856,6 +857,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             profile: p,
             action: None,
         } => {
+            let has_name = p.name.is_some();
             let body = p.body();
             if body == json!({}) {
                 client.call_read_validated(
@@ -865,6 +867,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                     &retry::require_actor_snapshot,
                 )
             } else {
+                if !cli.json && !client.manual && has_name {
+                    renamed_from = client
+                        .call_read_validated(
+                            "GET",
+                            "status?view=joins",
+                            Value::Null,
+                            &retry::require_actor_snapshot,
+                        )
+                        .ok()
+                        .and_then(|v| v["name"].as_str().map(str::to_owned));
+                }
                 let body_str = body.to_string();
                 client.call_write(
                     "POST",
@@ -879,6 +892,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
         }
         Cmd::Profile(Edit::Set(p)) => {
+            if !cli.json && !client.manual && p.name.is_some() {
+                renamed_from = client
+                    .call_read_validated(
+                        "GET",
+                        "status?view=joins",
+                        Value::Null,
+                        &retry::require_actor_snapshot,
+                    )
+                    .ok()
+                    .and_then(|v| v["name"].as_str().map(str::to_owned));
+            }
             let body_str = p.body().to_string();
             client.call_write(
                 "PATCH",
@@ -1241,6 +1265,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
     }
     if !cli.json {
+        if let Some(old) = renamed_from.as_deref() {
+            let new_name = text(&out["name"]);
+            if !old.is_empty() && !new_name.is_empty() && old != new_name {
+                eprintln!(
+                    "Renamed {} to {} ({})",
+                    safe(&json!(old)),
+                    safe(&out["name"]),
+                    text(&out["actor_id"])
+                );
+            }
+        }
         eprint!("{}", ting_skills::structure::diagnostics(&out));
     }
     if cli.json {
