@@ -233,6 +233,11 @@ impl Client {
                     kind: "no_identity".into(),
                     details: Value::Null,
                     msg: "No identity selected".into(),
+                    method: String::new(),
+                    route: String::new(),
+                    retry_after: None,
+                    recognized: true,
+                    warnings: vec![],
                 }
                 .into());
             }
@@ -274,24 +279,28 @@ impl Client {
             .query("limit", "1")
             .timeout(Duration::from_secs(10))
             .call();
-        match self.response(result) {
-            Ok(response) => {
+        match self.check_response("GET", "tings", result) {
+            Ok((response, warnings)) => {
                 let v: Value = serde_json::from_reader(response.into_reader()).unwrap_or_default();
                 ensure!(
                     v["items"].is_array(),
                     "Unexpected response from {}. Is this a Ting server?",
                     self.base
                 );
+                self.emit_warnings(&warnings);
                 Ok(())
             }
             // A recognizable Ting refusal means the token authenticated but may not list.
-            Err(e)
-                if e.downcast_ref::<HttpError>()
-                    .is_some_and(|h| h.code == 403 && h.kind == "forbidden") =>
+            Err(retry::ExchangeError::Http(h))
+                if h.code == 403 && h.recognized && h.kind == "forbidden" =>
             {
+                self.emit_warnings(&h.warnings);
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.emit_warnings(e.warnings());
+                Err(e.into_anyhow())
+            }
         }
     }
     /// Scope for retry drafts: this server and this sender, so unrelated
@@ -328,13 +337,26 @@ impl Client {
     /// Create an independent `Client` with its own HTTP agent and warning
     /// buffers, suitable for moving to a worker thread.
     pub fn duplicate(&self) -> Self {
+        self.duplicate_with_pool(true)
+    }
+    /// Create an independent `Client` with connection pooling disabled so
+    /// ureq cannot internally resend on a recycled socket.
+    pub fn duplicate_unpooled(&self) -> Self {
+        self.duplicate_with_pool(false)
+    }
+    fn duplicate_with_pool(&self, pooled: bool) -> Self {
+        let mut builder = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(90))
+            .timeout_write(Duration::from_secs(90));
+        if !pooled {
+            builder = builder
+                .max_idle_connections(0)
+                .max_idle_connections_per_host(0);
+        }
         Self {
-            http: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(5))
-                .timeout_read(Duration::from_secs(90))
-                .timeout_write(Duration::from_secs(90))
-                .build(),
+            http: builder.build(),
             keys: self.keys.clone(),
             manual: self.manual,
             base: self.base.clone(),
@@ -423,25 +445,59 @@ impl Client {
     pub fn restrict(&self, manifest: &str) -> Result<Value> {
         self.request("POST", "tokens/restrict", Some(manifest), None)
     }
-    fn request(
+    pub fn emit_warnings(&self, warnings: &[String]) {
+        for warning in warnings {
+            if self.warnings.borrow_mut().insert(warning.clone()) {
+                let clean = ting_skills::escape(warning);
+                if self.quiet {
+                    self.pending_warnings.borrow_mut().push(clean);
+                } else {
+                    eprintln!("Warning: {clean}");
+                }
+            }
+        }
+    }
+    /// Execute a single physical HTTP JSON exchange with a caller-specified timeout
+    /// and typed failure classification. Warnings are emitted only on a valid parsed
+    /// response; failed responses attach warnings to `HttpError` for the caller to
+    /// surface only when terminating.
+    pub fn exchange_json_with_timeout(
         &self,
         method: &str,
         path: &str,
         body: Option<&str>,
         key: Option<&str>,
-    ) -> Result<Value> {
-        let mut req = self.raw(method, path, key).timeout(Duration::from_secs(40));
+        timeout: Duration,
+    ) -> std::result::Result<Value, retry::ExchangeError> {
+        let route = retry::safe_route(path);
+        let mut req = self.raw(method, path, key).timeout(timeout);
         if self.names {
             req = req.set("X-Ting-Names", "true");
         }
-        let req = self.signed(req, Some(body.unwrap_or_default().as_bytes()))?;
-        let result = match body {
+        let req = self
+            .signed(req, Some(body.unwrap_or_default().as_bytes()))
+            .map_err(|e| retry::ExchangeError::Local {
+                method: method.to_owned(),
+                route: route.clone(),
+                message: format!("{e:#}"),
+            })?;
+        let raw_result = match body {
             Some(json) => req
                 .set("Content-Type", "application/json")
                 .send_string(json),
             None => req.call(),
         };
-        let mut result: Value = serde_json::from_reader(self.response(result)?.into_reader())?;
+        let (response, warnings) = self.check_response(method, path, raw_result)?;
+        let mut result: Value = serde_json::from_reader(response.into_reader()).map_err(|err| {
+            let (kind, message) = retry::classify_json_error(&err);
+            retry::ExchangeError::Response {
+                kind,
+                method: method.to_owned(),
+                route: route.clone(),
+                message,
+            }
+        })?;
+        self.emit_warnings(&warnings);
         if self.manual && result["joined"].is_array() {
             result["identity"] = json!(self.identity);
             result["session"] = json!(self.identity);
@@ -450,6 +506,21 @@ impl Client {
             ting_skills::intelligible(&mut result);
         }
         Ok(result)
+    }
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Value> {
+        match self.exchange_json_with_timeout(method, path, body, key, Duration::from_secs(40)) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.emit_warnings(e.warnings());
+                Err(e.into_anyhow())
+            }
+        }
     }
     pub fn signed(&self, r: ureq::Request, bytes: Option<&[u8]>) -> Result<ureq::Request> {
         match &self.keys {
@@ -480,62 +551,96 @@ impl Client {
         }
         req
     }
+    fn check_response(
+        &self,
+        method: &str,
+        path: &str,
+        result: std::result::Result<ureq::Response, ureq::Error>,
+    ) -> std::result::Result<(ureq::Response, Vec<String>), retry::ExchangeError> {
+        let route = if path.is_empty() {
+            String::new()
+        } else {
+            retry::safe_route(path)
+        };
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if !(200..300).contains(&status) {
+                    return Err(retry::ExchangeError::Response {
+                        kind: retry::ResponseErrorKind::UnexpectedStatus(status),
+                        method: method.to_owned(),
+                        route,
+                        message: format!("Unexpected response (HTTP {status})"),
+                    });
+                }
+                let warnings = response
+                    .all("X-Ting-Warning")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                Ok((response, warnings))
+            }
+            Err(ureq::Error::Status(code, response)) => {
+                let warnings: Vec<String> = response
+                    .all("X-Ting-Warning")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let retry_after = retry::parse_retry_after(response.header("Retry-After"));
+                let v = response.into_json::<Value>().unwrap_or(Value::Null);
+                let kind = v
+                    .as_object()
+                    .and_then(|m| m.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_owned();
+                let recognized = !kind.is_empty();
+                let msg = if code == 413 {
+                    "Request too large".to_owned()
+                } else if recognized {
+                    safe(&v["message"])
+                } else {
+                    String::new()
+                };
+                let details = if recognized { v } else { Value::Null };
+                Err(retry::ExchangeError::Http(Box::new(HttpError {
+                    code,
+                    kind,
+                    details,
+                    msg,
+                    method: method.to_owned(),
+                    route,
+                    retry_after,
+                    recognized,
+                    warnings,
+                })))
+            }
+            Err(ureq::Error::Transport(error)) => {
+                let (kind, hint) = retry::classify_transport(&error);
+                Err(retry::ExchangeError::Transport {
+                    kind,
+                    method: method.to_owned(),
+                    route,
+                    base: self.base.clone(),
+                    hint: hint.to_owned(),
+                })
+            }
+        }
+    }
     pub fn response(
         &self,
         result: std::result::Result<ureq::Response, ureq::Error>,
     ) -> Result<ureq::Response> {
-        if let Ok(response) | Err(ureq::Error::Status(_, response)) = &result {
-            for warning in response.all("X-Ting-Warning") {
-                if self.warnings.borrow_mut().insert(warning.to_owned()) {
-                    let clean = ting_skills::escape(warning);
-                    if self.quiet {
-                        self.pending_warnings.borrow_mut().push(clean);
-                    } else {
-                        eprintln!("Warning: {clean}");
-                    }
-                }
-            }
-        }
-        match result {
-            Ok(response) => {
-                ensure!(
-                    (200..300).contains(&response.status()),
-                    "Unexpected response (HTTP {})",
-                    response.status()
-                );
+        match self.check_response("", "", result) {
+            Ok((response, warnings)) => {
+                self.emit_warnings(&warnings);
                 Ok(response)
             }
-            Err(ureq::Error::Status(code, response)) => {
-                let v = response.into_json::<Value>().unwrap_or_default();
-                let msg = if code == 413 {
-                    "Request too large".to_owned()
-                } else {
-                    safe(&v["message"])
-                };
-                Err(HttpError {
-                    code,
-                    kind: text(&v["error"]).into(),
-                    details: v,
-                    msg,
-                }
-                .into())
-            }
-            Err(ureq::Error::Transport(error)) => {
-                use std::error::Error;
-                let cause = error.source().and_then(|e| e.downcast_ref::<io::Error>());
-                let hint = match cause.map(io::Error::kind) {
-                    Some(io::ErrorKind::PermissionDenied) => {
-                        "Network access denied. Check your sandbox or firewall permissions."
-                    }
-                    Some(io::ErrorKind::TimedOut) => {
-                        "Connection timed out. Check TING_URL and network access."
-                    }
-                    _ if error.kind() == ureq::ErrorKind::Dns => {
-                        "Host lookup failed. Check the hostname in TING_URL."
-                    }
-                    _ => "Check TING_URL and make sure tingd is running.",
-                };
-                bail!("Cannot reach Ting at {}. {hint}", self.base)
+            Err(e) => {
+                self.emit_warnings(e.warnings());
+                Err(e.into_anyhow())
             }
         }
     }
@@ -640,16 +745,21 @@ impl Detection {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HttpError {
     pub code: u16,
     pub kind: String,
     pub details: Value,
     pub msg: String,
+    pub method: String,
+    pub route: String,
+    pub retry_after: Option<Duration>,
+    pub recognized: bool,
+    pub warnings: Vec<String>,
 }
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {} {} {}", self.code, self.kind, self.msg)
+        f.write_str(&retry::format_http_error(self))
     }
 }
 impl std::error::Error for HttpError {}
