@@ -8,7 +8,7 @@ changes workflows or moves the feed read mark.
 ```sh
 ting tui
 ting tui release-review
-ting tui --identity simen release-review
+ting tui --identity ada release-review
 ```
 
 Select a ting by positional argument or `TING_IN`. When omitted, `ting tui`

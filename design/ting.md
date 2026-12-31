@@ -74,4 +74,4 @@ Use registry tables `tings` and `joined_tings`, column `ting_id`, schema source 
 
 ## Verification
 
-Check help and embedded examples, Rust tests, HTTP and live queries, scoped grants, delivery, cross-ting copies and ambiguous selection. Run the [idle-host benchmark](../research/load-optimized.md) and report median workload, push p95 and HTTP 503s. Verify the GitHub rename, shared origin and linked worktrees separately from the code changes.
+Check help and embedded examples, Rust tests, HTTP and live queries, scoped grants, delivery, cross-ting copies and ambiguous selection. Run the [idle-host benchmark](../research/load-optimized.md) and report median workload, push p95 and HTTP 503s.

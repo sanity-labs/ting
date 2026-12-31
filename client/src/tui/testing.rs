@@ -47,8 +47,8 @@ fn seeded_app(registered: bool) -> App {
     let mut app = App::new(registered, Some("t-61tyx".into()));
     if registered {
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
-            actor_id: "iam-simen".into(),
-            name: "Simen".into(),
+            actor_id: "iam-ada".into(),
+            name: "Ada".into(),
         }));
         app.apply_net_event(NetEvent::LeaseState(LeaseStatus::Held));
     }
@@ -69,7 +69,7 @@ fn seeded_app(registered: bool) -> App {
             "snapshot": [
                 {"id": "iam-bea", "name": "Bea", "kind": "agent", "connected": true},
                 {"id": "iam-luca", "name": "Luca", "kind": "agent", "connected": true},
-                {"id": "iam-simen", "name": "Simen", "kind": "human", "connected": true}
+                {"id": "iam-ada", "name": "Ada", "kind": "human", "connected": true}
             ],
             "more": false
         },
@@ -247,7 +247,7 @@ fn wide_120x40_renders_both_panes_in_dark_and_light_themes() {
             "missing ting title:\n{text}"
         );
         assert!(
-            text.contains("3 online · Simen"),
+            text.contains("3 online · Ada"),
             "missing presence/identity:\n{text}"
         );
 

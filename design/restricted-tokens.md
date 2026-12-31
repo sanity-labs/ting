@@ -2,19 +2,19 @@
 
 **CLI and HTTP contract · 28 December 2026** · [Identity model](identity.md) · [Current credentials](service.md#credentials)
 
-A regular user token can issue a restricted token. A restricted token cannot issue another token. Applications such as Cottn own their role definitions. Ting accepts a manifest and enforces its limits. **An empty manifest grants nothing.** The existing admin credential remains reserved for issuing and revoking user tokens.
+A regular user token can issue a restricted token. A restricted token cannot issue another token. Applications such as Acme own their role definitions. Ting accepts a manifest and enforces its limits. **An empty manifest grants nothing.** The existing admin credential remains reserved for issuing and revoking user tokens.
 
 ## Launch a worker
 
 ```sh
-ting restricted --manifest "$(cottn role --agent 1234)" -- claude
+ting restricted --manifest "$(acme role --agent 1234)" -- claude
 ```
 
-Cottn could supply this manifest.
+Acme could supply this manifest.
 
 ```json
 {
-  "identity": "cottn:agent:1234",
+  "identity": "acme:agent:1234",
   "name": "Error Flynn",
   "description": "Operational events from subsystem A",
   "tings": ["t-12345"],
@@ -58,9 +58,9 @@ A locked profile field supplies its value at creation. Reject conflicting values
 Without a child command, print just the resulting token on stdout. Keep diagnostics on stderr. Accept JSON as one argument or from stdin, or build the same manifest from flags. Reject ambiguous combinations.
 
 ```sh
-cottn role --agent 1234 | ting restricted
+acme role --agent 1234 | ting restricted
 
-ting restricted --identity cottn:agent:1234 \
+ting restricted --identity acme:agent:1234 \
   --name "Error Flynn" --description "Operational events from subsystem A" \
   --ting t-12345 --users iam-def23 --users iam-7h2k9 \
   --action message.send --expires 24h
@@ -79,7 +79,7 @@ POST /v1/tokens/restrict
 Authorization: Bearer <parent-token>
 Content-Type: application/json
 
-{"identity":"cottn:agent:1234","tings":["t-12345"],"actions":["message.send"]}
+{"identity":"acme:agent:1234","tings":["t-12345"],"actions":["message.send"]}
 ```
 
 ```json
@@ -131,7 +131,7 @@ Subscription management is independent of catalog management and content access.
 
 ```json
 {
-  "identity": "cottn:agent:1234",
+  "identity": "acme:agent:1234",
   "tings": ["t-12345"],
   "users": ["iam-def23"],
   "manage": { "subscriptions": false },

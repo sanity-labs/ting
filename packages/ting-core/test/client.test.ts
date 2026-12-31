@@ -727,7 +727,7 @@ describe("ting-core client against real tingd", () => {
     );
   });
 
-  it("exposes PR #7 message notified/warnings, owner rule delivery, DM membership, workflow event fields, and no_identity", async () => {
+  it("exposes message notified/warnings, owner rule delivery, DM membership, workflow event fields, and no_identity", async () => {
     const warnings: string[] = [];
     const sender = createClient({
       transport: signedTransport({
