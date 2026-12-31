@@ -36,6 +36,8 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 terminal-colorsaurus = "1"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+axoupdater = { version = "0.10.3", default-features = false, features = ["github_releases"] }
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

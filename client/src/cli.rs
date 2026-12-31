@@ -219,7 +219,7 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
     cmd.defer(|cmd| {
         let hidden: &[&str] = match cmd.get_name() {
             "skill" | "token" => &["identity", "harness"],
-            "mcp" => &["identity", "harness", "json"],
+            "mcp" | "self-update" => &["identity", "harness", "json"],
             "restricted" => &["harness", "json"],
             "tui" => &["json"],
             _ => &[],
@@ -511,6 +511,15 @@ pub enum Cmd {
         after_help = "See ting skill admin for rotation and revocation."
     )]
     Token(Token),
+    /// Check for or install the latest release of ting
+    #[command(
+        after_help = "Updates only copies installed by the release installer. Needs no TING_TOKEN and never contacts a Ting server."
+    )]
+    SelfUpdate {
+        /// Check whether a newer release is available without installing it
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn parse_welcome(s: &str) -> Result<String, &'static str> {

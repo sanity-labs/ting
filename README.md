@@ -110,13 +110,59 @@ The client lists agent workflows. The daemon lists setup, API and delegation. Bo
 
 For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `ting mcp` or `tingd mcp` over stdio. These commands serve documentation. Use `ting mcp --queries` to opt in to the authenticated `ting_query` tool. See [how to add a guide](skills/README.md).
 
-## Install
+## Install and update
 
-Download the archive for your system from [GitHub Releases](https://github.com/sanity-labs/ting/releases).
-Choose `ting` for the client or `tingd` for the server. Both are available for
-Linux (glibc) and macOS on x86-64 and ARM64. Each archive contains one executable.
+Prebuilt binaries for `ting` (client) and `tingd` (server) are published on
+[GitHub Releases](https://github.com/sanity-labs/ting/releases) for Linux (glibc)
+and macOS on x86-64 and ARM64.
 
-For example, to install the Linux x86-64 client with an authenticated GitHub CLI:
+### Client (`ting`) installer and self-update
+
+> **Availability:** The anonymous `curl | sh` installer and `ting self-update`
+> download directly from `sanity-labs/ting` without credentials, so they work
+> once `sanity-labs/ting` is public and has published a release containing
+> `ting-installer.sh`. While the repository is private, use the authenticated
+> archive install below.
+
+Install `ting` into `$HOME/.local/bin` with the release shell installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sanity-labs/ting/releases/latest/download/ting-installer.sh | sh
+```
+
+Include `$HOME/.local/bin` in your `PATH`. If `$HOME/.local/bin/ting` is already
+managed by another tool (such as `lab-ting`), disable or remove that copy before
+running the installer.
+
+To check for or install updates on an installer-managed copy:
+
+```sh
+ting self-update --check
+ting self-update
+```
+
+`ting self-update` needs no `TING_TOKEN` and never contacts a Ting server. It
+only updates a regular file at the exact path recorded in the install receipt
+(`~/.config/ting/ting-receipt.json`), refuses `lab-ting` symlinks and source
+builds with guidance, never downgrades, locks against concurrent updates, and
+verifies the updated binary's `--version` before reporting success. Running
+`ting connect` processes keep the old version until restarted. (`ting update`
+keeps its existing meaning: updating a ting's title, slug or description.)
+
+To verify a release file's build provenance manually with `gh` (requires `gh`
+authentication; works for both `ting-installer.sh` and `.tar.xz` archives):
+
+```sh
+gh attestation verify ting-installer.sh -R sanity-labs/ting \
+  --signer-workflow sanity-labs/ting/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z --deny-self-hosted-runners
+```
+
+### Archive install (private repo and `tingd`)
+
+`tingd` has no shell installer; download its archive directly. While
+`sanity-labs/ting` is private, you can also install `ting` the same way using an
+authenticated GitHub CLI:
 
 ```sh
 archive=ting-x86_64-unknown-linux-gnu.tar.xz
@@ -127,7 +173,7 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 "${archive%.tar.xz}/ting" "$HOME/.local/bin/ting"
 ```
 
-Include `$HOME/.local/bin` in your `PATH`. Each release also includes SHA-256 checksums.
+Each release also includes SHA-256 checksums (`sha256.sum` and `*.sha256`).
 
 ## Build
 
@@ -390,10 +436,16 @@ Versions such as `0.2.0-rc.1` produce GitHub prereleases and pause automatic rel
 until the version is changed to a stable one. `packages/ting-core` is versioned
 separately. If packaging fails, rerun the failed Release workflow for the same tag.
 
+The `release` job waits for the dispatched `Release` workflow inside its
+concurrency group so releases publish strictly in order and the newest version
+is always GitHub's `latest`. Only `ting` ships `ting-installer.sh`; `tingd`
+archives keep publishing with unchanged names.
+
 For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)
 and run `dist plan`. Run `dist generate` after changing release configuration
 and commit the generated workflow. To test all four builds without publishing,
-run the Release workflow on GitHub with its default `dry-run` input.
+run the Release workflow on GitHub with its default `dry-run` input. See
+[RELEASING.md](RELEASING.md) for details.
 
 ## License
 
