@@ -7,7 +7,7 @@ pub fn canonical(c: &Client, name: &str) -> Result<String> {
     if ting_skills::resources::is_ting_id(name) {
         return Ok(name.into());
     }
-    let row = c.call("GET", &ting_path(name)?, Value::Null)?;
+    let row = c.call_read("GET", &ting_path(name)?, Value::Null)?;
     Ok(row["id"].as_str().context("Expected ting ID")?.into())
 }
 
@@ -28,7 +28,7 @@ pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Re
         checked_ting(&id)?;
         return Ok(id);
     }
-    let status = c.call("GET", "status?view=joins", Value::Null)?;
+    let status = c.call_read("GET", "status?view=joins", Value::Null)?;
     let tings = status["joined"].as_array().context("Expected ting list")?;
     match tings.as_slice() {
         [only] => Ok(checked_ting(text(&only["id"]))?.into()),
@@ -48,6 +48,10 @@ pub fn select<'a>(c: &Client, explicit: impl IntoIterator<Item = &'a str>) -> Re
 }
 
 pub fn subscribe(c: &Client, scope: Option<&str>, op: Subscription) -> Result<Value> {
+    let op_name = match &op {
+        Subscription::Subscribe { .. } => "subscribe",
+        Subscription::Unsubscribe { .. } => "unsubscribe",
+    };
     let explicit = match &op {
         Subscription::Subscribe { target, .. } => qualifier(target),
         Subscription::Unsubscribe { id } => id
@@ -56,7 +60,18 @@ pub fn subscribe(c: &Client, scope: Option<&str>, op: Subscription) -> Result<Va
             .filter(|p| !p.starts_with('/')),
     };
     let ting_id = select(c, scope.into_iter().chain(explicit))?;
-    c.send(&format!("tings/{ting_id}/subscriptions"), json!(op), &key())
+    let body = json!(op).to_string();
+    let req_key = key();
+    c.call_write(
+        "POST",
+        &format!("tings/{ting_id}/subscriptions"),
+        Some(&body),
+        Some(&req_key),
+        retry::ReplayClass::KeyedWrite,
+        op_name,
+        "Check with ting feed subscriptions.",
+        Some(&retry::require_commit_receipt),
+    )
 }
 pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Result<()> {
     let target = op.target().and_then(qualifier);
@@ -95,7 +110,25 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             query: ting_skills::workflow::Workflow::List { .. }
         }
     );
-    let mut v = c.send(&format!("tings/{ting_id}/resources"), json!(op), &key())?;
+    let replay = retry::resource_action_replay(&op);
+    let endpoint = format!("tings/{ting_id}/resources");
+    let mut v = if replay == retry::ReplayClass::SafeRead {
+        c.call_read("POST", &endpoint, json!(op))?
+    } else {
+        let (op_name, check_hint) = resource_write_diagnostic(&op);
+        let body = json!(op).to_string();
+        let req_key = key();
+        c.call_write(
+            "POST",
+            &endpoint,
+            Some(&body),
+            Some(&req_key),
+            replay,
+            op_name,
+            check_hint,
+            Some(&retry::require_commit_receipt),
+        )?
+    };
     if is_meta {
         provenance::attach(c, &mut v)
     }
@@ -145,29 +178,61 @@ pub fn exec(
     let ting_id = select(c, ting_id.as_deref())?;
     let script = body_input(script)?.context("Supply a script or pipe it to ting exec")?;
     let request = request.unwrap_or_else(key);
-    let result = c.send(
+    let req_key = part(&request)?;
+    let body_json = json!({"script":script,"read_only":read_only,"message":message}).to_string();
+    let replay = if read_only {
+        retry::ReplayClass::SafeRead
+    } else {
+        retry::ReplayClass::KeyedWrite
+    };
+    let validate: Option<retry::AmbiguityValidator<'_>> = if read_only {
+        None
+    } else {
+        Some(&retry::require_commit_receipt)
+    };
+    let result = c.execute_json_with_policy(
+        "POST",
         &format!("tings/{ting_id}/exec"),
-        json!({"script":script,"read_only":read_only,"message":message}),
-        part(&request)?,
+        Some(&body_json),
+        Some(req_key),
+        replay,
+        None,
+        validate,
     );
-    if let Err(err) = &result
-        && !read_only
-        && let Some(e) = err.downcast_ref::<http::HttpError>()
-        && matches!(
-            e.kind.as_str(),
-            "structure" | "edit_conflict" | "invalid_input" | "conflict"
-        )
-        && !text(&e.details["message"]).contains("Request key reused")
-    {
-        let mut report = e.details.clone();
-        report["committed"] = json!(false);
-        if report["findings"].is_null() {
-            report["findings"] = json!([{"path":"","message":report["message"]}]);
+    let mut reply = match result {
+        Ok(v) => v,
+        Err(fail) => {
+            if fail.may_have_committed {
+                return Err(retry::OutcomeUnknown::new(
+                    format!("exec, request {request}"),
+                    fail.error.to_string(),
+                    format!(
+                        "Changes may already have committed. Check ting history or resources, or rerun the exact same script with --request-id {request}."
+                    ),
+                )
+                .into());
+            }
+            if !read_only
+                && let retry::ExchangeError::Http(e) = &fail.error
+                && e.recognized
+                && matches!(
+                    e.kind.as_str(),
+                    "structure" | "edit_conflict" | "invalid_input" | "conflict"
+                )
+                && !text(&e.details["message"]).contains("Request key reused")
+            {
+                let mut report = e.details.clone();
+                report["committed"] = json!(false);
+                if report["findings"].is_null() {
+                    report["findings"] = json!([{"path":"","message":report["message"]}]);
+                }
+                recover(&mut report, &ting_id, &script, message.as_deref());
+                reject(&report, json)
+            }
+            return Err(fail.error.into_anyhow())
+                .with_context(|| format!("Execution failed (request {request})"));
         }
-        recover(&mut report, &ting_id, &script, message.as_deref());
-        reject(&report, json)
-    }
-    let mut reply = result.with_context(|| format!("Execution failed (request {request})"))?;
+    };
     if !read_only && reply["committed"] == false {
         recover(&mut reply, &ting_id, &script, message.as_deref());
     }
@@ -235,6 +300,39 @@ pub fn reject(report: &Value, json: bool) -> ! {
         recovery_hint(report);
     }
     std::process::exit(1)
+}
+
+fn resource_write_diagnostic(op: &Action) -> (&'static str, &'static str) {
+    match op {
+        Action::Meta { .. } => (
+            "update metadata",
+            "Check with ting meta on the target before retrying.",
+        ),
+        Action::Structure { .. } => (
+            "create from template",
+            "Check the target resource or ting structure before retrying.",
+        ),
+        Action::Workflow { .. } => (
+            "update workflow",
+            "Check with ting workflow list or ting workflow show before retrying.",
+        ),
+        Action::Flag { .. } => (
+            "update flag",
+            "Check with ting meta on the target before retrying.",
+        ),
+        Action::Archive { .. } => (
+            "archive resource",
+            "Check the target resource or ting history before retrying.",
+        ),
+        Action::Restore { .. } => (
+            "restore resource",
+            "Check the destination or ting history before retrying.",
+        ),
+        _ => (
+            "resource action",
+            "Check the target resource before retrying.",
+        ),
+    }
 }
 
 fn recovery_hint(report: &Value) {

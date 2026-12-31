@@ -1,10 +1,90 @@
 use super::*;
-use std::{env, time::Duration};
+use std::{
+    env,
+    net::{SocketAddr, ToSocketAddrs},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use url::Url;
+
+/// DNS resolver bounded by a dial timeout and cancellation flag so synchronous
+/// system DNS cannot outlive a one-shot retry deadline. Only DNS runs on the
+/// helper thread; no socket is opened or request written if resolution times out.
+struct BoundedResolver {
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ureq::Resolver for BoundedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Cancelled",
+            ));
+        }
+        if let Ok(addr) = netloc.parse::<SocketAddr>() {
+            return Ok(vec![addr]);
+        }
+        let target = netloc.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = target.to_socket_addrs().map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        });
+        let start = Instant::now();
+        let gran = Duration::from_millis(50);
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Cancelled",
+                ));
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= self.timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS lookup timed out",
+                ));
+            }
+            let wait = self.timeout.saturating_sub(elapsed).min(gran);
+            match rx.recv_timeout(wait) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::other("DNS resolver thread exited"));
+                }
+            }
+        }
+    }
+}
+
+/// Fresh unpooled HTTP agent for a single one-shot attempt: pooling and redirects
+/// are disabled so ureq can never internally resend on a recycled socket.
+fn build_one_shot_agent(dial_timeout: Duration, cancel: Arc<AtomicBool>) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
+        .timeout_connect(dial_timeout)
+        .timeout_read(Duration::from_secs(90))
+        .timeout_write(Duration::from_secs(90))
+        .resolver(BoundedResolver {
+            timeout: dial_timeout,
+            cancel,
+        })
+        .build()
+}
 
 pub struct Client {
     http: ureq::Agent,
-    keys: Option<std::sync::Arc<keys::Keys>>,
+    keys: Option<Arc<keys::Keys>>,
     manual: bool,
     base: String,
     token: String,
@@ -19,6 +99,7 @@ pub struct Client {
     warnings: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pending_warnings: std::cell::RefCell<Vec<String>>,
     page: Vec<(String, String)>,
+    one_shot: Option<Arc<Mutex<retry::OneShotBudget>>>,
 }
 pub const HARNESS_KEYS: [(&str, &str); 4] = [
     ("claude", "CLAUDE_CODE_SESSION_ID"),
@@ -148,6 +229,7 @@ impl Client {
                     )
                 ),
             page,
+            one_shot: None,
         };
         if bare || admin || matches!(cli.cmd, Some(Cmd::Restricted(_))) {
             return Ok(client);
@@ -263,30 +345,50 @@ impl Client {
     pub fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
     }
+    /// Enable bounded one-shot retries on this client with a shared command budget.
+    /// Non-one-shot callers (connect, TUI, MCP, follow logs) never call this.
+    pub fn enable_one_shot(&mut self, budget: Arc<Mutex<retry::OneShotBudget>>) {
+        self.one_shot = Some(budget);
+    }
     pub fn drain_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_warnings.borrow_mut())
     }
     pub fn has_identity(&self) -> bool {
         !self.identity.is_empty() || !self.session.is_empty()
     }
-    /// Check that the server answers and accepts the token, without involving
-    /// any actor. A restricted token can always list the tings it may see.
-    pub fn probe(&self) -> Result<()> {
-        let result = self
-            .http
+    fn probe_once(
+        &self,
+        agent: &ureq::Agent,
+        timeout: Duration,
+    ) -> std::result::Result<(), retry::ExchangeError> {
+        let result = agent
             .request("GET", &format!("{}/v1/tings", self.base))
             .set("Authorization", &format!("Bearer {}", self.token))
             .query("limit", "1")
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
             .call();
         match self.check_response("GET", "tings", result) {
             Ok((response, warnings)) => {
-                let v: Value = serde_json::from_reader(response.into_reader()).unwrap_or_default();
-                ensure!(
-                    v["items"].is_array(),
-                    "Unexpected response from {}. Is this a Ting server?",
-                    self.base
-                );
+                let v: Value = serde_json::from_reader(response.into_reader()).map_err(|err| {
+                    let (kind, message) = retry::classify_json_error(&err);
+                    retry::ExchangeError::Response {
+                        kind,
+                        method: "GET".to_owned(),
+                        route: "/v1/tings".to_owned(),
+                        message,
+                    }
+                })?;
+                if !v["items"].is_array() {
+                    return Err(retry::ExchangeError::Response {
+                        kind: retry::ResponseErrorKind::InvalidShape,
+                        method: "GET".to_owned(),
+                        route: "/v1/tings".to_owned(),
+                        message: format!(
+                            "Unexpected response from {}. Is this a Ting server?",
+                            self.base
+                        ),
+                    });
+                }
                 self.emit_warnings(&warnings);
                 Ok(())
             }
@@ -297,9 +399,70 @@ impl Client {
                 self.emit_warnings(&h.warnings);
                 Ok(())
             }
-            Err(e) => {
-                self.emit_warnings(e.warnings());
-                Err(e.into_anyhow())
+            Err(e) => Err(e),
+        }
+    }
+    /// Check that the server answers and accepts the token, without involving
+    /// any actor. A restricted token can always list the tings it may see.
+    pub fn probe(&self) -> Result<()> {
+        let Some(budget_arc) = &self.one_shot else {
+            return match self.probe_once(&self.http, retry::DEFAULT_ONE_SHOT_PROBE_TIMEOUT) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.emit_warnings(e.warnings());
+                    Err(e.into_anyhow())
+                }
+            };
+        };
+        let op_cap = budget_arc.lock().unwrap().config().probe_timeout;
+        let mut step: u32 = 0;
+        loop {
+            let (req_timeout, dial_timeout, cancel) = {
+                let b = budget_arc.lock().unwrap();
+                match b.attempt_timeouts(op_cap) {
+                    Some((req, dial)) => (req, dial, b.cancel_flag()),
+                    None => {
+                        let msg = if b.is_cancelled() {
+                            "Cancelled"
+                        } else {
+                            "Retry budget exhausted"
+                        };
+                        return Err(retry::ExchangeError::Local {
+                            method: "GET".to_owned(),
+                            route: "/v1/tings".to_owned(),
+                            message: msg.to_owned(),
+                        }
+                        .into_anyhow());
+                    }
+                }
+            };
+            let agent = build_one_shot_agent(dial_timeout, cancel);
+            let started = Instant::now();
+            let attempt = self.probe_once(&agent, req_timeout);
+            let elapsed = started.elapsed();
+            budget_arc.lock().unwrap().spend(elapsed);
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let can_retry = retry::ReplayClass::SafeRead.can_retry(&err, false);
+                    let delay = if can_retry {
+                        budget_arc
+                            .lock()
+                            .unwrap()
+                            .next_delay_random(step, err.retry_after())
+                    } else {
+                        None
+                    };
+                    if let Some(d) = delay {
+                        step = step.saturating_add(1);
+                        let slept = budget_arc.lock().unwrap().sleep(d);
+                        if slept {
+                            continue;
+                        }
+                    }
+                    self.emit_warnings(err.warnings());
+                    return Err(err.into_anyhow());
+                }
             }
         }
     }
@@ -377,6 +540,7 @@ impl Client {
             warnings: Default::default(),
             pending_warnings: Default::default(),
             page: self.page.clone(),
+            one_shot: None,
         }
     }
     /// Create an independent anonymous `Client` (no identity or signing headers)
@@ -427,16 +591,82 @@ impl Client {
             ting_skills::escape(identity)
         );
     }
+    /// Single physical JSON call (deny-by-default: never retries).
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let body = (!body.is_null()).then(|| body.to_string());
         self.request(method, path, body.as_deref(), None)
     }
+    /// One-shot safe read (`ReplayClass::SafeRead`). Surfaces the final
+    /// meaningful error on failure, never `Outcome unknown`.
+    pub fn call_read(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        let body = (!body.is_null()).then(|| body.to_string());
+        self.execute_json_with_policy(
+            method,
+            path,
+            body.as_deref(),
+            None,
+            retry::ReplayClass::SafeRead,
+            None,
+            None,
+        )
+        .map_err(|fail| fail.error.into_anyhow())
+    }
+    /// One-shot buffered write with explicit `ReplayClass`, sticky
+    /// `may_have_committed`, and `Outcome unknown` reporting on ambiguous failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_write(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        key: Option<&str>,
+        replay: retry::ReplayClass,
+        operation: &str,
+        check_hint: &str,
+        validate_after_ambiguity: Option<retry::AmbiguityValidator<'_>>,
+    ) -> Result<Value> {
+        match self.execute_json_with_policy(
+            method,
+            path,
+            body,
+            key,
+            replay,
+            None,
+            validate_after_ambiguity,
+        ) {
+            Ok(v) => Ok(v),
+            Err(fail) if fail.may_have_committed => {
+                Err(
+                    retry::OutcomeUnknown::new(operation, fail.error.to_string(), check_hint)
+                        .into(),
+                )
+            }
+            Err(fail) => Err(fail.error.into_anyhow()),
+        }
+    }
     pub fn close_iam(&self, body: Value) -> Result<Value> {
-        let receipt = self.call("POST", "iam/close", body)?;
-        ensure!(
-            receipt["closed_ms"].is_i64() && receipt["actor_id"].is_string(),
-            "Invalid closure receipt"
-        );
+        let check = "Check with ting status or retry ting iam close.";
+        let validate = |v: &Value| {
+            if v["closed_ms"].is_i64() && v["actor_id"].is_string() {
+                Ok(())
+            } else {
+                Err("Invalid closure receipt".to_owned())
+            }
+        };
+        let body_str = body.to_string();
+        let receipt = self.call_write(
+            "POST",
+            "iam/close",
+            Some(&body_str),
+            None,
+            retry::ReplayClass::RepeatableWrite,
+            "close IAM",
+            check,
+            Some(&validate),
+        )?;
+        if let Err(msg) = validate(&receipt) {
+            return Err(retry::OutcomeUnknown::new("close IAM", msg, check).into());
+        }
         if let Some(keys) = &self.keys {
             keys.retire().context(
                 "IAM closed, but failed to remove its local keys. Retry ting iam close.",
@@ -444,11 +674,21 @@ impl Client {
         }
         Ok(receipt)
     }
+    /// Single physical keyed POST (deny-by-default: never retries).
     pub fn send(&self, path: &str, body: Value, key: &str) -> Result<Value> {
         self.request("POST", path, Some(&body.to_string()), Some(key))
     }
     pub fn restrict(&self, manifest: &str) -> Result<Value> {
-        self.request("POST", "tokens/restrict", Some(manifest), None)
+        self.call_write(
+            "POST",
+            "tokens/restrict",
+            Some(manifest),
+            None,
+            retry::ReplayClass::ProvenPreSendOnly,
+            "issue restricted token",
+            "Check whether a token was already issued before requesting another restricted token.",
+            None,
+        )
     }
     pub fn emit_warnings(&self, warnings: &[String]) {
         for warning in warnings {
@@ -462,20 +702,17 @@ impl Client {
             }
         }
     }
-    /// Execute a single physical HTTP JSON exchange with a caller-specified timeout
-    /// and typed failure classification. Warnings are emitted only on a valid parsed
-    /// response; failed responses attach warnings to `HttpError` for the caller to
-    /// surface only when terminating.
-    pub fn exchange_json_with_timeout(
+    fn exchange_json_on_agent(
         &self,
+        agent: &ureq::Agent,
         method: &str,
         path: &str,
         body: Option<&str>,
         key: Option<&str>,
         timeout: Duration,
-    ) -> std::result::Result<Value, retry::ExchangeError> {
+    ) -> std::result::Result<(Value, Vec<String>), retry::ExchangeError> {
         let route = retry::safe_route(path);
-        let mut req = self.raw(method, path, key).timeout(timeout);
+        let mut req = self.raw_on(agent, method, path, key).timeout(timeout);
         if self.names {
             req = req.set("X-Ting-Names", "true");
         }
@@ -502,7 +739,6 @@ impl Client {
                 message,
             }
         })?;
-        self.emit_warnings(&warnings);
         if self.manual && result["joined"].is_array() {
             result["identity"] = json!(self.identity);
             result["session"] = json!(self.identity);
@@ -510,7 +746,153 @@ impl Client {
         if self.names {
             ting_skills::intelligible(&mut result);
         }
+        Ok((result, warnings))
+    }
+    /// Execute a single physical HTTP JSON exchange with a caller-specified timeout
+    /// and typed failure classification. Warnings are emitted only on a valid parsed
+    /// response; failed responses attach warnings to `HttpError` for the caller to
+    /// surface only when terminating.
+    pub fn exchange_json_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        key: Option<&str>,
+        timeout: Duration,
+    ) -> std::result::Result<Value, retry::ExchangeError> {
+        let (result, warnings) =
+            self.exchange_json_on_agent(&self.http, method, path, body, key, timeout)?;
+        self.emit_warnings(&warnings);
         Ok(result)
+    }
+    /// Execute a buffered JSON request under an explicit `ReplayClass`.
+    /// When `one_shot` is not enabled or `replay == ReplayClass::None`, performs
+    /// a single physical attempt without retrying.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_json_with_policy(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        key: Option<&str>,
+        replay: retry::ReplayClass,
+        op_cap: Option<Duration>,
+        validate_after_ambiguity: Option<retry::AmbiguityValidator<'_>>,
+    ) -> std::result::Result<Value, retry::OneShotFailure> {
+        let route = retry::safe_route(path);
+        let Some(budget_arc) = &self.one_shot else {
+            let timeout = op_cap.unwrap_or(retry::DEFAULT_ONE_SHOT_JSON_TIMEOUT);
+            return match self.exchange_json_with_timeout(method, path, body, key, timeout) {
+                Ok(v) => Ok(v),
+                Err(error) => {
+                    self.emit_warnings(error.warnings());
+                    let may_have_committed = replay.is_write() && error.may_have_acted();
+                    Err(retry::OneShotFailure {
+                        error,
+                        may_have_committed,
+                        cancelled: false,
+                    })
+                }
+            };
+        };
+        if replay == retry::ReplayClass::None {
+            let timeout = op_cap.unwrap_or(retry::DEFAULT_ONE_SHOT_JSON_TIMEOUT);
+            return match self.exchange_json_with_timeout(method, path, body, key, timeout) {
+                Ok(v) => Ok(v),
+                Err(error) => {
+                    self.emit_warnings(error.warnings());
+                    Err(retry::OneShotFailure {
+                        error,
+                        may_have_committed: false,
+                        cancelled: false,
+                    })
+                }
+            };
+        }
+        let has_key = key.is_some_and(|k| !k.is_empty());
+        let cap = op_cap.unwrap_or_else(|| budget_arc.lock().unwrap().config().json_timeout);
+        let mut may_have_committed = false;
+        let mut step: u32 = 0;
+        loop {
+            let (req_timeout, dial_timeout, cancel) = {
+                let b = budget_arc.lock().unwrap();
+                match b.attempt_timeouts(cap) {
+                    Some((req, dial)) => (req, dial, b.cancel_flag()),
+                    None => {
+                        let cancelled = b.is_cancelled();
+                        let msg = if cancelled {
+                            "Cancelled"
+                        } else {
+                            "Retry budget exhausted"
+                        };
+                        return Err(retry::OneShotFailure {
+                            error: retry::ExchangeError::Local {
+                                method: method.to_owned(),
+                                route: route.clone(),
+                                message: msg.to_owned(),
+                            },
+                            may_have_committed,
+                            cancelled,
+                        });
+                    }
+                }
+            };
+            let agent = build_one_shot_agent(dial_timeout, cancel);
+            let started = Instant::now();
+            let attempt = self.exchange_json_on_agent(&agent, method, path, body, key, req_timeout);
+            let elapsed = started.elapsed();
+            budget_arc.lock().unwrap().spend(elapsed);
+            match attempt {
+                Ok((value, warnings)) => {
+                    if may_have_committed
+                        && let Some(validate) = validate_after_ambiguity
+                        && let Err(message) = validate(&value)
+                    {
+                        return Err(retry::OneShotFailure {
+                            error: retry::ExchangeError::Response {
+                                kind: retry::ResponseErrorKind::InvalidShape,
+                                method: method.to_owned(),
+                                route: route.clone(),
+                                message,
+                            },
+                            may_have_committed: true,
+                            cancelled: false,
+                        });
+                    }
+                    self.emit_warnings(&warnings);
+                    return Ok(value);
+                }
+                Err(error) => {
+                    if replay.is_write() && error.may_have_acted() {
+                        may_have_committed = true;
+                    }
+                    let cancelled = budget_arc.lock().unwrap().is_cancelled();
+                    let can_retry = !cancelled && replay.can_retry(&error, has_key);
+                    let delay = if can_retry {
+                        budget_arc
+                            .lock()
+                            .unwrap()
+                            .next_delay_random(step, error.retry_after())
+                    } else {
+                        None
+                    };
+                    if let Some(d) = delay {
+                        step = step.saturating_add(1);
+                        let slept = budget_arc.lock().unwrap().sleep(d);
+                        if slept {
+                            continue;
+                        }
+                    }
+                    let cancelled = budget_arc.lock().unwrap().is_cancelled();
+                    self.emit_warnings(error.warnings());
+                    return Err(retry::OneShotFailure {
+                        error,
+                        may_have_committed,
+                        cancelled,
+                    });
+                }
+            }
+        }
     }
     fn request(
         &self,
@@ -533,10 +915,15 @@ impl Client {
             None => Ok(r),
         }
     }
-    pub fn raw(&self, method: &str, path: &str, key: Option<&str>) -> ureq::Request {
+    fn raw_on(
+        &self,
+        agent: &ureq::Agent,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+    ) -> ureq::Request {
         let path = path.strip_suffix('?').unwrap_or(path);
-        let mut req = self
-            .http
+        let mut req = agent
             .request(method, &format!("{}/v1/{path}", self.base))
             .set("Authorization", &format!("Bearer {}", self.token));
         for (name, value) in [
@@ -555,6 +942,9 @@ impl Client {
             req = req.query(name, v)
         }
         req
+    }
+    pub fn raw(&self, method: &str, path: &str, key: Option<&str>) -> ureq::Request {
+        self.raw_on(&self.http, method, path, key)
     }
     fn check_response(
         &self,
@@ -835,5 +1225,329 @@ mod tests {
         let spinor = detect(None, &["SPINOR_SESSION_ID"]);
         assert_eq!(spinor.delivery_missing, ["SPINOR_MESSAGING_SOCKET"]);
         assert_eq!(spinor.json()["present"][0], "SPINOR_SESSION_ID");
+    }
+
+    fn test_client(base: &str, cfg: retry::OneShotConfig, cancel: Arc<AtomicBool>) -> Client {
+        let mut c = Client {
+            http: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(2))
+                .build(),
+            keys: None,
+            manual: false,
+            base: base.to_owned(),
+            token: "test-secret-token".to_owned(),
+            identity: "agent:test".to_owned(),
+            session: String::new(),
+            harness: String::new(),
+            external: String::new(),
+            source: "test".to_owned(),
+            lease: String::new(),
+            names: false,
+            quiet: true,
+            warnings: Default::default(),
+            pending_warnings: Default::default(),
+            page: vec![],
+            one_shot: None,
+        };
+        c.enable_one_shot(Arc::new(Mutex::new(retry::OneShotBudget::with_cancel(
+            cfg, cancel,
+        ))));
+        c
+    }
+
+    fn fast_cfg(budget_ms: u64) -> retry::OneShotConfig {
+        retry::OneShotConfig {
+            total_budget: Duration::from_millis(budget_ms),
+            initial_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(100),
+            json_timeout: Duration::from_millis(budget_ms),
+            probe_timeout: Duration::from_millis(budget_ms),
+            dial_timeout: Duration::from_millis(500),
+            sleep_granularity: Duration::from_millis(10),
+        }
+    }
+
+    enum StubAction {
+        Respond(&'static str),
+        DropAfterRead,
+        Hang(Duration),
+    }
+
+    fn spawn_stub(
+        actions: Vec<StubAction>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            for action in actions {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                match action {
+                    StubAction::Respond(raw) => {
+                        let _ = stream.write_all(raw.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    StubAction::DropAfterRead => {
+                        drop(stream);
+                    }
+                    StubAction::Hang(dur) => {
+                        thread::sleep(dur);
+                        drop(stream);
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[test]
+    fn proven_pre_send_writes_never_repeat_on_ambiguous_or_pooled_drop() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (method, path, op) in [
+            ("POST", "tings", "create ting"),
+            ("POST", "admin/tokens", "mint token"),
+            ("POST", "admin/tokens/revoke-all", "revoke all tokens"),
+            ("PUT", "tings/t-1/join", "join ting"),
+            ("PATCH", "tings/t-1", "update ting"),
+            ("POST", "tings/t-1/automation", "automation test --apply"),
+        ] {
+            // Prime with a keep-alive GET first, then drop the write after reading it.
+            // Unpooled one-shot agents must never silently resend via a recycled socket.
+            let (base, hits, handle) = spawn_stub(vec![
+                StubAction::Respond(
+                    "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"items\":[]}",
+                ),
+                StubAction::DropAfterRead,
+            ]);
+            let c = test_client(&base, fast_cfg(2000), Arc::clone(&cancel));
+            assert!(c.call_read("GET", "tings", Value::Null).is_ok());
+            let err = c
+                .call_write(
+                    method,
+                    path,
+                    Some("{}"),
+                    None,
+                    retry::ReplayClass::ProvenPreSendOnly,
+                    op,
+                    "Check state.",
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<retry::OutcomeUnknown>().is_some(),
+                "{op}: expected OutcomeUnknown, got {err:#}"
+            );
+            assert!(err.to_string().contains("Outcome unknown"));
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "{op}: expected 1 GET + 1 POST only"
+            );
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn proven_pre_send_retries_true_connection_refusal_until_server_starts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Grab a free port, close it so initial attempts hit ECONNREFUSED, then bind it.
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let listener = TcpListener::bind(addr).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.ends_with(b"}") {
+                    break;
+                }
+            }
+            let body = r#"{"id":"t-recovered","title":"Ok","state":"live"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            thread::sleep(Duration::from_millis(20));
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = test_client(&format!("http://{addr}"), fast_cfg(3000), cancel);
+        let v = c
+            .call_write(
+                "POST",
+                "tings",
+                Some(r#"{"title":"Ok"}"#),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "create ting",
+                "Check with ting list.",
+                None,
+            )
+            .unwrap();
+        assert_eq!(v["id"], "t-recovered");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_budget_clamps_probe_retry_after_hanging_read_and_warnings() {
+        // Attempt 1 (probe): 503 with Retry-After: 0 and intermediate warning
+        // Attempt 2 (probe): 200 OK with final warning
+        // Attempt 3 (call_read): hangs past remaining budget -> clamped and stops
+        let (base, hits, handle) = spawn_stub(vec![
+            StubAction::Respond(
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nX-Ting-Warning: intermediate-warn\r\nContent-Length: 0\r\n\r\n",
+            ),
+            StubAction::Respond(
+                "HTTP/1.1 200 OK\r\nX-Ting-Warning: final-warn\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"items\":[]}",
+            ),
+            StubAction::Hang(Duration::from_secs(3)),
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let c = test_client(&base, fast_cfg(450), cancel);
+        c.probe().unwrap();
+        let warnings = c.drain_warnings();
+        assert_eq!(warnings, vec!["final-warn".to_owned()]);
+
+        let err = c.call_read("GET", "status", Value::Null).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging read must be clamped by shared budget, took {elapsed:?}"
+        );
+        assert!(err.to_string().contains("GET /v1/status"));
+
+        // Budget is now exhausted: a further call makes 0 network attempts.
+        let before = hits.load(Ordering::SeqCst);
+        assert!(c.call_read("GET", "status", Value::Null).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sticky_uncertainty_across_noop_and_later_refusal_and_cancellation() {
+        // 1. KeyedWrite: 502 then 200 without commit receipt -> stays may_have_committed
+        let (base, _, h1) = spawn_stub(vec![
+            StubAction::Respond("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"),
+            StubAction::Respond(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"stdout\":\"hi\",\"exit_code\":0}",
+            ),
+        ]);
+        let c = test_client(&base, fast_cfg(2000), Arc::new(AtomicBool::new(false)));
+        let fail = c
+            .execute_json_with_policy(
+                "POST",
+                "tings/t-1/exec",
+                Some(r#"{"script":"echo hi"}"#),
+                Some("req-1"),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                Some(&retry::require_commit_receipt),
+            )
+            .unwrap_err();
+        assert!(fail.may_have_committed);
+        assert!(fail.error.to_string().contains("No commit receipt"));
+        h1.join().unwrap();
+
+        // 2. KeyedWrite: 502 then 401 unauthorized -> stays may_have_committed, keeps 401 cause
+        let (base, _, h2) = spawn_stub(vec![
+            StubAction::Respond("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"),
+            StubAction::Respond(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 44\r\n\r\n{\"error\":\"unauthorized\",\"message\":\"revoked\"}",
+            ),
+        ]);
+        let c = test_client(&base, fast_cfg(2000), Arc::new(AtomicBool::new(false)));
+        let fail = c
+            .execute_json_with_policy(
+                "POST",
+                "tings/t-1/messages",
+                Some(r#"{"tldr":"hi"}"#),
+                Some("req-2"),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                Some(&retry::require_commit_receipt),
+            )
+            .unwrap_err();
+        assert!(fail.may_have_committed);
+        assert!(fail.error.to_string().contains("HTTP 401"));
+        h2.join().unwrap();
+
+        // 3. Cancellation stops retries during backoff without making a second request
+        let (base, hits, h3) = spawn_stub(vec![StubAction::Respond(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n",
+        )]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let c = test_client(&base, fast_cfg(10_000), Arc::clone(&cancel));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let fail = c
+            .execute_json_with_policy(
+                "GET",
+                "tings",
+                None,
+                None,
+                retry::ReplayClass::SafeRead,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(fail.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        h3.join().unwrap();
+
+        // 4. BoundedResolver resolves literal SocketAddr directly and respects cancel
+        let cancelled_flag = Arc::new(AtomicBool::new(true));
+        let resolver = BoundedResolver {
+            timeout: Duration::from_millis(50),
+            cancel: cancelled_flag,
+        };
+        assert_eq!(
+            ureq::Resolver::resolve(&resolver, "127.0.0.1:7744")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        let ok_resolver = BoundedResolver {
+            timeout: Duration::from_millis(50),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let addrs = ureq::Resolver::resolve(&ok_resolver, "127.0.0.1:7744").unwrap();
+        assert_eq!(addrs.len(), 1);
     }
 }

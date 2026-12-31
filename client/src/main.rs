@@ -404,7 +404,10 @@ fn main() -> Result<()> {
 
 /// `ting status` when the identity could not even be selected locally.
 fn status_without_actor(cli: &Cli, detection: &http::Detection, why: anyhow::Error) -> Result<()> {
-    let probe = Client::endpoint_only(cli).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    let mut probe = Client::endpoint_only(cli).map_err(|_| anyhow::anyhow!("{why:#}"))?;
+    probe.enable_one_shot(std::sync::Arc::new(std::sync::Mutex::new(
+        retry::OneShotBudget::new(retry::OneShotConfig::for_cli()),
+    )));
     probe.probe()?;
     let reason = format!("{why:#}");
     if cli.json {
@@ -472,7 +475,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         | Cmd::Update { .. } => false,
         _ => true,
     };
-    let client = match Client::new(&cli, admin, needs_identity) {
+    let mut client = match Client::new(&cli, admin, needs_identity) {
         Ok(c) => c,
         // Selecting an identity failed, but the server and token can still be reported.
         Err(e) if matches!(cli.cmd, Some(Cmd::Status)) => {
@@ -480,9 +483,24 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
         Err(e) => return Err(e),
     };
-    let get = |path: &str| client.call("GET", path, Value::Null);
-    let post = |path: &str, b: Value| client.call("POST", path, b);
-    let delete = |path: &str| client.call("DELETE", path, Value::Null);
+    let enable_one_shot = !matches!(
+        cmd_ref,
+        Cmd::Connect { .. }
+            | Cmd::Tui { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::SelfUpdate { .. }
+            | Cmd::Skill { .. }
+            | Cmd::Automation {
+                action: ting_skills::automation::Automation::Logs { follow: true, .. },
+                ..
+            }
+    );
+    if enable_one_shot {
+        client.enable_one_shot(std::sync::Arc::new(std::sync::Mutex::new(
+            retry::OneShotBudget::new(retry::OneShotConfig::for_cli()),
+        )));
+    }
+    let get = |path: &str| client.call_read("GET", path, Value::Null);
     let resolve = |key: String| -> Result<String> {
         if let Ok(n) = key.parse::<u64>() {
             let row = get(&format!("feed/{n}?view=reference")).map_err(|e| {
@@ -556,7 +574,23 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 host_ting.is_none(),
                 "Use --in only when archiving a resource"
             );
-            post(&format!("{}/archive", ting_path(&target)?), json!({}))
+            let validate = |v: &Value| {
+                if v["state"] == "archived" && v["id"].is_string() {
+                    Ok(())
+                } else {
+                    Err("Invalid archive receipt".to_owned())
+                }
+            };
+            client.call_write(
+                "POST",
+                &format!("{}/archive", ting_path(&target)?),
+                Some("{}"),
+                None,
+                retry::ReplayClass::RepeatableWrite,
+                "archive ting",
+                "Check with ting list --archived.",
+                Some(&validate),
+            )
         }
         Cmd::Resource(action) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
@@ -565,7 +599,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Mcp { queries: true } => {
             return Ok(ting_skills::serve_queries(
                 Audience::Client,
-                Some(&|q| post("query", q).map_err(|e| format!("{e:#}"))),
+                Some(&|q| {
+                    client
+                        .call("POST", "query", q)
+                        .map_err(|e| format!("{e:#}"))
+                }),
             )?);
         }
         Cmd::Mcp { queries: false } | Cmd::SelfUpdate { .. } => unreachable!(),
@@ -575,7 +613,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             } else {
                 serde_json::from_str(&query)?
             };
-            println!("{}", post("query", body)?);
+            println!("{}", client.call_read("POST", "query", body)?);
             return Ok(());
         }
         Cmd::Tui { ting } => {
@@ -588,13 +626,62 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
         Cmd::Restricted(options) => return options.run(client, cli.identity),
         Cmd::Token(cmd) => match cmd {
-            Token::Mint { label } => post("admin/tokens", json!({"label":label})),
+            Token::Mint { label } => {
+                let body = json!({"label": label}).to_string();
+                client.call_write(
+                    "POST",
+                    "admin/tokens",
+                    Some(&body),
+                    None,
+                    retry::ReplayClass::ProvenPreSendOnly,
+                    "mint token",
+                    "Check with ting token list before minting again.",
+                    None,
+                )
+            }
             Token::List(_) => get("admin/tokens"),
-            Token::Revoke { id } => delete(&format!("admin/tokens/{}", part(&id)?)),
-            Token::RevokeAll => post("admin/tokens/revoke-all", json!({})),
+            Token::Revoke { id } => {
+                let validate = |v: &Value| {
+                    if v["revoked"].is_string() {
+                        Ok(())
+                    } else {
+                        Err("Invalid revoke receipt".to_owned())
+                    }
+                };
+                client.call_write(
+                    "DELETE",
+                    &format!("admin/tokens/{}", part(&id)?),
+                    None,
+                    None,
+                    retry::ReplayClass::RepeatableWrite,
+                    "revoke token",
+                    "Check with ting token list.",
+                    Some(&validate),
+                )
+            }
+            Token::RevokeAll => client.call_write(
+                "POST",
+                "admin/tokens/revoke-all",
+                Some("{}"),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "revoke all tokens",
+                "Check with ting token list before revoking again.",
+                None,
+            ),
         },
         Cmd::Create(details) => {
-            let out = post("tings", details.body())?;
+            let body = details.body().to_string();
+            let out = client.call_write(
+                "POST",
+                "tings",
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "create ting",
+                "Check with ting list before creating again.",
+                None,
+            )?;
             if !cli.json {
                 let (id, slug) = (safe(&out["id"]), safe(&out["slug"]));
                 let handle = if slug.is_empty() { &id } else { &slug };
@@ -650,7 +737,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             if let Some(w) = welcome {
                 body["welcome"] = json!(w)
             }
-            client.call("PATCH", &ting_path(&id)?, body)
+            let body = body.to_string();
+            client.call_write(
+                "PATCH",
+                &ting_path(&id)?,
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "update ting",
+                &format!("Check with ting read {}.", ting_skills::escape(&id)),
+                None,
+            )
         }
         Cmd::Connect {
             tings,
@@ -659,7 +756,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             bodies,
         } => return delivery::connect(client, tings, profile.body(), deliver, bodies, cli.json),
         Cmd::Join { id, profile } => {
-            let out = client.call("PUT", &format!("{}/join", ting_path(&id)?), profile.body())?;
+            let body = profile.body().to_string();
+            let out = client.call_write(
+                "PUT",
+                &format!("{}/join", ting_path(&id)?),
+                Some(&body),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "join ting",
+                "Check with ting status.",
+                None,
+            )?;
             if !cli.json
                 && let Some(item) = out["joined"].as_array().and_then(|rows| {
                     rows.iter()
@@ -670,7 +777,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
             Ok(out)
         }
-        Cmd::Leave { id } => delete(&format!("{}/join", ting_path(&id)?)),
+        Cmd::Leave { id } => client.call_write(
+            "DELETE",
+            &format!("{}/join", ting_path(&id)?),
+            None,
+            None,
+            retry::ReplayClass::ProvenPreSendOnly,
+            "leave ting",
+            "Check with ting status.",
+            None,
+        ),
         Cmd::Status => {
             // (a) the server and (b) the token first, independent of any actor.
             if let Err(e) = client.probe() {
@@ -757,10 +873,32 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             if body == json!({}) {
                 get("status")
             } else {
-                post("iam", body)
+                let body_str = body.to_string();
+                client.call_write(
+                    "POST",
+                    "iam",
+                    Some(&body_str),
+                    None,
+                    retry::ReplayClass::ProvenPreSendOnly,
+                    "register or update identity",
+                    "Check with ting status.",
+                    None,
+                )
             }
         }
-        Cmd::Profile(Edit::Set(p)) => client.call("PATCH", "me", p.body()),
+        Cmd::Profile(Edit::Set(p)) => {
+            let body_str = p.body().to_string();
+            client.call_write(
+                "PATCH",
+                "me",
+                Some(&body_str),
+                None,
+                retry::ReplayClass::ProvenPreSendOnly,
+                "update profile",
+                "Check with ting status.",
+                None,
+            )
+        }
         Cmd::Send {
             ting,
             to,
@@ -821,19 +959,31 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 b["body"] = json!(body)
             }
             let mut saved = false;
-            let sent = client.send(&format!("{target}/messages"), b, &key);
+            let body_json = b.to_string();
+            let sent = client.execute_json_with_policy(
+                "POST",
+                &format!("{target}/messages"),
+                Some(&body_json),
+                Some(&key),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                Some(&retry::require_commit_receipt),
+            );
             match &sent {
                 Ok(_) => keys::remove_draft(&scope, &key),
-                Err(e) => {
-                    let skip = e
-                        .downcast_ref::<http::HttpError>()
-                        .is_some_and(|h| h.kind == "no_identity" || h.kind == "structure");
+                Err(fail) => {
+                    let skip = !fail.may_have_committed
+                        && matches!(
+                            &fail.error,
+                            retry::ExchangeError::Http(h)
+                                if h.recognized && (h.kind == "no_identity" || h.kind == "structure")
+                        );
                     if !skip && let Some(body) = &text {
                         saved = keys::save_draft(&scope, &key, body)
                     }
                 }
             }
-            sent.map_err(|e| {
+            sent.map_err(|fail| {
                 let kept = if saved {
                     " The body is kept and reused if you omit --body and stdin."
                 } else if text.is_some() {
@@ -841,17 +991,22 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 } else {
                     ""
                 };
-                match e.downcast_ref::<http::HttpError>() {
-                    // Identity and structure errors keep their own rendering.
-                    Some(h) if h.recognized && (h.kind == "no_identity" || h.kind == "structure") => {
-                        e
-                    }
-                    Some(h)
-                        if (h.recognized
-                            && h.code < 500
-                            && !matches!(h.code, 408 | 429))
-                            || h.code == 413 =>
+                // Sticky uncertainty: any earlier ambiguous attempt means we must never
+                // report `Not sent` or pass through a later rejection as a clean refusal.
+                if fail.may_have_committed {
+                    return anyhow::anyhow!(
+                        "Outcome unknown: {}. The message may have been sent. Rerun the same command with --request-id {key} to retry safely.{kept}",
+                        fail.error
+                    );
+                }
+                match &fail.error {
+                    // Identity and structure errors keep their own rendering when definitely unsent.
+                    retry::ExchangeError::Http(h)
+                        if h.recognized && (h.kind == "no_identity" || h.kind == "structure") =>
                     {
+                        fail.error.into_anyhow()
+                    }
+                    retry::ExchangeError::Http(h) if fail.error.is_recognized_refusal() => {
                         let hint = if h.msg.contains("is not a member of this ting") {
                             " Find tings you share with ting list actors --in <TING>."
                         } else {
@@ -864,20 +1019,13 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                         )
                     }
                     // Proven pre-send transport/local failure: request bytes never reached the server.
-                    _ if e
-                        .downcast_ref::<retry::ExchangeError>()
-                        .is_some_and(|ex| !ex.may_have_acted()) =>
-                    {
-                        let rendered = format!("{e:#}");
+                    _ => {
+                        let rendered = fail.error.to_string();
                         anyhow::anyhow!(
                             "Not sent ({}). Fix the problem and rerun with --request-id {key}.{kept}",
                             rendered.trim_end_matches('.')
                         )
                     }
-                    // A server error, unrecognized response, or lost connection: the message may have been committed.
-                    _ => anyhow::anyhow!(
-                        "Outcome unknown: {e:#}. The message may have been sent. Rerun the same command with --request-id {key} to retry safely.{kept}"
-                    ),
                 }
             })
         }
