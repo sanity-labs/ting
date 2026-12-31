@@ -110,7 +110,10 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
 
 fn batch_id(page: &Value) -> Result<&str> {
     let id = part(text(&page["id"]))?;
-    ensure!(id.starts_with("msg_ting_"), "Invalid notice ID");
+    ensure!(
+        id.starts_with("msg_ting_") && id.len() > "msg_ting_".len(),
+        "Invalid notice ID"
+    );
     Ok(id)
 }
 
@@ -126,6 +129,75 @@ fn inbox(path_key: &str, token: Option<String>) -> Result<UnixStream> {
 }
 
 #[cfg(unix)]
+fn write_all_bounded(
+    socket: &mut UnixStream,
+    mut data: &[u8],
+    deadline: Instant,
+    granularity: Duration,
+) -> Result<()> {
+    while !data.is_empty() {
+        ensure!(!STOP.load(Ordering::SeqCst), "Cancelled");
+        let rem = deadline.saturating_duration_since(Instant::now());
+        ensure!(!rem.is_zero(), "Inbox write timed out");
+        socket.set_write_timeout(Some(rem.min(granularity)))?;
+        match socket.write(data) {
+            Ok(0) => bail!("Inbox socket closed during write"),
+            Ok(n) => data = &data[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_line_bounded(
+    socket: &mut UnixStream,
+    deadline: Instant,
+    granularity: Duration,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while buf.len() < max_bytes {
+        ensure!(!STOP.load(Ordering::SeqCst), "Cancelled");
+        let rem = deadline.saturating_duration_since(Instant::now());
+        ensure!(!rem.is_zero(), "Inbox read timed out");
+        socket.set_read_timeout(Some(rem.min(granularity)))?;
+        match socket.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    String::from_utf8(buf).context("Invalid UTF-8 in inbox receipt")
+}
+
+#[cfg(unix)]
 fn claude(message: &str) -> Result<()> {
     let token = env::var("CLAUDE_CODE_MESSAGING_TOKEN").context("Claude messaging is disabled")?;
     let mut socket = inbox("CLAUDE_CODE_MESSAGING_SOCKET", Some(token))?;
@@ -138,13 +210,29 @@ fn claude(message: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn claude_bounded(message: &str, deadline: Instant, granularity: Duration) -> Result<()> {
+    let token = env::var("CLAUDE_CODE_MESSAGING_TOKEN").context("Claude messaging is disabled")?;
+    let path = env::var_os("CLAUDE_CODE_MESSAGING_SOCKET")
+        .context("CLAUDE_CODE_MESSAGING_SOCKET unavailable")?;
+    let mut socket = UnixStream::connect(path)?;
+    let auth = format!("{}\n", json!({"type":"auth","token":token}));
+    write_all_bounded(&mut socket, auth.as_bytes(), deadline, granularity)?;
+    let msg = format!(
+        "{}\n",
+        json!({"type":"user","message":{"role":"user","content":message}})
+    );
+    write_all_bounded(&mut socket, msg.as_bytes(), deadline, granularity)
+}
+
+#[cfg(unix)]
 fn spinor(page: &Value, notice: &str) -> Result<()> {
+    let msg_id = batch_id(page)?;
     let token = env::var("SPINOR_MESSAGING_TOKEN").ok();
     let mut socket = inbox("SPINOR_MESSAGING_SOCKET", token)?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     let request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "message.send",
-        "params": {"request_id": batch_id(page)?, "body": notice}
+        "params": {"request_id": msg_id, "body": notice}
     });
     writeln!(socket, "{request}")?;
 
@@ -161,6 +249,88 @@ fn spinor(page: &Value, notice: &str) -> Result<()> {
         "Spinor did not acknowledge message.send"
     );
     Ok(())
+}
+
+#[cfg(unix)]
+fn spinor_bounded(
+    page: &Value,
+    notice: &str,
+    deadline: Instant,
+    granularity: Duration,
+) -> Result<()> {
+    let msg_id = batch_id(page)?;
+    let token = env::var("SPINOR_MESSAGING_TOKEN").ok();
+    let path =
+        env::var_os("SPINOR_MESSAGING_SOCKET").context("SPINOR_MESSAGING_SOCKET unavailable")?;
+    let mut socket = UnixStream::connect(path)?;
+    if let Some(token) = token {
+        let auth = format!("{}\n", json!({"type":"auth","token":token}));
+        write_all_bounded(&mut socket, auth.as_bytes(), deadline, granularity)?;
+    }
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "message.send",
+        "params": {"request_id": msg_id, "body": notice}
+    });
+    let payload = format!("{request}\n");
+    write_all_bounded(&mut socket, payload.as_bytes(), deadline, granularity)?;
+
+    let line = read_line_bounded(&mut socket, deadline, granularity, 64 * 1024)?;
+    ensure!(line.ends_with('\n'), "Incomplete Spinor receipt");
+    let reply: Value = serde_json::from_str(&line)?;
+    ensure!(
+        reply["jsonrpc"] == "2.0"
+            && reply["id"] == request["id"]
+            && reply.get("error").is_none()
+            && !text(&reply["result"]["message_id"]).trim().is_empty(),
+        "Spinor did not acknowledge message.send"
+    );
+    Ok(())
+}
+
+fn run_bounded(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+    granularity: Duration,
+) -> Result<String> {
+    ensure!(!STOP.load(Ordering::SeqCst), "{program} cancelled");
+    ensure!(
+        !deadline.saturating_duration_since(Instant::now()).is_zero(),
+        "{program} timed out"
+    );
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Could not start {program}"))?;
+    let mut out = child.stdout.take().context("Missing process output")?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut s = String::new();
+        let r = out.read_to_string(&mut s).map(|_| s);
+        let _ = tx.send(r);
+    });
+    let status = loop {
+        if STOP.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} cancelled");
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} timed out");
+        }
+        if let Some(st) = child.wait_timeout(rem.min(granularity))? {
+            break st;
+        }
+    };
+    ensure!(status.success(), "{program} exited with {status}");
+    let rem = deadline.saturating_duration_since(Instant::now());
+    Ok(rx.recv_timeout(rem.min(Duration::from_secs(1)))??)
 }
 
 fn private_opencode(sid: &str) -> Result<bool> {
@@ -224,6 +394,87 @@ fn deliver_native(client: &Client, route: &str, page: &Value, once: bool) -> Res
         _ => bail!("Unknown route"),
     }
     Ok(())
+}
+
+/// Best-effort single-attempt delivery for outage/recovery status notices with an
+/// end-to-end wall-clock deadline covering connect, write, receipt, and STOP.
+/// Never retries, never falls back, and never wedges the recovery loop.
+fn deliver_outage_notice(
+    client: &Client,
+    route: &str,
+    page: &Value,
+    budget: Duration,
+    granularity: Duration,
+) {
+    if STOP.load(Ordering::SeqCst) || budget.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + budget;
+    let route = route.to_owned();
+    let external = client.external.clone();
+    let page = page.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = (|| -> Result<()> {
+            let notice = page["text"].as_str().context("Missing prepared brief")?;
+            match route.as_str() {
+                #[cfg(unix)]
+                "claude" => claude_bounded(notice, deadline, granularity),
+                #[cfg(unix)]
+                "spinor" => spinor_bounded(&page, notice, deadline, granularity),
+                #[cfg(not(unix))]
+                "claude" | "spinor" => bail!("{route} inbox requires Unix domain sockets"),
+                "codex" => run_bounded(
+                    "codex",
+                    &["queue", "--thread", &external, "--message", notice],
+                    deadline,
+                    granularity,
+                )
+                .map(|_| ()),
+                "opencode" => {
+                    let msg = batch_id(&page)?;
+                    let payload = json!({"id":msg,"text":notice,"description":"Ting updates","delivery":"queue","resume":true});
+                    let base = format!("/api/session/{external}");
+                    let result = run_bounded(
+                        "opencode",
+                        &[
+                            "api",
+                            "POST",
+                            &format!("{base}/synthetic"),
+                            "--data",
+                            &payload.to_string(),
+                        ],
+                        deadline,
+                        granularity,
+                    )?;
+                    let response: Value = serde_json::from_str(&result)?;
+                    let data = &response["data"];
+                    ensure!(
+                        data["sessionID"] == external
+                            && data["type"] == "synthetic"
+                            && data["id"] == msg,
+                        "Unexpected synthetic response"
+                    );
+                    Ok(())
+                }
+                _ => bail!("Unknown route"),
+            }
+        })();
+        let _ = tx.send(());
+    });
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        match rx.recv_timeout(rem.min(granularity)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
 }
 
 fn preflight(route: &str, harness: &str) -> Result<()> {
@@ -418,6 +669,7 @@ fn cleanup(client: &Client, lease_live: bool, pending_ack: Option<i64>, timeout:
     let _ = run_bounded_cleanup_op(client, "DELETE", "connection", None, timeout);
 }
 
+#[derive(Debug)]
 struct ValidatedNativePage {
     raw: Value,
     through: Option<i64>,
@@ -465,7 +717,7 @@ fn validate_connect_response(
         return Err(ExchangeError::invalid_shape(
             "POST",
             path,
-            format!("Connected actor changed from {expected} to {actor_id}"),
+            "Connected actor changed",
         ));
     }
     Ok((lease, actor_id))
@@ -495,7 +747,7 @@ fn validate_renew_response(
         return Err(ExchangeError::invalid_shape(
             "POST",
             "connection/renew",
-            format!("Renew actor mismatch: expected {expected}, got {actor}"),
+            "Renew actor mismatch",
         ));
     }
     if obj.get("connected").and_then(Value::as_bool) != Some(true) {
@@ -548,15 +800,11 @@ fn validate_native_page(
             "Expected null or prepared brief object",
         ));
     };
-    if obj
-        .get("id")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty())
-    {
+    if batch_id(&val).is_err() {
         return Err(ExchangeError::invalid_shape(
             "GET",
             path,
-            "Missing non-empty brief id",
+            "Invalid or missing brief id",
         ));
     }
     if obj
@@ -790,7 +1038,13 @@ impl Connector {
                 "id": format!("msg_ting_{}", key()),
                 "text": text,
             });
-            let _ = deliver_native(&self.client, &self.route, &page, false);
+            deliver_outage_notice(
+                &self.client,
+                &self.route,
+                &page,
+                self.config.notice_timeout,
+                self.config.sleep_granularity,
+            );
         }
     }
 
@@ -1024,6 +1278,16 @@ impl Connector {
                         }
                     }
                     self.client.emit_warnings(e.warnings());
+                    // `POST /v1/connect?view=orientation` commits join replacement before
+                    // collecting task orientation (which re-checks auth), so a typed 401
+                    // can arrive after the destructive replacement already persisted.
+                    if path == "connect?view=orientation"
+                        && matches!(&e, ExchangeError::Http(h) if h.code == 401)
+                    {
+                        return StepResult::Fatal(anyhow::anyhow!(
+                            "Outcome unknown: {e}. The ting replacement may already have committed before orientation finished. After restoring credentials, check joined tings with ting status, then run ting connect without a ting list if they are already right."
+                        ));
+                    }
                     if e.may_have_acted() {
                         return StepResult::Fatal(anyhow::anyhow!(
                             "Outcome unknown: {e}. Check joined tings with ting status, then run ting connect without a ting list if they are already right."
@@ -1516,8 +1780,10 @@ mod tests {
         assert!(err.may_have_acted());
         assert!(err.to_string().contains("POST /v1/connect"));
 
-        let mut wrong_actor = json!({"lease": "l1", "actor_id": "iam-other"});
-        assert!(validate_connect_response(&mut wrong_actor, "connect", Some("iam-abcde")).is_err());
+        let mut wrong_actor = json!({"lease": "l1", "actor_id": "secret-actor-leak"});
+        let wrong_actor_err =
+            validate_connect_response(&mut wrong_actor, "connect", Some("iam-abcde")).unwrap_err();
+        assert!(!wrong_actor_err.to_string().contains("secret-actor-leak"));
 
         let mut good_connect = json!({"lease": "l1", "actor_id": "iam-abcde"});
         assert_eq!(
@@ -1528,13 +1794,12 @@ mod tests {
 
         // Renew response
         assert!(validate_renew_response(&Value::Null, Some("iam-abcde")).is_err());
-        assert!(
-            validate_renew_response(
-                &json!({"actor_id": "iam-other", "connected": true}),
-                Some("iam-abcde")
-            )
-            .is_err()
-        );
+        let bad_renew_actor = validate_renew_response(
+            &json!({"actor_id": "secret-renew-leak", "connected": true}),
+            Some("iam-abcde"),
+        )
+        .unwrap_err();
+        assert!(!bad_renew_actor.to_string().contains("secret-renew-leak"));
         assert!(
             validate_renew_response(
                 &json!({"actor_id": "iam-abcde", "connected": false}),
@@ -1571,31 +1836,38 @@ mod tests {
         );
         for bad in [
             json!({}),
-            json!({"id": "msg_1"}),
+            json!({"id": "msg_ting_abc123"}),
             json!({"id": "", "text": "hi"}),
-            json!({"id": "msg_1", "text": "hi", "through": 0}),
-            json!({"id": "msg_1", "text": "hi", "through": -2}),
-            json!({"id": "msg_1", "text": "hi", "reoffered": true}),
-            json!({"id": "msg_1", "text": "hi", "reoffered": "yes", "through": 1}),
-            json!({"id": "msg_1", "text": "hi", "brief_resume": "bad"}),
+            json!({"id": "invalid_secret_id", "text": "hi"}),
+            json!({"id": "msg_1", "text": "hi"}),
+            json!({"id": "msg_ting_", "text": "hi"}),
+            json!({"id": "msg_ting_bad/id!", "text": "hi"}),
+            json!({"id": "msg_ting_abc123", "text": "hi", "through": 0}),
+            json!({"id": "msg_ting_abc123", "text": "hi", "through": -2}),
+            json!({"id": "msg_ting_abc123", "text": "hi", "reoffered": true}),
+            json!({"id": "msg_ting_abc123", "text": "hi", "reoffered": "yes", "through": 1}),
+            json!({"id": "msg_ting_abc123", "text": "hi", "brief_resume": "bad"}),
         ] {
+            let err = validate_native_page(bad.clone(), "connection/events?view=brief", false)
+                .unwrap_err();
             assert!(
-                validate_native_page(bad.clone(), "connection/events?view=brief", false).is_err(),
-                "expected invalid native page for {bad}"
+                !err.to_string().contains("invalid_secret_id")
+                    && !err.to_string().contains("msg_ting_bad/id!"),
+                "validator must not echo untrusted brief id: {err}"
             );
         }
         // once=true requires positive through
         assert!(
             validate_native_page(
-                json!({"id": "msg_1", "text": "hi"}),
+                json!({"id": "msg_ting_abc123", "text": "hi"}),
                 "connection/events?view=brief",
                 true
             )
             .is_err()
         );
-        // Legacy omitted brief_resume is allowed
+        // Legacy omitted brief_resume is allowed (with realistic msg_ting_ ID)
         let legacy = validate_native_page(
-            json!({"id": "msg_1", "text": "hi", "through": 3}),
+            json!({"id": "msg_ting_legacy0123456789abcd", "text": "hi", "through": 3}),
             "connection/events?view=brief",
             false,
         )

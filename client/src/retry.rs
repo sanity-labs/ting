@@ -13,6 +13,7 @@ pub const DEFAULT_RECOVERY_PROBATION: Duration = Duration::from_secs(10);
 pub const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_CONNECTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_SLEEP_GRANULARITY: Duration = Duration::from_millis(50);
 /// Upper bound on parsed numeric `Retry-After` values so sleeps can never overflow `Instant`.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
@@ -151,8 +152,10 @@ impl ExchangeError {
         }
     }
 
-    /// True when the server explicitly rejected the request with a recognized
-    /// client-error envelope (or 413 payload-too-large) before committing it.
+    /// True when the server returned a recognized client-error envelope (or 413
+    /// payload-too-large). Note: multi-phase endpoints that commit before a
+    /// secondary read (such as `POST /v1/connect?view=orientation`) must handle
+    /// post-commit auth refusals explicitly at the call site.
     pub fn is_recognized_refusal(&self) -> bool {
         matches!(
             self,
@@ -496,6 +499,7 @@ pub struct RetryConfig {
     pub renew_interval: Duration,
     pub request_timeout: Duration,
     pub cleanup_timeout: Duration,
+    pub notice_timeout: Duration,
     pub sleep_granularity: Duration,
 }
 
@@ -509,6 +513,7 @@ impl Default for RetryConfig {
             renew_interval: DEFAULT_RENEW_INTERVAL,
             request_timeout: DEFAULT_CONNECTOR_REQUEST_TIMEOUT,
             cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+            notice_timeout: DEFAULT_NOTICE_TIMEOUT,
             sleep_granularity: DEFAULT_SLEEP_GRANULARITY,
         }
     }
@@ -549,6 +554,9 @@ impl RetryConfig {
             }
             if let Some(d) = ms("TING_TEST_CLEANUP_TIMEOUT_MS") {
                 cfg.cleanup_timeout = d;
+            }
+            if let Some(d) = ms("TING_TEST_NOTICE_TIMEOUT_MS") {
+                cfg.notice_timeout = d;
             }
         }
         cfg
@@ -759,7 +767,6 @@ impl OutageState {
         if self.healthy_since.is_none() {
             self.healthy_since = Some(now);
             self.saw_renew = false;
-            self.backoff_step = 0;
         }
         self.saw_events = true;
         self.maybe_recover(now)
@@ -1275,5 +1282,65 @@ mod tests {
         mixed.on_failure(Duration::from_secs(5), Duration::from_secs(5), false);
         mixed.on_failure(Duration::from_secs(120), Duration::from_secs(120), true);
         assert!(!mixed.should_abort_startup_bare_404());
+    }
+
+    #[test]
+    fn alternating_idle_poll_and_stale_keeps_growing_backoff() {
+        let mut s = OutageState::new(RetryConfig::default());
+        // Failure 1 -> step 1 (250ms at unit=1.0)
+        s.on_failure(Duration::from_secs(0), Duration::from_secs(0), false);
+        assert_eq!(
+            s.next_delay(Duration::from_secs(0), None, None, 1.0),
+            Duration::from_millis(250)
+        );
+        // Idle poll succeeds without completing probation, then lease goes stale again.
+        assert_eq!(
+            s.on_events_success(Duration::from_secs(1)),
+            OutageAction::None
+        );
+        s.on_lease_invalidated();
+        s.on_failure(Duration::from_secs(2), Duration::from_secs(2), false);
+        assert_eq!(
+            s.next_delay(Duration::from_secs(2), None, None, 1.0),
+            Duration::from_millis(500)
+        );
+        // Repeat alternating null poll + stale -> backoff continues growing to 1s, 2s, 4s, 5s.
+        let mut t = 3u64;
+        for expected_ms in [1000, 2000, 4000, 5000] {
+            assert_eq!(
+                s.on_events_success(Duration::from_secs(t)),
+                OutageAction::None
+            );
+            s.on_lease_invalidated();
+            s.on_failure(
+                Duration::from_secs(t + 1),
+                Duration::from_secs(t + 1),
+                false,
+            );
+            assert_eq!(
+                s.next_delay(Duration::from_secs(t + 1), None, None, 1.0),
+                Duration::from_millis(expected_ms)
+            );
+            t += 2;
+        }
+        // Only confirmed recovery resets backoff_step back to initial 250ms.
+        assert_eq!(
+            s.on_events_success(Duration::from_secs(t)),
+            OutageAction::None
+        );
+        assert_eq!(
+            s.on_renew_success(Duration::from_secs(t + 10)),
+            OutageAction::None
+        );
+        assert!(!s.is_active());
+        s.on_failure(
+            Duration::from_secs(t + 20),
+            Duration::from_secs(t + 20),
+            false,
+        );
+        assert_eq!(
+            s.next_delay(Duration::from_secs(t + 20), None, None, 1.0),
+            Duration::from_millis(250)
+        );
     }
 }

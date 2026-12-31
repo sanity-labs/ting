@@ -78,8 +78,13 @@ class FakeSpinorSocket:
         self.path = str(path)
         self.token = "spinor-test-tok"
         self.messages = []
+        self.connections = 0
         self.fail_next = 0
         self.fail_always = False
+        self.trickle_substring = None
+        self.trickle_interval = 0.15
+        self.trickle_on_accept = None
+        self.trickle_started = threading.Event()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -97,13 +102,19 @@ class FakeSpinorSocket:
                 continue
             except OSError:
                 break
+            with self._lock:
+                self.connections += 1
+            t = threading.Thread(target=self._handle_and_close, args=(conn,), daemon=True)
+            t.start()
+
+    def _handle_and_close(self, conn):
+        try:
+            self._handle(conn)
+        finally:
             try:
-                self._handle(conn)
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                conn.close()
+            except OSError:
+                pass
 
     def _handle(self, conn):
         conn.settimeout(2.0)
@@ -131,14 +142,37 @@ class FakeSpinorSocket:
                 fp.write((json.dumps(reply) + "\n").encode())
                 return
             params = req.get("params", {})
+            body = params.get("body", "")
+            trickle = (
+                self.trickle_substring is not None and self.trickle_substring in body
+            )
+            trickle_interval = self.trickle_interval
+            trickle_cb = self.trickle_on_accept if trickle else None
+            if trickle:
+                # One-shot trickle per arming unless caller re-arms it.
+                self.trickle_substring = None
             self.messages.append(
                 {
                     "request_id": params.get("request_id"),
-                    "body": params.get("body", ""),
+                    "body": body,
                     "at": time.monotonic(),
                 }
             )
             msg_id = f"m-{len(self.messages)}"
+        if trickle:
+            self.trickle_started.set()
+            if trickle_cb is not None:
+                trickle_cb()
+            # Trickle partial bytes without completing a JSON-RPC receipt line.
+            for _ in range(40):
+                if self._stop.is_set():
+                    break
+                try:
+                    fp.write(b"{")
+                except OSError:
+                    break
+                time.sleep(trickle_interval)
+            return
         reply = {
             "jsonrpc": "2.0",
             "id": req.get("id", 1),
@@ -1550,6 +1584,47 @@ class ConnectRestarts(unittest.TestCase):
         joined_ids = [j["id"] for j in self.cli("status", env=env_rep2)["joined"]]
         self.assertEqual(joined_ids, [self.ting2], "server committed replacement before malformed 200")
 
+        # 2c. Post-commit typed 401 on `POST /v1/connect?view=orientation` with explicit
+        #     replacement must warn `Outcome unknown` (with status + reconnect guidance)
+        #     without retrying, while definitive 404/409 refusals stay definitive.
+        _, env_rep401 = self.make_actor("rep401", tings=[self.ting1])
+        rep401_posts = {"count": 0}
+        unauth_body = json.dumps(
+            {"error": "unauthorized", "message": "Token expired or revoked"}
+        ).encode()
+
+        def forward_then_401(m, p, b):
+            if m == "POST" and p == "/v1/connect?view=orientation":
+                rep401_posts["count"] += 1
+                return {"kind": "forward_then_status", "code": 401, "body": unauth_body}
+            return None
+
+        self.proxy.add_rule(forward_then_401)
+        p_rep401, err_rep401 = self.start_connector(
+            env_rep401, self.ting2, "--deliver", "stdout", test_timings={"TING_TEST_BACKOFF_MS": 50}
+        )
+        p_rep401.wait(timeout=5.0)
+        self.proxy.clear_rules()
+        err_rep401_text = err_rep401.join()
+        self.assertNotEqual(p_rep401.returncode, 0)
+        self.assertEqual(rep401_posts["count"], 1, "post-commit 401 must not retry replacement")
+        self.assertIn("Outcome unknown:", err_rep401_text)
+        self.assertIn("HTTP 401", err_rep401_text)
+        self.assertIn("ting status", err_rep401_text)
+        self.assertIn("without a ting list", err_rep401_text)
+        joined_ids = [j["id"] for j in self.cli("status", env=env_rep401)["joined"]]
+        self.assertEqual(joined_ids, [self.ting2], "server committed replacement before 401")
+
+        # Definitive invalid-ting refusal stays clear and does NOT say Outcome unknown.
+        p_badslug, err_badslug = self.start_connector(
+            env_rep401, "t-nonexistent-ting-id", "--deliver", "stdout"
+        )
+        p_badslug.wait(timeout=5.0)
+        err_badslug_text = err_badslug.join()
+        self.assertNotEqual(p_badslug.returncode, 0)
+        self.assertNotIn("Outcome unknown", err_badslug_text)
+        self.assertIn("HTTP 404", err_badslug_text)
+
         # 3. Fatal closed identity exits an established connector nonzero immediately.
         sp_close = self.make_spinor("closing")
         _, env_close = self.make_actor("closing", tings=[self.ting1], spinor=sp_close)
@@ -1566,10 +1641,12 @@ class ConnectRestarts(unittest.TestCase):
         _, env_dup = self.make_actor("dup", tings=[self.ting1])
         p_first, err_first = self.start_connector(env_dup, "--deliver", "stdout")
         _wait_until(lambda: "Delivery     stdout" in err_first.text())
-        p_second, err_second = self.start_connector(env_dup, "--deliver", "stdout")
+        p_second, err_second = self.start_connector(env_dup, self.ting2, "--deliver", "stdout")
         p_second.wait(timeout=5.0)
+        err_second_text = err_second.join()
         self.assertNotEqual(p_second.returncode, 0)
-        self.assertIn("HTTP 409 conflict on POST /v1/connect", err_second.text())
+        self.assertIn("HTTP 409 conflict on POST /v1/connect", err_second_text)
+        self.assertNotIn("Outcome unknown", err_second_text)
         self.assertIsNone(p_first.poll())
         _stop(p_first)
 
@@ -1865,27 +1942,47 @@ class ConnectRestarts(unittest.TestCase):
         self.assertEqual(self.actor_delivered(iam1), 0)
         self.proxy.clear_rules()
 
-        # 2. Native malformed events object (missing `text`) -> immediate fatal error,
-        #    no adapter retry loop, zero harness calls.
-        sp2 = self.make_spinor("badpage_nat")
-        _, env2 = self.make_actor("badpage_nat", tings=[self.ting1], spinor=sp2)
-        self.proxy.add_rule(
-            lambda m, p, b: {
-                "kind": "status",
-                "code": 200,
-                "body": b'{"id":"msg_bad"}',
-            }
-            if m == "GET" and p.startswith("/v1/connection/events")
-            else None
-        )
-        p2, err2 = self.start_connector(env2, test_timings={"TING_TEST_BACKOFF_MS": 40})
-        p2.wait(timeout=5.0)
-        err2_text = err2.join()
-        self.assertNotEqual(p2.returncode, 0)
-        self.assertIn("GET /v1/connection/events", err2_text)
-        self.assertNotIn("delivery failed", err2_text)
-        self.assertEqual(sp2.count(), 0)
-        self.proxy.clear_rules()
+        # 2. Native malformed events objects (missing `text`, wrong ID prefix,
+        #    disallowed ID characters) -> immediate fatal protocol error, zero
+        #    adapter connections, zero acks, and no echo of untrusted IDs.
+        for tag, payload, forbidden in [
+            ("missing_text", b'{"id":"msg_ting_abc123"}', None),
+            (
+                "bad_prefix",
+                b'{"id":"invalid_secret_prefix","text":"normal text"}',
+                "invalid_secret_prefix",
+            ),
+            (
+                "bad_chars",
+                b'{"id":"msg_ting_bad/char!","text":"normal text"}',
+                "msg_ting_bad/char!",
+            ),
+        ]:
+            sp2 = self.make_spinor(f"badpage_{tag}")
+            _, env2 = self.make_actor(f"badpage_{tag}", tings=[self.ting1], spinor=sp2)
+            ack_seen = {"count": 0}
+
+            def bad_native_rule(m, p, b, payload=payload, ack_seen=ack_seen):
+                if m == "POST" and p.startswith("/v1/connection/delivered"):
+                    ack_seen["count"] += 1
+                if m == "GET" and p.startswith("/v1/connection/events"):
+                    return {"kind": "status", "code": 200, "body": payload}
+                return None
+
+            self.proxy.add_rule(bad_native_rule)
+            p2, err2 = self.start_connector(env2, test_timings={"TING_TEST_BACKOFF_MS": 40})
+            p2.wait(timeout=5.0)
+            err2_text = err2.join()
+            self.assertNotEqual(p2.returncode, 0, f"{tag} must exit nonzero")
+            self.assertIn("GET /v1/connection/events", err2_text)
+            self.assertEqual(err2_text.count("GET /v1/connection/events"), 1, err2_text)
+            self.assertNotIn("delivery failed", err2_text)
+            if forbidden:
+                self.assertNotIn(forbidden, err2_text)
+            self.assertEqual(sp2.connections, 0, f"{tag} opened Spinor socket")
+            self.assertEqual(sp2.count(), 0)
+            self.assertEqual(ack_seen["count"], 0)
+            self.proxy.clear_rules()
 
         # 3. Raw malformed page (`events: [], next: 5`) -> immediate fatal error,
         #    zero stdout output, zero delivered calls.
@@ -1992,7 +2089,6 @@ class ConnectRestarts(unittest.TestCase):
             test_timings={
                 "TING_TEST_OUTAGE_MS": 450,
                 "TING_TEST_BACKOFF_MS": 70,
-                "TING_TEST_MAX_BACKOFF_MS": 140,
                 "TING_TEST_PROBATION_MS": 220,
                 "TING_TEST_RENEW_MS": 100,
             },
@@ -2049,6 +2145,90 @@ class ConnectRestarts(unittest.TestCase):
         self.assertEqual(err.text().count("Ting unreachable"), 1)
         self.assertEqual(err.text().count("Ting reconnected."), 1)
         _stop(p)
+
+    def test_trickle_outage_notice_is_bounded_and_cancellable(self):
+        # Pass-2 B2 regression: a slow/trickling Spinor receipt on an outage notice must
+        # respect the end-to-end wall-clock deadline so HTTP recovery resumes promptly,
+        # subsequent DMs are delivered, and SIGTERM during a trickling notice exits promptly.
+        sp = self.make_spinor("trickle")
+        iam, env = self.make_actor("trickle", tings=[self.ting1], spinor=sp)
+        p, err = self.start_connector(
+            env,
+            test_timings={
+                "TING_TEST_OUTAGE_MS": 300,
+                "TING_TEST_BACKOFF_MS": 60,
+                "TING_TEST_PROBATION_MS": 200,
+                "TING_TEST_RENEW_MS": 120,
+                "TING_TEST_NOTICE_TIMEOUT_MS": 400,
+            },
+        )
+        _wait_until(lambda: sp.count() == 1, timeout=5.0)
+
+        # Arm an 8-second trickle on the outage notice, and recover HTTP immediately when Spinor accepts it.
+        sp.trickle_substring = "Ting unreachable for 2 minutes"
+        sp.trickle_interval = 0.2
+        recovered_at = {"t": None, "log_len": 0}
+
+        def recover_http():
+            recovered_at["t"] = time.monotonic()
+            with self.proxy._lock:
+                recovered_at["log_len"] = len(self.proxy.log)
+            self.proxy.clear_rules()
+
+        sp.trickle_on_accept = recover_http
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b"Bad Gateway"}
+        )
+
+        self.assertTrue(
+            sp.trickle_started.wait(timeout=5.0),
+            f"outage notice never reached fake Spinor: {err.text()}",
+        )
+        # HTTP traffic must resume right after the 400ms notice deadline (far below both
+        # the 3s per-syscall read timeout and the 8s trickle duration).
+        def http_resumed():
+            with self.proxy._lock:
+                return len(self.proxy.log) > recovered_at["log_len"]
+
+        _wait_until(http_resumed, timeout=1.5, msg="HTTP did not resume after notice deadline")
+        resume_elapsed = time.monotonic() - recovered_at["t"]
+        self.assertLess(
+            resume_elapsed,
+            1.5,
+            f"trickling outage notice delayed HTTP resumption by {resume_elapsed:.2f}s",
+        )
+        # Recovery completes cleanly (two wait=1 polls + 200ms probation, still well below 8s trickle).
+        _wait_until(lambda: "Ting reconnected." in err.text(), timeout=4.0)
+        self.send_dm(self.ting1, iam, "dm-after-trickle-notice")
+        _wait_until(
+            lambda: any("dm-after-trickle-notice" in m["body"] for m in sp.snapshot()),
+            timeout=5.0,
+        )
+        _stop(p)
+
+        # Part 2: SIGTERM while an outage notice receipt is trickling must exit promptly.
+        sp2 = self.make_spinor("trickle_cancel")
+        _, env2 = self.make_actor("trickle_cancel", tings=[self.ting1], spinor=sp2)
+        p2, err2 = self.start_connector(
+            env2,
+            test_timings={
+                "TING_TEST_OUTAGE_MS": 250,
+                "TING_TEST_BACKOFF_MS": 60,
+                "TING_TEST_NOTICE_TIMEOUT_MS": 5000,
+            },
+        )
+        _wait_until(lambda: sp2.count() == 1, timeout=5.0)
+        sp2.trickle_substring = "Ting unreachable for 2 minutes"
+        sp2.trickle_interval = 0.2
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b"Bad Gateway"}
+        )
+        self.assertTrue(sp2.trickle_started.wait(timeout=5.0))
+        t0 = time.monotonic()
+        p2.send_signal(signal.SIGTERM)
+        p2.wait(timeout=1.5)
+        self.assertLess(time.monotonic() - t0, 1.5, "SIGTERM wedged on trickling notice")
+        self.proxy.clear_rules()
 
 
 if __name__ == "__main__":
