@@ -9,6 +9,7 @@ repository.workspace=true
 
 [package.metadata.dist]
 dist=true
+installers=[]
 
 [dependencies]
 ting-proof={path="../proof"}
