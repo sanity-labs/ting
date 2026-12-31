@@ -9,6 +9,8 @@ pub(crate) mod automation;
 mod blob;
 mod stream;
 use blob::FileData;
+#[cfg(test)]
+pub(crate) use stream::TransferLimits;
 pub(crate) use stream::{Transfers, control, raw};
 mod commit;
 mod files;

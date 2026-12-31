@@ -29,9 +29,11 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
         live: Default::default(),
+        live_connections: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
+        shells: Arc::new(Semaphore::new(8)),
         dispatch: Arc::new(Semaphore::new(4)),
         shutdown: Default::default(),
     };

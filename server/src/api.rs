@@ -13,27 +13,86 @@ use tokio::{
 // Only pending long polls need registrations. One permit coalesces a burst,
 // including a send racing the initial check. Dropping a cancelled HTTP
 // request unregisters the wait for that actor.
-#[derive(Clone, Default)]
-pub struct Waits(Arc<Mutex<HashMap<String, Vec<Arc<Notify>>>>>);
+const MAX_WAITS_PER_ACTOR: usize = 16;
+const MAX_WAITS_PER_TOKEN: usize = 2048;
+const MAX_WAITS_GLOBAL: usize = 8192;
+
+#[derive(Clone, Copy)]
+pub struct WaitLimits {
+    pub per_actor: usize,
+    pub per_token: usize,
+    pub global: usize,
+}
+impl Default for WaitLimits {
+    fn default() -> Self {
+        Self {
+            per_actor: MAX_WAITS_PER_ACTOR,
+            per_token: MAX_WAITS_PER_TOKEN,
+            global: MAX_WAITS_GLOBAL,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WaitState {
+    by_actor: HashMap<String, Vec<Arc<Notify>>>,
+    by_token: HashMap<String, usize>,
+    total: usize,
+}
+
+#[derive(Clone)]
+pub struct Waits {
+    state: Arc<Mutex<WaitState>>,
+    limits: WaitLimits,
+}
+impl Default for Waits {
+    fn default() -> Self {
+        Self::with_limits(WaitLimits::default())
+    }
+}
 struct Wait {
     waits: Waits,
+    token: String,
     actor: String,
     signal: Arc<Notify>,
 }
 impl Waits {
-    fn listen(&self, actor: &str) -> Result<Wait> {
+    pub fn with_limits(limits: WaitLimits) -> Self {
+        Self {
+            state: Default::default(),
+            limits,
+        }
+    }
+    fn listen(&self, token: &str, actor: &str) -> Result<Wait> {
         let signal = Arc::new(Notify::new());
-        let mut map = self.0.lock().map_err(|_| unavailable())?;
-        map.entry(actor.into()).or_default().push(signal.clone());
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.total >= self.limits.global
+            || state.by_token.get(token).copied().unwrap_or(0) >= self.limits.per_token
+            || state.by_actor.get(actor).map_or(0, Vec::len) >= self.limits.per_actor
+        {
+            return Err(Error(
+                429,
+                "busy",
+                "Too many concurrent poll requests. Retry shortly.".into(),
+            ));
+        }
+        state
+            .by_actor
+            .entry(actor.into())
+            .or_default()
+            .push(signal.clone());
+        *state.by_token.entry(token.into()).or_default() += 1;
+        state.total += 1;
         Ok(Wait {
             waits: self.clone(),
+            token: token.into(),
             actor: actor.into(),
             signal,
         })
     }
     pub fn wake(&self, key: &str) {
-        if let Ok(map) = self.0.lock()
-            && let Some(list) = map.get(key)
+        if let Ok(state) = self.state.lock()
+            && let Some(list) = state.by_actor.get(key)
         {
             for signal in list {
                 signal.notify_one()
@@ -41,22 +100,33 @@ impl Waits {
         }
     }
     pub fn all(&self) {
-        if let Ok(map) = self.0.lock() {
-            for signal in map.values().flatten() {
+        if let Ok(state) = self.state.lock() {
+            for signal in state.by_actor.values().flatten() {
                 signal.notify_one()
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.state.lock().unwrap().total
+    }
 }
 impl Drop for Wait {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.waits.0.lock()
-            && let Some(list) = map.get_mut(&self.actor)
-        {
-            list.retain(|s| !Arc::ptr_eq(s, &self.signal));
-            if list.is_empty() {
-                map.remove(&self.actor);
+        if let Ok(mut state) = self.waits.state.lock() {
+            if let Some(list) = state.by_actor.get_mut(&self.actor) {
+                list.retain(|s| !Arc::ptr_eq(s, &self.signal));
+                if list.is_empty() {
+                    state.by_actor.remove(&self.actor);
+                }
             }
+            if let Some(n) = state.by_token.get_mut(&self.token) {
+                *n -= 1;
+                if *n == 0 {
+                    state.by_token.remove(&self.token);
+                }
+            }
+            state.total -= 1;
         }
     }
 }
@@ -144,14 +214,10 @@ pub async fn handle(
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
-    // Queue manual shells before they can occupy all HTTP dispatch slots.
-    static SHELLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let _shell = if req.method == "POST"
-        && matches!(
-            req.path.split('/').collect::<Vec<_>>().as_slice(),
-            ["tings", _, "exec"]
-        ) {
-        Some(SHELLS.acquire().await.map_err(|_| unavailable())?)
+    // Queue manual shells and synchronous automation test runs before they can
+    // occupy all HTTP dispatch slots.
+    let _shell = if needs_shell(&req) {
+        Some(app.shells.acquire().await.map_err(|_| unavailable())?)
     } else {
         None
     };
@@ -403,7 +469,7 @@ fn dispatch(
         return auth::admin(app, req, rest);
     }
     let op = (req.method.as_str(), path.as_slice());
-    let a = {
+    let (token_id, a) = {
         let mut db = app.db()?;
         let parent = auth::user(&db, req)?;
         match op {
@@ -444,15 +510,15 @@ fn dispatch(
             _ => {
                 let a = sessions::resolve(&db, req, false)?.0;
                 if wait {
-                    *listener = Some(app.waits.listen(&a)?);
+                    *listener = Some(app.waits.listen(&parent, &a)?);
                 }
-                a
+                (parent, a)
             }
         }
     };
     match op {
         ("POST" | "DELETE", ["tings", ting_id, "transfers", rest @ ..]) => {
-            tree::control(app, req, ting_id, &a, rest)
+            tree::control(app, req, ting_id, &token_id, &a, rest)
         }
         (
             "POST",
@@ -478,14 +544,25 @@ fn dispatch(
     }
 }
 
+fn needs_shell(req: &Call) -> bool {
+    if req.method != "POST" {
+        return false;
+    }
+    match req.path.split('/').collect::<Vec<_>>().as_slice() {
+        ["tings", _, "exec"] => true,
+        ["tings", _, "automation"] => req.body.get("op").and_then(Value::as_str) == Some("test"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
     async fn notifications_are_targeted_coalesced_and_cleaned_up() {
         let waits = Waits::default();
-        let a = waits.listen("iam-abcde").unwrap();
-        let b = waits.listen("iam-other").unwrap();
+        let a = waits.listen("tok-1", "iam-abcde").unwrap();
+        let b = waits.listen("tok-1", "iam-other").unwrap();
         // Both signal before the caller has even entered its async wait.
         waits.wake("iam-abcde");
         waits.wake("iam-abcde");
@@ -499,6 +576,37 @@ mod tests {
         waits.wake("iam-other");
         assert!(ready(&b));
         drop((a, b));
-        assert!(waits.0.lock().unwrap().is_empty());
+        let state = waits.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.by_actor.is_empty());
+        assert!(state.by_token.is_empty());
+    }
+
+    #[test]
+    fn wait_limits_isolate_actors_tokens_and_release_on_drop() {
+        let waits = Waits::with_limits(WaitLimits {
+            per_actor: 2,
+            per_token: 3,
+            global: 4,
+        });
+        let a1 = waits.listen("tok-1", "iam-a").unwrap();
+        let a2 = waits.listen("tok-1", "iam-a").unwrap();
+        // Per-actor cap reached for iam-a; iam-b on same token still succeeds.
+        let err = waits.listen("tok-1", "iam-a").err().unwrap();
+        assert_eq!((err.0, err.1), (429, "busy"));
+        let b1 = waits.listen("tok-1", "iam-b").unwrap();
+        // Per-token cap (3) reached for tok-1; tok-2 still succeeds.
+        assert_eq!(waits.listen("tok-1", "iam-b").err().unwrap().0, 429);
+        let c1 = waits.listen("tok-2", "iam-c").unwrap();
+        // Global cap (4) reached.
+        assert_eq!(waits.listen("tok-3", "iam-d").err().unwrap().0, 429);
+        // Dropping releases capacity.
+        drop(a1);
+        let a3 = waits.listen("tok-1", "iam-a").unwrap();
+        drop((a2, a3, b1, c1));
+        let state = waits.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.by_actor.is_empty());
+        assert!(state.by_token.is_empty());
     }
 }

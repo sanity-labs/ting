@@ -15,11 +15,43 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_BYTES: u64 = 1 << 40;
 const BLOCK: usize = 128 * 1024;
+const MAX_TRANSFERS_PER_ACTOR: usize = 8;
+const MAX_TRANSFERS_PER_TOKEN: usize = 64;
+const MAX_TRANSFERS_GLOBAL: usize = 256;
 
-#[derive(Default, Clone)]
+#[derive(Clone, Copy)]
+pub(crate) struct TransferLimits {
+    pub(crate) per_actor: usize,
+    pub(crate) per_token: usize,
+    pub(crate) global: usize,
+    pub(crate) idle: Duration,
+}
+impl Default for TransferLimits {
+    fn default() -> Self {
+        Self {
+            per_actor: MAX_TRANSFERS_PER_ACTOR,
+            per_token: MAX_TRANSFERS_PER_TOKEN,
+            global: MAX_TRANSFERS_GLOBAL,
+            idle: IDLE,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Transfers {
-    active: Arc<Mutex<Map<String, Arc<Mutex<Session>>>>>,
+    active: Arc<Mutex<Map<String, Slot>>>,
     pins: Arc<Mutex<Map<String, Arc<()>>>>,
+    limits: TransferLimits,
+}
+impl Default for Transfers {
+    fn default() -> Self {
+        Self::with_limits(TransferLimits::default())
+    }
+}
+struct Slot {
+    actor: String,
+    token_id: String,
+    session: Arc<Mutex<Session>>,
 }
 struct Session {
     ting: String,
@@ -121,7 +153,43 @@ impl Upload {
         t.finish(req, json!({"reference":format!("{}:{}",t.ting,self.dest)}))
     }
 }
+fn prune_expired(map: &mut Map<String, Slot>, now: Instant, idle: Duration) {
+    map.retain(|_, slot| {
+        slot.session
+            .try_lock()
+            .map_or(true, |s| now.saturating_duration_since(s.used) < idle)
+    });
+}
+
+fn check_capacity(
+    map: &mut Map<String, Slot>,
+    actor: &str,
+    token_id: &str,
+    now: Instant,
+    limits: TransferLimits,
+) -> Result<()> {
+    let over = |map: &Map<String, Slot>| {
+        map.len() >= limits.global
+            || map.values().filter(|s| s.actor == actor).count() >= limits.per_actor
+            || map.values().filter(|s| s.token_id == token_id).count() >= limits.per_token
+    };
+    if over(map) {
+        prune_expired(map, now, limits.idle);
+        if over(map) {
+            return Err(busy());
+        }
+    }
+    Ok(())
+}
+
 impl Transfers {
+    pub(crate) fn with_limits(limits: TransferLimits) -> Self {
+        Self {
+            active: Default::default(),
+            pins: Default::default(),
+            limits,
+        }
+    }
     pub(super) fn pin(&self, ting: &str) -> Result<Arc<()>> {
         Ok(self
             .pins
@@ -136,7 +204,7 @@ impl Transfers {
             .lock()
             .map_err(|_| unavailable())?
             .get(id)
-            .cloned()
+            .map(|slot| slot.session.clone())
             .ok_or_else(missing)
     }
     fn remove(&self, id: &str) -> Result<()> {
@@ -168,7 +236,7 @@ impl Transfers {
                 let mut cycle = 0;
                 loop {
                     if let Ok(mut map) = transfers.active.lock() {
-                        map.retain(|_, s| s.try_lock().map_or(true, |s| s.used.elapsed() < IDLE));
+                        prune_expired(&mut map, Instant::now(), transfers.limits.idle);
                     }
                     if cycle % 30 == 0
                         && let Ok(names) = tings(&pool)
@@ -243,11 +311,11 @@ fn tings(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
 }
 
 impl Session {
-    fn check(&mut self, req: &Call, ting_id: &str, actor: &str) -> Result<()> {
+    fn check(&mut self, req: &Call, ting_id: &str, actor: &str, idle: Duration) -> Result<()> {
         if self.ting != ting_id
             || self.actor != actor
             || self.token != hash(&req.token)
-            || self.used.elapsed() >= IDLE
+            || self.used.elapsed() >= idle
         {
             return Err(missing());
         }
@@ -259,14 +327,32 @@ fn busy() -> Error {
     Error(429, "busy", "Transfer busy. Retry shortly.".into())
 }
 
-pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &[&str]) -> Result {
+pub(crate) fn control(
+    app: &App,
+    req: &Call,
+    ting_id: &str,
+    token_id: &str,
+    actor: &str,
+    rest: &[&str],
+) -> Result {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
     let mut tree = Tree::open(app, req, ting_id, actor, false)?;
+    let idle = app.transfers.limits.idle;
     match (req.method.as_str(), rest) {
         ("POST", []) => {
+            {
+                let mut map = app.transfers.active.lock().map_err(|_| unavailable())?;
+                check_capacity(
+                    &mut map,
+                    actor,
+                    token_id,
+                    Instant::now(),
+                    app.transfers.limits,
+                )?;
+            }
             let v = &req.body;
             let id = secret();
-            let mut result = json!({"id":id,"idle_seconds":IDLE.as_secs()});
+            let mut result = json!({"id":id,"idle_seconds":idle.as_secs()});
             let data = if let Some(dest) = v["dest"].as_str() {
                 policy::require(tree.write)?;
                 let dest = tree.dest(dest, v["name"].as_str().unwrap_or_default())?;
@@ -319,10 +405,21 @@ pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &
                 data,
             };
             let mut map = app.transfers.active.lock().map_err(|_| unavailable())?;
-            if map.len() >= 16 {
-                return Err(busy());
-            }
-            map.insert(id, Arc::new(Mutex::new(session)));
+            check_capacity(
+                &mut map,
+                actor,
+                token_id,
+                Instant::now(),
+                app.transfers.limits,
+            )?;
+            map.insert(
+                id,
+                Slot {
+                    actor: actor.into(),
+                    token_id: token_id.into(),
+                    session: Arc::new(Mutex::new(session)),
+                },
+            );
             Ok(result)
         }
         ("POST", [id, "commit"]) => {
@@ -333,18 +430,30 @@ pub(crate) fn control(app: &App, req: &Call, ting_id: &str, actor: &str, rest: &
             }
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            s.check(req, ting_id, actor)?;
+            if s.used.elapsed() >= idle {
+                drop(s);
+                app.transfers.remove(id)?;
+                return Err(missing());
+            }
+            s.check(req, ting_id, actor, idle)?;
             let Data::Receive(upload) = &mut s.data else {
                 return Err(missing());
             };
             let out = upload.publish(&mut tree, req)?;
+            drop(s);
             app.transfers.remove(id)?;
             Ok(out)
         }
         ("DELETE", [id]) => {
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            s.check(req, ting_id, actor)?;
+            if s.used.elapsed() >= idle {
+                drop(s);
+                app.transfers.remove(id)?;
+                return Err(missing());
+            }
+            s.check(req, ting_id, actor, idle)?;
+            drop(s);
             app.transfers.remove(id)?;
             Ok(json!({}))
         }
@@ -386,7 +495,13 @@ pub(crate) async fn raw(
             let actor = authorize(&app, &req, &ting_id, method == Method::PATCH)?;
             let handle = app.transfers.session(&id)?;
             let mut session = handle.try_lock().map_err(|_| busy())?;
-            session.check(&req, &ting_id, &actor)?;
+            let idle = app.transfers.limits.idle;
+            if session.used.elapsed() >= idle {
+                drop(session);
+                app.transfers.remove(&id)?;
+                return Err(missing());
+            }
+            session.check(&req, &ting_id, &actor, idle)?;
             // Even a multi-hour stream gets the full idle window after disconnect.
             struct Active<'a>(&'a mut Session);
             impl Drop for Active<'_> {
