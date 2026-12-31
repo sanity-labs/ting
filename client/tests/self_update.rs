@@ -120,11 +120,16 @@ impl Drop for MockServer {
     }
 }
 
-fn write_receipt(home: &Path, install_prefix: &Path, version: &str) -> PathBuf {
-    let dir = home.join(".config/ting");
+fn write_receipt_json(config_root: &Path, json: &serde_json::Value) -> PathBuf {
+    let dir = config_root.join("ting");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("ting-receipt.json");
-    let json = serde_json::json!({
+    fs::write(&path, serde_json::to_string_pretty(json).unwrap()).unwrap();
+    path
+}
+
+fn standard_receipt_json(install_prefix: &Path, version: &str) -> serde_json::Value {
+    serde_json::json!({
         "install_prefix": install_prefix,
         "install_layout": "flat",
         "binaries": [format!("ting{}", std::env::consts::EXE_SUFFIX)],
@@ -143,9 +148,14 @@ fn write_receipt(home: &Path, install_prefix: &Path, version: &str) -> PathBuf {
         },
         "binary_aliases": {},
         "modify_path": false
-    });
-    fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
-    path
+    })
+}
+
+fn write_receipt(home: &Path, install_prefix: &Path, version: &str) -> PathBuf {
+    write_receipt_json(
+        &home.join(".config"),
+        &standard_receipt_json(install_prefix, version),
+    )
 }
 
 fn install_copy(home: &Path) -> (PathBuf, PathBuf) {
@@ -157,13 +167,16 @@ fn install_copy(home: &Path) -> (PathBuf, PathBuf) {
     (exe, receipt)
 }
 
-fn run_ting(exe: &Path, home: &Path, args: &[&str], ghe_base_url: Option<&str>) -> Output {
+fn ting_cmd(exe: &Path, home: &Path, args: &[&str], ghe_base_url: Option<&str>) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CARGO_HOME")
         .env_remove("TING_TOKEN")
         .env_remove("TING_ADMIN_TOKEN")
+        .env_remove("TING_DISABLE_UPDATE")
+        .env_remove("TING_UNMANAGED_INSTALL")
         .env_remove("AXOUPDATER_CONFIG_WORKING_DIR")
         .env_remove("AXOUPDATER_CONFIG_PATH")
         .env_remove("TING_INSTALLER_GITHUB_BASE_URL")
@@ -174,7 +187,13 @@ fn run_ting(exe: &Path, home: &Path, args: &[&str], ghe_base_url: Option<&str>) 
     } else {
         cmd.env_remove("TING_INSTALLER_GHE_BASE_URL");
     }
-    cmd.output().expect("spawn ting")
+    cmd
+}
+
+fn run_ting(exe: &Path, home: &Path, args: &[&str], ghe_base_url: Option<&str>) -> Output {
+    ting_cmd(exe, home, args, ghe_base_url)
+        .output()
+        .expect("spawn ting")
 }
 
 fn release_routes(
@@ -256,10 +275,9 @@ fn refuses_source_build_without_and_with_other_receipt() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("not installed by the release installer"),
+        stderr.contains("not managed by the release installer"),
         "{stderr}"
     );
-    assert!(stderr.contains("ting-installer.sh"), "{stderr}");
 
     // Even when a valid receipt exists for ~/.local/bin, running the source
     // build from target/debug/ting must still be refused.
@@ -273,7 +291,7 @@ fn refuses_source_build_without_and_with_other_receipt() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("not installed by the release installer"),
+        stderr.contains("not managed by the release installer"),
         "{stderr}"
     );
 }
@@ -362,45 +380,195 @@ fn refuses_symlink_and_renamed_sibling_in_receipt_dir() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("not installed by the release installer"),
+        stderr.contains("not managed by the release installer"),
         "{stderr}"
     );
 }
 
 #[test]
-fn refuses_receipt_version_mismatch_and_config_env_overrides() {
+fn refuses_cargo_home_drift_in_both_directions_and_legacy_prefix_rewrite() {
+    let server = start_release_server("v99.0.0", "#!/bin/sh\nexit 1\n");
+
+    // Direction 1: cargo-home receipt at <former_cargo>/bin/ting after CARGO_HOME changed,
+    // with an unrelated sentinel file at <former_cargo>/ting.
+    let home1 = TempDir::new().unwrap();
+    let former_cargo = home1.path().join("former-cargo");
+    let former_bin = former_cargo.join("bin");
+    fs::create_dir_all(&former_bin).unwrap();
+    let exe1 = former_bin.join(format!("ting{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(TING_BIN, &exe1).unwrap();
+    let sentinel1 = former_cargo.join("ting");
+    fs::write(&sentinel1, b"foreign-sentinel-1").unwrap();
+
+    let mut r1 = standard_receipt_json(&former_cargo, CURRENT_VERSION);
+    r1["install_layout"] = serde_json::json!("cargo-home");
+    write_receipt_json(&home1.path().join(".config"), &r1);
+
+    let out = ting_cmd(
+        &exe1,
+        home1.path(),
+        &["self-update"],
+        Some(&server.base_url),
+    )
+    .env("CARGO_HOME", home1.path().join("other-cargo"))
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unsupported install layout"), "{stderr}");
+    assert_eq!(fs::read(&sentinel1).unwrap(), b"foreign-sentinel-1");
+    assert!(server.recorded_requests().is_empty());
+
+    // Direction 2: flat receipt whose install_prefix now equals CARGO_HOME,
+    // with an unrelated sentinel file at <prefix>/bin/ting (where dist would write).
+    let home2 = TempDir::new().unwrap();
+    let flat_dir = home2.path().join("flat-dir");
+    let nested_bin = flat_dir.join("bin");
+    fs::create_dir_all(&nested_bin).unwrap();
+    let exe2 = flat_dir.join(format!("ting{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(TING_BIN, &exe2).unwrap();
+    let sentinel2 = nested_bin.join("ting");
+    fs::write(&sentinel2, b"foreign-sentinel-2").unwrap();
+    write_receipt(home2.path(), &flat_dir, CURRENT_VERSION);
+
+    let out = ting_cmd(
+        &exe2,
+        home2.path(),
+        &["self-update"],
+        Some(&server.base_url),
+    )
+    .env("CARGO_HOME", &flat_dir)
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CARGO_HOME"), "{stderr}");
+    assert_eq!(fs::read(&sentinel2).unwrap(), b"foreign-sentinel-2");
+    assert!(server.recorded_requests().is_empty());
+
+    // Legacy cargo-dist 0.14.0 receipt whose prefix ends in /bin: axoupdater's
+    // install_prefix_root() strips /bin, which must be rejected before any network call.
+    let home3 = TempDir::new().unwrap();
+    let (exe3, _) = install_copy(home3.path());
+    let mut legacy = standard_receipt_json(exe3.parent().unwrap(), CURRENT_VERSION);
+    legacy["provider"]["version"] = serde_json::json!("0.14.0");
+    write_receipt_json(&home3.path().join(".config"), &legacy);
+
+    let out = run_ting(
+        &exe3,
+        home3.path(),
+        &["self-update"],
+        Some(&server.base_url),
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("updater destination"), "{stderr}");
+    assert!(server.recorded_requests().is_empty());
+}
+
+#[test]
+fn refuses_foreign_publisher_receipt_without_network() {
+    let server = start_release_server("v99.0.0", "#!/bin/sh\nexit 1\n");
     let home = TempDir::new().unwrap();
-    let (exe, _receipt) = install_copy(home.path());
+    let (exe, _) = install_copy(home.path());
+    let bin_dir = exe.parent().unwrap().to_path_buf();
+    let before_bytes = fs::read(&exe).unwrap();
+
+    let cases = [
+        ("owner", serde_json::json!("other-org")),
+        ("name", serde_json::json!("other-repo")),
+        ("app_name", serde_json::json!("other-app")),
+    ];
+    for (field, val) in cases {
+        let mut json = standard_receipt_json(&bin_dir, CURRENT_VERSION);
+        json["source"][field] = val;
+        write_receipt_json(&home.path().join(".config"), &json);
+
+        let out = run_ting(&exe, home.path(), &["self-update"], Some(&server.base_url));
+        assert!(!out.status.success(), "foreign {field} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not managed by the release installer"),
+            "{stderr}"
+        );
+    }
+
+    let mut bad_provider = standard_receipt_json(&bin_dir, CURRENT_VERSION);
+    bad_provider["provider"]["source"] = serde_json::json!("other-installer");
+    write_receipt_json(&home.path().join(".config"), &bad_provider);
+    let out = run_ting(&exe, home.path(), &["self-update"], Some(&server.base_url));
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("other-installer"), "{stderr}");
+
+    assert!(server.recorded_requests().is_empty());
+    assert_eq!(fs::read(&exe).unwrap(), before_bytes);
+}
+
+#[test]
+fn refuses_receipt_version_mismatch_and_env_overrides() {
+    let server = start_release_server("v99.0.0", "#!/bin/sh\nexit 1\n");
+    let home = TempDir::new().unwrap();
+    let (exe, _) = install_copy(home.path());
     write_receipt(home.path(), exe.parent().unwrap(), "9.9.9");
 
-    let out = run_ting(&exe, home.path(), &["self-update"], None);
+    let out = run_ting(&exe, home.path(), &["self-update"], Some(&server.base_url));
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("9.9.9"), "{stderr}");
     assert!(
-        stderr.contains("Another process may have just updated"),
+        stderr.contains("Another process may have updated"),
         "{stderr}"
     );
 
-    // Restore matching receipt, then test AXOUPDATER_CONFIG_PATH refusal.
+    // Restore matching receipt, then test config / receipt-disabling env overrides.
     write_receipt(home.path(), exe.parent().unwrap(), CURRENT_VERSION);
-    let out = Command::new(&exe)
-        .args(["self-update", "--check"])
-        .env("HOME", home.path())
-        .env("AXOUPDATER_CONFIG_PATH", home.path())
-        .env_remove("TING_TOKEN")
+
+    let out = ting_cmd(
+        &exe,
+        home.path(),
+        &["self-update", "--check"],
+        Some(&server.base_url),
+    )
+    .env("AXOUPDATER_CONFIG_PATH", home.path())
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AXOUPDATER_CONFIG_PATH"));
+
+    let out = ting_cmd(&exe, home.path(), &["self-update"], Some(&server.base_url))
+        .env("TING_DISABLE_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("TING_DISABLE_UPDATE"));
+
+    let out = ting_cmd(&exe, home.path(), &["self-update"], Some(&server.base_url))
+        .env("TING_UNMANAGED_INSTALL", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("TING_UNMANAGED_INSTALL"));
+
+    // XDG_CONFIG_HOME pointing at a dir without a receipt must NOT silently fall back to HOME/.config.
+    let empty_xdg = home.path().join("other-xdg");
+    fs::create_dir_all(&empty_xdg).unwrap();
+    let out = ting_cmd(&exe, home.path(), &["self-update"], Some(&server.base_url))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
         .output()
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("AXOUPDATER_CONFIG_PATH"), "{stderr}");
+    assert!(stderr.contains("XDG_CONFIG_HOME"), "{stderr}");
+
+    assert!(server.recorded_requests().is_empty());
 }
 
 #[test]
-fn refuses_concurrent_update_when_lock_is_held() {
+fn refuses_concurrent_update_when_target_lock_is_held_across_xdg() {
     let home = TempDir::new().unwrap();
-    let (exe, receipt) = install_copy(home.path());
-    let lock_path = receipt.parent().unwrap().join("ting-self-update.lock");
+    let (exe, _receipt) = install_copy(home.path());
+    let lock_path = exe.parent().unwrap().join(".ting-self-update.lock");
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -410,12 +578,27 @@ fn refuses_concurrent_update_when_lock_is_held() {
         .unwrap();
     lock_file.try_lock().unwrap();
 
+    // Same HOME config is refused.
     let out = run_ting(&exe, home.path(), &["self-update"], None);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("already running"), "{stderr}");
 
-    lock_file.unlock().unwrap();
+    // A second XDG_CONFIG_HOME with its own valid receipt for the same binary is ALSO refused.
+    let second_xdg = home.path().join("second-xdg");
+    write_receipt_json(
+        &second_xdg,
+        &standard_receipt_json(exe.parent().unwrap(), CURRENT_VERSION),
+    );
+    let out = ting_cmd(&exe, home.path(), &["self-update"], None)
+        .env("XDG_CONFIG_HOME", &second_xdg)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("already running"), "{stderr}");
+
+    drop(lock_file);
 }
 
 #[test]
@@ -470,9 +653,9 @@ fn check_and_up_to_date_and_no_downgrade_against_local_http() {
 
 #[cfg(unix)]
 #[test]
-fn full_update_verifies_new_binary_and_rejects_broken_or_noop_installers() {
+fn full_update_verifies_binary_and_receipt_and_rejects_broken_noop_or_stale_receipt() {
     let home = TempDir::new().unwrap();
-    let (exe, _) = install_copy(home.path());
+    let (exe, receipt_path) = install_copy(home.path());
 
     // 1. No-op installer (exits 0 without replacing binary): post-update check MUST fail!
     let noop_server = start_release_server("v99.1.0", "#!/bin/sh\nexit 0\n");
@@ -516,10 +699,41 @@ mv "${dest}.new" "$dest"
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed `--version`"), "{stderr}");
 
-    // Restore original binary for the valid upgrade test.
+    // 3. Installer updates binary to 99.1.0 but leaves receipt stale at old version: MUST fail!
     let (exe, _) = install_copy(home.path());
+    let stale_receipt_script = r#"#!/bin/sh
+set -eu
+dest="${TING_INSTALL_DIR}/ting"
+cat > "${dest}.new" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo "ting 99.1.0"
+  exit 0
+fi
+exit 0
+EOF
+chmod 755 "${dest}.new"
+mv "${dest}.new" "$dest"
+"#;
+    let stale_server = start_release_server("v99.1.0", stale_receipt_script);
+    let out = run_ting(
+        &exe,
+        home.path(),
+        &["self-update"],
+        Some(&stale_server.base_url),
+    );
+    assert!(
+        !out.status.success(),
+        "stale receipt after update must not report success"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("still records version") && stderr.contains("expected 99.1.0"),
+        "{stderr}"
+    );
 
-    // 3. Valid installer replaces binary and updates receipt -> succeeds and prints connector note!
+    // 4. Valid installer replaces binary AND updates receipt -> succeeds and prints connector note!
+    let (exe, _) = install_copy(home.path());
     let valid_script = r#"#!/bin/sh
 set -eu
 dest="${TING_INSTALL_DIR}/ting"
@@ -533,6 +747,12 @@ exit 0
 EOF
 chmod 755 "${dest}.new"
 mv "${dest}.new" "$dest"
+
+receipt_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ting"
+mkdir -p "$receipt_dir"
+cat > "$receipt_dir/ting-receipt.json" <<EOF
+{"install_prefix":"${TING_INSTALL_DIR}","install_layout":"flat","binaries":["ting"],"cdylibs":[],"cstaticlibs":[],"source":{"release_type":"github","owner":"sanity-labs","name":"ting","app_name":"ting"},"version":"99.1.0","provider":{"source":"cargo-dist","version":"0.34.0"},"binary_aliases":{},"modify_path":false}
+EOF
 "#;
     let valid_server = start_release_server("v99.1.0", valid_script);
     let out = run_ting(
@@ -566,13 +786,16 @@ mv "${dest}.new" "$dest"
             .any(|p| p == "/api/v3/repos/sanity-labs/ting/releases/latest")
     );
 
-    // Confirm the installed file itself runs and reports 99.1.0.
+    // Confirm both the installed binary and updated receipt record 99.1.0.
     let check_ver = Command::new(&exe).arg("--version").output().unwrap();
     assert!(check_ver.status.success());
     assert_eq!(
         String::from_utf8_lossy(&check_ver.stdout).trim(),
         "ting 99.1.0"
     );
+    let receipt_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt_after["version"], "99.1.0");
 }
 
 fn start_release_server(tag: &str, installer_script: &str) -> MockServer {

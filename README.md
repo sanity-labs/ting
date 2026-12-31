@@ -118,21 +118,19 @@ and macOS on x86-64 and ARM64.
 
 ### Client (`ting`) installer and self-update
 
-> **Availability:** The anonymous `curl | sh` installer and `ting self-update`
-> download directly from `sanity-labs/ting` without credentials, so they work
-> once `sanity-labs/ting` is public and has published a release containing
-> `ting-installer.sh`. While the repository is private, use the authenticated
-> archive install below.
+> **Warning:** The `dist` shell installer overwrites `$HOME/.local/bin/ting`
+> without checking what currently lives there (including symlinks such as
+> `lab-ting`). If `$HOME/.local/bin/ting` is already managed by another tool,
+> disable or remove that copy before running the installer.
 
-Install `ting` into `$HOME/.local/bin` with the release shell installer:
+Install `ting` into `$HOME/.local/bin` with the release shell installer (once
+the first release containing `ting-installer.sh` has been published):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sanity-labs/ting/releases/latest/download/ting-installer.sh | sh
 ```
 
-Include `$HOME/.local/bin` in your `PATH`. If `$HOME/.local/bin/ting` is already
-managed by another tool (such as `lab-ting`), disable or remove that copy before
-running the installer.
+Include `$HOME/.local/bin` in your `PATH`.
 
 To check for or install updates on an installer-managed copy:
 
@@ -142,15 +140,22 @@ ting self-update
 ```
 
 `ting self-update` needs no `TING_TOKEN` and never contacts a Ting server. It
-only updates a regular file at the exact path recorded in the install receipt
-(`~/.config/ting/ting-receipt.json`), refuses `lab-ting` symlinks and source
-builds with guidance, never downgrades, locks against concurrent updates, and
-verifies the updated binary's `--version` before reporting success. Running
-`ting connect` processes keep the old version until restarted. (`ting update`
-keeps its existing meaning: updating a ting's title, slug or description.)
+checks that the running binary is a regular file matching a `sanity-labs/ting`
+`flat` `cargo-dist` install receipt (`~/.config/ting/ting-receipt.json`, or
+under `$XDG_CONFIG_HOME/ting`), refuses `lab-ting` symlinks, other symlinks,
+foreign receipts, and source builds at other paths with guidance, never
+downgrades, locks beside the target binary against concurrent updates, and
+verifies both the updated binary's exact `--version` output and the updated
+install receipt before reporting success. (Note: a manual copy placed at the
+same path with the same version as an existing receipt cannot be distinguished
+by the receipt alone; post-update verification detects rather than rolls back
+a failed install; and upstream `dist`/`axoupdater` honor installer URL
+environment overrides.) Running `ting connect` processes keep the old version
+until restarted. (`ting update` keeps its existing meaning: updating a ting's
+title, slug or description.)
 
-To verify a release file's build provenance manually with `gh` (requires `gh`
-authentication; works for both `ting-installer.sh` and `.tar.xz` archives):
+To verify a release file's build provenance manually with `gh` (works for both
+`ting-installer.sh` and `.tar.xz` archives):
 
 ```sh
 gh attestation verify ting-installer.sh -R sanity-labs/ting \
@@ -158,11 +163,10 @@ gh attestation verify ting-installer.sh -R sanity-labs/ting \
   --source-ref refs/tags/vX.Y.Z --deny-self-hosted-runners
 ```
 
-### Archive install (private repo and `tingd`)
+### Archive install (`tingd` or manual `ting`)
 
-`tingd` has no shell installer; download its archive directly. While
-`sanity-labs/ting` is private, you can also install `ting` the same way using an
-authenticated GitHub CLI:
+`tingd` has no shell installer; download its archive directly (or download a
+`ting` archive the same way):
 
 ```sh
 archive=ting-x86_64-unknown-linux-gnu.tar.xz
@@ -434,11 +438,13 @@ and include the updated `Cargo.lock` in the PR. When that merge passes CI, the t
 commit itself is tagged `vX.Y.Z`, and later merges continue from it with patch releases.
 Versions such as `0.2.0-rc.1` produce GitHub prereleases and pause automatic releases
 until the version is changed to a stable one. `packages/ting-core` is versioned
-separately. If packaging fails, rerun the failed Release workflow for the same tag.
+separately. If packaging fails, inspect the tag, release/draft state, and Release
+run first before retrying (immutable releases and protected `v*` tags are active;
+see [RELEASING.md](RELEASING.md)).
 
-The `release` job waits for the dispatched `Release` workflow inside its
-concurrency group so releases publish strictly in order and the newest version
-is always GitHub's `latest`. Only `ting` ships `ting-installer.sh`; `tingd`
+On the normal automatic path, the `release` job waits for the dispatched `Release`
+workflow inside its concurrency group so releases publish in order and the newest
+version becomes GitHub's `latest`. Only `ting` ships `ting-installer.sh`; `tingd`
 archives keep publishing with unchanged names.
 
 For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)

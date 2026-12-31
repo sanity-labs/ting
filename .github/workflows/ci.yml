@@ -66,7 +66,7 @@ jobs:
     if: github.event_name == 'push' && github.repository == 'sanity-labs/ting'
     runs-on: ubuntu-24.04
     # Waits for the 4-runner Release workflow inside the concurrency group so
-    # releases publish strictly in order and the newest is always "latest".
+    # normal automatic releases publish in order and the newest becomes "latest".
     timeout-minutes: 120
     # One release at a time; a waiting run is replaced by a newer one, which
     # releases everything before it too.
@@ -98,8 +98,8 @@ jobs:
           # Pushes with GITHUB_TOKEN do not start another push workflow.
           gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
 
-          # `gh workflow run` does not print the run id: find the run we just
-          # created (dispatched on this tag, not older than the dispatch).
+          # Locate the Release run dispatched for this tag (created at or after
+          # dispatch) so we can wait for it inside this job's concurrency group.
           run_id=
           for _ in $(seq 1 30); do
             run_id=$(gh run list --workflow release.yml --event workflow_dispatch \
@@ -110,7 +110,7 @@ jobs:
           done
           [ -n "$run_id" ] || { echo "::error::Release run for $TAG did not appear"; exit 1; }
 
-          # Wait inside the concurrency group so releases finish in order and
-          # the newest version is always the "latest" release.
+          # Wait inside the concurrency group so normal automatic releases
+          # finish in order and the newest version becomes GitHub's "latest".
           echo "Waiting for Release run $run_id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id)"
           gh run watch "$run_id" --exit-status --interval 30
