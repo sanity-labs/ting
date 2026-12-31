@@ -96,9 +96,11 @@ messages addressed to that resource itself; folder rows also include
 `messages.total` for distinct visible messages targeting any current resource
 at or below the folder (following moves; messages to deleted files no longer
 count under subfolders, while `/` counts and lists every visible message in the
-ting including direct messages and messages to deleted files). Message views
-accept `"subtree": true` with `to` set to a folder path or resource ID to list
-the exact same current-tree set.
+ting including direct messages and messages to deleted files). Message and event views accept `from`, `to` and `with` as a single value or a
+list of 1–64 (with `me` for the caller's actor), `direct: true` for messages
+with no resource recipient, and `"subtree": true` with `to` set to folder paths
+or resource IDs to list the exact same current-tree set (`membership_rev` is the
+highest across listed subtrees, or omitted when any entry is `/`).
 
 ```json
 {"generation":1,"ting":"t-12345","changes":[

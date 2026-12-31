@@ -77,6 +77,7 @@ pub struct Call {
     pub digest: Option<String>,
     pub body: Value,
     pub(crate) query: BTreeMap<String, String>,
+    pub(crate) query_pairs: Vec<(String, String)>,
 }
 impl Call {
     #[cfg(test)]
@@ -96,6 +97,7 @@ impl Call {
             digest: None,
             body: json!({}),
             query: BTreeMap::new(),
+            query_pairs: Vec::new(),
         }
     }
     pub fn param(&self, k: &str) -> Option<&str> {
@@ -139,11 +141,13 @@ pub async fn handle(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    Query(query): Query<BTreeMap<String, String>>,
+    Query(query_pairs): Query<Vec<(String, String)>>,
     bytes: Bytes,
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
+    let query: BTreeMap<String, String> = query_pairs.iter().cloned().collect();
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
+    req.query_pairs = query_pairs;
     // Queue manual shells before they can occupy all HTTP dispatch slots.
     static SHELLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let _shell = if req.method == "POST"
@@ -380,6 +384,7 @@ fn parse_inner(
         digest: None,
         body,
         query,
+        query_pairs: Vec::new(),
     };
     call.proof = identity::verify(app, &call, &method, &uri, &headers, bytes)?;
     Ok(call)

@@ -260,9 +260,43 @@ impl Tree {
         if since.zip(until).is_some_and(|(a, b)| a >= b) {
             return Err(invalid("since must precede until"));
         }
-        if let Some(from) = &s.from {
-            policy::require(self.visible(from))?;
-        }
+        let resolve_actor = |entry: &str| -> Result<String> {
+            let id = if entry == "me" {
+                if self.actor.is_empty() {
+                    return Err(invalid("Select an identity to filter by me"));
+                }
+                self.actor.as_str()
+            } else {
+                entry
+            };
+            policy::require(self.visible(id))?;
+            Ok(id.to_owned())
+        };
+        let placeholders = |n: usize| std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",");
+        let from_ids = if let Some(from) = &s.from {
+            let mut ids = Vec::with_capacity(from.len());
+            for entry in from {
+                let id = resolve_actor(entry)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let with_ids = if let Some(with) = &s.with {
+            let mut ids = Vec::with_capacity(with.len());
+            for entry in with {
+                let id = resolve_actor(entry)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        } else {
+            None
+        };
         use rusqlite::types::Value as Arg;
         let mut args = vec![
             Arg::Integer(after.unwrap_or(0)),
@@ -285,23 +319,44 @@ impl Tree {
                 "seq",
             )
         };
-        sql.push_str(if messages_only {
+        sql.push_str(if messages_only || s.direct {
             " AND type='message'"
         } else {
             " AND type NOT IN ('subscription.started','subscription.ended')"
         });
+        if s.direct {
+            sql.push_str(" AND NOT EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq)");
+        }
         if let Some(ids) = self.senders() {
             sql.push_str(" AND actor_id IN (SELECT value FROM json_each(?))");
             args.push(ids.into());
         }
-        for (value, clause) in [
-            (&s.from, " AND actor_id=?"),
-            (&s.thread, " AND thread_id=?"),
-        ] {
-            if let Some(value) = value {
-                sql.push_str(clause);
-                args.push(value.clone().into());
+        if let Some(ids) = from_ids {
+            if ids.len() == 1 {
+                sql.push_str(" AND actor_id=?");
+                args.push(ids.into_iter().next().unwrap().into());
+            } else {
+                sql.push_str(&format!(" AND actor_id IN ({})", placeholders(ids.len())));
+                for id in ids {
+                    args.push(id.into());
+                }
             }
+        }
+        if let Some(ids) = with_ids {
+            let ph = placeholders(ids.len());
+            sql.push_str(&format!(
+                " AND (actor_id IN ({ph}) OR seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id IN ({ph}) AND event_seq>?1 AND event_seq<?2))"
+            ));
+            for id in &ids {
+                args.push(id.clone().into());
+            }
+            for id in ids {
+                args.push(id.into());
+            }
+        }
+        if let Some(thread) = &s.thread {
+            sql.push_str(" AND thread_id=?");
+            args.push(thread.clone().into());
         }
         if let Some(n) = since {
             sql.push_str(" AND created_ms>=?");
@@ -311,63 +366,110 @@ impl Tree {
             sql.push_str(" AND created_ms<?");
             args.push(n.into());
         }
-        let mut subtree_path: Option<String> = None;
-        if let Some(to) = s.to.as_deref() {
-            let to = self.local(to)?;
-            if valid(to, "iam-", 5) {
-                policy::require(self.visible(to))?;
-                sql.push_str(
-                    " AND seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)",
-                );
-                args.push(to.to_string().into());
-            } else if s.subtree {
-                let folder_path: Option<String> = if valid(to, "res-", 8) {
-                    self.db
-                        .prepare_cached("SELECT path FROM resources WHERE id=?")?
-                        .query_row([to], |r| r.get(0))
-                        .ok()
+        enum ToEntry {
+            Actor(String),
+            RootSubtree,
+            SubtreePath(String),
+            MissingSubtree,
+            ResourceId(String),
+            ExactPath(String),
+            Pattern(String),
+        }
+        let mut subtree_paths: Vec<String> = Vec::new();
+        if let Some(to_list) = &s.to {
+            let mut entries = Vec::with_capacity(to_list.len());
+            let mut has_root = false;
+            for raw in to_list {
+                let entry = if raw == "me" {
+                    ToEntry::Actor(resolve_actor(raw)?)
                 } else {
-                    Some(clean(to)?)
+                    let to = self.local(raw)?;
+                    if valid(to, "iam-", 5) {
+                        ToEntry::Actor(resolve_actor(to)?)
+                    } else if s.subtree {
+                        let folder_path: Option<String> = if valid(to, "res-", 8) {
+                            self.db
+                                .prepare_cached("SELECT path FROM resources WHERE id=?")?
+                                .query_row([to], |r| r.get(0))
+                                .ok()
+                        } else {
+                            Some(clean(to)?)
+                        };
+                        match folder_path.as_deref() {
+                            Some("/") => {
+                                has_root = true;
+                                ToEntry::RootSubtree
+                            }
+                            Some(p) => ToEntry::SubtreePath(p.to_string()),
+                            None => ToEntry::MissingSubtree,
+                        }
+                    } else if valid(to, "res-", 8) {
+                        ToEntry::ResourceId(to.to_string())
+                    } else {
+                        let p = clean(to)?;
+                        if p.contains(ops::META) {
+                            ops::pattern(&p)?;
+                            ToEntry::Pattern(p)
+                        } else {
+                            ToEntry::ExactPath(p)
+                        }
+                    }
                 };
-                match folder_path.as_deref() {
-                    Some("/") => {
-                        // Root subtree matches every visible message in the ting
-                        // (including direct messages and messages to deleted files).
-                    }
-                    Some(p) => {
-                        subtree_path = Some(p.to_string());
-                        let lo = format!("{p}/");
-                        let hi = format!("{p}0");
-                        sql.push_str(
-                            " AND seq IN (
-                                SELECT t.seq
-                                FROM resources r
-                                JOIN event_targets t ON t.resource = r.id
-                                WHERE (r.path=? OR (r.path>=? AND r.path<?))
-                                  AND t.seq>?1 AND t.seq<?2
-                            )",
-                        );
-                        args.push(p.to_string().into());
-                        args.push(lo.into());
-                        args.push(hi.into());
-                    }
-                    None => {
-                        // Resource ID no longer exists in the current tree.
-                        sql.push_str(" AND 0");
+                entries.push(entry);
+            }
+            if !has_root {
+                let mut clauses: Vec<&'static str> = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry {
+                        ToEntry::Actor(id) => {
+                            clauses.push(
+                                "seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)",
+                            );
+                            args.push(id.into());
+                        }
+                        ToEntry::SubtreePath(p) => {
+                            let lo = format!("{p}/");
+                            let hi = format!("{p}0");
+                            subtree_paths.push(p.clone());
+                            clauses.push(
+                                "seq IN (SELECT t.seq FROM resources r JOIN event_targets t ON t.resource = r.id WHERE (r.path=? OR (r.path>=? AND r.path<?)) AND t.seq>?1 AND t.seq<?2)",
+                            );
+                            args.push(p.into());
+                            args.push(lo.into());
+                            args.push(hi.into());
+                        }
+                        ToEntry::MissingSubtree => {
+                            clauses.push("0");
+                        }
+                        ToEntry::ResourceId(id) => {
+                            clauses.push(
+                                "seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)",
+                            );
+                            args.push(id.into());
+                        }
+                        ToEntry::ExactPath(p) => {
+                            clauses.push(
+                                "seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)",
+                            );
+                            args.push(p.into());
+                        }
+                        ToEntry::Pattern(p) => {
+                            clauses.push(
+                                "EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND ting_match(?,t.path))",
+                            );
+                            args.push(p.into());
+                        }
+                        ToEntry::RootSubtree => {}
                     }
                 }
-            } else if valid(to, "res-", 8) {
-                sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)");
-                args.push(to.to_string().into());
-            } else {
-                let p = clean(to)?;
-                if p.contains(ops::META) {
-                    ops::pattern(&p)?;
-                    sql.push_str(" AND EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND ting_match(?,t.path))");
+                if clauses.len() == 1 {
+                    sql.push_str(" AND ");
+                    sql.push_str(clauses[0]);
                 } else {
-                    sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)");
+                    sql.push_str(" AND (");
+                    sql.push_str(&clauses.join(" OR "));
+                    sql.push(')');
                 }
-                args.push(p.into());
             }
         }
         sql.push_str(" ORDER BY ");
@@ -430,8 +532,12 @@ impl Tree {
             }
         }
         let mut page = Page::stream(items, more, after, head, "seq")?;
-        if let Some(ref p) = subtree_path {
-            page.membership_rev = Some(subtree_membership_rev(&self.db, p)?);
+        if !subtree_paths.is_empty() {
+            let mut max_rev = 0;
+            for p in &subtree_paths {
+                max_rev = max_rev.max(subtree_membership_rev(&self.db, p)?);
+            }
+            page.membership_rev = Some(max_rev);
         }
         Ok(page)
     }
@@ -459,4 +565,442 @@ fn subtree_membership_rev(db: &Connection, p: &str) -> Result<i64> {
             )",
         )?
         .query_row(params![p, lo, hi], |r| r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::tests::{A, TING_ID, setup};
+
+    const B: &str = "iam-bbbbb";
+    const C: &str = "iam-ccccc";
+
+    fn add_actor(app: &App, id: &str, ext: &str, name: &str) {
+        let reg = app.db().unwrap();
+        reg.execute(
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES (?1,?2,'default','identity',?3,?4,'','agent')",
+            params![format!("s-{id}"), id, ext, name],
+        )
+        .unwrap();
+        reg.execute(
+            "INSERT INTO joined_tings VALUES (?1,?2,'join')",
+            params![id, TING_ID],
+        )
+        .unwrap();
+    }
+
+    fn post_msg(
+        app: &App,
+        base: &Call,
+        sender: &str,
+        ext: &str,
+        to: Vec<&str>,
+        tldr: &str,
+    ) -> Value {
+        let mut req = base.clone();
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/messages");
+        req.identity = ext.into();
+        req.key = format!("k-{tldr}");
+        req.body = json!({"to": to, "tldr": tldr});
+        request(app, &req, TING_ID, sender, "messages").unwrap()
+    }
+
+    fn reply_msg(
+        app: &App,
+        base: &Call,
+        sender: &str,
+        ext: &str,
+        reply_to: &str,
+        tldr: &str,
+    ) -> Value {
+        let mut req = base.clone();
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/messages");
+        req.identity = ext.into();
+        req.key = format!("k-{tldr}");
+        req.body = json!({"reply_to": reply_to, "tldr": tldr});
+        request(app, &req, TING_ID, sender, "messages").unwrap()
+    }
+
+    fn tldrs(v: &Value) -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tldr"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn query_post(app: &App, base: &Call, ext: &str, body: Value) -> Result<Value> {
+        let mut req = base.clone();
+        req.identity = ext.into();
+        let q = query::parse(body)?;
+        query::once(app, &req, q)
+    }
+
+    fn query_get(app: &App, base: &Call, ext: &str, pairs: &[(&str, &str)]) -> Result<Value> {
+        let mut req = base.clone();
+        req.identity = ext.into();
+        req.query_pairs = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        query::messages(app, &req, TING_ID)
+    }
+
+    #[test]
+    fn message_filters_across_get_post_and_live_updates() {
+        let (_dir, app, mut req) = setup();
+        add_actor(&app, B, "bob", "Bob");
+        add_actor(&app, C, "carol", "Carol");
+
+        // Create /design/spec.md as B (so B is owner), and /ops/run.md + /temp.txt as A.
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/files");
+        req.identity = "bob".into();
+        req.body =
+            json!({"changes": [{"op": "put", "path": "/design/spec.md", "content": "spec"}]});
+        let created_b = request(&app, &req, TING_ID, B, "files").unwrap();
+        let spec_id = created_b["files"][0]["id"].as_str().unwrap().to_owned();
+
+        req.identity = "test".into();
+        req.body = json!({
+            "changes": [
+                {"op": "put", "path": "/ops/run.md", "content": "run"},
+                {"op": "put", "path": "/temp.txt", "content": "bye"}
+            ]
+        });
+        let created = request(&app, &req, TING_ID, A, "files").unwrap();
+        let ops_id = created["files"][0]["id"].as_str().unwrap().to_owned();
+        let temp_id = created["files"][1]["id"].as_str().unwrap().to_owned();
+
+        // Post diverse messages:
+        // 1. DM A -> B
+        let m1 = post_msg(&app, &req, A, "test", vec![B], "dm-a-b");
+        // 2. Reply B -> A (still direct)
+        let _m2 = reply_msg(
+            &app,
+            &req,
+            B,
+            "bob",
+            m1["reference"].as_str().unwrap(),
+            "dm-b-a",
+        );
+        // 3. DM B -> C
+        let _m3 = post_msg(&app, &req, B, "bob", vec![C], "dm-b-c");
+        // 4. Message A -> /design/spec.md (B is owner, NOT named)
+        let m4 = post_msg(&app, &req, A, "test", vec!["/design/spec.md"], "file-spec");
+        // 5. Reply B -> m4 (inherits resource target, so NOT direct)
+        let _m5 = reply_msg(
+            &app,
+            &req,
+            B,
+            "bob",
+            m4["reference"].as_str().unwrap(),
+            "reply-spec",
+        );
+        // 6. Message A -> B AND /ops/run.md (names B, but has resource -> NOT direct)
+        let _m6 = post_msg(&app, &req, A, "test", vec![B, "/ops/run.md"], "both-b-ops");
+        // 7. Message C -> /temp.txt, then delete /temp.txt (still NOT direct)
+        let _m7 = post_msg(&app, &req, C, "carol", vec!["/temp.txt"], "file-temp");
+        req.path = format!("tings/{TING_ID}/files");
+        req.body = json!({"changes": [{"op": "delete", "path": "/temp.txt"}]});
+        request(&app, &req, TING_ID, A, "files").unwrap();
+
+        // Verify POST and GET return identical results for every filter!
+        // 1. My direct messages (for A): dm-a-b, dm-b-a
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({"type": "messages", "ting": TING_ID, "direct": true, "with": "me"}),
+        )
+        .unwrap();
+        let g = query_get(&app, &req, "test", &[("direct", "true"), ("with", "me")]).unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-a-b", "dm-b-a"]);
+        assert_eq!(tldrs(&g), tldrs(&p));
+
+        // 2. Everyone's direct messages
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({"type": "messages", "ting": TING_ID, "direct": true}),
+        )
+        .unwrap();
+        let g = query_get(&app, &req, "test", &[("direct", "true")]).unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-a-b", "dm-b-a", "dm-b-c"]);
+        assert_eq!(tldrs(&g), tldrs(&p));
+
+        // 3. Direct messages on `events` matches ONLY messages (no resource.created etc.)
+        let ev = query_post(
+            &app,
+            &req,
+            "test",
+            json!({"type": "events", "ting": TING_ID, "direct": true}),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&ev), vec!["dm-a-b", "dm-b-a", "dm-b-c"]);
+
+        // 4. `direct: false` equals leaving it out
+        let all = query_post(
+            &app,
+            &req,
+            "test",
+            json!({"type": "messages", "ting": TING_ID}),
+        )
+        .unwrap();
+        let df = query_post(
+            &app,
+            &req,
+            "test",
+            json!({"type": "messages", "ting": TING_ID, "direct": false}),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&df), tldrs(&all));
+
+        // 5. `to: "me"` for B excludes file-spec (where B is only owner), includes dm-a-b and both-b-ops
+        let p = query_post(
+            &app,
+            &req,
+            "bob",
+            json!({"type": "messages", "ting": TING_ID, "to": "me"}),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-a-b", "both-b-ops"]);
+
+        // 6. `with: "me"` for B excludes file-spec, includes dm-a-b, dm-b-a, dm-b-c, reply-spec, both-b-ops
+        let p = query_post(
+            &app,
+            &req,
+            "bob",
+            json!({"type": "messages", "ting": TING_ID, "with": "me"}),
+        )
+        .unwrap();
+        assert_eq!(
+            tldrs(&p),
+            vec!["dm-a-b", "dm-b-a", "dm-b-c", "reply-spec", "both-b-ops"]
+        );
+
+        // 7. Direct messages between B and A using list `from` and list `to`
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({
+                "type": "messages", "ting": TING_ID, "direct": true,
+                "from": ["me", B], "to": ["me", B]
+            }),
+        )
+        .unwrap();
+        let g = query_get(
+            &app,
+            &req,
+            "test",
+            &[
+                ("direct", "true"),
+                ("from", "me"),
+                ("from", B),
+                ("to", "me"),
+                ("to", B),
+            ],
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-a-b", "dm-b-a"]);
+        assert_eq!(tldrs(&g), tldrs(&p));
+
+        // 8. `direct: true` with item + actor in `to`: item matches nothing, actor still matches
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({
+                "type": "messages", "ting": TING_ID, "direct": true,
+                "to": ["/design/spec.md", C]
+            }),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-b-c"]);
+
+        // 9. `direct: true` + `to: "/"` + `subtree: true` = every direct message
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({
+                "type": "messages", "ting": TING_ID, "direct": true, "to": "/", "subtree": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["dm-a-b", "dm-b-a", "dm-b-c"]);
+
+        // 10. Several folders with `subtree: true` via GET and POST
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({
+                "type": "messages", "ting": TING_ID, "to": ["/design", "/ops"], "subtree": true
+            }),
+        )
+        .unwrap();
+        let g = query_get(
+            &app,
+            &req,
+            "test",
+            &[("to", "/design"), ("to", "/ops"), ("subtree", "true")],
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["file-spec", "reply-spec", "both-b-ops"]);
+        assert_eq!(tldrs(&g), tldrs(&p));
+
+        // 11. Deleted item's own messages still match by resource ID without subtree, not with subtree
+        let p = query_post(
+            &app,
+            &req,
+            "test",
+            json!({
+                "type": "messages", "ting": TING_ID, "to": temp_id
+            }),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&p), vec!["file-temp"]);
+
+        // 12. Live incremental catch-up (`after: Some(through)`) for each new filter!
+        let live_queries = [
+            json!({"type": "messages", "ting": TING_ID, "from": ["me", C]}),
+            json!({"type": "messages", "ting": TING_ID, "to": [spec_id, ops_id], "subtree": true}),
+            json!({"type": "messages", "ting": TING_ID, "with": ["me", C]}),
+            json!({"type": "messages", "ting": TING_ID, "direct": true, "with": "me"}),
+        ];
+        let parsed: Vec<query::Query> = live_queries
+            .iter()
+            .map(|v| query::parse(v.clone()).unwrap())
+            .collect();
+        let mut req_a = req.clone();
+        req_a.identity = "test".into();
+        let initial_reads: Vec<query::Read<'_>> = parsed.iter().map(|q| (q, None)).collect();
+        let initial_pages = query::batch(&app, &req_a, TING_ID, &initial_reads).unwrap();
+        let throughs: Vec<Option<i64>> = initial_pages
+            .iter()
+            .map(|p| p.as_ref().unwrap().through)
+            .collect();
+
+        // Post two new messages: one DM C -> A, one message C -> /ops/run.md
+        post_msg(&app, &req, C, "carol", vec![A], "new-dm-c-a");
+        post_msg(&app, &req, C, "carol", vec!["/ops/run.md"], "new-ops-c");
+
+        let delta_reads: Vec<query::Read<'_>> = parsed.iter().zip(throughs).collect();
+        let delta_pages = query::batch(&app, &req_a, TING_ID, &delta_reads).unwrap();
+        let delta_tldrs = |idx: usize| -> Vec<String> {
+            delta_pages[idx]
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .map(|row| row["tldr"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(delta_tldrs(0), vec!["new-dm-c-a", "new-ops-c"]); // from: [me, C]
+        assert_eq!(delta_tldrs(1), vec!["new-ops-c"]); // to: [spec_id, ops_id], subtree: true
+        assert_eq!(delta_tldrs(2), vec!["new-dm-c-a", "new-ops-c"]); // with: [me, C]
+        assert_eq!(delta_tldrs(3), vec!["new-dm-c-a"]); // direct: true, with: me
+    }
+
+    #[test]
+    fn message_filter_validation_and_restricted_visibility() {
+        let (_dir, app, mut req) = setup();
+        add_actor(&app, B, "bob", "Bob");
+        add_actor(&app, C, "carol", "Carol");
+
+        // 422 on empty lists, >64 entries, wrong types, unknown fields, filters on feed/history
+        let bad_65: Vec<&str> = vec![A; 65];
+        for bad in [
+            json!({"type": "messages", "ting": TING_ID, "from": []}),
+            json!({"type": "messages", "ting": TING_ID, "to": []}),
+            json!({"type": "messages", "ting": TING_ID, "with": []}),
+            json!({"type": "messages", "ting": TING_ID, "from": bad_65}),
+            json!({"type": "messages", "ting": TING_ID, "direct": "yes"}),
+            json!({"type": "messages", "ting": TING_ID, "unknown": true}),
+            json!({"type": "messages", "ting": TING_ID, "with": "not-an-actor"}),
+            json!({"type": "feed", "direct": true}),
+            json!({"type": "feed", "with": "me"}),
+            json!({"type": "history", "ting": TING_ID, "direct": true}),
+            json!({"type": "history", "ting": TING_ID, "subtree": true}),
+        ] {
+            assert_eq!(query::parse(bad.clone()).err().unwrap().0, 422, "{bad}");
+        }
+
+        // Duplicate non-list GET parameter -> 422
+        assert_eq!(
+            query_get(
+                &app,
+                &req,
+                "test",
+                &[("direct", "true"), ("direct", "false")]
+            )
+            .unwrap_err()
+            .0,
+            422
+        );
+
+        // `me` without an identity -> 422
+        for body in [
+            json!({"type": "messages", "ting": TING_ID, "from": "me"}),
+            json!({"type": "messages", "ting": TING_ID, "to": ["me"]}),
+            json!({"type": "messages", "ting": TING_ID, "with": "me"}),
+        ] {
+            assert_eq!(
+                query_post(&app, &req, "", body.clone()).unwrap_err().0,
+                422,
+                "{body}"
+            );
+        }
+
+        // Restricted token that can only see B (not C) -> 403 when C appears anywhere in from/to/with
+        app.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO tokens VALUES('tok-0123456789abcdef',?,'user',0,0,NULL)",
+                [hash("parent").as_slice()],
+            )
+            .unwrap();
+        let mut issue_req = req.clone();
+        issue_req.body = json!({
+            "identity": "test",
+            "tings": "*",
+            "users": [B],
+            "actions": ["resource.read"]
+        });
+        let restricted_tok =
+            restricted::issue(&app, &issue_req, "tok-0123456789abcdef").unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        req.token = restricted_tok.clone();
+        req.auth = restricted::Grant::parse(&app, &restricted_tok, false).unwrap();
+
+        for body in [
+            json!({"type": "messages", "ting": TING_ID, "from": [B, C]}),
+            json!({"type": "messages", "ting": TING_ID, "to": [B, C]}),
+            json!({"type": "messages", "ting": TING_ID, "with": [B, C]}),
+        ] {
+            assert_eq!(
+                query_post(&app, &req, "test", body.clone()).unwrap_err().0,
+                403,
+                "{body}"
+            );
+        }
+        // Seeing B alone succeeds
+        assert!(
+            query_post(
+                &app,
+                &req,
+                "test",
+                json!({"type": "messages", "ting": TING_ID, "with": ["me", B]})
+            )
+            .is_ok()
+        );
+    }
 }
