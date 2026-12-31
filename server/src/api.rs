@@ -215,12 +215,9 @@ pub async fn handle(
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
     // Queue manual shells and synchronous automation test runs before they can
-    // occupy all HTTP dispatch slots.
-    let _shell = if needs_shell(&req) {
-        Some(app.shells.acquire().await.map_err(|_| unavailable())?)
-    } else {
-        None
-    };
+    // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
+    // alongside the dispatch permit so client cancellation cannot release it early.
+    let mut shell = acquire_shell(&app.shells, needs_shell(&req)).await?;
     let mut slugs = slugs::Resolver::default();
 
     let wait = if matches!(
@@ -235,49 +232,43 @@ pub async fn handle(
     } else {
         0
     };
+    debug_assert!(shell.is_none() || wait == 0);
     let mut until = Instant::now() + Duration::from_secs(wait);
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
     loop {
-        // Bound active SQLite work, never the number of sleeping listeners.
-        let permit = app
-            .dispatch
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable())?;
         let a = app.clone();
-        let (q, resolved, result, listener, deadline) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut listener = None;
-            let mut deadline = None;
-            let result = slugs.request(&a, &mut req).and_then(|()| {
-                let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
-                if req.method == "PATCH" {
-                    slugs.renamed(&result);
-                }
-                // Send warnings travel as headers, like deprecated slugs.
-                if req.method == "POST"
-                    && req.path.ends_with("/messages")
-                    && let Some(list) = result.as_object_mut().and_then(|o| o.remove("warnings"))
-                {
-                    slugs.extend(
-                        list.as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str),
-                    );
-                }
-                if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
-                    messages::with_names(&a, &mut result)?;
-                }
-                Ok(Json(result))
-            });
-            (req, slugs, result, listener, deadline)
-        })
-        .await
-        .map_err(|_| unavailable())?;
+        let (q, resolved, result, listener, deadline) =
+            run_admitted(&app.dispatch, &mut shell, move || {
+                let mut listener = None;
+                let mut deadline = None;
+                let result = slugs.request(&a, &mut req).and_then(|()| {
+                    let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
+                    if req.method == "PATCH" {
+                        slugs.renamed(&result);
+                    }
+                    // Send warnings travel as headers, like deprecated slugs.
+                    if req.method == "POST"
+                        && req.path.ends_with("/messages")
+                        && let Some(list) =
+                            result.as_object_mut().and_then(|o| o.remove("warnings"))
+                    {
+                        slugs.extend(
+                            list.as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        );
+                    }
+                    if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
+                        messages::with_names(&a, &mut result)?;
+                    }
+                    Ok(Json(result))
+                });
+                (req, slugs, result, listener, deadline)
+            })
+            .await?;
         req = q;
         slugs = resolved;
         let Some(listener) = listener.filter(|_| result.as_ref().is_ok_and(|v| v.0.is_null()))
@@ -555,6 +546,45 @@ fn needs_shell(req: &Call) -> bool {
     }
 }
 
+async fn acquire_shell(
+    shells: &Arc<Semaphore>,
+    needed: bool,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    if needed {
+        Ok(Some(
+            shells
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| unavailable())?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn run_admitted<T: Send + 'static>(
+    dispatch: &Arc<Semaphore>,
+    shell: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    // Bound active SQLite work, never the number of sleeping listeners.
+    let permit = dispatch
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| unavailable())?;
+    let shell_permit = shell.take();
+    tokio::task::spawn_blocking(move || {
+        // Declared after _shell so _permit drops before _shell on exit.
+        let _shell = shell_permit;
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| unavailable())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +638,86 @@ mod tests {
         assert_eq!(state.total, 0);
         assert!(state.by_actor.is_empty());
         assert!(state.by_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shell_permit_survives_handler_cancellation_until_worker_finishes() {
+        let shells = Arc::new(Semaphore::new(1));
+        let dispatch = Arc::new(Semaphore::new(3));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        // 1. Cancellation after blocking handoff keeps the shell permit held until work ends.
+        let (s1, d1, e1, r1) = (
+            shells.clone(),
+            dispatch.clone(),
+            entered.clone(),
+            release.clone(),
+        );
+        let handler = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s1, true).await.unwrap();
+            run_admitted(&d1, &mut shell, move || {
+                e1.wait();
+                r1.wait();
+            })
+            .await
+            .unwrap();
+        });
+
+        // Wait until the blocking worker owns both permits.
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        assert_eq!(shells.available_permits(), 0);
+        assert_eq!(dispatch.available_permits(), 2);
+
+        // Cancel the HTTP handler future while the blocking script is still running.
+        handler.abort();
+        let _ = handler.await;
+
+        // Both permits stay held by the detached worker; queued shell work cannot bypass it.
+        assert_eq!(shells.available_permits(), 0);
+        assert_eq!(dispatch.available_permits(), 2);
+
+        let (s2, d2) = (shells.clone(), dispatch.clone());
+        let queued = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s2, true).await.unwrap();
+            run_admitted(&d2, &mut shell, || 7usize).await.unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        assert_eq!(dispatch.available_permits(), 2);
+
+        // Unrelated non-shell work still runs immediately on the remaining dispatch permits.
+        assert_eq!(
+            run_admitted(&dispatch, &mut None, || 42usize)
+                .await
+                .unwrap(),
+            42
+        );
+
+        // Release the blocked worker; queued shell now runs and all permits return.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        assert_eq!(queued.await.unwrap(), 7);
+        assert_eq!(shells.available_permits(), 1);
+        assert_eq!(dispatch.available_permits(), 3);
+
+        // 2. Cancellation before blocking handoff (waiting on dispatch) releases shell promptly.
+        let held = dispatch.clone().acquire_many_owned(3).await.unwrap();
+        let (s3, d3) = (shells.clone(), dispatch.clone());
+        let waiting = tokio::spawn(async move {
+            let mut shell = acquire_shell(&s3, true).await.unwrap();
+            run_admitted(&d3, &mut shell, || ()).await.unwrap();
+        });
+        while shells.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(shells.available_permits(), 1);
+        drop(held);
+        assert_eq!(dispatch.available_permits(), 3);
     }
 }

@@ -58,6 +58,7 @@ struct Session {
     actor: String,
     token: [u8; 32],
     used: Instant,
+    closed: bool,
     _pin: Arc<()>,
     data: Data,
 }
@@ -154,10 +155,16 @@ impl Upload {
     }
 }
 fn prune_expired(map: &mut Map<String, Slot>, now: Instant, idle: Duration) {
-    map.retain(|_, slot| {
-        slot.session
-            .try_lock()
-            .map_or(true, |s| now.saturating_duration_since(s.used) < idle)
+    map.retain(|_, slot| match slot.session.try_lock() {
+        Ok(mut s) => {
+            if !s.closed && now.saturating_duration_since(s.used) < idle {
+                true
+            } else {
+                s.closed = true;
+                false
+            }
+        }
+        Err(_) => true,
     });
 }
 
@@ -312,7 +319,8 @@ fn tings(pool: &workers::Pool) -> std::io::Result<Vec<String>> {
 
 impl Session {
     fn check(&mut self, req: &Call, ting_id: &str, actor: &str, idle: Duration) -> Result<()> {
-        if self.ting != ting_id
+        if self.closed
+            || self.ting != ting_id
             || self.actor != actor
             || self.token != hash(&req.token)
             || self.used.elapsed() >= idle
@@ -401,6 +409,7 @@ pub(crate) fn control(
                 actor: actor.into(),
                 token: hash(&req.token),
                 used: Instant::now(),
+                closed: false,
                 _pin: tree.pin,
                 data,
             };
@@ -430,7 +439,8 @@ pub(crate) fn control(
             }
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            if s.used.elapsed() >= idle {
+            if s.closed || s.used.elapsed() >= idle {
+                s.closed = true;
                 drop(s);
                 app.transfers.remove(id)?;
                 return Err(missing());
@@ -440,6 +450,7 @@ pub(crate) fn control(
                 return Err(missing());
             };
             let out = upload.publish(&mut tree, req)?;
+            s.closed = true;
             drop(s);
             app.transfers.remove(id)?;
             Ok(out)
@@ -447,12 +458,14 @@ pub(crate) fn control(
         ("DELETE", [id]) => {
             let handle = app.transfers.session(id)?;
             let mut s = handle.try_lock().map_err(|_| busy())?;
-            if s.used.elapsed() >= idle {
+            if s.closed || s.used.elapsed() >= idle {
+                s.closed = true;
                 drop(s);
                 app.transfers.remove(id)?;
                 return Err(missing());
             }
             s.check(req, ting_id, actor, idle)?;
+            s.closed = true;
             drop(s);
             app.transfers.remove(id)?;
             Ok(json!({}))
@@ -496,7 +509,8 @@ pub(crate) async fn raw(
             let handle = app.transfers.session(&id)?;
             let mut session = handle.try_lock().map_err(|_| busy())?;
             let idle = app.transfers.limits.idle;
-            if session.used.elapsed() >= idle {
+            if session.closed || session.used.elapsed() >= idle {
+                session.closed = true;
                 drop(session);
                 app.transfers.remove(&id)?;
                 return Err(missing());
@@ -663,4 +677,46 @@ fn download(
         base += f.size;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_session_handle_is_rejected_after_close() {
+        let (_dir, app, req) = crate::tree::tests::setup();
+        let handle = Arc::new(Mutex::new(Session {
+            ting: crate::tree::tests::TING_ID.into(),
+            actor: crate::tree::tests::A.into(),
+            token: hash(&req.token),
+            used: Instant::now(),
+            closed: false,
+            _pin: app.transfers.pin(crate::tree::tests::TING_ID).unwrap(),
+            data: Data::Send(Default::default()),
+        }));
+        let stale = handle.clone();
+        {
+            let mut s = handle.lock().unwrap();
+            s.check(
+                &req,
+                crate::tree::tests::TING_ID,
+                crate::tree::tests::A,
+                IDLE,
+            )
+            .unwrap();
+            s.closed = true;
+        }
+        let err = stale
+            .lock()
+            .unwrap()
+            .check(
+                &req,
+                crate::tree::tests::TING_ID,
+                crate::tree::tests::A,
+                IDLE,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, 404);
+    }
 }

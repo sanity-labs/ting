@@ -112,5 +112,5 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   files in entry order. Only a lone file can omit its length.
 - DELETE `transfers/{id}` to release or cancel. Idle expiry is 15 minutes.
   Limits: 8 active transfers per actor, 64 per user token and 256 globally
-  (HTTP 429 `busy` when full). Long-poll waits (`wait > 0`) allow up to 16 per
+  (cross-ting copies hold two slots; HTTP 429 `busy` when full). Long-poll waits (`wait > 0`) allow up to 16 per
   actor, 2,048 per user token and 8,192 globally.
