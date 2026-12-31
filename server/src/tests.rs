@@ -108,6 +108,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        content_streams: Arc::new(Semaphore::new(64)),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(1)),
         shutdown: Default::default(),

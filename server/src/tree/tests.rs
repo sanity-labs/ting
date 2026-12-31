@@ -31,6 +31,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        content_streams: Arc::new(Semaphore::new(64)),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
         shutdown: Default::default(),

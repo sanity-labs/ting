@@ -18,6 +18,7 @@ pub const FIELDS: &[&str] = &[
     "upload-offset",
     "if-match",
     "if-none-match",
+    "if-range",
     "x-ting-keys",
     "content-digest",
 ];
@@ -157,13 +158,14 @@ mod tests {
             ("upload-offset", "0".to_owned()),
             ("if-match", "\"deadbeef\"".to_owned()),
             ("if-none-match", "*".to_owned()),
+            ("if-range", "\"deadbeef\"".to_owned()),
             ("x-ting-keys", keys),
             ("content-digest", digest_header(b"hello")),
         ]);
         let (input, sig) = req.sign(|k| hc.get(k).map(String::as_str), &key, 1000, nonce);
         assert!(
             input.contains(
-                "\"upload-offset\" \"if-match\" \"if-none-match\" \"x-ting-keys\" \"content-digest\""
+                "\"upload-offset\" \"if-match\" \"if-none-match\" \"if-range\" \"x-ting-keys\" \"content-digest\""
             ),
             "unexpected input: {input}"
         );
@@ -174,19 +176,21 @@ mod tests {
             Some((1060, nonce))
         );
 
-        // Tampering with or stripping if-match fails verification.
-        let mut tampered = hc.clone();
-        tampered.insert("if-match", "\"other\"".to_owned());
-        assert!(
-            req.verify(|k| tampered.get(k).map(String::as_str), 1000)
-                .is_none()
-        );
+        // Tampering with or stripping if-match or if-range fails verification.
+        for key_name in ["if-match", "if-range"] {
+            let mut tampered = hc.clone();
+            tampered.insert(key_name, "\"other\"".to_owned());
+            assert!(
+                req.verify(|k| tampered.get(k).map(String::as_str), 1000)
+                    .is_none()
+            );
 
-        let mut stripped = hc.clone();
-        stripped.remove("if-match");
-        assert!(
-            req.verify(|k| stripped.get(k).map(String::as_str), 1000)
-                .is_none()
-        );
+            let mut stripped = hc.clone();
+            stripped.remove(key_name);
+            assert!(
+                req.verify(|k| stripped.get(k).map(String::as_str), 1000)
+                    .is_none()
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@ pub(crate) mod automation;
 mod blob;
 mod stream;
 use blob::FileData;
-pub(crate) use stream::{Transfers, control, raw};
+pub(crate) use stream::{Transfers, contents, control, raw};
 mod commit;
 mod files;
 pub(crate) use files::file;

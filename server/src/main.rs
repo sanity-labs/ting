@@ -97,6 +97,7 @@ struct App {
     live: live::Signals,
     waits: api::Waits,
     transfers: tree::Transfers,
+    content_streams: Arc<Semaphore>,
     dispatch: Arc<Semaphore>,
     automations: tree::automation::Scheduler,
     shutdown: shutdown::Shutdown,
@@ -343,6 +344,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        content_streams: Arc::new(Semaphore::new(64)),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(32)),
         shutdown: Default::default(),
@@ -380,6 +382,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .route(
             "/v1/tings/{ting}/transfers/{id}/data",
             axum::routing::get(tree::raw).patch(tree::raw),
+        )
+        .route(
+            "/v1/tings/{ting}/contents/{res_id}/{blake3}",
+            axum::routing::get(tree::contents),
         )
         .route(
             "/v1/tings/{ting}/files/{*path}",

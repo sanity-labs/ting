@@ -92,14 +92,14 @@ impl BatchOp {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum NoneMatch {
+pub(super) enum NoneMatch {
     None,
     Any,
     Tags(Vec<String>),
 }
 
 impl NoneMatch {
-    fn matches(&self, digest: &str) -> bool {
+    pub(super) fn matches(&self, digest: &str) -> bool {
         match self {
             Self::None => false,
             Self::Any => true,
@@ -148,11 +148,45 @@ fn validate_file_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_etagc(b: u8) -> bool {
+pub(super) fn content_type(path: &str, binary: bool) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("bmp") => "image/bmp",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "oga") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("opus") => "audio/opus",
+        Some("weba") => "audio/webm",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("ogv") => "video/ogg",
+        Some("mov") => "video/quicktime",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        _ if binary => "application/octet-stream",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+pub(super) fn is_etagc(b: u8) -> bool {
     b == 0x21 || (0x23..=0x7E).contains(&b)
 }
 
-fn trim_ows(s: &str) -> &str {
+pub(super) fn trim_ows(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
@@ -166,7 +200,7 @@ fn parse_strong_etag(raw: &str) -> Result<String> {
     Ok(inner.to_owned())
 }
 
-fn parse_if_none_match_get(raw: Option<&str>) -> Result<NoneMatch> {
+pub(super) fn parse_if_none_match_get(raw: Option<&str>) -> Result<NoneMatch> {
     let Some(raw) = raw else {
         return Ok(NoneMatch::None);
     };
@@ -527,14 +561,10 @@ pub(crate) async fn file(
                     drop(tree.pin);
                     app.workers.recycle(tree.ting, tree.db);
                     access(&*app.db()?, &req, &ting_id, &actor)?;
-                    let content_type = if f.binary {
-                        "application/octet-stream"
-                    } else {
-                        "text/plain; charset=utf-8"
-                    };
+                    let ctype = content_type(&path, f.binary);
                     Response::builder()
                         .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::CONTENT_TYPE, ctype)
                         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                         .header(header::ETAG, etag)
                         .header(header::CONTENT_LENGTH, f.size)
