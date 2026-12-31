@@ -370,12 +370,16 @@ impl Tree {
             Actor(String),
             RootSubtree,
             SubtreePath(String),
-            MissingSubtree,
+            MissingSubtree(String),
             ResourceId(String),
             ExactPath(String),
             Pattern(String),
         }
-        let mut subtree_paths: Vec<String> = Vec::new();
+        enum SubtreeTarget {
+            Path(String),
+            MissingId(String),
+        }
+        let mut subtree_targets: Vec<SubtreeTarget> = Vec::new();
         if let Some(to_list) = &s.to {
             let mut entries = Vec::with_capacity(to_list.len());
             let mut has_root = false;
@@ -401,7 +405,7 @@ impl Tree {
                                 ToEntry::RootSubtree
                             }
                             Some(p) => ToEntry::SubtreePath(p.to_string()),
-                            None => ToEntry::MissingSubtree,
+                            None => ToEntry::MissingSubtree(to.to_string()),
                         }
                     } else if valid(to, "res-", 8) {
                         ToEntry::ResourceId(to.to_string())
@@ -430,7 +434,7 @@ impl Tree {
                         ToEntry::SubtreePath(p) => {
                             let lo = format!("{p}/");
                             let hi = format!("{p}0");
-                            subtree_paths.push(p.clone());
+                            subtree_targets.push(SubtreeTarget::Path(p.clone()));
                             clauses.push(
                                 "seq IN (SELECT t.seq FROM resources r JOIN event_targets t ON t.resource = r.id WHERE (r.path=? OR (r.path>=? AND r.path<?)) AND t.seq>?1 AND t.seq<?2)",
                             );
@@ -438,7 +442,8 @@ impl Tree {
                             args.push(lo.into());
                             args.push(hi.into());
                         }
-                        ToEntry::MissingSubtree => {
+                        ToEntry::MissingSubtree(id) => {
+                            subtree_targets.push(SubtreeTarget::MissingId(id));
                             clauses.push("0");
                         }
                         ToEntry::ResourceId(id) => {
@@ -532,10 +537,14 @@ impl Tree {
             }
         }
         let mut page = Page::stream(items, more, after, head, "seq")?;
-        if !subtree_paths.is_empty() {
+        if !subtree_targets.is_empty() {
             let mut max_rev = 0;
-            for p in &subtree_paths {
-                max_rev = max_rev.max(subtree_membership_rev(&self.db, p)?);
+            for target in &subtree_targets {
+                let rev = match target {
+                    SubtreeTarget::Path(p) => subtree_membership_rev(&self.db, p)?,
+                    SubtreeTarget::MissingId(id) => deleted_resource_rev(&self.db, id)?,
+                };
+                max_rev = max_rev.max(rev);
             }
             page.membership_rev = Some(max_rev);
         }
@@ -543,9 +552,18 @@ impl Tree {
     }
 }
 
-/// Latest commit sequence that moved or deleted a resource into, out of, or
-/// within folder `p`. New messages, content edits, and newly created files do
-/// not change this revision.
+/// Commit sequence that deleted `id`, or 0 if it was never deleted.
+fn deleted_resource_rev(db: &Connection, id: &str) -> Result<i64> {
+    Ok(db
+        .prepare_cached("SELECT revision FROM deleted WHERE id=?")?
+        .query_row([id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// Latest commit sequence that moved, deleted, or restored a resource into,
+/// out of, or within folder `p`. New messages, content edits, and newly
+/// created files do not change this revision.
 fn subtree_membership_rev(db: &Connection, p: &str) -> Result<i64> {
     if p == "/" {
         return Ok(0);
@@ -555,9 +573,15 @@ fn subtree_membership_rev(db: &Connection, p: &str) -> Result<i64> {
     Ok(db
         .prepare_cached(
             "SELECT coalesce(max(commit_seq), 0) FROM (
-                SELECT max(commit_seq) AS commit_seq FROM changes
-                WHERE (path=?1 OR (path>=?2 AND path<?3))
-                  AND old_path IS NOT NULL AND old_path!=path
+                SELECT max(commit_seq) AS commit_seq FROM changes c
+                WHERE (c.path=?1 OR (c.path>=?2 AND c.path<?3))
+                  AND (
+                    (c.old_path IS NOT NULL AND c.old_path!=c.path)
+                    OR (c.old_path IS NULL AND EXISTS (
+                      SELECT 1 FROM changes prev
+                      WHERE prev.resource=c.resource AND prev.commit_seq<c.commit_seq
+                    ))
+                  )
                 UNION ALL
                 SELECT max(commit_seq) AS commit_seq FROM changes
                 WHERE (old_path=?1 OR (old_path>=?2 AND old_path<?3))

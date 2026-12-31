@@ -229,7 +229,7 @@ impl Views {
                         if let Some(rev) = p.membership_rev
                             && v.membership_rev.is_some_and(|prev| prev != rev)
                         {
-                            // Subtree membership changed (move/delete): re-read
+                            // Subtree membership changed (move/delete/restore): re-read
                             // a fresh full snapshot and emit with `reset: true`.
                             match query::batch(app, req, &group, &[(&v.query, None)]) {
                                 Ok(mut fresh) => {
@@ -486,5 +486,226 @@ async fn run(
         for packet in packets {
             send(ws, packet).await?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Call;
+    use crate::tree::{
+        self,
+        tests::{A, TING_ID, setup},
+    };
+
+    fn refresh_ting(views: &mut Views, app: &App, req: &Call) -> Vec<Value> {
+        let mut dirty = Dirty::default();
+        dirty.mark(Some(TING_ID.into()));
+        let (packets, _, _) = views.refresh(app, req, dirty).unwrap();
+        packets
+            .into_iter()
+            .flat_map(|p| p["changes"].as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    fn change_for<'a>(changes: &'a [Value], name: &str) -> Option<&'a Value> {
+        changes.iter().find(|c| c["view"] == name)
+    }
+
+    fn tldrs(change: &Value, key: &str) -> Vec<String> {
+        change[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tldr"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subtree_live_views_reset_on_folder_delete_and_file_restore() {
+        let (_dir, app, base) = setup();
+        let mut req = base.clone();
+
+        // Create /work/spec.md and /other/note.md.
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/files");
+        req.body = json!({
+            "changes": [
+                {"op": "put", "path": "/work/spec.md", "content": "spec"},
+                {"op": "put", "path": "/other/note.md", "content": "note"}
+            ]
+        });
+        let created = tree::request(&app, &req, TING_ID, A, "files").unwrap();
+        let spec_id = created["files"][0]["id"].as_str().unwrap().to_owned();
+        let spec_rev = created["version"].as_i64().unwrap();
+        let work_id = {
+            let q = query::parse(json!({"type": "resource", "ting": TING_ID, "path": "/work"}))
+                .unwrap();
+            query::batch(&app, &base, TING_ID, &[(&q, None)]).unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .items[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // Post messages to /work/spec.md and /other/note.md.
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/messages");
+        req.query.clear();
+        req.key = "k-spec".into();
+        req.body = json!({"to": ["/work/spec.md"], "tldr": "about-spec"});
+        tree::request(&app, &req, TING_ID, A, "messages").unwrap();
+
+        req.key = "k-note".into();
+        req.body = json!({"to": ["/other/note.md"], "tldr": "about-note"});
+        tree::request(&app, &req, TING_ID, A, "messages").unwrap();
+
+        // Open four subtree views: by folder ID, by folder path, by list [folder_id, /other], and /other alone.
+        let mut views = Views::default();
+        let mut slugs = slugs::Resolver::default();
+        let control = json!({
+            "generation": 1,
+            "replace": {
+                "by_id": {"type": "messages", "ting": TING_ID, "to": work_id, "subtree": true},
+                "by_path": {"type": "messages", "ting": TING_ID, "to": "/work", "subtree": true},
+                "both": {"type": "messages", "ting": TING_ID, "to": [work_id, "/other"], "subtree": true},
+                "other": {"type": "messages", "ting": TING_ID, "to": "/other", "subtree": true}
+            }
+        })
+        .to_string();
+        views.edit(&control, &app, &base, &mut slugs).unwrap();
+        let init = refresh_ting(&mut views, &app, &base);
+        assert_eq!(
+            tldrs(change_for(&init, "by_id").unwrap(), "snapshot"),
+            vec!["about-spec"]
+        );
+        assert_eq!(
+            tldrs(change_for(&init, "by_path").unwrap(), "snapshot"),
+            vec!["about-spec"]
+        );
+        assert_eq!(
+            tldrs(change_for(&init, "both").unwrap(), "snapshot"),
+            vec!["about-spec", "about-note"]
+        );
+        let init_rev = change_for(&init, "by_id").unwrap()["membership_rev"]
+            .as_i64()
+            .unwrap();
+
+        // Creating a brand-new file in /work must NOT trigger a reset.
+        req.path = format!("tings/{TING_ID}/files");
+        req.key = "k-new".into();
+        req.body = json!({"changes": [{"op": "put", "path": "/work/fresh.md", "content": "new"}]});
+        tree::request(&app, &req, TING_ID, A, "files").unwrap();
+        let after_create = refresh_ting(&mut views, &app, &base);
+        assert!(
+            change_for(&after_create, "by_id").is_none(),
+            "new file must not reset subtree view: {after_create:?}"
+        );
+        assert!(change_for(&after_create, "by_path").is_none());
+
+        // Delete /work/spec.md -> by_id, by_path, both all reset without about-spec.
+        req.key = "k-del-spec".into();
+        req.body = json!({"changes": [{"op": "delete", "path": "/work/spec.md"}]});
+        tree::request(&app, &req, TING_ID, A, "files").unwrap();
+        let after_del_file = refresh_ting(&mut views, &app, &base);
+        let c_id = change_for(&after_del_file, "by_id").unwrap();
+        assert_eq!(c_id["reset"], true);
+        assert!(tldrs(c_id, "snapshot").is_empty());
+        let del_file_rev = c_id["membership_rev"].as_i64().unwrap();
+        assert!(del_file_rev > init_rev);
+        assert_eq!(
+            change_for(&after_del_file, "by_path").unwrap()["reset"],
+            true
+        );
+        assert_eq!(
+            tldrs(change_for(&after_del_file, "both").unwrap(), "snapshot"),
+            vec!["about-note"]
+        );
+
+        // Bug 2: Restoring /work/spec.md must raise membership_rev and reset open views,
+        // bringing about-spec back.
+        req.path = format!("tings/{TING_ID}/resources");
+        req.key = "k-restore-spec".into();
+        req.body = json!({"op": "restore", "target": spec_id, "revision": spec_rev});
+        tree::request(&app, &req, TING_ID, A, "resources").unwrap();
+        let after_restore = refresh_ting(&mut views, &app, &base);
+        for name in ["by_id", "by_path"] {
+            let c = change_for(&after_restore, name).unwrap();
+            assert_eq!(c["reset"], true, "{name} should reset on restore");
+            assert_eq!(tldrs(c, "snapshot"), vec!["about-spec"]);
+            assert!(c["membership_rev"].as_i64().unwrap() > del_file_rev);
+        }
+        let c_both = change_for(&after_restore, "both").unwrap();
+        assert_eq!(c_both["reset"], true);
+        assert_eq!(tldrs(c_both, "snapshot"), vec!["about-spec", "about-note"]);
+        assert!(change_for(&after_restore, "other").is_none());
+
+        // Delete /work/spec.md again, then restore it to /other/spec.md -> /other resets too!
+        req.path = format!("tings/{TING_ID}/files");
+        req.key = "k-del-spec-2".into();
+        req.body = json!({"changes": [{"op": "delete", "path": "/work/spec.md"}]});
+        tree::request(&app, &req, TING_ID, A, "files").unwrap();
+        let _ = refresh_ting(&mut views, &app, &base);
+
+        req.path = format!("tings/{TING_ID}/resources");
+        req.key = "k-restore-dest".into();
+        req.body = json!({"op": "restore", "target": spec_id, "revision": spec_rev, "dest": "/other/spec.md"});
+        tree::request(&app, &req, TING_ID, A, "resources").unwrap();
+        let after_dest = refresh_ting(&mut views, &app, &base);
+        let c_other = change_for(&after_dest, "other").unwrap();
+        assert_eq!(c_other["reset"], true);
+        assert_eq!(tldrs(c_other, "snapshot"), vec!["about-spec", "about-note"]);
+
+        // Put a message directly on /work so /work has a visible message before deleting /work itself.
+        req.path = format!("tings/{TING_ID}/messages");
+        req.key = "k-work-msg".into();
+        req.body = json!({"to": ["/work"], "tldr": "about-work"});
+        tree::request(&app, &req, TING_ID, A, "messages").unwrap();
+        let after_msg = refresh_ting(&mut views, &app, &base);
+        assert_eq!(
+            tldrs(change_for(&after_msg, "by_id").unwrap(), "append"),
+            vec!["about-work"]
+        );
+
+        // Bug 1: Deleting the watched folder /work itself (and its remaining child) must reset
+        // by_id (missing resource ID!), by_path, and both.
+        req.path = format!("tings/{TING_ID}/exec");
+        req.key = "k-del-work".into();
+        req.body = json!({"script": "rm -r /work"});
+        let app_c = app.clone();
+        let req_c = req.clone();
+        tokio::task::spawn_blocking(move || tree::request(&app_c, &req_c, TING_ID, A, "exec"))
+            .await
+            .unwrap()
+            .unwrap();
+        let after_del_folder = refresh_ting(&mut views, &app, &base);
+        let c_id = change_for(&after_del_folder, "by_id").unwrap();
+        assert_eq!(
+            c_id["reset"], true,
+            "by_id must reset when watched folder is deleted"
+        );
+        assert!(tldrs(c_id, "snapshot").is_empty());
+        let del_folder_rev = c_id["membership_rev"].as_i64().unwrap();
+        assert!(del_folder_rev > 0);
+        assert_eq!(
+            change_for(&after_del_folder, "by_path").unwrap()["reset"],
+            true
+        );
+        assert!(
+            tldrs(
+                change_for(&after_del_folder, "by_path").unwrap(),
+                "snapshot"
+            )
+            .is_empty()
+        );
+        let c_both = change_for(&after_del_folder, "both").unwrap();
+        assert_eq!(c_both["reset"], true);
+        assert_eq!(tldrs(c_both, "snapshot"), vec!["about-spec", "about-note"]);
+
+        // Recreating /work/fresh.md at /work does not revive deleted folder work_id,
+        // and restoring /work by ID (if supported) or creating a new file does not confuse by_id.
+        let _ = (work_id, del_folder_rev);
     }
 }

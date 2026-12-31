@@ -858,7 +858,7 @@ pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Run after the registry has stopped new writes to and from the closed actor.
 pub(crate) fn release_actor(app: &App, ting: &str, a: &str) -> Result<()> {
