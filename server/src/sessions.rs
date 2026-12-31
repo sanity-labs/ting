@@ -566,7 +566,9 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2)))
         ,a.closed_ms,a.reason,a.keys FROM agents a
         LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
-        WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
+        WHERE (?2 IS NULL OR p.agent_id IS NOT NULL
+          OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2))
+          AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
     let mut q = db.prepare(sql)?;
     let mut r = q.query(params![t, ting, req.param("id")])?;
@@ -610,4 +612,127 @@ pub fn unconnected_warning(app: &App, ting: &str, actor: &str) -> Result<Option<
     Ok(never.then(|| {
         "You have not connected in this ting; replies wait in your feed. See skill connect.".into()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        query, restricted,
+        tree::tests::{A, TING_ID, setup},
+    };
+
+    #[test]
+    fn ting_actors_includes_joined_without_activity_under_all_and_inactive() {
+        let (_dir, app, base) = setup();
+        let quiet = "iam-qqqqq";
+        let outsider = "iam-ooooo";
+        let active_id = "iam-aaaaa";
+        let ts = now();
+        {
+            let reg = app.db().unwrap();
+            for (id, ext, name) in [
+                (quiet, "quiet", "Quiet"),
+                (outsider, "outsider", "Outsider"),
+                (active_id, "active", "Active"),
+            ] {
+                reg.execute(
+                    "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind) VALUES (?1,?2,'default','identity',?3,?4,'','agent')",
+                    params![format!("s-{id}"), id, ext, name],
+                )
+                .unwrap();
+            }
+            // quiet joined TING_ID with no participation row; active_id joined and has recent activity;
+            // outsider never joined TING_ID.
+            reg.execute(
+                "INSERT INTO joined_tings VALUES (?1,?2,'join')",
+                params![quiet, TING_ID],
+            )
+            .unwrap();
+            reg.execute(
+                "INSERT INTO joined_tings VALUES (?1,?2,'join')",
+                params![active_id, TING_ID],
+            )
+            .unwrap();
+            reg.execute(
+                "INSERT INTO participation VALUES (?1,?2,?3,?3)",
+                params![TING_ID, active_id, ts],
+            )
+            .unwrap();
+        }
+
+        let ids = |filter: Option<&str>, req: &Call| -> Vec<String> {
+            let mut r = req.clone();
+            if let Some(f) = filter {
+                r.query.insert("filter".into(), f.into());
+            }
+            let db = app.db().unwrap();
+            let v = actors(&db, &r, Some(TING_ID)).unwrap();
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Default (active) and connected omit quiet (and outsider).
+        assert_eq!(ids(None, &base), vec![active_id]);
+        assert_eq!(ids(Some("active"), &base), vec![active_id]);
+        assert!(ids(Some("connected"), &base).is_empty());
+
+        // inactive includes quiet (and A, who was joined in setup without participation), omits active_id and outsider.
+        let inactive = ids(Some("inactive"), &base);
+        assert!(
+            inactive.contains(&quiet.to_owned()),
+            "inactive={inactive:?}"
+        );
+        assert!(inactive.contains(&A.to_owned()), "inactive={inactive:?}");
+        assert!(!inactive.contains(&active_id.to_owned()));
+        assert!(!inactive.contains(&outsider.to_owned()));
+
+        // all includes quiet, A, and active_id, omits outsider.
+        let all = ids(Some("all"), &base);
+        assert!(all.contains(&quiet.to_owned()), "all={all:?}");
+        assert!(all.contains(&active_id.to_owned()), "all={all:?}");
+        assert!(!all.contains(&outsider.to_owned()));
+
+        // Verify quiet's fields via POST /v1/query.
+        let q =
+            query::parse(json!({"type": "actors", "ting": TING_ID, "filter": "inactive"})).unwrap();
+        let page = query::batch(&app, &base, q.group(), &[(&q, None)])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let quiet_row = page
+            .items
+            .iter()
+            .find(|r| r["id"] == quiet)
+            .expect("quiet in query actors");
+        assert_eq!(quiet_row["active"], false);
+        assert_eq!(quiet_row["connected"], false);
+        assert!(quiet_row["last_activity_ms"].is_null());
+        assert!(quiet_row["last_connected_ms"].is_null());
+
+        // Restricted token that can only see active_id must NOT see quiet.
+        let mut issue_req = base.clone();
+        issue_req.body = json!({
+            "identity": "test",
+            "tings": [TING_ID],
+            "users": [active_id],
+            "actions": ["resource.read"]
+        });
+        let restricted_tok =
+            restricted::issue(&app, &issue_req, "tok-0123456789abcdef").unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let mut r_req = base.clone();
+        r_req.token = restricted_tok.clone();
+        r_req.auth = restricted::Grant::parse(&app, &restricted_tok, false).unwrap();
+        let visible_all = ids(Some("all"), &r_req);
+        assert!(!visible_all.contains(&quiet.to_owned()));
+        assert!(visible_all.contains(&active_id.to_owned()));
+    }
 }
