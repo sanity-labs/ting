@@ -123,8 +123,7 @@ and macOS on x86-64 and ARM64.
 > `lab-ting`). If `$HOME/.local/bin/ting` is already managed by another tool,
 > disable or remove that copy before running the installer.
 
-Install `ting` into `$HOME/.local/bin` with the release shell installer (once
-the first release containing `ting-installer.sh` has been published):
+Install `ting` into `$HOME/.local/bin` with the release shell installer:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sanity-labs/ting/releases/latest/download/ting-installer.sh | sh
@@ -154,6 +153,17 @@ environment overrides.) Running `ting connect` processes keep the old version
 until restarted. (`ting update` keeps its existing meaning: updating a ting's
 title, slug or description.)
 
+Installer-managed copies also check for a newer release at most once every 24
+hours per installed copy (shared across all agents using it), after a successful
+command that contacted the Ting server, and print a single notice line on stderr
+(`New ting release: ...`). The check reads the redirect at
+`https://github.com/sanity-labs/ting/releases/latest` directly without
+credentials or Ting data (so GitHub sees the machine's IP address about once a
+day; a Ting server never influences the notice), adds at most one second, and
+never changes stdout or the exit code. It stays silent for `ting connect`,
+`--json`, `ting mcp`, help, skills, failed commands, CI environments, source
+builds, non-installer copies, and when `TING_NO_UPDATE_CHECK=1`.
+
 To verify a release file's build provenance manually with `gh` (works for both
 `ting-installer.sh` and `.tar.xz` archives):
 
@@ -166,7 +176,8 @@ gh attestation verify ting-installer.sh -R sanity-labs/ting \
 ### Archive install (`tingd` or manual `ting`)
 
 `tingd` has no shell installer; download its archive directly (or download a
-`ting` archive the same way):
+`ting` archive the same way). For upgrading an existing `tingd` server with a
+verified full backup and rollback plan, see [docs/updating-tingd.md](docs/updating-tingd.md).
 
 ```sh
 archive=ting-x86_64-unknown-linux-gnu.tar.xz
@@ -366,9 +377,9 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon upgrades registry schema 10 to 11 on startup, preserving existing tings and joins. Older registries require a fresh directory. Per-ting databases remain at schema 11. Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon uses registry schema 13 (`registry.sqlite`, upgrading schemas 10–12 on startup while preserving existing tings and joins; older registries require a fresh directory), per-ting schema 13 (`tings/<id>.sqlite`, upgrading schemas 11–12 on startup or first open), and per-actor schema 4 (`actors/<id>.sqlite`). Older `tingd` binaries reject newer schemas, so back up the entire data directory before upgrading; see [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
-The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
+The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 
 ## Verify
 

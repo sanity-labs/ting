@@ -117,19 +117,31 @@ when `XDG_CONFIG_HOME` is set).
   `dist`'s shell installer and `axoupdater` also honor upstream installer URL
   environment overrides.)
 
-## First-installer-release and two-release smoke checks
+## Update notice
 
-Once this PR merges and publishes the first release containing
-`ting-installer.sh` (and a second release after it), verify:
+Installer-managed copies run a daily update check (`client/src/update_notice.rs`)
+after successful non-`--json` commands that contacted the Ting server (silent
+for `ting connect`, `--json`, `mcp`, `skill`, help, `self-update`, failed
+commands, CI, source builds, non-updatable copies, and `TING_NO_UPDATE_CHECK=1`).
+It reuses `self_update::validate_updatable_copy()`, claims a 24-hour window in
+`.ting-update-check` beside the canonical target binary before using the network,
+and issues an anonymous `HEAD` (no redirects, no credentials, hard <= 1 s budget
+including DNS) to `https://github.com/sanity-labs/ting/releases/latest`.
 
-1. **First release smoke check:** run
-   `scripts/test-install-docker.sh --from latest --expect latest` on Linux,
+## Release and upgrade smoke checks
+
+Releases from `v0.2.5` onward include `ting-installer.sh`. For daemon upgrades,
+follow [docs/updating-tingd.md](docs/updating-tingd.md). To verify published
+client releases:
+
+1. **Fresh install smoke check:** run
+   `scripts/test-install-docker.sh --from latest --expect latest` on Linux and
    verify `gh attestation verify` on both `ting-installer.sh` and
-   `tingd-x86_64-unknown-linux-gnu.tar.xz` for the published tag, and confirm
-   `lab-ting`'s next scheduled update still succeeds.
-2. **Two-release upgrade check:** once a second installer-bearing release exists,
-   run `scripts/test-install-docker.sh --from vX.Y.Z --expect latest` on Linux
-   and repeat an install→self-update smoke test in a disposable `HOME` on macOS.
+   `tingd-x86_64-unknown-linux-gnu.tar.xz` for the published tag.
+2. **Two-release upgrade check:** run
+   `scripts/test-install-docker.sh --from v0.2.5 --expect latest` on Linux
+   (once a newer release than `v0.2.5` is published) and repeat an
+   install→self-update smoke test in a disposable `HOME` on macOS.
 
 ## Recovery after a partial failure
 

@@ -10,6 +10,7 @@ mod restricted;
 mod retry;
 mod self_update;
 mod tui;
+mod update_notice;
 
 use anyhow::{Context, Result, bail, ensure};
 use cli::*;
@@ -381,6 +382,7 @@ fn display(v: &Value) {
 fn main() -> Result<()> {
     let (cli, host_ting) = Cli::parse_host();
     let json = cli.json;
+    let notify_updates = update_notice::is_eligible(&cli);
     let detection = http::Detection::current(&cli);
     let result = run(cli, host_ting, &detection);
     if let Err(e) = &result
@@ -392,6 +394,10 @@ fn main() -> Result<()> {
             eprintln!("{}", detection.explain());
             std::process::exit(1)
         }
+    }
+    if result.is_ok() && notify_updates {
+        let _ = io::Write::flush(&mut io::stdout());
+        update_notice::maybe_notify();
     }
     result
 }

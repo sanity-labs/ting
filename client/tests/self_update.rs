@@ -17,6 +17,18 @@ use tempfile::TempDir;
 const TING_BIN: &str = env!("CARGO_BIN_EXE_ting");
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Copies the test binary to `dest` in a child process. With `fs::copy`, a
+/// process spawned by a parallel test can briefly inherit the descriptor open
+/// for writing, and running the copy then fails with ETXTBSY on Linux.
+fn copy_ting(dest: &Path) {
+    let status = Command::new("cp")
+        .arg(TING_BIN)
+        .arg(dest)
+        .status()
+        .expect("run cp");
+    assert!(status.success(), "cp to {}: {status}", dest.display());
+}
+
 struct MockResponse {
     status: u16,
     content_type: String,
@@ -162,7 +174,7 @@ fn install_copy(home: &Path) -> (PathBuf, PathBuf) {
     let bin_dir = home.join(".local/bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let exe = bin_dir.join(format!("ting{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(TING_BIN, &exe).unwrap();
+    copy_ting(&exe);
     let receipt = write_receipt(home, &bin_dir, CURRENT_VERSION);
     (exe, receipt)
 }
@@ -306,7 +318,7 @@ fn refuses_lab_ting_symlink_with_and_without_stale_receipt() {
         .path()
         .join(".local/share/lab-ting/versions/v0.2.0/ting");
     fs::create_dir_all(lab_bin.parent().unwrap()).unwrap();
-    fs::copy(TING_BIN, &lab_bin).unwrap();
+    copy_ting(&lab_bin);
 
     let bin_dir = home.path().join(".local/bin");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -354,7 +366,7 @@ fn refuses_symlink_and_renamed_sibling_in_receipt_dir() {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&other_dir).unwrap();
     let real_other = other_dir.join("ting");
-    fs::copy(TING_BIN, &real_other).unwrap();
+    copy_ting(&real_other);
     let link = bin_dir.join("ting");
     symlink(&real_other, &link).unwrap();
     write_receipt(home.path(), &bin_dir, CURRENT_VERSION);
@@ -372,9 +384,9 @@ fn refuses_symlink_and_renamed_sibling_in_receipt_dir() {
 
     // Replace symlink with real binary and test a renamed sibling in the same dir.
     fs::remove_file(&link).unwrap();
-    fs::copy(TING_BIN, &link).unwrap();
+    copy_ting(&link);
     let sibling = bin_dir.join("ting-old");
-    fs::copy(TING_BIN, &sibling).unwrap();
+    copy_ting(&sibling);
 
     let out = run_ting(&sibling, home.path(), &["self-update"], None);
     assert!(!out.status.success());
@@ -396,7 +408,7 @@ fn refuses_cargo_home_drift_in_both_directions_and_legacy_prefix_rewrite() {
     let former_bin = former_cargo.join("bin");
     fs::create_dir_all(&former_bin).unwrap();
     let exe1 = former_bin.join(format!("ting{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(TING_BIN, &exe1).unwrap();
+    copy_ting(&exe1);
     let sentinel1 = former_cargo.join("ting");
     fs::write(&sentinel1, b"foreign-sentinel-1").unwrap();
 
@@ -426,7 +438,7 @@ fn refuses_cargo_home_drift_in_both_directions_and_legacy_prefix_rewrite() {
     let nested_bin = flat_dir.join("bin");
     fs::create_dir_all(&nested_bin).unwrap();
     let exe2 = flat_dir.join(format!("ting{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(TING_BIN, &exe2).unwrap();
+    copy_ting(&exe2);
     let sentinel2 = nested_bin.join("ting");
     fs::write(&sentinel2, b"foreign-sentinel-2").unwrap();
     write_receipt(home2.path(), &flat_dir, CURRENT_VERSION);

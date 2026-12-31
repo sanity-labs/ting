@@ -17,9 +17,14 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
-const APP_NAME: &str = "ting";
+pub(crate) const APP_NAME: &str = "ting";
 const RELEASES_OWNER: &str = "sanity-labs";
 const RELEASES_REPO: &str = "ting";
+
+pub(crate) struct UpdatableCopy {
+    pub(crate) expected_path: PathBuf,
+    pub(crate) current_version: Version,
+}
 const RECEIPT_PROVIDER: &str = "cargo-dist";
 const LOCK_FILENAME: &str = ".ting-self-update.lock";
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -681,6 +686,50 @@ fn update_failed(error: &AxoupdateError) -> anyhow::Error {
     anyhow::anyhow!("self-update failed: {error}")
 }
 
+fn load_and_verify_updater(raw_exe: &Path, expected_path: &Path) -> Result<AxoUpdater> {
+    let mut updater = AxoUpdater::new_for(APP_NAME);
+    match updater.load_receipt() {
+        Ok(_) => {}
+        Err(AxoupdateError::NoReceipt { .. } | AxoupdateError::ReceiptLoadFailed { .. }) => {
+            return Err(not_installed(raw_exe, "no install receipt found"));
+        }
+        Err(error) => return Err(update_failed(&error)),
+    }
+    match updater.check_receipt_is_for_this_executable() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(not_installed(
+                raw_exe,
+                "install receipt belongs to a different executable",
+            ));
+        }
+        Err(error) => return Err(update_failed(&error)),
+    }
+    verify_updater_destination(&updater, raw_exe, expected_path)?;
+    Ok(updater)
+}
+
+/// Verify every local precondition required for `ting self-update` to update
+/// the running executable, without touching the network or disk.
+pub(crate) fn validate_updatable_copy() -> Result<UpdatableCopy> {
+    let raw_exe = env::current_exe().context("cannot determine current executable path")?;
+    check_not_lab_ting(&raw_exe)?;
+    check_update_env_vars()?;
+
+    let current =
+        Version::parse(env!("CARGO_PKG_VERSION")).context("invalid built-in package version")?;
+    let receipt_path = locate_receipt(&raw_exe)?;
+    let receipt = read_receipt(&receipt_path, &raw_exe)?;
+    let expected_path = verify_running_exe_matches_receipt(&raw_exe, &receipt)?;
+    verify_receipt_version(&receipt, &receipt_path, &expected_path, &current)?;
+    let _updater = load_and_verify_updater(&raw_exe, &expected_path)?;
+
+    Ok(UpdatableCopy {
+        expected_path,
+        current_version: current,
+    })
+}
+
 /// Entry point for `ting self-update [--check]`.
 pub fn run(check: bool) -> Result<()> {
     // Ensure rustls has a deterministic CryptoProvider before reqwest/axoupdater
@@ -748,25 +797,7 @@ async fn execute(
     expected_path: &Path,
     receipt_path: &Path,
 ) -> Result<()> {
-    let mut updater = AxoUpdater::new_for(APP_NAME);
-    match updater.load_receipt() {
-        Ok(_) => {}
-        Err(AxoupdateError::NoReceipt { .. } | AxoupdateError::ReceiptLoadFailed { .. }) => {
-            return Err(not_installed(raw_exe, "no install receipt found"));
-        }
-        Err(error) => return Err(update_failed(&error)),
-    }
-    match updater.check_receipt_is_for_this_executable() {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(not_installed(
-                raw_exe,
-                "install receipt belongs to a different executable",
-            ));
-        }
-        Err(error) => return Err(update_failed(&error)),
-    }
-    verify_updater_destination(&updater, raw_exe, expected_path)?;
+    let mut updater = load_and_verify_updater(raw_exe, expected_path)?;
 
     // Always fetch releases from sanity-labs/ting and compare against the
     // running binary's compiled version.
