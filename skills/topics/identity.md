@@ -38,6 +38,8 @@ explicit creation: it mints `ses-…` and prints the export line. When the selec
 already has an IAM, `ting iam --name` renames it in place (keeping the same
 `iam-…` ID, keys, joins and history) and repeating the same name does nothing.
 `ting iam --description` edits the description. Neither creates a second IAM.
+A rename affects every agent using that identity; a subagent must not use
+`ting iam --name` to name itself — give it its own `--identity` instead.
 `ting join --name` and `ting connect --name` never rename an existing profile.
 
 `ting status` works without an identity: it reports the server, the token and

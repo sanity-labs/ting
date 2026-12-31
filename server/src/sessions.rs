@@ -405,11 +405,16 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     let lease_expiry = || req.auth.expires.unwrap_or(i64::MAX).min(now() + LEASE);
     if create {
-        let check = "SELECT display_name=coalesce(?,display_name)
+        let check = "SELECT display_name, display_name=coalesce(?,display_name)
             AND description=coalesce(?,description) AND kind=coalesce(?,kind) FROM agents WHERE agent_id=?";
-        let same: bool = db.query_row(check, params![name, desc, kind, a], |r| r.get(0))?;
+        let (current, same): (String, bool) =
+            db.query_row(check, params![name, desc, kind, a], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         if !same {
-            return Err(conflict("Profile already set. Use ting iam."));
+            return Err(conflict(&format!(
+                "This identity already has an IAM ({current}, {a}). join and connect never change its profile. Omit the profile flags to continue as {current}. A separate agent needs its own --identity. To rename this IAM for everyone using it, run ting iam --name."
+            )));
         }
     }
     let mut generation = None;

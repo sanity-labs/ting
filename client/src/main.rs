@@ -1268,7 +1268,12 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         if let Some(old) = renamed_from.as_deref() {
             let new_name = text(&out["name"]);
             if !old.is_empty() && !new_name.is_empty() && old != new_name {
-                eprintln!("Renamed {old} to {new_name} ({})", text(&out["actor_id"]));
+                eprintln!(
+                    "Renamed {} to {} ({})",
+                    safe(&json!(old)),
+                    safe(&out["name"]),
+                    text(&out["actor_id"])
+                );
             }
         }
         eprint!("{}", ting_skills::structure::diagnostics(&out));

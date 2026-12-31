@@ -1378,8 +1378,14 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertEqual(msgs[-1]["sender_name"], "Second")
 
         # connect --name and join --name still refuse to rename an existing profile.
-        self.call("join", self.ting_id, "--name", "Third", env=env, error="Use ting iam")
-        self.call("connect", "--name", "Third", env=env, error="Use ting iam")
+        for err in [
+            self.call("join", self.ting_id, "--name", "Third", env=env, error="already has an IAM"),
+            self.call("connect", "--name", "Third", env=env, error="already has an IAM"),
+        ]:
+            self.assertIn("Second", err)
+            self.assertIn(actor_id, err)
+            self.assertIn("--identity", err)
+            self.assertIn("ting iam --name", err)
 
         # Harness identities can also rename with ting iam --name.
         h_joined = self.call("join", self.ting_id, actor="h")
