@@ -7,6 +7,7 @@ mod keys;
 mod provenance;
 mod resources;
 mod restricted;
+mod self_update;
 mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -446,6 +447,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     match cmd_ref {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(*topic, cli.json)?),
         Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
+        Cmd::SelfUpdate { check } => return self_update::run(*check),
         _ => {}
     }
     let admin = matches!(cmd_ref, Cmd::Token(_));
@@ -559,7 +561,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 Some(&|q| post("query", q).map_err(|e| format!("{e:#}"))),
             )?);
         }
-        Cmd::Mcp { queries: false } => unreachable!(),
+        Cmd::Mcp { queries: false } | Cmd::SelfUpdate { .. } => unreachable!(),
         Cmd::Query { query } => {
             let body = if query == "-" {
                 serde_json::from_reader(io::stdin().lock())?

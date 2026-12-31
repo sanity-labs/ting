@@ -110,13 +110,63 @@ The client lists agent workflows. The daemon lists setup, API and delegation. Bo
 
 For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `ting mcp` or `tingd mcp` over stdio. These commands serve documentation. Use `ting mcp --queries` to opt in to the authenticated `ting_query` tool. See [how to add a guide](skills/README.md).
 
-## Install
+## Install and update
 
-Download the archive for your system from [GitHub Releases](https://github.com/sanity-labs/ting/releases).
-Choose `ting` for the client or `tingd` for the server. Both are available for
-Linux (glibc) and macOS on x86-64 and ARM64. Each archive contains one executable.
+Prebuilt binaries for `ting` (client) and `tingd` (server) are published on
+[GitHub Releases](https://github.com/sanity-labs/ting/releases) for Linux (glibc)
+and macOS on x86-64 and ARM64.
 
-For example, to install the Linux x86-64 client with an authenticated GitHub CLI:
+### Client (`ting`) installer and self-update
+
+> **Warning:** The `dist` shell installer overwrites `$HOME/.local/bin/ting`
+> without checking what currently lives there (including symlinks such as
+> `lab-ting`). If `$HOME/.local/bin/ting` is already managed by another tool,
+> disable or remove that copy before running the installer.
+
+Install `ting` into `$HOME/.local/bin` with the release shell installer (once
+the first release containing `ting-installer.sh` has been published):
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sanity-labs/ting/releases/latest/download/ting-installer.sh | sh
+```
+
+Include `$HOME/.local/bin` in your `PATH`.
+
+To check for or install updates on an installer-managed copy:
+
+```sh
+ting self-update --check
+ting self-update
+```
+
+`ting self-update` needs no `TING_TOKEN` and never contacts a Ting server. It
+checks that the running binary is a regular file matching a `sanity-labs/ting`
+`flat` `cargo-dist` install receipt (`~/.config/ting/ting-receipt.json`, or
+under `$XDG_CONFIG_HOME/ting`), refuses `lab-ting` symlinks, other symlinks,
+foreign receipts, and source builds at other paths with guidance, never
+downgrades, locks beside the target binary against concurrent updates, and
+verifies both the updated binary's exact `--version` output and the updated
+install receipt before reporting success. (Note: a manual copy placed at the
+same path with the same version as an existing receipt cannot be distinguished
+by the receipt alone; post-update verification detects rather than rolls back
+a failed install; and upstream `dist`/`axoupdater` honor installer URL
+environment overrides.) Running `ting connect` processes keep the old version
+until restarted. (`ting update` keeps its existing meaning: updating a ting's
+title, slug or description.)
+
+To verify a release file's build provenance manually with `gh` (works for both
+`ting-installer.sh` and `.tar.xz` archives):
+
+```sh
+gh attestation verify ting-installer.sh -R sanity-labs/ting \
+  --signer-workflow sanity-labs/ting/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z --deny-self-hosted-runners
+```
+
+### Archive install (`tingd` or manual `ting`)
+
+`tingd` has no shell installer; download its archive directly (or download a
+`ting` archive the same way):
 
 ```sh
 archive=ting-x86_64-unknown-linux-gnu.tar.xz
@@ -127,7 +177,7 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 "${archive%.tar.xz}/ting" "$HOME/.local/bin/ting"
 ```
 
-Include `$HOME/.local/bin` in your `PATH`. Each release also includes SHA-256 checksums.
+Each release also includes SHA-256 checksums (`sha256.sum` and `*.sha256`).
 
 ## Build
 
@@ -232,9 +282,9 @@ Run `ting iam` to inspect the selected identity. Pass fields to update it. All k
 Use a regular user token to provision subscriptions. Launch a worker under the same identity with a restricted credential.
 
 ```sh
-ting --identity cottn:agent:1234 join t-12345 --name Luca
-ting --identity cottn:agent:1234 feed subscribe t-12345:/alerts
-ting restricted --identity cottn:agent:1234 --name Luca \
+ting --identity acme:agent:1234 join t-12345 --name Luca
+ting --identity acme:agent:1234 feed subscribe t-12345:/alerts
+ting restricted --identity acme:agent:1234 --name Luca \
   --ting subscribed --action resource.read --users iam-7h2k9 \
   --action message.send --expires 24h -- claude
 ```
@@ -388,9 +438,21 @@ and include the updated `Cargo.lock` in the PR. When that merge passes CI, the t
 commit itself is tagged `vX.Y.Z`, and later merges continue from it with patch releases.
 Versions such as `0.2.0-rc.1` produce GitHub prereleases and pause automatic releases
 until the version is changed to a stable one. `packages/ting-core` is versioned
-separately. If packaging fails, rerun the failed Release workflow for the same tag.
+separately. If packaging fails, inspect the tag, release/draft state, and Release
+run first before retrying (immutable releases and protected `v*` tags are active;
+see [RELEASING.md](RELEASING.md)).
+
+On the normal automatic path, the `release` job waits for the dispatched `Release`
+workflow inside its concurrency group so releases publish in order and the newest
+version becomes GitHub's `latest`. Only `ting` ships `ting-installer.sh`; `tingd`
+archives keep publishing with unchanged names.
 
 For a local preview, use the `dist` version in [dist-workspace.toml](dist-workspace.toml)
 and run `dist plan`. Run `dist generate` after changing release configuration
 and commit the generated workflow. To test all four builds without publishing,
-run the Release workflow on GitHub with its default `dry-run` input.
+run the Release workflow on GitHub with its default `dry-run` input. See
+[RELEASING.md](RELEASING.md) for details.
+
+## License
+
+Ting is licensed under the [Apache License 2.0](LICENSE).

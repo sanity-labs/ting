@@ -3370,7 +3370,7 @@ mod tests {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "iam-1".into(),
-            name: "Simen".into(),
+            name: "Ada".into(),
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
@@ -3893,7 +3893,7 @@ mod tests {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "iam-1".into(),
-            name: "Simen".into(),
+            name: "Ada".into(),
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
@@ -4024,7 +4024,7 @@ mod tests {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "iam-1".into(),
-            name: "Simen".into(),
+            name: "Ada".into(),
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
@@ -4243,7 +4243,7 @@ mod tests {
             &app2.overlay,
             Some(Overlay::Register(f)) if f.error.is_some()
         ));
-        for ch in "Simen".chars() {
+        for ch in "Ada".chars() {
             app2.on_key(key(KeyCode::Char(ch)), t0);
         }
         app2.on_key(key(KeyCode::Tab), t0);
@@ -4254,19 +4254,16 @@ mod tests {
         let cmds = app2.drain_outbound();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            NetCommand::RegisterIam { name, description } if name == "Simen" && description == "Reviewer"
+            NetCommand::RegisterIam { name, description } if name == "Ada" && description == "Reviewer"
         )));
 
-        app2.apply_net_event(NetEvent::IamRegistered(Ok((
-            "iam-9".into(),
-            "Simen".into(),
-        ))));
+        app2.apply_net_event(NetEvent::IamRegistered(Ok(("iam-9".into(), "Ada".into()))));
         assert!(app2.overlay.is_none());
         assert_eq!(
             app2.identity,
             IdentityMode::Registered {
                 actor_id: "iam-9".into(),
-                name: "Simen".into()
+                name: "Ada".into()
             }
         );
         let cmds = app2.drain_outbound();
@@ -4316,7 +4313,7 @@ mod tests {
         let mut app = App::new(true, Some("t-61tyx".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "iam-1".into(),
-            name: "Simen".into(),
+            name: "Ada".into(),
         }));
         seed_tree(&mut app);
         let t0 = Instant::now();
@@ -4344,7 +4341,7 @@ mod tests {
         let mut app = App::new(true, Some("release-review".into()));
         app.apply_net_event(NetEvent::StatusChecked(IdentityCheck::Registered {
             actor_id: "iam-1".into(),
-            name: "Simen".into(),
+            name: "Ada".into(),
         }));
         app.drain_outbound();
         // Ting is not joined yet.

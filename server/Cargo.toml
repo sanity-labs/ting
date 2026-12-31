@@ -4,10 +4,12 @@ version.workspace=true
 edition.workspace=true
 rust-version="1.96"
 publish.workspace=true
+license.workspace=true
 repository.workspace=true
 
 [package.metadata.dist]
 dist=true
+installers=[]
 
 [dependencies]
 ting-proof={path="../proof"}

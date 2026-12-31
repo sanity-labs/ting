@@ -80,7 +80,7 @@ Stop a watcher when its original binding is known to be invalid. If a target bec
 
 ### Spinor
 
-Local Bash commands and monitor polls inherit [Spinor's process socket](https://github.com/sanity-labs/spinor/blob/246950c44f9e8b54d014c4224cf285afe6ee07b5/design/contracts/rpc.md#process-messaging-socket) in `SPINOR_MESSAGING_SOCKET`. When `SPINOR_MESSAGING_TOKEN` is present, send the same auth line as Claude. The socket already selects the session. Send one JSON-RPC line without `to` so the orchestrator receives the notice from `process`.
+Local Bash commands and monitor polls inherit Spinor's process socket in `SPINOR_MESSAGING_SOCKET`. When `SPINOR_MESSAGING_TOKEN` is present, send the same auth line as Claude. The socket already selects the session. Send one JSON-RPC line without `to` so the orchestrator receives the notice from `process`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"message.send","params":{"request_id":"msg_ting_…","body":"rendered batch"}}
