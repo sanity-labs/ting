@@ -11,23 +11,34 @@ All routes live under `/v1/tings/{ting}`, accepting either a permanent ting ID o
 | Route under `/v1/tings/{ting}` | Operation |
 | --- | --- |
 | `GET /files/{path}`, `HEAD /files/{path}` | Return the file's raw bytes (or headers alone). `If-None-Match` can return `304`. |
+| `GET /contents/{res-id}/{blake3}`, `HEAD /contents/{res-id}/{blake3}` | Stream any retained version of a resource, of any size, with standard HTTP byte ranges and conditional headers. |
 | `PUT /files/{path}` | Create or replace a file with the raw request body. |
 | `DELETE /files/{path}` | Delete an existing file. |
 | `POST /files` | Apply several puts, deletes and read checks in one atomic commit. |
 
-Percent-decode `{path}` once and normalize it with standard ting path rules. Files only: folders, `/`, `/tmp` and `/.actors` return `422`. Files share the existing 8 MiB staging limit; larger files use [transfers](large-files.md) (and `GET` on a file above 8 MiB returns `422` pointing at transfers).
+Percent-decode `{path}` once and normalize it with standard ting path rules. Files only: folders, `/`, `/tmp` and `/.actors` return `422`. `/files` shares the existing 8 MiB staging limit; larger files use `/contents` for reads or [transfers](large-files.md) for uploads and multi-file copies (and `GET /files/{path}` on a file above 8 MiB returns `422` pointing at transfers).
 
 ## Safe responses and ETags
 
-`ETag` is the quoted lowercase BLAKE3 hex digest (`"<64 hex>"`) that live rows carry. Responses never emit a sniffable or HTML content type:
+`ETag` is the quoted lowercase BLAKE3 hex digest (`"<64 hex>"`) that live rows carry. Both `GET /files/{path}` and `GET /contents/{res-id}/{blake3}` pick `Content-Type` from the file's extension (case-insensitive, using the item's current path or its last path if deleted) via one shared table:
 
-- Text files: `Content-Type: text/plain; charset=utf-8`
-- Binary files (NUL byte or invalid UTF-8): `Content-Type: application/octet-stream`
-- All file reads carry `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `ETag`. `PUT` responses carry `ETag`.
+- Passive media and font types (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `ico`, `bmp`, `mp3`, `wav`, `ogg`/`oga`, `flac`, `m4a`, `aac`, `opus`, `weba`, `mp4`/`m4v`, `webm`, `ogv`, `mov`, `woff`, `woff2`, `ttf`, `otf`) receive their real MIME type.
+- Anything a browser could execute as a page, document or script (HTML, SVG, XML, JavaScript, PDF and the like) and any unknown extension keep the safe fallback: `text/plain; charset=utf-8` for text and `application/octet-stream` for binary.
+- All file and content reads carry `X-Content-Type-Options: nosniff` and `ETag`. `/files` reads send `Cache-Control: no-store`; `/contents` reads send `Cache-Control: private, no-cache` and `Accept-Ranges: bytes`. `PUT` responses carry `ETag`.
+
+## Version reads (`/contents`)
+
+`GET` and `HEAD /v1/tings/{ting}/contents/{res-id}/{blake3}` stream one exact retained version of a resource of any size. The lookup requires both the resource ID and the BLAKE3 digest and enforces retention; anything else returns `404`. Access (`resource.read` and a joined actor) and existence are checked before answering `304`, and access is rechecked every second while streaming (64 KiB blocks, 90-second stall limit, up to 64 concurrent content streams with `503` + `Retry-After` beyond that).
+
+- `If-Match` compares strongly (mismatches return `412`).
+- `If-None-Match` compares weakly and is checked before `Range` (matches return `304` without a body).
+- `HEAD` returns the same headers as `GET` without a range (`Range` is ignored on `HEAD`).
+- `If-Range` compares strongly: only the matching strong ETag applies `Range`; any other value (including a weak tag or HTTP date) returns `200` with the whole file.
+- A single byte range (`bytes=0-99`, `bytes=100-`, `bytes=-100`) returns `206` with `Content-Range: bytes start-end/size`. An end past the file is shortened. A range starting past the end, `bytes=-0`, or any range of an empty file returns `416` with `Content-Range: bytes */size`. Multiple ranges, other units and malformed syntax are ignored (`200`).
 
 ## Conditional headers and proofs
 
-`If-Match` and `If-None-Match` are optional headers covered by the [RFC 9421 request signature](identity.md#wire-format) immediately after `upload-offset` and before `x-ting-keys`. Requests without them keep their previous signature. Duplicate or empty condition headers are rejected with `422` even without a proof.
+`If-Match`, `If-None-Match` and `If-Range` are optional headers covered by the [RFC 9421 request signature](identity.md#wire-format) immediately after `upload-offset` and before `x-ting-keys`. Requests without them keep their previous signature. Duplicate or empty `If-Match` / `If-None-Match` headers are rejected with `422` even without a proof.
 
 | Method | `If-Match` | `If-None-Match` |
 | --- | --- | --- |

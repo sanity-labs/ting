@@ -1,9 +1,9 @@
 use super::*;
 use ting_skills::resources::{History, Range};
 
-pub(super) const TING_ID: &str = "t-12345";
-pub(super) const A: &str = "iam-abcde";
-pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
+pub(crate) const TING_ID: &str = "t-12345";
+pub(crate) const A: &str = "iam-abcde";
+pub(crate) fn setup() -> (tempfile::TempDir, App, Call) {
     let root = tempfile::tempdir().unwrap();
     let mut reg = Connection::open_in_memory().unwrap();
     init_registry(&mut reg).unwrap();
@@ -31,6 +31,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         live: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
+        content_streams: Arc::new(Semaphore::new(64)),
         automations: Default::default(),
         dispatch: Arc::new(Semaphore::new(4)),
         shutdown: Default::default(),

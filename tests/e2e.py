@@ -3717,9 +3717,13 @@ echo "$@" >> "$DELIVERIES"
                 pool.map(lambda x: self.call("join", x, actor="a"), [u, v, u, v])
             )
         self.assertEqual(len({j["actor_id"] for j in joins}), 1)
-        self.assertEqual(
-            self.call("list", "actors", "--in", u, "--all")["items"], []
-        )
+        # Joining alone lists someone, but not as active.
+        self.assertEqual(self.call("list", "actors", "--in", u)["items"], [])
+        for view in ("--all", "--inactive"):
+            (row,) = self.call("list", "actors", "--in", u, view)["items"]
+            self.assertEqual(row["id"], joins[0]["actor_id"])
+            self.assertFalse(row["active"])
+            self.assertIsNone(row["last_activity_ms"])
         self.call("connect", u, "t-bad", actor="a", error="404")
         self.assertEqual(len(self.call("status", actor="a")["joined"]), 2)
         p, a = self.connect("a", u)

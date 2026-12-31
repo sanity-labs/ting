@@ -164,9 +164,9 @@ Record the connection time for every joined ting on connect and successful renew
 | --- | --- | --- |
 | Connected here | Live session lease and joined here | Default, `--connected`, `--all` |
 | Active but absent | No current presence here and last active here less than 168 hours ago | Default, `--all` |
-| Inactive | No current presence here and last active here at least 168 hours ago | `--inactive`, `--all` |
+| Inactive | No current presence here and either last active here at least 168 hours ago or joined with no recorded activity here | `--inactive`, `--all` |
 
-A first offline join alone creates no roster entry. Leaving pauses new ingestion and ends eligibility for new DMs; rejoining restores it. Keep the participation row, profile and existing feed intact, including messages already delivered.
+A first offline join alone leaves both clocks null and lists the actor under `--inactive` and `--all` (not the default active view). Leaving pauses new ingestion and ends eligibility for new DMs; rejoining restores it. Keep the participation row, profile and existing feed intact, including messages already delivered.
 
 Bind the session lease to its credential, connector instance and generation. The same owner can renew. Reject stale heartbeats and releases after expiry or replacement. Clean shutdown releases immediately. A server restart invalidates all live leases while preserving joins and participation times. Reconnect with backoff. No per-ting SQLite worker is needed for heartbeats.
 

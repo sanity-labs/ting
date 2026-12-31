@@ -393,17 +393,26 @@ pub enum Cmd {
     /// Browse ting correspondence including direct messages (ting skill messages)
     Messages {
         /// Read one message instead, like ting read. Qualified (t-12345.msg-123456789abc) or with --in
-        #[arg(conflicts_with_all = ["from", "to", "thread", "search", "since", "until", "before", "after", "bodies"])]
+        #[arg(conflicts_with_all = ["from", "to", "with", "direct", "subtree", "thread", "search", "since", "until", "before", "after", "bodies"])]
         reference: Option<String>,
         /// Ting slug or ID (or TING_IN, or the only joined ting)
         #[arg(long = "in")]
         ting: Option<String>,
-        /// Sender IAM
+        /// Sender IAM or `me` (repeatable)
         #[arg(long)]
-        from: Option<String>,
-        /// Explicit IAM recipient, resource ID, path or quoted glob
+        from: Vec<String>,
+        /// Explicit IAM recipient (`me`), resource ID, path or quoted glob (repeatable)
         #[arg(long)]
-        to: Option<String>,
+        to: Vec<String>,
+        /// Sender or named recipient IAM or `me` (repeatable)
+        #[arg(long)]
+        with: Vec<String>,
+        /// Only direct messages (not addressed to any resource)
+        #[arg(long)]
+        direct: bool,
+        /// Match resources in --to together with everything below them now
+        #[arg(long)]
+        subtree: bool,
         /// Root message ID
         #[arg(long)]
         thread: Option<String>,

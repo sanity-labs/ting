@@ -77,14 +77,37 @@ pub enum Include {
     Children,
 }
 
+fn deserialize_one_or_many<'de, D>(de: D) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a string or a list of strings")]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(de)? {
+        None => Ok(None),
+        Some(OneOrMany::One(s)) => Ok(Some(vec![s])),
+        Some(OneOrMany::Many(v)) => Ok(Some(v)),
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Stream {
     pub ting: Option<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
-    pub from: Option<String>,
-    pub to: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub from: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub to: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub with: Option<Vec<String>>,
+    #[serde(default)]
+    pub direct: bool,
     pub thread: Option<String>,
     pub search: Option<String>,
     pub since: Option<String>,
@@ -136,6 +159,13 @@ impl Query {
                 .iter()
                 .any(|v| v.as_deref() == Some("me")),
             Self::Workflows { assigned_to, .. } => assigned_to.as_deref() == Some("me"),
+            Self::Messages(s) | Self::Events(s) => {
+                [s.from.as_deref(), s.to.as_deref(), s.with.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|v| v == "me")
+            }
             _ => false,
         }
     }
@@ -174,14 +204,27 @@ pub fn parse(v: Value) -> Result<Query> {
         if s.ting.as_ref().is_some_and(|u| !valid(u, "t-", 5)) {
             return Err(invalid("Expected ting ID"));
         }
-        if s.from.as_ref().is_some_and(|a| !valid(a, "iam-", 5))
+        for list in [&s.from, &s.to, &s.with].into_iter().flatten() {
+            if list.is_empty() || list.len() > 64 {
+                return Err(invalid("Filter lists must contain 1 to 64 values"));
+            }
+        }
+        if s.from
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .chain(s.with.as_deref().into_iter().flatten())
+            .any(|a| a != "me" && !valid(a, "iam-", 5))
             || s.thread.as_ref().is_some_and(|t| !valid(t, "msg-", 12))
         {
-            return Err(invalid("Invalid sender or thread"));
+            return Err(invalid("Invalid actor or thread"));
         }
         if matches!(q, Query::Feed(_) | Query::History(_))
             && (s.bodies
                 || s.to.is_some()
+                || s.with.is_some()
+                || s.direct
+                || s.subtree
                 || s.search.is_some()
                 || s.since.is_some()
                 || s.until.is_some()
@@ -248,21 +291,47 @@ pub fn parse(v: Value) -> Result<Query> {
 
 pub fn messages(app: &App, req: &Call, ting: &str) -> Result {
     let mut v = json!({"type":"messages","ting":ting});
-    for (key, value) in &req.query {
-        v[key] = match key.as_str() {
+    let pairs: Vec<(&str, &str)> = if !req.query_pairs.is_empty() {
+        req.query_pairs
+            .iter()
+            .map(|(k, val)| (k.as_str(), val.as_str()))
+            .collect()
+    } else {
+        req.query
+            .iter()
+            .map(|(k, val)| (k.as_str(), val.as_str()))
+            .collect()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut lists: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (key, value) in pairs {
+        match key {
             "type" | "ting" => return Err(invalid("Unexpected query parameter")),
-            "bodies" => json!(
-                value
-                    .parse::<bool>()
-                    .map_err(|_| invalid("Expected true or false"))?
-            ),
-            "before" | "after" | "limit" => json!(
-                value
-                    .parse::<i64>()
-                    .map_err(|_| invalid("Expected integer"))?
-            ),
-            _ => json!(value),
-        };
+            "from" | "to" | "with" => {
+                lists.entry(key).or_default().push(value);
+            }
+            _ => {
+                if !seen.insert(key) {
+                    return Err(invalid(format!("Duplicate query parameter {key}")));
+                }
+                v[key] = match key {
+                    "bodies" | "subtree" | "direct" => json!(
+                        value
+                            .parse::<bool>()
+                            .map_err(|_| invalid("Expected true or false"))?
+                    ),
+                    "before" | "after" | "limit" => json!(
+                        value
+                            .parse::<i64>()
+                            .map_err(|_| invalid("Expected integer"))?
+                    ),
+                    _ => json!(value),
+                };
+            }
+        }
+    }
+    for (key, values) in lists {
+        v[key] = json!(values);
     }
     once(app, req, parse(v)?)
 }

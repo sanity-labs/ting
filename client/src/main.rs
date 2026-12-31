@@ -859,6 +859,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             ting,
             from,
             to,
+            with,
+            direct,
+            subtree,
             thread,
             search,
             since,
@@ -892,12 +895,25 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 }
                 break 'messages get(&format!("{}/events/{mid}", ting_path(ting_id)?));
             }
-            let named = to.as_deref().and_then(qualifier);
+            let named = to.iter().filter_map(|v| qualifier(v));
             let ting_id = resources::select(&client, ting.as_deref().into_iter().chain(named))?;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
+            for v in &from {
+                q.append_pair("from", v);
+            }
+            for v in &to {
+                q.append_pair("to", v);
+            }
+            for v in &with {
+                q.append_pair("with", v);
+            }
+            if direct {
+                q.append_pair("direct", "true");
+            }
+            if subtree {
+                q.append_pair("subtree", "true");
+            }
             for (k, v) in [
-                ("from", from),
-                ("to", to),
                 ("thread", thread),
                 ("search", search),
                 ("since", since),

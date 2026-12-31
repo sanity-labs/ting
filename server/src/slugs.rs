@@ -161,6 +161,13 @@ impl Resolver {
                 req.query.insert(key.into(), value);
             }
         }
+        let mut pairs = std::mem::take(&mut req.query_pairs);
+        for (key, value) in &mut pairs {
+            if key == "to" || key == "matching" {
+                self.reference(app, req, value, false)?;
+            }
+        }
+        req.query_pairs = pairs;
         let mut body = std::mem::take(&mut req.body);
         match req.path.as_str() {
             "connect" | "tokens/restrict" => {

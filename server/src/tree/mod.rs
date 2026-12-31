@@ -9,7 +9,7 @@ pub(crate) mod automation;
 mod blob;
 mod stream;
 use blob::FileData;
-pub(crate) use stream::{Transfers, control, raw};
+pub(crate) use stream::{Transfers, contents, control, raw};
 mod commit;
 mod files;
 pub(crate) use files::file;
@@ -858,7 +858,7 @@ pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Run after the registry has stopped new writes to and from the closed actor.
 pub(crate) fn release_actor(app: &App, ting: &str, a: &str) -> Result<()> {

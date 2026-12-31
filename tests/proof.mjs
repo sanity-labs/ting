@@ -48,7 +48,7 @@ export async function proof(method,authority,path,headers,body="",base) {
   const fields={"@method":method,"@authority":authority,"@request-target":path};
   for (const name of ["authorization","x-ting-identity","x-ting-session","x-ting-harness",
     "x-ting-external","x-ting-lease","idempotency-key","range","upload-offset",
-    "if-match","if-none-match","x-ting-keys","content-digest"])
+    "if-match","if-none-match","if-range","x-ting-keys","content-digest"])
     if (name in h) fields[name]=h[name];
   const params='("'+Object.keys(fields).join('" "')+'");created='+Math.floor(Date.now()/1000)+
     ';nonce="'+randomBytes(16).toString("hex")+'";alg="ed25519";tag="ting-v1"';
