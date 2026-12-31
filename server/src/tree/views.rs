@@ -366,30 +366,32 @@ impl Tree {
             sql.push_str(" AND created_ms<?");
             args.push(n.into());
         }
-        enum ToEntry {
-            Actor(String),
-            RootSubtree,
-            SubtreePath(String),
-            MissingSubtree(String),
-            ResourceId(String),
-            ExactPath(String),
-            Pattern(String),
-        }
         enum SubtreeTarget {
             Path(String),
             MissingId(String),
         }
         let mut subtree_targets: Vec<SubtreeTarget> = Vec::new();
         if let Some(to_list) = &s.to {
-            let mut entries = Vec::with_capacity(to_list.len());
             let mut has_root = false;
+            let mut actors: Vec<String> = Vec::new();
+            let mut subtree_paths: Vec<String> = Vec::new();
+            let mut missing_ids: Vec<String> = Vec::new();
+            let mut resource_ids: Vec<String> = Vec::new();
+            let mut exact_paths: Vec<String> = Vec::new();
+            let mut patterns: Vec<String> = Vec::new();
             for raw in to_list {
-                let entry = if raw == "me" {
-                    ToEntry::Actor(resolve_actor(raw)?)
+                if raw == "me" {
+                    let id = resolve_actor(raw)?;
+                    if !actors.contains(&id) {
+                        actors.push(id);
+                    }
                 } else {
                     let to = self.local(raw)?;
                     if valid(to, "iam-", 5) {
-                        ToEntry::Actor(resolve_actor(to)?)
+                        let id = resolve_actor(to)?;
+                        if !actors.contains(&id) {
+                            actors.push(id);
+                        }
                     } else if s.subtree {
                         let folder_path: Option<String> = if valid(to, "res-", 8) {
                             self.db
@@ -400,76 +402,128 @@ impl Tree {
                             Some(clean(to)?)
                         };
                         match folder_path.as_deref() {
-                            Some("/") => {
-                                has_root = true;
-                                ToEntry::RootSubtree
+                            Some("/") => has_root = true,
+                            Some(p) => {
+                                let p = p.to_string();
+                                if !subtree_paths.contains(&p) {
+                                    subtree_paths.push(p);
+                                }
                             }
-                            Some(p) => ToEntry::SubtreePath(p.to_string()),
-                            None => ToEntry::MissingSubtree(to.to_string()),
+                            None => {
+                                let id = to.to_string();
+                                if !missing_ids.contains(&id) {
+                                    missing_ids.push(id);
+                                }
+                            }
                         }
                     } else if valid(to, "res-", 8) {
-                        ToEntry::ResourceId(to.to_string())
+                        let id = to.to_string();
+                        if !resource_ids.contains(&id) {
+                            resource_ids.push(id);
+                        }
                     } else {
                         let p = clean(to)?;
                         if p.contains(ops::META) {
                             ops::pattern(&p)?;
-                            ToEntry::Pattern(p)
-                        } else {
-                            ToEntry::ExactPath(p)
+                            if !patterns.contains(&p) {
+                                patterns.push(p);
+                            }
+                        } else if !exact_paths.contains(&p) {
+                            exact_paths.push(p);
                         }
                     }
-                };
-                entries.push(entry);
+                }
             }
             if !has_root {
-                let mut clauses: Vec<&'static str> = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    match entry {
-                        ToEntry::Actor(id) => {
-                            clauses.push(
-                                "seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)",
-                            );
-                            args.push(id.into());
-                        }
-                        ToEntry::SubtreePath(p) => {
+                // Collapse nested subtree paths: shorter ancestors first; a
+                // descendant's changes also count for its ancestor.
+                subtree_paths.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                let mut collapsed: Vec<String> = Vec::with_capacity(subtree_paths.len());
+                for p in subtree_paths {
+                    let covered = collapsed.iter().any(|anc| {
+                        p == *anc
+                            || p.strip_prefix(anc.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    if !covered {
+                        collapsed.push(p);
+                    }
+                }
+
+                let mut clauses: Vec<String> = Vec::new();
+                for id in actors {
+                    clauses.push(
+                        "seq IN (SELECT event_seq FROM event_recipients WHERE rule IS NULL AND actor_id=? AND event_seq>?1 AND event_seq<?2)".into(),
+                    );
+                    args.push(id.into());
+                }
+                if after.is_some() {
+                    if !collapsed.is_empty() {
+                        let mut expr = String::from(
+                            "seq IN (SELECT t.seq FROM event_targets t CROSS JOIN resources r ON r.id = t.resource WHERE (",
+                        );
+                        for (i, p) in collapsed.into_iter().enumerate() {
+                            if i > 0 {
+                                expr.push_str(" OR ");
+                            }
+                            expr.push_str("(r.path=? OR (r.path>=? AND r.path<?))");
                             let lo = format!("{p}/");
                             let hi = format!("{p}0");
                             subtree_targets.push(SubtreeTarget::Path(p.clone()));
-                            clauses.push(
-                                "seq IN (SELECT t.seq FROM resources r JOIN event_targets t ON t.resource = r.id WHERE (r.path=? OR (r.path>=? AND r.path<?)) AND t.seq>?1 AND t.seq<?2)",
-                            );
                             args.push(p.into());
                             args.push(lo.into());
                             args.push(hi.into());
                         }
-                        ToEntry::MissingSubtree(id) => {
-                            subtree_targets.push(SubtreeTarget::MissingId(id));
-                            clauses.push("0");
-                        }
-                        ToEntry::ResourceId(id) => {
-                            clauses.push(
-                                "seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)",
-                            );
-                            args.push(id.into());
-                        }
-                        ToEntry::ExactPath(p) => {
-                            clauses.push(
-                                "seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)",
-                            );
-                            args.push(p.into());
-                        }
-                        ToEntry::Pattern(p) => {
-                            clauses.push(
-                                "EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND ting_match(?,t.path))",
-                            );
-                            args.push(p.into());
-                        }
-                        ToEntry::RootSubtree => {}
+                        expr.push_str(") AND t.seq>?1 AND t.seq<?2)");
+                        clauses.push(expr);
                     }
+                } else {
+                    for p in collapsed {
+                        let lo = format!("{p}/");
+                        let hi = format!("{p}0");
+                        subtree_targets.push(SubtreeTarget::Path(p.clone()));
+                        clauses.push(
+                            "seq IN (SELECT t.seq FROM resources r CROSS JOIN event_targets t ON t.resource = r.id WHERE (r.path=? OR (r.path>=? AND r.path<?)) AND t.seq>?1 AND t.seq<?2)".into(),
+                        );
+                        args.push(p.into());
+                        args.push(lo.into());
+                        args.push(hi.into());
+                    }
+                }
+                for id in missing_ids {
+                    subtree_targets.push(SubtreeTarget::MissingId(id));
+                    clauses.push("0".into());
+                }
+                for id in resource_ids {
+                    clauses.push(
+                        "seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)".into(),
+                    );
+                    args.push(id.into());
+                }
+                for p in exact_paths {
+                    clauses.push(
+                        "seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)"
+                            .into(),
+                    );
+                    args.push(p.into());
+                }
+                if !patterns.is_empty() {
+                    let mut expr = String::from(
+                        "EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND (",
+                    );
+                    for (i, p) in patterns.into_iter().enumerate() {
+                        if i > 0 {
+                            expr.push_str(" OR ");
+                        }
+                        expr.push_str("ting_match(?,t.path)");
+                        args.push(p.into());
+                    }
+                    expr.push_str("))");
+                    clauses.push(expr);
                 }
                 if clauses.len() == 1 {
                     sql.push_str(" AND ");
-                    sql.push_str(clauses[0]);
+                    sql.push_str(&clauses[0]);
                 } else {
                     sql.push_str(" AND (");
                     sql.push_str(&clauses.join(" OR "));
@@ -1026,5 +1080,127 @@ mod tests {
             )
             .is_ok()
         );
+
+        // OneOrMany type error uses the custom expecting message.
+        let err = query::parse(json!({"type": "messages", "ting": TING_ID, "from": [1]}))
+            .err()
+            .unwrap();
+        assert_eq!(err.0, 422);
+        assert!(
+            err.2.contains("a string or a list of strings"),
+            "unexpected error message: {}",
+            err.2
+        );
+    }
+
+    #[test]
+    fn subtree_collapse_and_sibling_boundaries() {
+        let (_dir, app, base) = setup();
+        let mut req = base.clone();
+        req.method = "POST".into();
+        req.path = format!("tings/{TING_ID}/files");
+        req.key = "k-setup".into();
+        req.body = json!({
+            "changes": [
+                {"op": "put", "path": "/w/a.md", "content": "a"},
+                {"op": "put", "path": "/w/in/b.md", "content": "b"},
+                {"op": "put", "path": "/w/in/del.md", "content": "d"},
+                {"op": "put", "path": "/w.x/c.md", "content": "c"},
+                {"op": "put", "path": "/w0/e.md", "content": "e"}
+            ]
+        });
+        request(&app, &req, TING_ID, A, "files").unwrap();
+
+        post_msg(&app, &base, A, "test", vec!["/w/a.md"], "m-w");
+        post_msg(&app, &base, A, "test", vec!["/w/in/b.md"], "m-w-in");
+        post_msg(&app, &base, A, "test", vec!["/w.x/c.md"], "m-wx");
+        post_msg(&app, &base, A, "test", vec!["/w0/e.md"], "m-w0");
+
+        // Delete /w/in/del.md so /w has a non-zero membership_rev.
+        req.key = "k-del".into();
+        req.body = json!({"changes": [{"op": "delete", "path": "/w/in/del.md"}]});
+        request(&app, &req, TING_ID, A, "files").unwrap();
+
+        let run = |to: Value, after: Option<i64>| -> query::Page {
+            let q = query::parse(json!({
+                "type": "messages",
+                "ting": TING_ID,
+                "to": to,
+                "subtree": true
+            }))
+            .unwrap();
+            query::batch(&app, &base, TING_ID, &[(&q, after)])
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+        };
+
+        let single = run(json!("/w"), None);
+        let collapsed = run(json!(["/w", "/w/in", "/w"]), None);
+        let reversed = run(json!(["/w/in", "/w", "/w/in"]), None);
+        let single_tldrs: Vec<_> = single
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        let collapsed_tldrs: Vec<_> = collapsed
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        let reversed_tldrs: Vec<_> = reversed
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        assert_eq!(single_tldrs, vec!["m-w", "m-w-in"]);
+        assert_eq!(collapsed_tldrs, single_tldrs);
+        assert_eq!(reversed_tldrs, single_tldrs);
+        assert!(single.membership_rev.unwrap() > 0);
+        assert_eq!(collapsed.membership_rev, single.membership_rev);
+        assert_eq!(reversed.membership_rev, single.membership_rev);
+
+        // /w must NOT absorb /w.x or /w0.
+        let with_siblings = run(json!(["/w", "/w.x", "/w0"]), None);
+        let sib_tldrs: Vec<_> = with_siblings
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        assert_eq!(sib_tldrs, vec!["m-w", "m-w-in", "m-wx", "m-w0"]);
+
+        // Live delta (after = Some(through)) uses the event_targets-first plan and
+        // matches the same collapsed and sibling sets.
+        let through = single.through.unwrap();
+        post_msg(&app, &base, A, "test", vec!["/w/in/b.md"], "m-w-in-2");
+        post_msg(&app, &base, A, "test", vec!["/w.x/c.md"], "m-wx-2");
+        post_msg(&app, &base, A, "test", vec!["/w0/e.md"], "m-w0-2");
+
+        let delta_collapsed = run(json!(["/w", "/w/in", "/w"]), Some(through));
+        let delta_collapsed_tldrs: Vec<_> = delta_collapsed
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        assert_eq!(delta_collapsed_tldrs, vec!["m-w-in-2"]);
+
+        let delta_siblings = run(json!(["/w", "/w.x", "/w0"]), Some(through));
+        let delta_sib_tldrs: Vec<_> = delta_siblings
+            .items
+            .iter()
+            .map(|v| v["tldr"].as_str().unwrap())
+            .collect();
+        assert_eq!(delta_sib_tldrs, vec!["m-w-in-2", "m-wx-2", "m-w0-2"]);
+
+        // Combined patterns in one EXISTS clause match identically with duplicates.
+        let pat = query_post(
+            &app,
+            &base,
+            "test",
+            json!({"type": "messages", "ting": TING_ID, "to": ["/w/*.md", "/w0/*.md", "/w/*.md"]}),
+        )
+        .unwrap();
+        assert_eq!(tldrs(&pat), vec!["m-w", "m-w0", "m-w0-2"]);
     }
 }
