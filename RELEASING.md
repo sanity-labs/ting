@@ -100,10 +100,12 @@ when `XDG_CONFIG_HOME` is set).
   whose absolute `install_prefix` does not collide with `CARGO_HOME` and matches
   both `axoupdater`'s destination and the running regular file on disk.
 - Refuses `lab-ting` symlinks (`~/.local/share/lab-ting`), any other symlink,
-  source builds, renamed sibling binaries, foreign receipts, `XDG_CONFIG_HOME`
-  receipt mismatches, receipt-disabling env vars (`TING_DISABLE_UPDATE=1`,
-  `TING_UNMANAGED_INSTALL`), and receipts whose recorded version differs from
-  the running executable.
+  source builds at other paths, renamed sibling binaries, foreign receipts,
+  `XDG_CONFIG_HOME` receipt mismatches, receipt-disabling env vars
+  (`TING_DISABLE_UPDATE=1`, `TING_UNMANAGED_INSTALL`) on mutating updates, and
+  receipts whose recorded version differs from the running executable. (A manual
+  copy placed at the exact recorded path with the same version as an existing
+  receipt cannot be distinguished by the receipt alone.)
 - Takes an exclusive non-blocking lock (`.ting-self-update.lock` beside the
   canonical target binary) so concurrent agents serialize on the binary they
   modify, even across different `XDG_CONFIG_HOME` values.
