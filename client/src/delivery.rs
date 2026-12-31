@@ -79,10 +79,11 @@ pub fn render(page: &Value) -> String {
         .join("\n\n")
 }
 
-// Read concurrently so verbose harnesses cannot block on a full pipe. Avoid
-// inheriting Ting credentials or echoing potentially sensitive stderr.
-fn run(program: &str, args: &[&str]) -> Result<String> {
-    let mut child = Command::new(program)
+const HARNESS_STDOUT_CAP: u64 = 2 * 1024 * 1024;
+
+// Avoid inheriting Ting credentials or echoing potentially sensitive stderr.
+fn spawn_harness_child(program: &str, args: &[&str]) -> Result<std::process::Child> {
+    Command::new(program)
         .args(args)
         .env_remove("TING_TOKEN")
         .env_remove("TING_ADMIN_TOKEN")
@@ -91,12 +92,20 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("Could not start {program}"))?;
+        .with_context(|| format!("Could not start {program}"))
+}
+
+// Read concurrently so verbose harnesses cannot block on a full pipe.
+fn run(program: &str, args: &[&str]) -> Result<String> {
+    let mut child = spawn_harness_child(program, args)?;
     let pipe = child.stdout.take().context("Missing stdout")?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut s = String::new();
-        let r = pipe.take(2 * 1024 * 1024).read_to_string(&mut s).map(|_| s);
+        let r = pipe
+            .take(HARNESS_STDOUT_CAP)
+            .read_to_string(&mut s)
+            .map(|_| s);
         let _ = tx.send(r);
     });
     let Some(status) = child.wait_timeout(Duration::from_secs(5))? else {
@@ -298,18 +307,15 @@ fn run_bounded(
         !deadline.saturating_duration_since(Instant::now()).is_zero(),
         "{program} timed out"
     );
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Could not start {program}"))?;
-    let mut out = child.stdout.take().context("Missing process output")?;
+    let mut child = spawn_harness_child(program, args)?;
+    let out = child.stdout.take().context("Missing process output")?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut s = String::new();
-        let r = out.read_to_string(&mut s).map(|_| s);
+        let r = out
+            .take(HARNESS_STDOUT_CAP)
+            .read_to_string(&mut s)
+            .map(|_| s);
         let _ = tx.send(r);
     });
     let status = loop {

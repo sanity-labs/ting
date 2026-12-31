@@ -2230,6 +2230,90 @@ class ConnectRestarts(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.5, "SIGTERM wedged on trickling notice")
         self.proxy.clear_rules()
 
+    def test_outage_notice_subprocess_strips_ting_credentials(self):
+        # Pass-3 regression: Codex outage/recovery notice subprocesses must strip
+        # TING_TOKEN, TING_ADMIN_TOKEN, and TING_SESSION_ID just like normal deliveries.
+        bin_dir = self.tmp / "fake_codex_bin"
+        bin_dir.mkdir()
+        log_path = self.tmp / "codex_calls.jsonl"
+        fake_codex = bin_dir / "codex"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"log = {str(log_path)!r}\n"
+            "args = sys.argv[1:]\n"
+            "msg = args[args.index('--message') + 1] if '--message' in args else ''\n"
+            "rec = {\n"
+            "    'msg': msg,\n"
+            "    'has_token': 'TING_TOKEN' in os.environ,\n"
+            "    'has_admin_token': 'TING_ADMIN_TOKEN' in os.environ,\n"
+            "    'has_session_id': 'TING_SESSION_ID' in os.environ,\n"
+            "}\n"
+            "with open(log, 'a') as f:\n"
+            "    f.write(json.dumps(rec) + '\\n')\n"
+        )
+        fake_codex.chmod(0o755)
+
+        _, env = self.make_actor(
+            "codex_cred",
+            tings=[self.ting1],
+            extra_env={
+                "CODEX_THREAD_ID": "codex-thread-cred-test",
+                "TING_ADMIN_TOKEN": self.admin_token,
+                "TING_SESSION_ID": "sess-should-be-stripped",
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            },
+        )
+
+        def read_calls():
+            if not log_path.exists():
+                return []
+            return [json.loads(line) for line in log_path.read_text().splitlines() if line]
+
+        p, err = self.start_connector(
+            env,
+            "--deliver",
+            "codex",
+            test_timings={
+                "TING_TEST_OUTAGE_MS": 300,
+                "TING_TEST_BACKOFF_MS": 60,
+                "TING_TEST_PROBATION_MS": 200,
+                "TING_TEST_RENEW_MS": 120,
+            },
+        )
+        _wait_until(lambda: len(read_calls()) >= 1, timeout=5.0)
+
+        # Trigger long outage notice, then recover to trigger recovery notice too.
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b"Bad Gateway"}
+        )
+        _wait_until(
+            lambda: any("Ting unreachable for 2 minutes" in c["msg"] for c in read_calls()),
+            timeout=5.0,
+            msg="fake codex did not receive outage notice",
+        )
+        self.proxy.clear_rules()
+        _wait_until(
+            lambda: any("Ting reconnected." in c["msg"] for c in read_calls()),
+            timeout=5.0,
+            msg="fake codex did not receive recovery notice",
+        )
+        _stop(p)
+
+        calls = read_calls()
+        self.assertTrue(
+            any("Ting unreachable for 2 minutes" in c["msg"] for c in calls),
+            f"missing outage notice call: {calls}",
+        )
+        self.assertTrue(
+            any("Ting reconnected." in c["msg"] for c in calls),
+            f"missing recovery notice call: {calls}",
+        )
+        for c in calls:
+            self.assertFalse(c["has_token"], f"TING_TOKEN leaked to codex: {c}")
+            self.assertFalse(c["has_admin_token"], f"TING_ADMIN_TOKEN leaked to codex: {c}")
+            self.assertFalse(c["has_session_id"], f"TING_SESSION_ID leaked to codex: {c}")
+
 
 if __name__ == "__main__":
     unittest.main()
