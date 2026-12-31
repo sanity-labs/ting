@@ -5,6 +5,7 @@ directories, fake local Spinor/OpenCode harnesses, and a Host-preserving TCP/HTT
 fault proxy. No live server or real harness is ever touched.
 """
 
+import contextlib
 import http.client
 import http.server
 import json
@@ -179,7 +180,9 @@ class FaultProxy:
         self._lock = threading.Lock()
         self.rules = []  # list of callables(method, path, body) -> action or None
         self.log = []  # list of (method, path, status_or_action)
+        self.sig_inputs = []  # list of (method, path, signature_input)
         self.strip_brief_resume = False
+        self.keep_alive = False
         self._hang_events = []
 
         proxy = self
@@ -193,11 +196,18 @@ class FaultProxy:
             def _dispatch(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 body = self.rfile.read(length) if length > 0 else b""
+                with proxy._lock:
+                    proxy.sig_inputs.append(
+                        (self.command, self.path, self.headers.get("Signature-Input", ""))
+                    )
                 action = proxy._match_rule(self.command, self.path, body)
                 if action is not None:
                     kind = action["kind"]
                     proxy._record(self.command, self.path, kind)
                     if kind == "status":
+                        delay = action.get("delay", 0)
+                        if delay > 0:
+                            time.sleep(delay)
                         payload = action.get("body", b"")
                         if isinstance(payload, str):
                             payload = payload.encode()
@@ -330,11 +340,15 @@ class FaultProxy:
                         continue
                     self.send_header(k, v)
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Connection", "close")
+                if proxy.keep_alive:
+                    self.send_header("Connection", "keep-alive")
+                    self.close_connection = False
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.end_headers()
                 if raw:
                     self.wfile.write(raw)
-                self.close_connection = True
 
             do_GET = _dispatch
             do_POST = _dispatch
@@ -422,6 +436,10 @@ class StderrCollector:
         with self._lock:
             return len(self._buf)
 
+    def join(self, timeout=2.0):
+        self._thread.join(timeout=timeout)
+        return self.text()
+
 
 class ConnectRestarts(unittest.TestCase):
     def setUp(self):
@@ -479,8 +497,10 @@ class ConnectRestarts(unittest.TestCase):
         self.cli("join", self.ting1, env=self.sender_env)
         self.cli("join", self.ting2, env=self.sender_env)
 
-    def start_daemon(self, addr):
+    def start_daemon(self, addr, extra_env=None):
         env = dict(ENV, TING_ADMIN_TOKEN=self.admin_token)
+        if extra_env:
+            env.update({k: str(v) for k, v in extra_env.items()})
         proc = subprocess.Popen(
             [
                 BIN / "tingd",
@@ -509,13 +529,18 @@ class ConnectRestarts(unittest.TestCase):
         if hasattr(self, "sender_env"):
             self.sender_env["TING_URL"] = f"http://{self.server_addr}"
 
-    def restart_daemon(self, downtime=0.25):
+    def restart_daemon(self, downtime=0.25, extra_env=None):
         addr = self.server_addr
         _stop(self.server)
         self.server = None
         if downtime > 0:
             time.sleep(downtime)
-        self.start_daemon(addr)
+        self.start_daemon(addr, extra_env=extra_env)
+
+    def actor_delivered(self, iam):
+        path = self.data_dir / "actors" / f"{iam}.sqlite"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            return db.execute("SELECT delivered FROM identity").fetchone()[0]
 
     def cli(self, *args, env, expect_error=None, data=None):
         p = subprocess.run(
@@ -818,24 +843,49 @@ class ConnectRestarts(unittest.TestCase):
         _stop(proc1)
         self.proxy.clear_rules()
 
-        # Case 2: Lost first poll AND tingd restarts before retry (fresh lease must still orient).
+        # Case 2: Lost first poll (confirmed upstream 200) AND tingd restarts before retry
+        # (fresh lease must still deliver full initial orientation).
         spinor2 = self.make_spinor("lostfirst2")
         _, env2 = self.make_actor("lostfirst2", tings=[self.ting1], spinor=spinor2)
-        restarted = {"done": False}
+        first_seen = threading.Event()
+        first_ok = {"status": None}
+        restart_done = threading.Event()
+        restart_err = []
+
+        def do_restart():
+            try:
+                self.restart_daemon(downtime=0.15)
+            except BaseException as exc:
+                restart_err.append(exc)
+            finally:
+                restart_done.set()
+
+        restart_thread = threading.Thread(target=do_restart, daemon=True)
+
+        def on_first_forwarded(st, raw):
+            first_ok["status"] = st
+            restart_thread.start()
 
         def drop_and_restart(m, p, b):
-            if p.startswith("/v1/connection/events") and not restarted["done"]:
-                restarted["done"] = True
-                threading.Thread(
-                    target=lambda: self.restart_daemon(downtime=0.15), daemon=True
-                ).start()
-                return {"kind": "forward_then_drop"}
+            if p.startswith("/v1/connection/events") and not first_seen.is_set():
+                first_seen.set()
+                return {
+                    "kind": "forward_then_drop",
+                    "on_forwarded": on_first_forwarded,
+                }
+            if first_seen.is_set() and not restart_done.is_set():
+                return {"kind": "status", "code": 502, "body": b""}
             return None
 
         self.proxy.add_rule(drop_and_restart)
         proc2, _ = self.start_connector(
             env2, test_timings={"TING_TEST_BACKOFF_MS": 50}
         )
+        _wait_until(restart_done.is_set, timeout=10.0, msg="restart did not finish")
+        restart_thread.join(timeout=5.0)
+        self.assertFalse(restart_err, f"restart thread failed: {restart_err}")
+        self.assertEqual(first_ok["status"], 200, "first poll must have returned upstream 200 before restart")
+        self.proxy.clear_rules()
         _wait_until(lambda: spinor2.count() == 1, msg="initial brief lost across restart")
         self.assertIn("Ting connected", spinor2.snapshot()[0]["body"])
         self.assertIn("Welcome to Alpha", spinor2.snapshot()[0]["body"])
@@ -871,24 +921,48 @@ class ConnectRestarts(unittest.TestCase):
         self.send_dm(self.ting1, iam, "dm-one-unacked")
         _wait_until(lambda: spinor.count() == 2 and ack_hit.is_set(), msg="dm-one not handed off")
 
-        # While ack never reached tingd: restart tingd, join ting2, and send dm-two!
-        self.restart_daemon(downtime=0.15)
+        # While ack never reached tingd: restart tingd (with controlled 700ms cooldown
+        # so we can assert cooldown holds dm-two back initially and then dispatches it),
+        # join ting2, and send dm-two!
+        self.restart_daemon(downtime=0.15, extra_env={"TING_TEST_BRIEF_COOLDOWN_MS": 700})
         self.cli("join", self.ting2, env=env)
         self.send_dm(self.ting1, iam, "dm-two-after-restart")
 
-        # Release proxy and wait for dm-two and ting2 welcome.
+        # Release proxy: reconciliation confirms dm-one (advancing durable cursor to 1
+        # and starting ordinary cooldown), and ting2's join orientation arrives
+        # immediately while dm-two waits for cooldown (preserving the batching contract).
         self.proxy.clear_rules()
         hold_reconnect.set()
         _wait_until(
-            lambda: any("dm-two-after-restart" in m["body"] for m in spinor.snapshot())
-            and any("Welcome to Beta" in m["body"] for m in spinor.snapshot()),
+            lambda: any("Welcome to Beta" in m["body"] for m in spinor.snapshot()),
             timeout=10.0,
-            msg=f"missing suffix or new join: {spinor.snapshot()}",
+            msg="ting2 join orientation missing after lost-ack reconciliation",
+        )
+        _wait_until(
+            lambda: self.actor_delivered(iam) == 1,
+            timeout=5.0,
+            msg="durable actor cursor did not advance to 1 on reconciliation",
+        )
+        # Ordinary cooldown holds dm-two back immediately after first acceptance of dm-one.
+        self.assertFalse(
+            any("dm-two-after-restart" in m["body"] for m in spinor.snapshot()),
+            "dm-two bypassed ordinary cooldown after first durable confirmation",
+        )
+        # Once the controlled cooldown window elapses, dm-two delivers automatically.
+        _wait_until(
+            lambda: any("dm-two-after-restart" in m["body"] for m in spinor.snapshot()),
+            timeout=10.0,
+            msg="dm-two-after-restart not delivered after cooldown elapsed",
         )
         # Verify dm-one was handed off ONLY ONCE (never duplicated by re-offer!).
         dm1_hits = sum(1 for m in spinor.snapshot() if "dm-one-unacked" in m["body"])
         self.assertEqual(dm1_hits, 1, f"dm-one duplicated: {spinor.snapshot()}")
-        # Verify durable cursor advanced past dm-one and dm-two.
+        # Verify durable SQLite cursor advanced past dm-one and dm-two.
+        _wait_until(
+            lambda: self.actor_delivered(iam) == 2,
+            timeout=5.0,
+            msg="durable actor cursor did not advance to 2 after dm-two",
+        )
         status_after = self.cli("status", env=env)
         self.assertTrue(any(j["id"] == self.ting2 for j in status_after["joined"]))
         self.assertEqual(err.text(), baseline_err)
@@ -938,6 +1012,11 @@ class ConnectRestarts(unittest.TestCase):
         )
         dm3_hits = sum(1 for m in spinor2.snapshot() if "dm-three-committed" in m["body"])
         self.assertEqual(dm3_hits, 1, f"dm-three duplicated: {spinor2.snapshot()}")
+        _wait_until(
+            lambda: self.actor_delivered(iam2) == 2,
+            timeout=5.0,
+            msg="durable actor cursor did not advance to 2 in subcase B",
+        )
         self.assertEqual(err2.text(), baseline_err2)
         _stop(proc2)
 
@@ -1150,10 +1229,87 @@ class ConnectRestarts(unittest.TestCase):
         self.assertEqual(err_arch.text(), arch_err)
         _stop(p_arch)
 
+        # 7. Assignment-only workflow handoff and completion across restart with UNCHANGED joins
+        #    delivers live task deltas without repeating ting welcomes.
+        sp_wf = self.make_spinor("wf_delta")
+        iam_wf, env_wf = self.make_actor("wf_delta", tings=[self.ting1], spinor=sp_wf)
+        p_wf, err_wf = self.start_connector(
+            env_wf, test_timings={"TING_TEST_BACKOFF_MS": 50}
+        )
+        _wait_until(lambda: sp_wf.count() == 1)
+        wf_err = err_wf.text()
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b""}
+            if path.startswith("/v1/connect") or path.startswith("/v1/connection")
+            else None
+        )
+        self.restart_daemon(downtime=0.1)
+        wf = self.cli(
+            "workflow",
+            "create",
+            "/delta-task.md",
+            "--in",
+            self.ting1,
+            "--assign",
+            iam_wf,
+            env=self.sender_env,
+            data="Delta assignment",
+        )
+        self.proxy.clear_rules()
+        _wait_until(
+            lambda: any("/delta-task.md" in m["body"] for m in sp_wf.snapshot()[1:]),
+            timeout=10.0,
+            msg="assignment-only workflow delta not delivered across restart",
+        )
+        self.assertFalse(
+            any("Welcome to Alpha" in m["body"] for m in sp_wf.snapshot()[1:]),
+            "unchanged join welcome must not repeat on workflow delta",
+        )
+        self.assertEqual(err_wf.text(), wf_err)
+        # Complete the workflow across another restart (new lease starts without prior cooldown).
+        self.restart_daemon(downtime=0.1)
+        self.cli(
+            "workflow",
+            "update",
+            wf["id"],
+            "--state",
+            "completed",
+            "--in",
+            self.ting1,
+            env=self.sender_env,
+        )
+        _wait_until(
+            lambda: any("completed" in m["body"].lower() for m in sp_wf.snapshot()[2:]),
+            timeout=10.0,
+            msg="terminal workflow delta not delivered across restart",
+        )
+        self.assertEqual(err_wf.text(), wf_err)
+        _stop(p_wf)
+
+        # 8. Legacy client (no brief_resume) reconnecting against the new server works cleanly.
+        sp_noclient = self.make_spinor("nohint")
+        _, env_noclient = self.make_actor("nohint", tings=[self.ting1], spinor=sp_noclient)
+
+        def strip_req_resume(m, p, b):
+            return None
+
+        # Use direct HTTP via CLI status/connect: connect twice without brief_resume across restart.
+        self.proxy.strip_brief_resume = True
+        p_nh1, _ = self.start_connector(env_noclient, test_timings={"TING_TEST_BACKOFF_MS": 50})
+        _wait_until(lambda: sp_noclient.count() == 1)
+        _stop(p_nh1)
+        self.proxy.strip_brief_resume = False
+        self.restart_daemon(downtime=0.1)
+        p_nh2, _ = self.start_connector(env_noclient, test_timings={"TING_TEST_BACKOFF_MS": 50})
+        _wait_until(lambda: sp_noclient.count() == 2)
+        self.assertIn("Ting connected", sp_noclient.snapshot()[1]["body"])
+        _stop(p_nh2)
+
     def test_raw_stdout_bodies_restart_resilience(self):
         iam, env = self.make_actor("raw", tings=[self.ting1])
         proc, err = self.start_connector(
             env,
+            "--json",
             "--deliver",
             "stdout",
             "--bodies",
@@ -1164,8 +1320,11 @@ class ConnectRestarts(unittest.TestCase):
                 "TING_TEST_RENEW_MS": 150,
             },
         )
-        _wait_until(lambda: "Delivery     stdout" in err.text())
+        _wait_until(lambda: '"connected":true' in err.text() or '"connected": true' in err.text())
         baseline_err = err.text()
+        # Verify --json startup status on stderr is valid JSON without lease.
+        startup_obj = json.loads(baseline_err.strip().splitlines()[0])
+        self.assertNotIn("lease", startup_obj)
 
         # Fail the first inline body GET with 502 so client must retry instead of emitting body_error.
         body_failed = {"done": False}
@@ -1185,13 +1344,60 @@ class ConnectRestarts(unittest.TestCase):
         self.assertTrue(body_failed["done"])
         self.proxy.clear_rules()
 
-        # Short restart: silent stderr, no duplicate ordinal, next DM arrives in order.
-        self.restart_daemon(downtime=0.15)
-        self.send_dm(self.ting1, iam, "raw-two", body="body 2")
+        # Wait for row1's ack to commit before injecting ack loss on row2.
+        _wait_until(
+            lambda: self.actor_delivered(iam) == row1["ordinal"],
+            timeout=5.0,
+            msg="row1 ack did not commit before row2 fault injection",
+        )
+
+        # Force raw ack loss BEFORE daemon + restart + suffix DM: uncommitted page must
+        # NOT replay row2's ordinal on stdout, and durable cursor must advance through suffix.
+        raw_ack_dropped = threading.Event()
+        release_raw = threading.Event()
+
+        def drop_raw_ack(m, p, b):
+            if (
+                m == "POST"
+                and (
+                    p.startswith("/v1/connection/events")
+                    or p.startswith("/v1/connection/delivered")
+                )
+                and not raw_ack_dropped.is_set()
+            ):
+                raw_ack_dropped.set()
+                return {"kind": "drop_before"}
+            if (
+                raw_ack_dropped.is_set()
+                and not release_raw.is_set()
+                and (p.startswith("/v1/connect") or p.startswith("/v1/connection"))
+            ):
+                return {"kind": "status", "code": 502, "body": b""}
+            return None
+
+        self.proxy.add_rule(drop_raw_ack)
+        self.send_dm(self.ting1, iam, "raw-two-unacked", body="body 2")
         row2 = json.loads(_read_line(proc.stdout, timeout=10.0))
-        self.assertEqual(row2["tldr"], "raw-two")
+        self.assertEqual(row2["tldr"], "raw-two-unacked")
         self.assertEqual(row2["body"], "body 2")
         self.assertGreater(row2["ordinal"], row1["ordinal"])
+        _wait_until(raw_ack_dropped.is_set, timeout=5.0, msg="raw ack was not attempted")
+        # Daemon cursor is still at row1 before restart.
+        self.assertEqual(self.actor_delivered(iam), row1["ordinal"])
+        self.restart_daemon(downtime=0.15)
+        self.send_dm(self.ting1, iam, "raw-two-suffix", body="body 2b")
+        self.proxy.clear_rules()
+        release_raw.set()
+
+        row2b = json.loads(_read_line(proc.stdout, timeout=10.0))
+        self.assertEqual(row2b["tldr"], "raw-two-suffix", "raw-two must not be replayed on stdout")
+        self.assertEqual(row2b["body"], "body 2b")
+        self.assertGreater(row2b["ordinal"], row2["ordinal"])
+        _wait_until(
+            lambda: self.actor_delivered(iam) == row2b["ordinal"],
+            timeout=5.0,
+            msg="raw durable SQLite cursor did not advance past suffix",
+        )
         self.assertEqual(err.text(), baseline_err)
 
         # Long outage in stdout mode -> notice on stderr ONLY, nothing injected on stdout.
@@ -1309,6 +1515,40 @@ class ConnectRestarts(unittest.TestCase):
         self.assertIn("Outcome unknown", err_rep.text())
         self.assertIn("ting status", err_rep.text())
         self.proxy.clear_rules()
+
+        # 2b. Ambiguous initial `ting connect T...` replacement with forward-then-malformed-200
+        #     (missing lease) must also fail closed with Outcome unknown, single POST, and
+        #     persisted replacement visible in `ting status`.
+        iam_rep2, env_rep2 = self.make_actor("replace_malformed", tings=[self.ting1])
+        connect_calls2 = {"count": 0}
+
+        def forward_then_bad_200(m, p, b):
+            if m == "POST" and p.startswith("/v1/connect"):
+                connect_calls2["count"] += 1
+                return {
+                    "kind": "forward_then_status",
+                    "code": 200,
+                    "body": json.dumps({"actor_id": iam_rep2}),
+                }
+            return None
+
+        self.proxy.add_rule(forward_then_bad_200)
+        proc_rep2, err_rep2 = self.start_connector(
+            env_rep2,
+            self.ting2,
+            "--deliver",
+            "stdout",
+            test_timings={"TING_TEST_BACKOFF_MS": 30},
+        )
+        proc_rep2.wait(timeout=5.0)
+        self.assertNotEqual(proc_rep2.returncode, 0)
+        self.assertEqual(connect_calls2["count"], 1, "malformed 200 replacement must not be replayed")
+        self.assertIn("Outcome unknown", err_rep2.text())
+        self.assertIn("ting status", err_rep2.text())
+        self.assertIn("without a ting list", err_rep2.text())
+        self.proxy.clear_rules()
+        joined_ids = [j["id"] for j in self.cli("status", env=env_rep2)["joined"]]
+        self.assertEqual(joined_ids, [self.ting2], "server committed replacement before malformed 200")
 
         # 3. Fatal closed identity exits an established connector nonzero immediately.
         sp_close = self.make_spinor("closing")
@@ -1442,6 +1682,373 @@ class ConnectRestarts(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         self.proxy.release_hangs()
         self.proxy.clear_rules()
+
+        # 3. SIGTERM with blocked DELETE /v1/connection cleanup exits within bounded cleanup budget.
+        _, env3 = self.make_actor("sig_blocked_term", tings=[self.ting1])
+        delete_hanging = threading.Event()
+
+        def hang_delete(m, p, b):
+            if m == "DELETE" and p.startswith("/v1/connection"):
+                delete_hanging.set()
+                return {"kind": "hang", "seconds": 20.0}
+            return None
+
+        self.proxy.add_rule(hang_delete)
+        p3, err3 = self.start_connector(
+            env3,
+            "--deliver",
+            "stdout",
+            test_timings={"TING_TEST_CLEANUP_TIMEOUT_MS": 250},
+        )
+        _wait_until(lambda: "Delivery     stdout" in err3.text(), timeout=5.0)
+        t0 = time.monotonic()
+        p3.send_signal(signal.SIGTERM)
+        p3.wait(timeout=2.0)
+        self.assertTrue(delete_hanging.is_set(), "cleanup DELETE was not attempted")
+        self.assertLess(time.monotonic() - t0, 1.2)
+        self.assertEqual(p3.returncode, 0)
+        self.proxy.release_hangs()
+        self.proxy.clear_rules()
+
+        # 4. SIGINT with blocked cleanup ack skips the queued second cleanup op (DELETE) and exits promptly.
+        iam4, env4 = self.make_actor("sig_blocked_int", tings=[self.ting1])
+        ack_hang = threading.Event()
+        delete_seen = threading.Event()
+        ack_fail_once = {"done": False}
+
+        def hang_cleanup_ack(m, p, b):
+            if m == "POST" and p.startswith("/v1/connection/events"):
+                ack_fail_once["done"] = True
+                return {"kind": "status", "code": 502, "body": b""}
+            if m == "POST" and p.startswith("/v1/connection/delivered"):
+                ack_hang.set()
+                return {"kind": "hang", "seconds": 20.0}
+            if m == "DELETE" and p.startswith("/v1/connection"):
+                delete_seen.set()
+                return {"kind": "hang", "seconds": 20.0}
+            return None
+
+        self.proxy.add_rule(hang_cleanup_ack)
+        p4, err4 = self.start_connector(
+            env4,
+            "--deliver",
+            "stdout",
+            test_timings={"TING_TEST_CLEANUP_TIMEOUT_MS": 250, "TING_TEST_BACKOFF_MS": 500},
+        )
+        _wait_until(lambda: "Delivery     stdout" in err4.text(), timeout=5.0)
+        self.send_dm(self.ting1, iam4, "cleanup-pending-row")
+        row4 = json.loads(_read_line(p4.stdout, timeout=5.0))
+        self.assertEqual(row4["tldr"], "cleanup-pending-row")
+        _wait_until(lambda: ack_fail_once["done"], timeout=5.0)
+        t0 = time.monotonic()
+        p4.send_signal(signal.SIGINT)
+        p4.wait(timeout=2.0)
+        self.assertTrue(ack_hang.is_set(), "cleanup ack was not attempted")
+        self.assertFalse(delete_seen.is_set(), "must not queue DELETE after cleanup ack timed out")
+        self.assertLess(time.monotonic() - t0, 1.2)
+        self.assertEqual(p4.returncode, 0)
+        self.proxy.release_hangs()
+        self.proxy.clear_rules()
+
+    def test_keepalive_dropped_signed_get_rotates_nonce(self):
+        # B1 regression: keep-alive proxy forwards signed POST connect (200) and signed
+        # GET events (200), then drops the GET reply. Connector must NOT resend the same
+        # signed request (which triggers fatal 403 identity_proof); it must issue a fresh
+        # signed retry with a new Signature-Input nonce and stay alive and silent.
+        self.proxy.keep_alive = True
+        self.addCleanup(setattr, self.proxy, "keep_alive", False)
+
+        # Case 1: Raw stdout route (exact reviewer reproduction: connect + first events GET).
+        iam_raw, env_raw = self.make_actor("ka_raw", tings=[self.ting1])
+        raw_dropped = {"done": False}
+        raw_sig_start = len(self.proxy.sig_inputs)
+
+        def drop_first_raw_events(m, p, b):
+            if m == "GET" and p.startswith("/v1/connection/events") and not raw_dropped["done"]:
+                raw_dropped["done"] = True
+                return {"kind": "forward_then_drop"}
+            return None
+
+        self.proxy.add_rule(drop_first_raw_events)
+        p_raw, err_raw = self.start_connector(
+            env_raw, "--deliver", "stdout", test_timings={"TING_TEST_BACKOFF_MS": 40}
+        )
+        _wait_until(lambda: "Delivery     stdout" in err_raw.text(), timeout=5.0)
+        base_raw_err = err_raw.text()
+        self.send_dm(self.ting1, iam_raw, "keepalive-raw-dm")
+        row = json.loads(_read_line(p_raw.stdout, timeout=10.0))
+        self.assertEqual(row["tldr"], "keepalive-raw-dm")
+        self.assertTrue(raw_dropped["done"])
+        self.assertIsNone(p_raw.poll())
+        self.assertEqual(err_raw.text(), base_raw_err)
+        raw_event_sigs = [
+            sig
+            for m, p, sig in self.proxy.sig_inputs[raw_sig_start:]
+            if m == "GET" and p.startswith("/v1/connection/events")
+        ]
+        self.assertGreaterEqual(len(raw_event_sigs), 2)
+        self.assertNotEqual(
+            raw_event_sigs[0],
+            raw_event_sigs[1],
+            "retry of dropped signed GET reused Signature-Input nonce!",
+        )
+        _stop(p_raw)
+        self.proxy.clear_rules()
+
+        # Case 2: Native Spinor route.
+        sp = self.make_spinor("ka_native")
+        iam_nat, env_nat = self.make_actor("ka_native", tings=[self.ting1], spinor=sp)
+        p_nat, err_nat = self.start_connector(
+            env_nat, test_timings={"TING_TEST_BACKOFF_MS": 40}
+        )
+        _wait_until(lambda: sp.count() == 1, timeout=5.0)
+        base_nat_err = err_nat.text()
+        nat_dropped = {"done": False}
+        nat_sig_start = len(self.proxy.sig_inputs)
+
+        def drop_dm_events(m, p, b):
+            if m == "GET" and p.startswith("/v1/connection/events") and not nat_dropped["done"]:
+                nat_dropped["done"] = True
+                return {"kind": "forward_then_drop"}
+            return None
+
+        self.proxy.add_rule(drop_dm_events)
+        _wait_until(
+            lambda: nat_dropped["done"],
+            timeout=5.0,
+            msg="keep-alive native GET was not intercepted",
+        )
+        self.send_dm(self.ting1, iam_nat, "keepalive-native-dm")
+        _wait_until(
+            lambda: any("keepalive-native-dm" in m["body"] for m in sp.snapshot()),
+            timeout=10.0,
+            msg="native DM lost after keep-alive drop",
+        )
+        self.assertEqual(
+            sum(1 for m in sp.snapshot() if "keepalive-native-dm" in m["body"]), 1
+        )
+        self.assertIsNone(p_nat.poll())
+        self.assertEqual(err_nat.text(), base_nat_err)
+        nat_event_sigs = [
+            sig
+            for m, p, sig in self.proxy.sig_inputs[nat_sig_start:]
+            if m == "GET" and p.startswith("/v1/connection/events")
+        ]
+        self.assertGreaterEqual(len(nat_event_sigs), 2)
+        self.assertNotEqual(nat_event_sigs[0], nat_event_sigs[1])
+        _stop(p_nat)
+        self.proxy.clear_rules()
+
+    def test_malformed_success_shapes_fail_closed_both_routes(self):
+        # B2 regression: 200 responses with wrong JSON shapes must fail closed with
+        # method/route diagnostics, never clear handoff proof or duplicate handoffs.
+
+        # 1. Native false ack (`200 null` without forwarding to daemon) -> fatal error,
+        #    no duplicate harness call, durable cursor stays 0.
+        sp1 = self.make_spinor("badack_nat")
+        iam1, env1 = self.make_actor("badack_nat", tings=[self.ting1], spinor=sp1)
+        p1, err1 = self.start_connector(env1, test_timings={"TING_TEST_BACKOFF_MS": 40})
+        _wait_until(lambda: sp1.count() == 1, timeout=5.0)
+        self.proxy.add_rule(
+            lambda m, p, b: {"kind": "status", "code": 200, "body": b"null"}
+            if m == "POST" and p.startswith("/v1/connection/delivered")
+            else None
+        )
+        self.send_dm(self.ting1, iam1, "false-ack-native-dm")
+        p1.wait(timeout=5.0)
+        err1_text = err1.join()
+        self.assertNotEqual(p1.returncode, 0)
+        self.assertIn("POST /v1/connection/delivered", err1_text)
+        self.assertEqual(
+            sum(1 for m in sp1.snapshot() if "false-ack-native-dm" in m["body"]), 1
+        )
+        self.assertEqual(self.actor_delivered(iam1), 0)
+        self.proxy.clear_rules()
+
+        # 2. Native malformed events object (missing `text`) -> immediate fatal error,
+        #    no adapter retry loop, zero harness calls.
+        sp2 = self.make_spinor("badpage_nat")
+        _, env2 = self.make_actor("badpage_nat", tings=[self.ting1], spinor=sp2)
+        self.proxy.add_rule(
+            lambda m, p, b: {
+                "kind": "status",
+                "code": 200,
+                "body": b'{"id":"msg_bad"}',
+            }
+            if m == "GET" and p.startswith("/v1/connection/events")
+            else None
+        )
+        p2, err2 = self.start_connector(env2, test_timings={"TING_TEST_BACKOFF_MS": 40})
+        p2.wait(timeout=5.0)
+        err2_text = err2.join()
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertIn("GET /v1/connection/events", err2_text)
+        self.assertNotIn("delivery failed", err2_text)
+        self.assertEqual(sp2.count(), 0)
+        self.proxy.clear_rules()
+
+        # 3. Raw malformed page (`events: [], next: 5`) -> immediate fatal error,
+        #    zero stdout output, zero delivered calls.
+        _, env3 = self.make_actor("badpage_raw", tings=[self.ting1])
+        delivered_seen = {"count": 0}
+
+        def bad_raw_page(m, p, b):
+            if m == "POST" and p.startswith("/v1/connection/delivered"):
+                delivered_seen["count"] += 1
+            if m == "GET" and p.startswith("/v1/connection/events"):
+                return {"kind": "status", "code": 200, "body": b'{"events":[],"next":5}'}
+            return None
+
+        self.proxy.add_rule(bad_raw_page)
+        p3, err3 = self.start_connector(env3, "--deliver", "stdout")
+        p3.wait(timeout=5.0)
+        err3_text = err3.join()
+        out3 = p3.stdout.read()
+        self.assertNotEqual(p3.returncode, 0)
+        self.assertIn("GET /v1/connection/events", err3_text)
+        self.assertEqual(out3, b"")
+        self.assertEqual(delivered_seen["count"], 0)
+        self.proxy.clear_rules()
+
+        # 4. Raw false ack (`POST /v1/connection/events` returns bogus object instead of valid page/null)
+        #    -> fatal error, single output, durable cursor stays 0.
+        iam4, env4 = self.make_actor("badack_raw", tings=[self.ting1])
+        p4, err4 = self.start_connector(env4, "--deliver", "stdout")
+        _wait_until(lambda: "Delivery     stdout" in err4.text(), timeout=5.0)
+        self.proxy.add_rule(
+            lambda m, p, b: {"kind": "status", "code": 200, "body": b'{"delivered":0}'}
+            if m == "POST" and p.startswith("/v1/connection/events")
+            else None
+        )
+        self.send_dm(self.ting1, iam4, "false-ack-raw-dm")
+        row4 = json.loads(_read_line(p4.stdout, timeout=5.0))
+        self.assertEqual(row4["tldr"], "false-ack-raw-dm")
+        p4.wait(timeout=5.0)
+        err4_text = err4.join()
+        self.assertNotEqual(p4.returncode, 0)
+        self.assertIn("POST /v1/connection/events", err4_text)
+        self.assertEqual(self.actor_delivered(iam4), 0)
+        self.proxy.clear_rules()
+
+    def test_delayed_pre_boundary_failure_probes_before_notice(self):
+        # B3 regression: a single pre-boundary request delayed past the outage threshold
+        # must NOT announce unreachable; it must execute a fresh probe first and stay
+        # silent if healthy. A fresh post-boundary failure then announces unreachable.
+        sp = self.make_spinor("straddle")
+        iam, env = self.make_actor("straddle", tings=[self.ting1], spinor=sp)
+        p, err = self.start_connector(
+            env,
+            test_timings={
+                "TING_TEST_OUTAGE_MS": 220,
+                "TING_TEST_BACKOFF_MS": 40,
+                "TING_TEST_PROBATION_MS": 150,
+                "TING_TEST_RENEW_MS": 100,
+            },
+        )
+        _wait_until(lambda: sp.count() == 1, timeout=5.0)
+        base_err = err.text()
+
+        delayed_once = threading.Event()
+
+        def single_delayed_502(m, p, b):
+            if m == "GET" and p.startswith("/v1/connection/events") and not delayed_once.is_set():
+                delayed_once.set()
+                return {"kind": "status", "code": 502, "body": b"", "delay": 0.35}
+            return None
+
+        self.proxy.add_rule(single_delayed_502)
+        _wait_until(delayed_once.is_set, timeout=5.0)
+        time.sleep(0.75)
+        # Fresh post-boundary probe succeeded -> silent recovery, zero unreachable notices!
+        self.assertEqual(err.text(), base_err)
+        self.assertFalse(any("Ting unreachable" in m["body"] for m in sp.snapshot()))
+        self.proxy.clear_rules()
+
+        # Verify connector is still healthy by delivering a DM.
+        self.send_dm(self.ting1, iam, "post-straddle-dm")
+        _wait_until(
+            lambda: any("post-straddle-dm" in m["body"] for m in sp.snapshot()),
+            timeout=5.0,
+        )
+
+        # Now inject a genuine sustained outage -> fresh post-boundary failure DOES announce.
+        self.proxy.add_rule(lambda m, p, b: {"kind": "status", "code": 502, "body": b""})
+        _wait_until(lambda: "Ting unreachable for 2 minutes" in err.text(), timeout=5.0)
+        _wait_until(
+            lambda: any("Ting unreachable for 2 minutes" in m["body"] for m in sp.snapshot()),
+            timeout=5.0,
+        )
+        self.proxy.clear_rules()
+        _stop(p)
+
+    def test_repeated_stale_acks_backoff_announce_and_recover(self):
+        # B4 regression: forced `409 stale_lease` on every ack while connect/events succeed
+        # must NOT spin tight reconnect storms; it must back off, trip the outage notice,
+        # and recover cleanly once unstuck with zero duplicate handoffs and one notice pair.
+        sp = self.make_spinor("staleack")
+        iam, env = self.make_actor("staleack", tings=[self.ting1], spinor=sp)
+        p, err = self.start_connector(
+            env,
+            test_timings={
+                "TING_TEST_OUTAGE_MS": 450,
+                "TING_TEST_BACKOFF_MS": 70,
+                "TING_TEST_MAX_BACKOFF_MS": 140,
+                "TING_TEST_PROBATION_MS": 220,
+                "TING_TEST_RENEW_MS": 100,
+            },
+        )
+        _wait_until(lambda: sp.count() == 1, timeout=5.0)
+
+        stale_body = json.dumps(
+            {"error": "stale_lease", "message": "Connection was replaced or expired"}
+        ).encode()
+        connects_during_flap = {"count": 0}
+
+        def force_stale_acks(m, path, b):
+            if m == "POST" and (path == "/v1/connect" or path.startswith("/v1/connect?")):
+                connects_during_flap["count"] += 1
+                return None
+            if m == "POST" and path.startswith("/v1/connection/delivered"):
+                return {"kind": "status", "code": 409, "body": stale_body}
+            return None
+
+        self.proxy.add_rule(force_stale_acks)
+        self.send_dm(self.ting1, iam, "stale-ack-single-handoff")
+        _wait_until(lambda: "Ting unreachable for 2 minutes" in err.text(), timeout=5.0)
+        _wait_until(
+            lambda: any("Ting unreachable for 2 minutes" in m["body"] for m in sp.snapshot()),
+            timeout=5.0,
+        )
+        # Backoff prevented a tight reconnect storm (previous bug did ~25 leases in 97ms).
+        self.assertLess(
+            connects_during_flap["count"],
+            20,
+            f"reconnect storm on repeated stale acks: {connects_during_flap['count']} connects",
+        )
+
+        # Unstick acks -> connector reconciles, recovers after probation, and emits one reconnected notice.
+        self.proxy.clear_rules()
+        _wait_until(lambda: "Ting reconnected." in err.text(), timeout=5.0)
+        _wait_until(
+            lambda: any("Ting reconnected." in m["body"] for m in sp.snapshot()),
+            timeout=5.0,
+        )
+        _wait_until(
+            lambda: self.actor_delivered(iam) == 1,
+            timeout=5.0,
+            msg="durable actor cursor did not advance after stale-ack recovery",
+        )
+        msgs = [m["body"] for m in sp.snapshot()]
+        self.assertEqual(
+            sum(1 for b in msgs if "stale-ack-single-handoff" in b),
+            1,
+            f"DM duplicated during stale-ack flap: {msgs}",
+        )
+        self.assertEqual(sum(1 for b in msgs if "Ting unreachable" in b), 1)
+        self.assertEqual(sum(1 for b in msgs if "Ting reconnected." in b), 1)
+        self.assertEqual(err.text().count("Ting unreachable"), 1)
+        self.assertEqual(err.text().count("Ting reconnected."), 1)
+        _stop(p)
 
 
 if __name__ == "__main__":

@@ -67,10 +67,18 @@ Delivery advances automatically in feed order across all tings. If a
 handoff fails, the connector retries before sending later events. A running
 connector silently rides out short daemon restarts and transient proxy errors
 for up to two minutes without repeating startup output or connection briefs;
-after two minutes unreachable it posts one status notice and keeps retrying
-until reconnected. Fatal auth or identity errors exit immediately. Reconnect
-to resume after a process crash. A crash can repeat a notice. Deduplicate by
-feed ordinal. A crash can leave the connector lease live for 45 seconds.
+after two minutes unreachable on a fresh probe it posts one unreachable notice
+(on stderr, plus one best-effort inbox notice on persistent native routes;
+stdout and private OpenCode stay stderr-only) and keeps retrying, emitting one
+`Ting reconnected.` notice after ten seconds of healthy service. Upgrade
+`tingd` before clients for full silent native continuation; a legacy server
+falls back to a standard reconnect brief. If an initial `ting connect T…`
+replacement fails ambiguously after sending, it stops with `Outcome unknown`
+rather than replaying the destructive join-set replacement; check `ting status`
+and resume without a ting list if the joins already applied. Fatal auth or
+identity errors exit immediately. Reconnect to resume after a process crash.
+A crash can repeat a notice. Deduplicate by feed ordinal. A crash can leave
+the connector lease live for 45 seconds.
 
 Use `ting read REF` or `ting feed show 42` for the body and routing details. See
 `ting skill feed` for polling with your own position.
