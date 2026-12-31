@@ -3146,14 +3146,15 @@ class CommandRetries(unittest.TestCase):
                 self.assertEqual(matching[0]["body"].decode(), stdin)
 
     def test_signals_during_backoff_and_stdin_cp_interruption(self):
-        # 1. SIGTERM during backoff sleep (Retry-After: 30) exits promptly with no second request.
+        # 1. SIGTERM during backoff sleep (Retry-After: 3, strictly below 8s budget)
+        # genuinely interrupts the sleeping process with no second request.
         self._reset_proxy()
         self.proxy.add_rule(
             lambda m, path, b: {
                 "kind": "status",
                 "code": 503,
                 "body": b"",
-                "headers": {"Retry-After": "30"},
+                "headers": {"Retry-After": "3"},
             }
             if m == "GET" and path.startswith("/v1/tings")
             else None
@@ -3171,13 +3172,17 @@ class CommandRetries(unittest.TestCase):
             timeout=5.0,
             msg="first GET /v1/tings did not arrive",
         )
-        time.sleep(0.1)
+        time.sleep(0.15)
+        self.assertIsNone(proc.poll(), "process should still be sleeping in backoff before SIGTERM")
         t0 = time.monotonic()
         proc.terminate()
         out, _ = proc.communicate(timeout=3.0)
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 2.0)
-        self.assertNotEqual(proc.returncode, 0)
+        if os.name == "posix":
+            self.assertEqual(proc.returncode, -signal.SIGTERM)
+        else:
+            self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(out, "")
         time.sleep(0.15)
         with self.proxy._lock:
@@ -3199,6 +3204,427 @@ class CommandRetries(unittest.TestCase):
         cp_proc.terminate()
         cp_proc.communicate(timeout=3.0)
         self.assertNotEqual(cp_proc.returncode, 0)
+
+    def test_first_200_invalid_shape_and_valid_receiptless_noops(self):
+        # 1. Exhaust a send on 502 to create a draft, then replay with proxy returning
+        # 200 {"error":"upstream unavailable"} without forwarding: must exit nonzero,
+        # print empty stdout, keep the draft intact, make only 1 POST, and NOT leak
+        # the raw proxy error message.
+        self._reset_proxy()
+        fast_env = dict(self.env_a, TING_TEST_ONE_SHOT_BUDGET_MS="500")
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b""}
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/messages"
+            else None
+        )
+        p = self.cli(
+            "--json",
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "b1-send",
+            "--request-id",
+            "b1-key-1",
+            env=fast_env,
+            stdin="draft-must-survive",
+            expect_error="Outcome unknown",
+        )
+        self.assertEqual(p.stdout, "")
+        self.assertIn(f"--in {self.ting1}", p.stderr)
+        self.assertIn("--request-id b1-key-1", p.stderr)
+        drafts_dir = Path(self.env_a["TING_CONFIG_DIR"]) / "drafts"
+        self.assertEqual(len(list(drafts_dir.iterdir())), 1)
+
+        # Replay against a proxy returning 200 error envelope on the first attempt.
+        self._reset_proxy()
+        self.proxy.add_rule(
+            lambda m, path, b: {
+                "kind": "status",
+                "code": 200,
+                "body": b'{"error":"upstream unavailable"}',
+                "headers": {"Content-Type": "application/json"},
+            }
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/messages"
+            else None
+        )
+        p = self.cli(
+            "--json",
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "b1-send",
+            "--request-id",
+            "b1-key-1",
+            env=self.env_a,
+            expect_error="Outcome unknown",
+        )
+        self.assertEqual(p.stdout, "")
+        self.assertNotIn("upstream unavailable", p.stderr)
+        self.assertEqual(len(list(drafts_dir.iterdir())), 1, "draft must NOT be deleted on invalid 200")
+        with self.proxy._lock:
+            msg_posts = [
+                r for r in self.proxy.captured_requests
+                if r["method"] == "POST" and r["path"] == f"/v1/tings/{self.ting1}/messages"
+            ]
+        self.assertEqual(len(msg_posts), 1, "invalid 200 must be terminal (no extra write)")
+
+        # Clear proxy and recover cleanly with the preserved draft.
+        self._reset_proxy()
+        receipt = self.cli(
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "b1-send",
+            "--request-id",
+            "b1-key-1",
+            env=self.env_a,
+            json_out=True,
+        )
+        self.assertTrue(receipt.get("commit"))
+        self.assertEqual(len(list(drafts_dir.iterdir())), 0)
+        msgs = self.cli("messages", "--in", self.ting1, "--bodies", env=self.env_a, json_out=True)["items"]
+        self.assertEqual([m["body"] for m in msgs if m["tldr"] == "b1-send"], ["draft-must-survive"])
+
+        # 2. First-attempt 200 {} rejected with Outcome unknown & 1 write across other mutations.
+        upload_src = Path(self.tmp) / "b1-upload.bin"
+        upload_src.write_bytes(b"hello-b1-upload")
+        ting_arch = self.cli(
+            "create", "--title", "Arch200", "--welcome", "w", env=self.user_base_env, json_out=True
+        )["id"]
+        tok_rev = self.cli("token", "mint", "--label", "rev200", env=self.admin_env, json_out=True)["id"]
+        cases = [
+            (
+                "exec",
+                ["--json", "exec", "--in", self.ting1, "--request-id", "b1-exec-1", "echo hi >/b1.txt"],
+                self.env_a,
+                lambda m, p: m == "POST" and p == f"/v1/tings/{self.ting1}/exec",
+            ),
+            (
+                "cp commit",
+                ["--json", "cp", str(upload_src), f"{self.ting1}:/b1-upload.bin"],
+                self.env_a,
+                lambda m, p: m == "POST" and p.endswith("/commit"),
+            ),
+            (
+                "create",
+                ["--json", "create", "--title", "Bad200", "--welcome", "w"],
+                self.user_base_env,
+                lambda m, p: m == "POST" and p == "/v1/tings",
+            ),
+            (
+                "archive",
+                ["--json", "archive", ting_arch],
+                self.user_base_env,
+                lambda m, p: m == "POST" and p == f"/v1/tings/{ting_arch}/archive",
+            ),
+            (
+                "token revoke",
+                ["--json", "token", "revoke", tok_rev],
+                self.admin_env,
+                lambda m, p: m == "DELETE" and p == f"/v1/admin/tokens/{tok_rev}",
+            ),
+        ]
+        for label, args, env, pred in cases:
+            self._reset_proxy()
+            self.proxy.add_rule(
+                lambda m, path, b, pr=pred: {
+                    "kind": "status",
+                    "code": 200,
+                    "body": b"{}",
+                    "headers": {"Content-Type": "application/json"},
+                }
+                if pr(m, path)
+                else None
+            )
+            p = self.cli(*args, env=env, expect_error="Outcome unknown")
+            self.assertEqual(p.stdout, "", f"{label}: must not print invalid 200 body")
+            with self.proxy._lock:
+                hits = [r for r in self.proxy.captured_requests if pred(r["method"], r["path"])]
+            self.assertEqual(len(hits), 1, f"{label}: invalid 200 must make 1 attempt, saw {len(hits)}")
+
+        # 3. Clean first-attempt valid receiptless responses (no-ops and nonzero shell exit) succeed.
+        self._reset_proxy()
+        noop_exec = self.cli("exec", "--in", self.ting1, "echo clean-noop", env=self.env_a)
+        self.assertEqual(noop_exec.stdout, "clean-noop\n")
+        fail_exec = subprocess.run(
+            [BIN / "ting", "exec", "--in", self.ting1, "echo bad; exit 7"],
+            env=self.env_a,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(fail_exec.returncode, 7)
+        self.assertEqual(fail_exec.stdout, "bad\n")
+        self.cli("exec", "--in", self.ting1, "echo x >/noop-meta.md", env=self.env_a)
+        self.cli("meta", f"{self.ting1}:/noop-meta.md", "--set", "k=v", env=self.env_a, json_out=True)
+        # Second identical meta --set is a receiptless server no-op and must still succeed.
+        same_meta = self.cli(
+            "meta", f"{self.ting1}:/noop-meta.md", "--set", "k=v", env=self.env_a, json_out=True
+        )
+        self.assertEqual(same_meta["path"], "/noop-meta.md")
+        # Second identical subscribe is a receiptless server no-op and must still succeed.
+        sub1 = self.cli("feed", "subscribe", "/noop-meta.md", "--in", self.ting1, env=self.env_a, json_out=True)
+        sub2 = self.cli("feed", "subscribe", "/noop-meta.md", "--in", self.ting1, env=self.env_a, json_out=True)
+        self.assertEqual(sub1["id"], sub2["id"])
+
+    def test_ambiguous_send_and_exec_scope_pinning_and_draft_isolation(self):
+        # Create a second ting B where recipient B is also joined.
+        ting2 = self.cli(
+            "create", "--title", "Secondary", "--welcome", "Welcome B", env=self.user_base_env, json_out=True
+        )["id"]
+        self.cli("join", ting2, env=self.env_b, json_out=True)
+
+        # Actor A is currently joined ONLY to ting1. Send an implicit DM (no --in),
+        # forward the first POST to tingd (so ting1 commits it), then force 502s until
+        # budget exhausts so the CLI prints Outcome unknown + saves the private draft.
+        forwarded = {"done": False}
+
+        def lose_then_502(m, path, b):
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/messages":
+                if not forwarded["done"]:
+                    forwarded["done"] = True
+                    return {"kind": "forward_then_status", "code": 502, "body": b""}
+                return {"kind": "status", "code": 502, "body": b""}
+            return None
+
+        self._reset_proxy()
+        self.proxy.add_rule(lose_then_502)
+        fast_env = dict(self.env_a, TING_TEST_ONE_SHOT_BUDGET_MS="500")
+        p = self.cli(
+            "send",
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--request-id",
+            "scope-pin-1",
+            env=fast_env,
+            stdin="top-secret-for-ting1-only",
+            expect_error="Outcome unknown",
+        )
+        self.assertIn(f"--in {self.ting1}", p.stderr)
+        self.assertIn("--request-id scope-pin-1", p.stderr)
+
+        # Switch actor A's sole joined ting from ting1 to ting2!
+        self._reset_proxy()
+        self.cli("leave", self.ting1, env=self.env_a, json_out=True)
+        self.cli("join", ting2, env=self.env_a, json_out=True)
+
+        # Rerunning the implicit command with the same --request-id (no --in, no body)
+        # MUST refuse locally before making any POST /messages to ting2!
+        self._reset_proxy()
+        refused = self.cli(
+            "send",
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--request-id",
+            "scope-pin-1",
+            env=self.env_a,
+            expect_error=self.ting1,
+        )
+        self.assertIn("Refusing to reuse", refused.stderr)
+        with self.proxy._lock:
+            posts_to_t2 = [
+                r for r in self.proxy.captured_requests
+                if r["method"] == "POST" and r["path"] == f"/v1/tings/{ting2}/messages"
+            ]
+        self.assertEqual(len(posts_to_t2), 0, "must not POST ambiguous draft to another ting")
+
+        # Even passing explicit --in ting2 with a new --body refuses reusing an ambiguous key.
+        self._reset_proxy()
+        self.cli(
+            "send",
+            "--in",
+            ting2,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--body",
+            "override",
+            "--request-id",
+            "scope-pin-1",
+            env=self.env_a,
+            expect_error="Refusing to reuse",
+        )
+        msgs_t2 = self.cli("messages", "--in", ting2, "--bodies", env=self.env_b, json_out=True)["items"]
+        self.assertEqual([m for m in msgs_t2 if m["tldr"] == "private-dm"], [])
+
+        # Rejoin ting1 and follow the pinned guidance `--in <ting1> --request-id scope-pin-1`
+        # without supplying stdin/body: recovers the original receipt with 1 copy in ting1, 0 in ting2.
+        self.cli("join", self.ting1, env=self.env_a, json_out=True)
+        recovered = self.cli(
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--request-id",
+            "scope-pin-1",
+            env=self.env_a,
+            json_out=True,
+        )
+        self.assertTrue(recovered.get("commit"))
+        msgs_t1 = self.cli("messages", "--in", self.ting1, "--bodies", env=self.env_b, json_out=True)["items"]
+        matching_t1 = [m for m in msgs_t1 if m["tldr"] == "private-dm"]
+        self.assertEqual(len(matching_t1), 1)
+        self.assertEqual(matching_t1[0]["body"], "top-secret-for-ting1-only")
+
+        # Implicit exec ambiguous guidance also includes the resolved `--in <ting>`.
+        self.cli("leave", ting2, env=self.env_a, json_out=True)
+        self._reset_proxy()
+        self.proxy.add_rule(
+            lambda m, path, b: {"kind": "status", "code": 502, "body": b""}
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/exec"
+            else None
+        )
+        p_exec = self.cli(
+            "exec",
+            "--request-id",
+            "exec-pin-1",
+            "echo x >/exec-pin.txt",
+            env=fast_env,
+            expect_error="Outcome unknown",
+        )
+        self.assertIn(f"--in {self.ting1}", p_exec.stderr)
+        self.assertIn("--request-id exec-pin-1", p_exec.stderr)
+
+    def test_status_rejects_malformed_200_and_proxy_4xx_envelopes(self):
+        # Real /v1/tings probe succeeds, while proxy overrides /v1/status with
+        # bogus 200 or non-identity 4xx error envelopes. None may exit 0 or print
+        # token.valid: true / empty {}.
+        bad_responses = [
+            ("200 empty", 200, b"{}"),
+            ("200 error envelope", 200, b'{"error":"upstream"}'),
+            ("404 unknown route", 404, b'{"error":"not_found","message":"unknown route"}'),
+            ("403 proxy denied", 403, b'{"error":"access_denied","message":"proxy denied"}'),
+        ]
+        for label, code, body in bad_responses:
+            self._reset_proxy()
+            self.proxy.add_rule(
+                lambda m, path, b, c=code, raw=body: {
+                    "kind": "status",
+                    "code": c,
+                    "body": raw,
+                    "headers": {"Content-Type": "application/json"},
+                }
+                if m == "GET" and path.startswith("/v1/status")
+                else None
+            )
+            p = self.cli("--json", "status", env=self.env_a, expect_error="/v1/status")
+            self.assertEqual(p.stdout, "", f"{label}: must not emit misleading JSON stdout")
+
+    def test_automation_test_apply_post_commit_401_warns_without_hiding_auth_error(self):
+        # Install a real automation that writes /auto-applied.txt, enable it, then
+        # forward `automation test --apply` to tingd and override the response with
+        # 401 (simulating post-commit access recheck failure): must make 1 POST (no
+        # retry), preserve the 401 auth error, warn the caller to inspect runs after
+        # restoring access, and confirm the server really committed the run.
+        self._reset_proxy()
+        script = (
+            "mkdir -p /.config/scripts/automations\n"
+            "cat <<'EOF' > /.config/scripts/automations/demo.py\n"
+            '"""Record test apply."""\n'
+            "from pathlib import Path\n"
+            "from ting import subscribe\n"
+            '@subscribe("/trigger.txt", events="resource")\n'
+            "def on_change(event):\n"
+            '    Path("/auto-applied.txt").write_text("applied\\n")\n'
+            "EOF\n"
+            "echo go > /trigger.txt\n"
+        )
+        self.cli("exec", "--in", self.ting1, env=self.env_a, stdin=script)
+        self.cli(
+            "automation",
+            "enable",
+            "demo",
+            "--allow",
+            "resource.write",
+            "--in",
+            self.ting1,
+            env=self.env_a,
+            json_out=True,
+        )
+        status = self.cli("automation", "status", "--in", self.ting1, env=self.env_a, json_out=True)
+        ev_seq = str(status["head"])
+
+        self._reset_proxy()
+        self.proxy.add_rule(
+            lambda m, path, b: {
+                "kind": "forward_then_status",
+                "code": 401,
+                "body": b'{"error":"unauthorized","message":"token revoked"}',
+                "headers": {"Content-Type": "application/json"},
+            }
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/automation"
+            else None
+        )
+        p = self.cli(
+            "automation",
+            "test",
+            "demo",
+            "--event",
+            ev_seq,
+            "--apply",
+            "--in",
+            self.ting1,
+            env=self.env_a,
+            expect_error="token revoked",
+        )
+        self.assertIn("may already have run and committed handler effects", p.stderr)
+        self.assertIn(f"ting automation runs --in {self.ting1}", p.stderr)
+        with self.proxy._lock:
+            posts = [
+                r for r in self.proxy.captured_requests
+                if r["method"] == "POST" and r["path"] == f"/v1/tings/{self.ting1}/automation"
+            ]
+        self.assertEqual(len(posts), 1, "401 must never retry")
+
+        # Verify the server actually recorded the run and committed /auto-applied.txt.
+        self._reset_proxy()
+        runs = self.cli("automation", "runs", "--in", self.ting1, env=self.env_a, json_out=True)["items"]
+        self.assertTrue(any(r.get("name") == "demo" and r.get("status") == "succeeded" for r in runs))
+        content = self.cli("exec", "--read-only", "--in", self.ting1, "cat /auto-applied.txt", env=self.env_a)
+        self.assertEqual(content.stdout, "applied\n")
+
+        # Definite 400 validation error must NOT carry the post-commit auth warning.
+        self._reset_proxy()
+        self.proxy.add_rule(
+            lambda m, path, b: {
+                "kind": "status",
+                "code": 400,
+                "body": b'{"error":"invalid_input","message":"bad event"}',
+                "headers": {"Content-Type": "application/json"},
+            }
+            if m == "POST" and path == f"/v1/tings/{self.ting1}/automation"
+            else None
+        )
+        p400 = self.cli(
+            "automation",
+            "test",
+            "demo",
+            "--event",
+            "1",
+            "--apply",
+            "--in",
+            self.ting1,
+            env=self.env_a,
+            expect_error="bad event",
+        )
+        self.assertNotIn("may already have run", p400.stderr)
 
 
 if __name__ == "__main__":

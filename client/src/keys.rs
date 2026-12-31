@@ -63,9 +63,23 @@ fn expired(path: &std::path::Path) -> bool {
         .and_then(|t| t.elapsed().ok())
         .is_none_or(|age| age.as_secs() > DRAFT_DAYS * 86400)
 }
-/// Keep the body of a failed send for this server and sender so a retry with its
-/// request ID can reuse it. Returns whether the draft was written completely.
-pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub body: Option<String>,
+    pub ting: Option<String>,
+    pub ambiguous: bool,
+}
+
+/// Keep the body and target scope of a failed send for this server and sender so
+/// a retry with its request ID can reuse it safely without redirecting to another
+/// ting. Returns whether the draft was written completely.
+pub fn save_draft(
+    scope: &str,
+    key: &str,
+    body: Option<&str>,
+    ting: Option<&str>,
+    ambiguous: bool,
+) -> bool {
     let Some(path) = draft_path(scope, key) else {
         return false;
     };
@@ -78,9 +92,16 @@ pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
             let _ = fs::remove_file(entry.path());
         }
     }
+    let payload = json!({
+        "ting_draft_v1": true,
+        "body": body,
+        "ting": ting,
+        "ambiguous": ambiguous,
+    })
+    .to_string();
     let temp = dir.join(format!(
         ".tmp-{}",
-        hash(&format!("{scope}{key}{}", now_ms()))
+        hash(&format!("{scope}{key}{}{}", now_ms(), crate::key()))
     ));
     let written = (|| -> std::io::Result<()> {
         #[cfg(unix)]
@@ -95,7 +116,7 @@ pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
         };
         #[cfg(not(unix))]
         let mut f = fs::File::create_new(&temp)?;
-        f.write_all(body.as_bytes())?;
+        f.write_all(payload.as_bytes())?;
         f.sync_all()?;
         fs::rename(&temp, &path)
     })();
@@ -103,15 +124,30 @@ pub fn save_draft(scope: &str, key: &str, body: &str) -> bool {
         let _ = fs::remove_file(&temp);
         return false;
     }
-    fs::read_to_string(&path).is_ok_and(|saved| saved == body)
+    fs::read_to_string(&path).is_ok_and(|saved| saved == payload)
 }
-pub fn load_draft(scope: &str, key: &str) -> Option<String> {
+pub fn load_draft(scope: &str, key: &str) -> Option<Draft> {
     let path = draft_path(scope, key)?;
     if expired(&path) {
         let _ = fs::remove_file(&path);
         return None;
     }
-    fs::read_to_string(path).ok()
+    let raw = fs::read_to_string(path).ok()?;
+    if let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && v.is_object()
+        && v["ting_draft_v1"] == true
+    {
+        return Some(Draft {
+            body: v["body"].as_str().map(str::to_owned),
+            ting: v["ting"].as_str().map(str::to_owned),
+            ambiguous: v["ambiguous"].as_bool().unwrap_or(false),
+        });
+    }
+    Some(Draft {
+        body: Some(raw),
+        ting: None,
+        ambiguous: false,
+    })
 }
 pub fn remove_draft(scope: &str, key: &str) {
     if let Some(path) = draft_path(scope, key) {

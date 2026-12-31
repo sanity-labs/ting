@@ -13,7 +13,8 @@ pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool)
             other => {
                 let body = json!(action).to_string();
                 let op_name = automation_op_name(&action);
-                c.call_write(
+                let validate_shape = |v: &Value| retry::require_automation_write_result(&action, v);
+                let res = c.call_write(
                     "POST",
                     &endpoint,
                     Some(&body),
@@ -21,8 +22,23 @@ pub fn run(c: &Client, ting: Option<String>, mut action: Automation, json: bool)
                     other,
                     op_name,
                     "Check with ting automation status, list, or runs before applying again.",
-                    None,
-                )?
+                    retry::ResponseValidation::always(&validate_shape),
+                );
+                match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if matches!(action, Automation::Test { apply: true, .. })
+                            && e.downcast_ref::<http::HttpError>()
+                                .is_some_and(|h| h.code == 401 || h.code == 403)
+                        {
+                            let ting_clean = ting_skills::escape(&ting);
+                            return Err(e.context(format!(
+                                "Note: automation test --apply in {ting_clean} may already have run and committed handler effects before access was rechecked. After restoring access, inspect ting automation runs --in {ting_clean} and resources."
+                            )));
+                        }
+                        return Err(e);
+                    }
+                }
             }
         };
         if let Automation::Logs {

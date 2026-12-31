@@ -1014,13 +1014,305 @@ pub fn automation_replay(action: &ting_skills::automation::Automation) -> Replay
     }
 }
 
-/// Validator for keyed writes replayed after an earlier ambiguous attempt:
-/// only a response carrying a nonempty `commit` receipt settles prior ambiguity.
+fn has_error_envelope(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn nonempty_str(v: &serde_json::Value, field: &str) -> bool {
+    v.get(field)
+        .and_then(|f| f.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Validator for a parsed 2xx JSON response.
+pub type ResponseValidator<'a> = &'a dyn Fn(&serde_json::Value) -> std::result::Result<(), String>;
+
+/// Separate always-on shape validation and post-ambiguity receipt validation.
+#[derive(Clone, Copy, Default)]
+pub struct ResponseValidation<'a> {
+    /// Runs on every 2xx JSON response before reporting success, mutating local
+    /// state, or printing output. On writes, failure is terminal and treated as
+    /// potentially post-send (`may_have_committed = true`).
+    pub always: Option<ResponseValidator<'a>>,
+    /// Runs only when an earlier attempt was already ambiguous (`may_have_committed`),
+    /// so valid receiptless first responses (e.g. no-ops or definitive shell exit)
+    /// are preserved while replays after ambiguity require a durable receipt.
+    pub after_ambiguity: Option<ResponseValidator<'a>>,
+}
+
+impl<'a> ResponseValidation<'a> {
+    pub const fn always(validator: ResponseValidator<'a>) -> Self {
+        Self {
+            always: Some(validator),
+            after_ambiguity: None,
+        }
+    }
+
+    pub const fn both(
+        always: ResponseValidator<'a>,
+        after_ambiguity: ResponseValidator<'a>,
+    ) -> Self {
+        Self {
+            always: Some(always),
+            after_ambiguity: Some(after_ambiguity),
+        }
+    }
+}
+
+/// Validator for keyed writes replayed after an earlier ambiguous attempt (and
+/// always-on for upload commit): requires a nonempty `commit` receipt and no error envelope.
 pub fn require_commit_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
-    if v["commit"].as_str().is_some_and(|s| !s.is_empty()) {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx response".to_owned());
+    }
+    if nonempty_str(v, "commit") {
         Ok(())
     } else {
-        Err("No commit receipt returned after an earlier ambiguous attempt".to_owned())
+        Err("No commit receipt returned".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/messages` (`ting send`).
+pub fn require_send_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx send response".to_owned());
+    }
+    if nonempty_str(v, "commit") && nonempty_str(v, "id") && nonempty_str(v, "reference") {
+        Ok(())
+    } else {
+        Err("Invalid send receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/exec`. Preserves valid receiptless
+/// no-ops and definitive nonzero shell exits on a clean first attempt.
+pub fn require_exec_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx exec response".to_owned());
+    }
+    if v.is_object()
+        && v["exit_code"].is_i64()
+        && v["stdout"].is_string()
+        && v["stderr"].is_string()
+    {
+        Ok(())
+    } else {
+        Err("Invalid exec response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/copy`.
+pub fn require_copy_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx copy response".to_owned());
+    }
+    if nonempty_str(v, "reference") {
+        Ok(())
+    } else {
+        Err("Invalid copy response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST tings/{ting}/subscriptions`.
+pub fn require_subscription_result(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx subscription response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "reference") && nonempty_str(v, "target") {
+        Ok(())
+    } else {
+        Err("Invalid subscription response".to_owned())
+    }
+}
+
+/// Always-on validator for mutating `POST tings/{ting}/resources` actions.
+pub fn require_resource_write_result(
+    op: &ting_skills::resources::Action,
+    v: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    use ting_skills::resources::Action;
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx resource response".to_owned());
+    }
+    let ok = match op {
+        Action::Meta { .. }
+        | Action::Flag { .. }
+        | Action::Archive { .. }
+        | Action::Restore { .. } => {
+            nonempty_str(v, "id") && nonempty_str(v, "path") && nonempty_str(v, "reference")
+        }
+        Action::Structure { .. } => v["structure"] == "create" && nonempty_str(v, "path"),
+        Action::Workflow { .. } => {
+            nonempty_str(v, "id") && nonempty_str(v, "state") && nonempty_str(v, "reference")
+        }
+        _ => v.is_object() && !v.as_object().is_some_and(|o| o.is_empty()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Invalid resource response".to_owned())
+    }
+}
+
+/// Always-on validator for mutating `POST tings/{ting}/automation` actions.
+pub fn require_automation_write_result(
+    op: &ting_skills::automation::Automation,
+    v: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    use ting_skills::automation::Automation;
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx automation response".to_owned());
+    }
+    let ok = match op {
+        Automation::Stop { .. } | Automation::Start { .. } => {
+            nonempty_str(v, "state") && v["seq"].is_i64()
+        }
+        Automation::Enable { .. } | Automation::Disable { .. } => {
+            nonempty_str(v, "name") && v["enabled"].is_boolean()
+        }
+        Automation::Test { apply: true, .. } => {
+            nonempty_str(v, "run") && nonempty_str(v, "status") && v["committed"].is_boolean()
+        }
+        Automation::Replay { apply: true, .. } | Automation::Reconcile { apply: true, .. } => {
+            v["eligible"].is_i64() && v["submitted"].is_i64()
+        }
+        _ => v.is_object() && !v.as_object().is_some_and(|o| o.is_empty()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Invalid automation response".to_owned())
+    }
+}
+
+/// Always-on validator for `GET /v1/status`, `PUT/DELETE tings/{id}/join`,
+/// `POST /v1/iam`, and `PATCH /v1/me` actor snapshots.
+pub fn require_actor_snapshot(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx status response".to_owned());
+    }
+    if nonempty_str(v, "actor_id") && v["joined"].is_array() {
+        Ok(())
+    } else {
+        Err("Invalid status snapshot response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings` and `PATCH /v1/tings/{id}`.
+pub fn require_ting_record(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx ting response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "state") {
+        Ok(())
+    } else {
+        Err("Invalid ting response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings/{ting}/archive`.
+pub fn require_archive_ting_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx archive response".to_owned());
+    }
+    if v["state"] == "archived" && nonempty_str(v, "id") {
+        Ok(())
+    } else {
+        Err("Invalid archive receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/iam/close`.
+pub fn require_close_iam_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx close receipt".to_owned());
+    }
+    if v["closed_ms"].is_i64() && nonempty_str(v, "actor_id") {
+        Ok(())
+    } else {
+        Err("Invalid closure receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/admin/tokens`.
+pub fn require_mint_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx token mint response".to_owned());
+    }
+    if nonempty_str(v, "id") && nonempty_str(v, "token") {
+        Ok(())
+    } else {
+        Err("Invalid token mint response".to_owned())
+    }
+}
+
+/// Always-on validator for `DELETE /v1/admin/tokens/{id}`.
+pub fn require_revoke_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx revoke response".to_owned());
+    }
+    if nonempty_str(v, "revoked") {
+        Ok(())
+    } else {
+        Err("Invalid revoke receipt".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/admin/tokens/revoke-all`.
+pub fn require_revoke_all_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx revoke-all response".to_owned());
+    }
+    if v["revoked"].is_u64() {
+        Ok(())
+    } else {
+        Err("Invalid revoke-all response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tokens/restrict`.
+pub fn require_restricted_token_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx restricted token response".to_owned());
+    }
+    if nonempty_str(v, "token") {
+        Ok(())
+    } else {
+        Err("Invalid restricted token response".to_owned())
+    }
+}
+
+/// Always-on validator for `POST /v1/tings/{ting}/transfers` (transfer start).
+pub fn require_transfer_start_receipt(v: &serde_json::Value) -> std::result::Result<(), String> {
+    if has_error_envelope(v) {
+        return Err("Unexpected error payload in 2xx transfer start response".to_owned());
+    }
+    if nonempty_str(v, "id") {
+        Ok(())
+    } else {
+        Err("Invalid transfer start response".to_owned())
+    }
+}
+
+/// Narrow allowlist of genuine Ting identity-resolution/degradation errors on
+/// `GET /v1/status` after `probe()` already confirmed reachability and token validity.
+/// Rejects arbitrary proxy/gateway 4xx error envelopes (e.g. `404 not_found` with
+/// unknown route or `403 access_denied`).
+pub fn is_status_identity_error(h: &HttpError, has_legacy_session: bool) -> bool {
+    if !h.recognized {
+        return false;
+    }
+    match (h.code, h.kind.as_str()) {
+        (404, "no_identity")
+        | (403, "identity_proof")
+        | (410, "identity_closed")
+        | (403, "forbidden") => true,
+        (404, "not_found") if has_legacy_session && h.msg == "Not found or inaccessible" => true,
+        _ => false,
     }
 }
 
@@ -1197,9 +1489,6 @@ impl fmt::Display for OutcomeUnknown {
 }
 
 impl std::error::Error for OutcomeUnknown {}
-
-/// Validator run on a 2xx response after an earlier ambiguous write attempt.
-pub type AmbiguityValidator<'a> = &'a dyn Fn(&serde_json::Value) -> Result<(), String>;
 
 #[cfg(test)]
 mod tests {
@@ -2230,8 +2519,85 @@ mod tests {
             "Outcome unknown (mint token): HTTP 502 on POST /v1/admin/tokens (unrecognized response). Check with ting token list before minting another token."
         );
         assert!(require_commit_receipt(&json!({"commit": "cmt-123"})).is_ok());
+        assert!(
+            require_commit_receipt(&json!({"commit": "cmt-123", "error": "upstream"})).is_err()
+        );
         assert!(require_commit_receipt(&json!({"commit": ""})).is_err());
         assert!(require_commit_receipt(&json!({"exit_code": 0})).is_err());
         assert!(require_commit_receipt(&json!({"committed": false, "exit_code": 1})).is_err());
+
+        // Always-on validators reject 200 error envelopes and empty objects while
+        // preserving valid receiptless shapes (no-ops and definitive shell exits).
+        let proxy_err = json!({"error": "upstream unavailable"});
+        let empty = json!({});
+        assert!(require_send_receipt(&proxy_err).is_err());
+        assert!(require_send_receipt(&empty).is_err());
+        assert!(
+            require_send_receipt(
+                &json!({"commit": "cmt-1", "id": "msg-1", "reference": "t-1.msg-1"})
+            )
+            .is_ok()
+        );
+        assert!(require_exec_result(&proxy_err).is_err());
+        assert!(require_exec_result(&empty).is_err());
+        assert!(require_exec_result(&json!({"stdout": "", "stderr": "", "exit_code": 0})).is_ok());
+        assert!(
+            require_exec_result(
+                &json!({"stdout": "", "stderr": "boom", "exit_code": 2, "committed": false})
+            )
+            .is_ok()
+        );
+        assert!(require_actor_snapshot(&empty).is_err());
+        assert!(require_actor_snapshot(&proxy_err).is_err());
+        assert!(require_actor_snapshot(&json!({"actor_id": "iam-1", "joined": []})).is_ok());
+
+        // Narrow allowlist for /v1/status identity errors rejects proxy 404/403 envelopes.
+        let mk = |code: u16, kind: &str, msg: &str, recognized: bool| HttpError {
+            code,
+            kind: kind.to_owned(),
+            details: json!({}),
+            msg: msg.to_owned(),
+            recognized,
+            retry_after: None,
+            method: "GET".to_owned(),
+            route: "/v1/status".to_owned(),
+            warnings: vec![],
+        };
+        assert!(is_status_identity_error(
+            &mk(404, "no_identity", "No identity", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(403, "identity_proof", "Proof invalid", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(410, "identity_closed", "Closed", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(403, "forbidden", "Forbidden", true),
+            false
+        ));
+        assert!(is_status_identity_error(
+            &mk(404, "not_found", "Not found or inaccessible", true),
+            true
+        ));
+        assert!(!is_status_identity_error(
+            &mk(404, "not_found", "Not found or inaccessible", true),
+            false
+        ));
+        assert!(!is_status_identity_error(
+            &mk(404, "not_found", "unknown route", true),
+            true
+        ));
+        assert!(!is_status_identity_error(
+            &mk(403, "access_denied", "proxy denied", true),
+            false
+        ));
+        assert!(!is_status_identity_error(
+            &mk(403, "forbidden", "unrecognized", false),
+            false
+        ));
     }
 }

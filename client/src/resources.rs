@@ -70,7 +70,10 @@ pub fn subscribe(c: &Client, scope: Option<&str>, op: Subscription) -> Result<Va
         retry::ReplayClass::KeyedWrite,
         op_name,
         "Check with ting feed subscriptions.",
-        Some(&retry::require_commit_receipt),
+        retry::ResponseValidation::both(
+            &retry::require_subscription_result,
+            &retry::require_commit_receipt,
+        ),
     )
 }
 pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Result<()> {
@@ -118,6 +121,7 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
         let (op_name, check_hint) = resource_write_diagnostic(&op);
         let body = json!(op).to_string();
         let req_key = key();
+        let validate_shape = |v: &Value| retry::require_resource_write_result(&op, v);
         c.call_write(
             "POST",
             &endpoint,
@@ -126,7 +130,7 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             replay,
             op_name,
             check_hint,
-            Some(&retry::require_commit_receipt),
+            retry::ResponseValidation::both(&validate_shape, &retry::require_commit_receipt),
         )?
     };
     if is_meta {
@@ -185,10 +189,10 @@ pub fn exec(
     } else {
         retry::ReplayClass::KeyedWrite
     };
-    let validate: Option<retry::AmbiguityValidator<'_>> = if read_only {
-        None
+    let validation = if read_only {
+        retry::ResponseValidation::always(&retry::require_exec_result)
     } else {
-        Some(&retry::require_commit_receipt)
+        retry::ResponseValidation::both(&retry::require_exec_result, &retry::require_commit_receipt)
     };
     let result = c.execute_json_with_policy(
         "POST",
@@ -197,17 +201,18 @@ pub fn exec(
         Some(req_key),
         replay,
         None,
-        validate,
+        validation,
     );
     let mut reply = match result {
         Ok(v) => v,
         Err(fail) => {
             if fail.may_have_committed {
+                let ting_clean = ting_skills::escape(&ting_id);
                 return Err(retry::OutcomeUnknown::new(
                     format!("exec, request {request}"),
                     fail.error.to_string(),
                     format!(
-                        "Changes may already have committed. Check ting history or resources, or rerun the exact same script with --request-id {request}."
+                        "Changes may already have committed in {ting_clean}. Check ting history --in {ting_clean} or resources, or rerun the exact same script with --in {ting_clean} --request-id {request} (with the same actor, credentials, arguments and input)."
                     ),
                 )
                 .into());

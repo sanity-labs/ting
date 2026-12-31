@@ -596,6 +596,9 @@ impl Client {
         let body = (!body.is_null()).then(|| body.to_string());
         self.request(method, path, body.as_deref(), None)
     }
+    pub fn has_legacy_session(&self) -> bool {
+        !self.session.is_empty()
+    }
     /// One-shot safe read (`ReplayClass::SafeRead`). Surfaces the final
     /// meaningful error on failure, never `Outcome unknown`.
     pub fn call_read(&self, method: &str, path: &str, body: Value) -> Result<Value> {
@@ -607,12 +610,33 @@ impl Client {
             None,
             retry::ReplayClass::SafeRead,
             None,
-            None,
+            retry::ResponseValidation::default(),
         )
         .map_err(|fail| fail.error.into_anyhow())
     }
-    /// One-shot buffered write with explicit `ReplayClass`, sticky
-    /// `may_have_committed`, and `Outcome unknown` reporting on ambiguous failure.
+    /// One-shot safe read with mandatory 2xx shape validation.
+    pub fn call_read_validated(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        validate: retry::ResponseValidator<'_>,
+    ) -> Result<Value> {
+        let body = (!body.is_null()).then(|| body.to_string());
+        self.execute_json_with_policy(
+            method,
+            path,
+            body.as_deref(),
+            None,
+            retry::ReplayClass::SafeRead,
+            None,
+            retry::ResponseValidation::always(validate),
+        )
+        .map_err(|fail| fail.error.into_anyhow())
+    }
+    /// One-shot buffered write with explicit `ReplayClass`, mandatory 2xx shape
+    /// validation, sticky `may_have_committed`, and `Outcome unknown` reporting on
+    /// ambiguous failure.
     #[allow(clippy::too_many_arguments)]
     pub fn call_write(
         &self,
@@ -623,17 +647,9 @@ impl Client {
         replay: retry::ReplayClass,
         operation: &str,
         check_hint: &str,
-        validate_after_ambiguity: Option<retry::AmbiguityValidator<'_>>,
+        validation: retry::ResponseValidation<'_>,
     ) -> Result<Value> {
-        match self.execute_json_with_policy(
-            method,
-            path,
-            body,
-            key,
-            replay,
-            None,
-            validate_after_ambiguity,
-        ) {
+        match self.execute_json_with_policy(method, path, body, key, replay, None, validation) {
             Ok(v) => Ok(v),
             Err(fail) if fail.may_have_committed => {
                 Err(
@@ -646,13 +662,6 @@ impl Client {
     }
     pub fn close_iam(&self, body: Value) -> Result<Value> {
         let check = "Check with ting status or retry ting iam close.";
-        let validate = |v: &Value| {
-            if v["closed_ms"].is_i64() && v["actor_id"].is_string() {
-                Ok(())
-            } else {
-                Err("Invalid closure receipt".to_owned())
-            }
-        };
         let body_str = body.to_string();
         let receipt = self.call_write(
             "POST",
@@ -662,11 +671,8 @@ impl Client {
             retry::ReplayClass::RepeatableWrite,
             "close IAM",
             check,
-            Some(&validate),
+            retry::ResponseValidation::always(&retry::require_close_iam_receipt),
         )?;
-        if let Err(msg) = validate(&receipt) {
-            return Err(retry::OutcomeUnknown::new("close IAM", msg, check).into());
-        }
         if let Some(keys) = &self.keys {
             keys.retire().context(
                 "IAM closed, but failed to remove its local keys. Retry ting iam close.",
@@ -687,7 +693,7 @@ impl Client {
             retry::ReplayClass::ProvenPreSendOnly,
             "issue restricted token",
             "Check whether a token was already issued before requesting another restricted token.",
-            None,
+            retry::ResponseValidation::always(&retry::require_restricted_token_receipt),
         )
     }
     pub fn emit_warnings(&self, warnings: &[String]) {
@@ -765,6 +771,45 @@ impl Client {
         self.emit_warnings(&warnings);
         Ok(result)
     }
+    fn validate_success(
+        method: &str,
+        route: &str,
+        value: &Value,
+        replay: retry::ReplayClass,
+        may_have_committed: bool,
+        validation: retry::ResponseValidation<'_>,
+    ) -> std::result::Result<(), retry::OneShotFailure> {
+        if let Some(check) = validation.always
+            && let Err(message) = check(value)
+        {
+            return Err(retry::OneShotFailure {
+                error: retry::ExchangeError::Response {
+                    kind: retry::ResponseErrorKind::InvalidShape,
+                    method: method.to_owned(),
+                    route: route.to_owned(),
+                    message,
+                },
+                may_have_committed: may_have_committed || replay.is_write(),
+                cancelled: false,
+            });
+        }
+        if may_have_committed
+            && let Some(check) = validation.after_ambiguity
+            && let Err(message) = check(value)
+        {
+            return Err(retry::OneShotFailure {
+                error: retry::ExchangeError::Response {
+                    kind: retry::ResponseErrorKind::InvalidShape,
+                    method: method.to_owned(),
+                    route: route.to_owned(),
+                    message,
+                },
+                may_have_committed: true,
+                cancelled: false,
+            });
+        }
+        Ok(())
+    }
     /// Execute a buffered JSON request under an explicit `ReplayClass`.
     /// When `one_shot` is not enabled or `replay == ReplayClass::None`, performs
     /// a single physical attempt without retrying.
@@ -777,13 +822,17 @@ impl Client {
         key: Option<&str>,
         replay: retry::ReplayClass,
         op_cap: Option<Duration>,
-        validate_after_ambiguity: Option<retry::AmbiguityValidator<'_>>,
+        validation: retry::ResponseValidation<'_>,
     ) -> std::result::Result<Value, retry::OneShotFailure> {
         let route = retry::safe_route(path);
         let Some(budget_arc) = &self.one_shot else {
             let timeout = op_cap.unwrap_or(retry::DEFAULT_ONE_SHOT_JSON_TIMEOUT);
-            return match self.exchange_json_with_timeout(method, path, body, key, timeout) {
-                Ok(v) => Ok(v),
+            return match self.exchange_json_on_agent(&self.http, method, path, body, key, timeout) {
+                Ok((value, warnings)) => {
+                    Self::validate_success(method, &route, &value, replay, false, validation)?;
+                    self.emit_warnings(&warnings);
+                    Ok(value)
+                }
                 Err(error) => {
                     self.emit_warnings(error.warnings());
                     let may_have_committed = replay.is_write() && error.may_have_acted();
@@ -797,8 +846,12 @@ impl Client {
         };
         if replay == retry::ReplayClass::None {
             let timeout = op_cap.unwrap_or(retry::DEFAULT_ONE_SHOT_JSON_TIMEOUT);
-            return match self.exchange_json_with_timeout(method, path, body, key, timeout) {
-                Ok(v) => Ok(v),
+            return match self.exchange_json_on_agent(&self.http, method, path, body, key, timeout) {
+                Ok((value, warnings)) => {
+                    Self::validate_success(method, &route, &value, replay, false, validation)?;
+                    self.emit_warnings(&warnings);
+                    Ok(value)
+                }
                 Err(error) => {
                     self.emit_warnings(error.warnings());
                     Err(retry::OneShotFailure {
@@ -844,21 +897,14 @@ impl Client {
             budget_arc.lock().unwrap().spend(elapsed);
             match attempt {
                 Ok((value, warnings)) => {
-                    if may_have_committed
-                        && let Some(validate) = validate_after_ambiguity
-                        && let Err(message) = validate(&value)
-                    {
-                        return Err(retry::OneShotFailure {
-                            error: retry::ExchangeError::Response {
-                                kind: retry::ResponseErrorKind::InvalidShape,
-                                method: method.to_owned(),
-                                route: route.clone(),
-                                message,
-                            },
-                            may_have_committed: true,
-                            cancelled: false,
-                        });
-                    }
+                    Self::validate_success(
+                        method,
+                        &route,
+                        &value,
+                        replay,
+                        may_have_committed,
+                        validation,
+                    )?;
                     self.emit_warnings(&warnings);
                     return Ok(value);
                 }
@@ -1295,13 +1341,37 @@ mod tests {
                     break;
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_end = end + 4;
+                        let headers = String::from_utf8_lossy(&req_buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= header_end + content_len {
+                            break;
+                        }
+                    }
+                }
                 hits_clone.fetch_add(1, Ordering::SeqCst);
                 match action {
                     StubAction::Respond(raw) => {
                         let _ = stream.write_all(raw.as_bytes());
                         let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = stream.read(&mut chunk);
                     }
                     StubAction::DropAfterRead => {
                         drop(stream);
@@ -1346,7 +1416,7 @@ mod tests {
                     retry::ReplayClass::ProvenPreSendOnly,
                     op,
                     "Check state.",
-                    None,
+                    retry::ResponseValidation::default(),
                 )
                 .unwrap_err();
             assert!(
@@ -1412,7 +1482,7 @@ mod tests {
                 retry::ReplayClass::ProvenPreSendOnly,
                 "create ting",
                 "Check with ting list.",
-                None,
+                retry::ResponseValidation::always(&retry::require_ting_record),
             )
             .unwrap();
         assert_eq!(v["id"], "t-recovered");
@@ -1461,7 +1531,7 @@ mod tests {
         let (base, _, h1) = spawn_stub(vec![
             StubAction::Respond("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"),
             StubAction::Respond(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"stdout\":\"hi\",\"exit_code\":0}",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 41\r\n\r\n{\"stdout\":\"hi\",\"stderr\":\"\",\"exit_code\":0}",
             ),
         ]);
         let c = test_client(&base, fast_cfg(2000), Arc::new(AtomicBool::new(false)));
@@ -1473,12 +1543,58 @@ mod tests {
                 Some("req-1"),
                 retry::ReplayClass::KeyedWrite,
                 None,
-                Some(&retry::require_commit_receipt),
+                retry::ResponseValidation::both(
+                    &retry::require_exec_result,
+                    &retry::require_commit_receipt,
+                ),
             )
             .unwrap_err();
         assert!(fail.may_have_committed);
         assert!(fail.error.to_string().contains("No commit receipt"));
         h1.join().unwrap();
+
+        // 1b. First-attempt 200 error envelope on send is terminal & may_have_committed (no retry!)
+        let (base, hits_1b, h1b) = spawn_stub(vec![StubAction::Respond(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{\"error\":\"upstream unavailable\"}",
+        )]);
+        let c = test_client(&base, fast_cfg(2000), Arc::new(AtomicBool::new(false)));
+        let fail = c
+            .execute_json_with_policy(
+                "POST",
+                "tings/t-1/messages",
+                Some(r#"{"tldr":"hi"}"#),
+                Some("req-1b"),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                retry::ResponseValidation::always(&retry::require_send_receipt),
+            )
+            .unwrap_err();
+        assert!(fail.may_have_committed);
+        assert_eq!(hits_1b.load(Ordering::SeqCst), 1);
+        h1b.join().unwrap();
+
+        // 1c. Clean first-attempt receiptless exec no-op succeeds
+        let (base, hits_1c, h1c) = spawn_stub(vec![StubAction::Respond(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 41\r\n\r\n{\"stdout\":\"hi\",\"stderr\":\"\",\"exit_code\":0}",
+        )]);
+        let c = test_client(&base, fast_cfg(2000), Arc::new(AtomicBool::new(false)));
+        let ok = c
+            .execute_json_with_policy(
+                "POST",
+                "tings/t-1/exec",
+                Some(r#"{"script":"echo hi"}"#),
+                Some("req-1c"),
+                retry::ReplayClass::KeyedWrite,
+                None,
+                retry::ResponseValidation::both(
+                    &retry::require_exec_result,
+                    &retry::require_commit_receipt,
+                ),
+            )
+            .unwrap();
+        assert_eq!(ok["exit_code"], 0);
+        assert_eq!(hits_1c.load(Ordering::SeqCst), 1);
+        h1c.join().unwrap();
 
         // 2. KeyedWrite: 502 then 401 unauthorized -> stays may_have_committed, keeps 401 cause
         let (base, _, h2) = spawn_stub(vec![
@@ -1496,7 +1612,7 @@ mod tests {
                 Some("req-2"),
                 retry::ReplayClass::KeyedWrite,
                 None,
-                Some(&retry::require_commit_receipt),
+                retry::ResponseValidation::always(&retry::require_send_receipt),
             )
             .unwrap_err();
         assert!(fail.may_have_committed);
@@ -1523,7 +1639,7 @@ mod tests {
                 None,
                 retry::ReplayClass::SafeRead,
                 None,
-                None,
+                retry::ResponseValidation::default(),
             )
             .unwrap_err();
         assert!(fail.cancelled);

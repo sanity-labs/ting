@@ -58,8 +58,10 @@ edits and sends together. A nonzero final status or conflict discards them.
 One-shot `ting exec`, keyed resource/subscription edits and within-ting copies
 automatically retry transient daemon restarts with the same request key. If an
 effectful `ting exec` stays ambiguous after retries, `ting` reports `Outcome
-unknown` with its `--request-id` instead of claiming rollback: inspect history
-or resources, or retry the identical script with that `--request-id`. Reread
+unknown` with its resolved `--in <TING>` and `--request-id` instead of claiming
+rollback: inspect history or resources in that ting, or retry the identical
+script with that `--in <TING>` and `--request-id` (and the same actor,
+credentials, arguments and input). Reread
 changed paths before retrying after a confirmed conflict. Use `/tmp` for
 private scratch data. Redirect outside the script to save output locally.
 

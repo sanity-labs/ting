@@ -28,7 +28,7 @@ impl<'a> Transfer<'a> {
             retry::ReplayClass::ProvenPreSendOnly,
             "start transfer",
             check_hint,
-            None,
+            retry::ResponseValidation::always(&retry::require_transfer_start_receipt),
         )?;
         let id = part(v["id"].as_str().context("Missing transfer ID")?)?;
         Ok((
@@ -61,7 +61,7 @@ impl<'a> Transfer<'a> {
             Some(&id),
             retry::ReplayClass::KeyedWrite,
             None,
-            Some(&retry::require_commit_receipt),
+            retry::ResponseValidation::always(&retry::require_commit_receipt),
         );
         match result {
             Ok(v) => {
@@ -467,7 +467,10 @@ pub fn run(
                 retry::ReplayClass::KeyedWrite,
                 "copy",
                 "Inspect the destination before copying again.",
-                Some(&retry::require_commit_receipt),
+                retry::ResponseValidation::both(
+                    &retry::require_copy_result,
+                    &retry::require_commit_receipt,
+                ),
             );
         }
         let (transfer, v) = Transfer::start(
