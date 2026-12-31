@@ -478,6 +478,20 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             if !matches!(route, "stdout" | "codex" | "claude" | "opencode" | "spinor") {
                 return Err(invalid("Delivery route must match harness"));
             }
+            let brief_seed = match req.body.get("brief_resume") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    if route == "stdout" {
+                        return Err(invalid("brief_resume requires a native delivery route"));
+                    }
+                    if replacement.is_some() {
+                        return Err(invalid(
+                            "Cannot combine tings replacement with brief_resume",
+                        ));
+                    }
+                    Some(router::brief::seed_from_resume(v)?)
+                }
+            };
             let live = connected(&db, &a)?;
             if live {
                 let same: bool = db.query_row(
@@ -506,8 +520,8 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                 }
             }
             let g = secret();
-            db.execute("INSERT OR REPLACE INTO leases(agent_id,token_id,generation,instance,expires,route,credential) VALUES(?,?,?,?,?,?,?)",
-                params![a,tid,g,instance,lease_expiry(),route,req.auth.fingerprint])?;
+            db.execute("INSERT OR REPLACE INTO leases(agent_id,token_id,generation,instance,expires,route,credential,brief) VALUES(?,?,?,?,?,?,?,?)",
+                params![a,tid,g,instance,lease_expiry(),route,req.auth.fingerprint,brief_seed])?;
             db.execute("DELETE FROM scanned WHERE agent_id=?", [&a])?;
             generation = Some(g);
             touch(&db, &a, None, &policy)?;

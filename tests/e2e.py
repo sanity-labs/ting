@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from automations import AutomationTests
+from restart_tests import ConnectRestarts  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
@@ -180,26 +181,46 @@ class Unreachable(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
             env = dict(ENV, TING_URL=url, TING_TOKEN="test-credential", TING_IDENTITY="agent:x")
-            for command in ("list", "connect"):
-                with self.subTest(command=command):
-                    result = subprocess.run(
-                        [BIN / "ting", "--json", command],
-                        env=env,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=7,
-                    )
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(result.stdout, "")
-                    self.assertIn(f"Cannot reach Ting at {url}.", result.stderr)
-                    self.assertIn("TING_URL", result.stderr)
-                    # A bound, non-listening port can time out or refuse the connection.
-                    self.assertRegex(
-                        result.stderr, r"tingd is running|Connection timed out"
-                    )
-                    self.assertNotIn("test-credential", result.stderr)
-                    self.assertNotIn("Retrying", result.stderr)
+            # One-shot commands fail promptly with a safe endpoint diagnostic.
+            result = subprocess.run(
+                [BIN / "ting", "--json", "list"],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=7,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(f"Cannot reach Ting at {url}.", result.stderr)
+            self.assertIn("GET /v1/tings", result.stderr)
+            self.assertIn("TING_URL", result.stderr)
+            # A bound, non-listening port can time out or refuse the connection.
+            self.assertRegex(
+                result.stderr, r"tingd is running|Connection timed out"
+            )
+            self.assertNotIn("test-credential", result.stderr)
+            self.assertNotIn("Retrying", result.stderr)
+
+            # `ting connect` retries silently on startup until the outage notice
+            # threshold and exits cleanly when signaled.
+            proc = subprocess.Popen(
+                [BIN / "ting", "--json", "connect", "--deliver", "stdout"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll())
+                proc.terminate()
+                out, err = proc.communicate(timeout=3)
+            finally:
+                stop(proc)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
 
 
 class Ting(AutomationTests, unittest.TestCase):

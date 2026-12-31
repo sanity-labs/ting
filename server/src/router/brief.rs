@@ -9,6 +9,20 @@ mod tasks;
 pub(crate) use tasks::status;
 
 const MINUTE: i64 = 60_000;
+
+fn cooldown_ms() -> i64 {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Some(ms) = std::env::var("TING_TEST_BRIEF_COOLDOWN_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+        {
+            return ms.min(MINUTE);
+        }
+    }
+    MINUTE
+}
 type Epochs = BTreeMap<String, String>;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -32,6 +46,47 @@ impl Clock {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BriefResume {
+    pub v: u8,
+    pub joined: Epochs,
+    pub once: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<i64>,
+}
+
+pub(crate) fn seed_from_resume(value: &Value) -> Result<String> {
+    let resume: BriefResume =
+        serde_json::from_value(value.clone()).map_err(|_| invalid("Invalid brief_resume"))?;
+    if resume.v != 1 {
+        return Err(invalid("Unsupported brief_resume version"));
+    }
+    for (ting_id, epoch) in &resume.joined {
+        if !valid(ting_id, "t-", 5)
+            || epoch.is_empty()
+            || epoch.len() > 64
+            || !epoch
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Err(invalid("Invalid brief_resume join entry"));
+        }
+    }
+    if resume.through.is_some_and(|n| n <= 0) {
+        return Err(invalid("Expected a positive brief_resume through ordinal"));
+    }
+    let schedule = Schedule {
+        clock: Clock::default(),
+        joined: Some(resume.joined),
+        offer: None,
+        request: None,
+        once: resume.once,
+        reconcile_through: resume.through,
+    };
+    serde_json::to_string(&schedule).map_err(|_| unavailable())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Schedule {
     clock: Clock,
@@ -39,6 +94,8 @@ struct Schedule {
     offer: Option<Value>,
     request: Option<String>,
     once: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconcile_through: Option<i64>,
 }
 
 fn load(reg: &Connection, a: &str) -> Result<Option<Schedule>> {
@@ -65,7 +122,7 @@ impl Schedule {
             return Err(conflict("Confirm the exact end of the offered brief"));
         }
         self.clock = Clock {
-            cooldown: at + MINUTE,
+            cooldown: at + cooldown_ms(),
             inspected: through,
             ..Default::default()
         };
@@ -221,6 +278,46 @@ pub(super) fn poll(
     {
         return Ok(offer);
     }
+    if let Some(target) = s.reconcile_through.take()
+        && target > after
+    {
+        let exists: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM feed WHERE ordinal=?)")?
+            .query_row([target], |r| r.get(0))?;
+        if exists {
+            let mut seen = s.joined.clone().unwrap_or_default();
+            seen.retain(|ting_id, epoch| joined.get(ting_id) == Some(epoch));
+            let window = Window {
+                app,
+                db,
+                req,
+                actor: a,
+                joined,
+                after,
+                through: target,
+            };
+            let text = pack::render(&window, false, &[])?;
+            let resume = BriefResume {
+                v: 1,
+                joined: seen,
+                once,
+                through: Some(target),
+            };
+            let v = json!({
+                "id": id("msg_ting_", 24),
+                "text": text,
+                "through": target,
+                "reoffered": true,
+                "brief_resume": resume,
+            });
+            s.offer = Some(v);
+            s.request = request.map(str::to_owned);
+            let reg = app.db()?;
+            check_lease(&reg, req, a)?;
+            s.save(&reg, a)?;
+            return Ok(s.offer.unwrap_or(Value::Null));
+        }
+    }
     let first = s.joined.is_none();
     let new: Vec<_> = joined
         .iter()
@@ -256,7 +353,17 @@ pub(super) fn poll(
     }
     if due || (!once && (first || !new.is_empty())) {
         let text = pack::render(&window, first, &new)?;
-        let mut v = json!({"id":id("msg_ting_",24),"text":text});
+        let resume = BriefResume {
+            v: 1,
+            joined: window.joined.clone(),
+            once,
+            through: due.then_some(through),
+        };
+        let mut v = json!({
+            "id": id("msg_ting_", 24),
+            "text": text,
+            "brief_resume": resume,
+        });
         if due {
             v["through"] = json!(through);
         }
@@ -297,5 +404,82 @@ mod tests {
             }
             assert_eq!(s.clock.deadline(), Some(expected * 1000));
         }
+    }
+
+    #[test]
+    fn brief_resume_validation_and_reoffer_confirm() {
+        // Valid empty joined set is distinct from None (first connection).
+        let empty = seed_from_resume(&json!({"v": 1, "joined": {}, "once": false})).unwrap();
+        let sched: Schedule = serde_json::from_str(&empty).unwrap();
+        assert_eq!(sched.joined, Some(Epochs::new()));
+        assert!(!sched.once);
+        assert_eq!(sched.reconcile_through, None);
+
+        // Valid populated joined map with through bound.
+        let valid_seed = seed_from_resume(&json!({
+            "v": 1,
+            "joined": {"t-abcde": "ep01"},
+            "once": true,
+            "through": 42
+        }))
+        .unwrap();
+        let sched: Schedule = serde_json::from_str(&valid_seed).unwrap();
+        assert_eq!(
+            sched.joined.as_ref().and_then(|m| m.get("t-abcde")),
+            Some(&"ep01".to_owned())
+        );
+        assert!(sched.once);
+        assert_eq!(sched.reconcile_through, Some(42));
+
+        // Reject unsupported version, unknown fields, bad ting ID/epoch, non-positive through.
+        for bad in [
+            json!({"v": 2, "joined": {}, "once": false}),
+            json!({"v": 1, "joined": {}, "once": false, "extra": 1}),
+            json!({"v": 1, "joined": {"bad": "ep1"}, "once": false}),
+            json!({"v": 1, "joined": {"t-abcde": "BAD-EPOCH"}, "once": false}),
+            json!({"v": 1, "joined": {"t-abcde": ""}, "once": false}),
+            json!({"v": 1, "joined": {}, "once": false, "through": 0}),
+            json!({"v": 1, "joined": {}, "once": false, "through": -5}),
+        ] {
+            assert!(seed_from_resume(&bad).is_err(), "expected error for {bad}");
+        }
+
+        // Round-trip >1,000 joined epochs without an asymmetric cap rejecting valid continuations.
+        let mut many = Epochs::new();
+        for i in 0..1205u32 {
+            let mut n = i;
+            let mut suffix = [b'a'; 5];
+            for ch in suffix.iter_mut().rev() {
+                let d = (n % 36) as u8;
+                *ch = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+                n /= 36;
+            }
+            let ting_id = format!("t-{}", std::str::from_utf8(&suffix).unwrap());
+            many.insert(ting_id, format!("ep{i:04}"));
+        }
+        let large_resume = BriefResume {
+            v: 1,
+            joined: many.clone(),
+            once: false,
+            through: Some(99),
+        };
+        let large_val = serde_json::to_value(&large_resume).unwrap();
+        let large_seed = seed_from_resume(&large_val).unwrap();
+        let large_sched: Schedule = serde_json::from_str(&large_seed).unwrap();
+        assert_eq!(large_sched.joined.as_ref().map(BTreeMap::len), Some(1205));
+        assert_eq!(large_sched.reconcile_through, Some(99));
+
+        // First acceptance of a re-offered range requires the exact bound and begins
+        // ordinary cooldown (duplicate confirmations return early in advance() before confirm()).
+        let mut s = Schedule {
+            offer: Some(json!({"through": 42, "reoffered": true})),
+            ..Default::default()
+        };
+        assert!(s.confirm(41, 10_000).is_err());
+        assert!(s.confirm(43, 10_000).is_err());
+        s.confirm(42, 10_000).unwrap();
+        assert_eq!(s.clock.cooldown, 10_000 + MINUTE);
+        assert_eq!(s.clock.inspected, 42);
+        assert!(s.offer.is_none());
     }
 }

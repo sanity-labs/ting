@@ -7,6 +7,7 @@ mod keys;
 mod provenance;
 mod resources;
 mod restricted;
+mod retry;
 mod self_update;
 mod tui;
 
@@ -689,17 +690,20 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             match get("status") {
                 Err(e) => {
                     let h = e.downcast_ref::<http::HttpError>();
-                    let Some(h) = h else { return Err(e) };
+                    let Some(h) = h.filter(|h| {
+                        h.recognized
+                            && (400..500).contains(&h.code)
+                            && !matches!(h.code, 401 | 408 | 429)
+                    }) else {
+                        return Err(e);
+                    };
                     let none = h.kind == "no_identity";
                     let guidance = detection.explain();
                     let guidance = guidance.strip_prefix("Error: ").unwrap_or(&guidance);
                     let why = if none {
                         guidance.to_owned()
                     } else {
-                        format!(
-                            "Identity unavailable: HTTP {} {}: {}",
-                            h.code, h.kind, h.msg
-                        )
+                        format!("Identity unavailable: {h}")
                     };
                     if cli.json {
                         println!(
@@ -833,21 +837,38 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 };
                 match e.downcast_ref::<http::HttpError>() {
                     // Identity and structure errors keep their own rendering.
-                    Some(h) if h.kind == "no_identity" || h.kind == "structure" => e,
-                    Some(h) if h.code < 500 => {
+                    Some(h) if h.recognized && (h.kind == "no_identity" || h.kind == "structure") => {
+                        e
+                    }
+                    Some(h)
+                        if (h.recognized
+                            && h.code < 500
+                            && !matches!(h.code, 408 | 429))
+                            || h.code == 413 =>
+                    {
                         let hint = if h.msg.contains("is not a member of this ting") {
                             " Find tings you share with ting list actors --in <TING>."
                         } else {
                             ""
                         };
+                        let rendered = h.to_string();
                         anyhow::anyhow!(
-                            "Not sent (HTTP {} {}): {}.{hint} Fix the command and rerun with --request-id {key}.{kept}",
-                            h.code,
-                            h.kind,
-                            h.msg.trim_end_matches('.')
+                            "Not sent ({}).{hint} Fix the command and rerun with --request-id {key}.{kept}",
+                            rendered.trim_end_matches('.')
                         )
                     }
-                    // A server error or a lost connection: the message may have been committed.
+                    // Proven pre-send transport/local failure: request bytes never reached the server.
+                    _ if e
+                        .downcast_ref::<retry::ExchangeError>()
+                        .is_some_and(|ex| !ex.may_have_acted()) =>
+                    {
+                        let rendered = format!("{e:#}");
+                        anyhow::anyhow!(
+                            "Not sent ({}). Fix the problem and rerun with --request-id {key}.{kept}",
+                            rendered.trim_end_matches('.')
+                        )
+                    }
+                    // A server error, unrecognized response, or lost connection: the message may have been committed.
                     _ => anyhow::anyhow!(
                         "Outcome unknown: {e:#}. The message may have been sent. Rerun the same command with --request-id {key} to retry safely.{kept}"
                     ),
