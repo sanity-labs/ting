@@ -337,17 +337,22 @@ impl Client {
     /// Create an independent `Client` with its own HTTP agent and warning
     /// buffers, suitable for moving to a worker thread.
     pub fn duplicate(&self) -> Self {
-        self.duplicate_with_pool(true)
+        self.duplicate_with_pool(true, Duration::from_secs(5))
     }
     /// Create an independent `Client` with connection pooling disabled so
     /// ureq cannot internally resend on a recycled socket.
     pub fn duplicate_unpooled(&self) -> Self {
-        self.duplicate_with_pool(false)
+        self.duplicate_with_pool(false, Duration::from_secs(5))
     }
-    fn duplicate_with_pool(&self, pooled: bool) -> Self {
+    /// Create an independent unpooled `Client` with a bounded connect timeout
+    /// (used for bounded signal cleanup).
+    pub fn duplicate_unpooled_with_connect_timeout(&self, connect_timeout: Duration) -> Self {
+        self.duplicate_with_pool(false, connect_timeout.min(Duration::from_secs(5)))
+    }
+    fn duplicate_with_pool(&self, pooled: bool, connect_timeout: Duration) -> Self {
         let mut builder = ureq::AgentBuilder::new()
             .redirects(0)
-            .timeout_connect(Duration::from_secs(5))
+            .timeout_connect(connect_timeout)
             .timeout_read(Duration::from_secs(90))
             .timeout_write(Duration::from_secs(90));
         if !pooled {

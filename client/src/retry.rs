@@ -1,7 +1,9 @@
 //! Shared HTTP failure classification, safe diagnostics, and connector outage tracking.
 use crate::http::HttpError;
 use rand::{Rng, rngs::OsRng};
-use std::{env, fmt, io, time::Duration};
+#[cfg(any(test, debug_assertions))]
+use std::env;
+use std::{fmt, io, time::Duration};
 
 /// Default connector retry timings (production values).
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
@@ -12,6 +14,8 @@ pub const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_CONNECTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SLEEP_GRANULARITY: Duration = Duration::from_millis(50);
+/// Upper bound on parsed numeric `Retry-After` values so sleeps can never overflow `Instant`.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
 /// Strip query/fragment from a relative `/v1/...` path and escape control characters
 /// so error diagnostics never leak query parameters (such as `request=`, `cursor=`)
@@ -36,7 +40,9 @@ pub fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    raw.parse::<u64>().ok().map(Duration::from_secs)
+    raw.parse::<u64>()
+        .ok()
+        .map(|s| Duration::from_secs(s).min(MAX_RETRY_AFTER))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +51,10 @@ pub enum TransportKind {
     Dns,
     /// Proven pre-request connection failure (transient, no bytes sent).
     ConnectTransient,
-    /// Permanent transport, TLS/certificate, proxy-auth, permission, or config error.
-    Permanent,
+    /// Permanent pre-request transport, TLS/certificate, proxy-auth, permission, or config error.
+    PermanentPreSend,
+    /// Permanent mid-flight I/O or TLS record error (potentially post-send).
+    PermanentIo,
     /// Mid-flight or post-connect I/O error (transient, potentially post-send).
     IoTransient,
     /// Protocol-level failure such as unexpected redirect or malformed HTTP response.
@@ -57,8 +65,10 @@ pub enum TransportKind {
 pub enum ResponseErrorKind {
     /// I/O error or unexpected EOF while reading/parsing a 2xx response (transient, post-send).
     TruncatedOrIo,
-    /// Complete but malformed JSON or unexpected response shape (fatal, post-send).
+    /// Complete but malformed JSON body (fatal, post-send).
     MalformedJson,
+    /// Valid JSON whose shape violates the endpoint contract (fatal, post-send).
+    InvalidShape,
     /// Non-2xx status returned as an Ok response (e.g. 3xx redirect with redirects=0).
     UnexpectedStatus(u16),
 }
@@ -131,15 +141,39 @@ impl ExchangeError {
         )
     }
 
+    /// Construct a fatal response-shape error naming the failing method and route.
+    pub fn invalid_shape(method: &str, path: &str, message: impl Into<String>) -> Self {
+        Self::Response {
+            kind: ResponseErrorKind::InvalidShape,
+            method: method.to_owned(),
+            route: safe_route(path),
+            message: message.into(),
+        }
+    }
+
+    /// True when the server explicitly rejected the request with a recognized
+    /// client-error envelope (or 413 payload-too-large) before committing it.
+    pub fn is_recognized_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(h)
+                if (h.recognized && (400..500).contains(&h.code) && !matches!(h.code, 408 | 429))
+                    || h.code == 413
+        )
+    }
+
     /// True when the server may already have received and processed this request.
-    #[allow(dead_code)]
     pub fn may_have_acted(&self) -> bool {
         match self {
             Self::Local { .. } => false,
-            Self::Transport { kind, .. } => {
-                !matches!(kind, TransportKind::Dns | TransportKind::ConnectTransient)
-            }
-            Self::Http(_) | Self::Response { .. } => true,
+            Self::Transport { kind, .. } => !matches!(
+                kind,
+                TransportKind::Dns
+                    | TransportKind::ConnectTransient
+                    | TransportKind::PermanentPreSend
+            ),
+            Self::Http(_) => !self.is_recognized_refusal(),
+            Self::Response { .. } => true,
         }
     }
 
@@ -234,7 +268,9 @@ impl fmt::Display for ExchangeError {
                             write!(f, "Unexpected response (HTTP {code}) on {m} {r}")
                         }
                     }
-                    ResponseErrorKind::TruncatedOrIo | ResponseErrorKind::MalformedJson => {
+                    ResponseErrorKind::TruncatedOrIo
+                    | ResponseErrorKind::MalformedJson
+                    | ResponseErrorKind::InvalidShape => {
                         if m.is_empty() || r.is_empty() {
                             write!(f, "{msg}")
                         } else {
@@ -283,14 +319,15 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
         ureq::ErrorKind::InvalidUrl
         | ureq::ErrorKind::UnknownScheme
         | ureq::ErrorKind::InsecureRequestHttpsOnly => (
-            TransportKind::Permanent,
+            TransportKind::PermanentPreSend,
             "Invalid TING_URL or unsupported scheme.",
         ),
-        ureq::ErrorKind::InvalidProxyUrl => {
-            (TransportKind::Permanent, "Invalid proxy URL configuration.")
-        }
+        ureq::ErrorKind::InvalidProxyUrl => (
+            TransportKind::PermanentPreSend,
+            "Invalid proxy URL configuration.",
+        ),
         ureq::ErrorKind::ProxyUnauthorized => (
-            TransportKind::Permanent,
+            TransportKind::PermanentPreSend,
             "Proxy authentication failed. Check proxy credentials.",
         ),
         ureq::ErrorKind::TooManyRedirects => (
@@ -307,7 +344,10 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
             let invalid_sni = error.message().is_some_and(|m| m.starts_with("parsing '"))
                 || (error.source().is_some() && io_err.is_none());
             if invalid_sni {
-                (TransportKind::Permanent, "Invalid hostname in TING_URL.")
+                (
+                    TransportKind::PermanentPreSend,
+                    "Invalid hostname in TING_URL.",
+                )
             } else {
                 (
                     TransportKind::Dns,
@@ -319,13 +359,13 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
             if let Some(ioe) = io_err {
                 if ioe.kind() == io::ErrorKind::PermissionDenied {
                     return (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentPreSend,
                         "Network access denied. Check your sandbox or firewall permissions.",
                     );
                 }
                 if !is_transient_io_error(ioe) {
                     return (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentPreSend,
                         "Proxy connection failed permanently. Check proxy configuration.",
                     );
                 }
@@ -339,11 +379,11 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
             if let Some(ioe) = io_err {
                 return match ioe.kind() {
                     io::ErrorKind::PermissionDenied => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentPreSend,
                         "Network access denied. Check your sandbox or firewall permissions.",
                     ),
                     io::ErrorKind::InvalidData => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentPreSend,
                         "TLS handshake or certificate verification failed. Check TING_URL and certificates.",
                     ),
                     io::ErrorKind::TimedOut => (
@@ -355,14 +395,14 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
                         "Check TING_URL and make sure tingd is running.",
                     ),
                     _ => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentPreSend,
                         "Connection failed due to TLS or transport configuration error.",
                     ),
                 };
             }
             if error.source().is_some() {
                 return (
-                    TransportKind::Permanent,
+                    TransportKind::PermanentPreSend,
                     "Connection failed due to TLS or transport configuration error.",
                 );
             }
@@ -375,11 +415,11 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
             if let Some(ioe) = io_err {
                 return match ioe.kind() {
                     io::ErrorKind::PermissionDenied => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentIo,
                         "Network access denied. Check your sandbox or firewall permissions.",
                     ),
                     io::ErrorKind::InvalidData => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentIo,
                         "TLS protocol or certificate error. Check TING_URL and certificates.",
                     ),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => (
@@ -391,13 +431,13 @@ pub fn classify_transport(error: &ureq::Transport) -> (TransportKind, &'static s
                         "Connection interrupted. Check TING_URL and make sure tingd is running.",
                     ),
                     _ => (
-                        TransportKind::Permanent,
+                        TransportKind::PermanentIo,
                         "Transport error. Check TING_URL and TLS configuration.",
                     ),
                 };
             }
             (
-                TransportKind::Permanent,
+                TransportKind::PermanentIo,
                 "Transport error. Check TING_URL and TLS configuration.",
             )
         }
@@ -475,32 +515,41 @@ impl Default for RetryConfig {
 }
 
 impl RetryConfig {
-    /// Load connector timings, honoring internal test-only millisecond overrides
-    /// when present (production defaults when unset).
+    /// Load connector timings. In debug/test builds, honors internal test-only
+    /// millisecond overrides (bounded to prevent timer overflow); release builds
+    /// always use production defaults.
     pub fn for_connector() -> Self {
+        #[allow(unused_mut)]
         let mut cfg = Self::default();
-        let ms = |name: &str| {
-            env::var(name)
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|&v| v > 0)
-                .map(Duration::from_millis)
-        };
-        if let Some(d) = ms("TING_TEST_BACKOFF_MS") {
-            cfg.initial_backoff = d;
-            cfg.max_backoff = (d * 4).max(d);
-        }
-        if let Some(d) = ms("TING_TEST_OUTAGE_MS") {
-            cfg.notice_after = d;
-        }
-        if let Some(d) = ms("TING_TEST_PROBATION_MS") {
-            cfg.recovery_probation = d;
-        }
-        if let Some(d) = ms("TING_TEST_RENEW_MS") {
-            cfg.renew_interval = d;
-        }
-        if let Some(d) = ms("TING_TEST_REQUEST_TIMEOUT_MS") {
-            cfg.request_timeout = d;
+        #[cfg(any(test, debug_assertions))]
+        {
+            const MAX_TEST_MS: u64 = 86_400_000;
+            let ms = |name: &str| {
+                env::var(name)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .map(|v| Duration::from_millis(v.min(MAX_TEST_MS)))
+            };
+            if let Some(d) = ms("TING_TEST_BACKOFF_MS") {
+                cfg.initial_backoff = d;
+                cfg.max_backoff = d.saturating_mul(4).max(d);
+            }
+            if let Some(d) = ms("TING_TEST_OUTAGE_MS") {
+                cfg.notice_after = d;
+            }
+            if let Some(d) = ms("TING_TEST_PROBATION_MS") {
+                cfg.recovery_probation = d;
+            }
+            if let Some(d) = ms("TING_TEST_RENEW_MS") {
+                cfg.renew_interval = d;
+            }
+            if let Some(d) = ms("TING_TEST_REQUEST_TIMEOUT_MS") {
+                cfg.request_timeout = d;
+            }
+            if let Some(d) = ms("TING_TEST_CLEANUP_TIMEOUT_MS") {
+                cfg.cleanup_timeout = d;
+            }
         }
         cfg
     }
@@ -544,6 +593,7 @@ pub struct OutageState {
     announced: bool,
     all_bare_404: bool,
     last_bare_404: bool,
+    failed_at_or_after_boundary: bool,
     healthy_since: Option<Duration>,
     saw_events: bool,
     saw_renew: bool,
@@ -558,6 +608,7 @@ impl OutageState {
             announced: false,
             all_bare_404: false,
             last_bare_404: false,
+            failed_at_or_after_boundary: false,
             healthy_since: None,
             saw_events: false,
             saw_renew: false,
@@ -574,33 +625,48 @@ impl OutageState {
         self.announced
     }
 
+    /// Cancel any in-progress recovery probation when a lease is invalidated,
+    /// while preserving the active outage episode's start and announcement state.
+    pub fn on_lease_invalidated(&mut self) {
+        self.healthy_since = None;
+        self.saw_events = false;
+        self.saw_renew = false;
+    }
+
     /// Record a transient failure whose attempt started at `attempt_started`
     /// and completed at `now`. Returns whether an outage notice should be emitted.
     ///
-    /// Never emits merely because a sleep finished; requires a fresh failed probe
-    /// at or after `started_at + notice_after`.
+    /// Never emits merely because a sleep finished or a stale pre-boundary request
+    /// returned late; requires a fresh failed probe begun at or after
+    /// `started_at + notice_after`.
     pub fn on_failure(
         &mut self,
         attempt_started: Duration,
         now: Duration,
         bare_404: bool,
     ) -> OutageAction {
-        if self.started_at.is_none() {
-            self.started_at = Some(attempt_started.min(now));
+        let start = if let Some(existing) = self.started_at {
+            self.all_bare_404 = self.all_bare_404 && bare_404;
+            existing
+        } else {
+            let s = attempt_started.min(now);
+            self.started_at = Some(s);
             self.all_bare_404 = bare_404;
             self.backoff_step = 0;
-        } else {
-            self.all_bare_404 = self.all_bare_404 && bare_404;
-        }
+            self.failed_at_or_after_boundary = false;
+            s
+        };
         self.last_bare_404 = bare_404;
         // Any failure during probation cancels probation while preserving
         // the episode's `started_at` and `announced` state.
-        self.healthy_since = None;
-        self.saw_events = false;
-        self.saw_renew = false;
+        self.on_lease_invalidated();
 
-        let elapsed = now.saturating_sub(self.started_at.unwrap());
-        if !self.announced && elapsed >= self.config.notice_after {
+        let boundary = start.saturating_add(self.config.notice_after);
+        let post_boundary = attempt_started >= boundary;
+        if post_boundary {
+            self.failed_at_or_after_boundary = true;
+        }
+        if !self.announced && post_boundary {
             self.announced = true;
             OutageAction::AnnounceUnreachable {
                 bare_404_hint: self.last_bare_404,
@@ -610,18 +676,19 @@ impl OutageState {
         }
     }
 
-    /// True if startup has never obtained a lease and every failure for the
-    /// full notice threshold has been a bare 404.
-    pub fn should_abort_startup_bare_404(&self, now: Duration) -> bool {
-        self.all_bare_404
-            && self
-                .started_at
-                .is_some_and(|start| now.saturating_sub(start) >= self.config.notice_after)
+    /// True if startup has never obtained a lease, every failure has been a bare
+    /// 404, and a fresh attempt begun at or after the notice threshold also failed.
+    pub fn should_abort_startup_bare_404(&self) -> bool {
+        self.all_bare_404 && self.failed_at_or_after_boundary
     }
 
     /// Compute the next retry delay (50–100% jitter on exponential backoff,
     /// honoring numeric Retry-After without busy-looping, capped at the notice
     /// boundary when unannounced and at renewal time when holding an active lease).
+    ///
+    /// When a pre-boundary attempt straddled the notice threshold (`now >= boundary`
+    /// while still unannounced), returns `Duration::ZERO` so a fresh post-boundary
+    /// verification probe runs promptly without waiting for a long `Retry-After`.
     pub fn next_delay(
         &mut self,
         now: Duration,
@@ -643,10 +710,11 @@ impl OutageState {
         let base_delay = Duration::from_millis(jittered_ms);
         let mut delay = base_delay;
 
-        // Honor valid numeric Retry-After, never spinning below our jittered floor
-        // and never keeping an active lease idle beyond renewal simply to follow a long hint.
+        // Honor valid numeric Retry-After (clamped to MAX_RETRY_AFTER), never spinning
+        // below our jittered floor and never keeping an active lease idle beyond renewal
+        // simply to follow a long hint.
         if let Some(hint) = retry_after {
-            delay = delay.max(hint);
+            delay = delay.max(hint.min(MAX_RETRY_AFTER));
             if let Some(renew_in) = lease_renew_due_in
                 && delay > renew_in
             {
@@ -654,13 +722,17 @@ impl OutageState {
             }
         }
 
-        // Cap sleep to permit a fresh probe right at the notice boundary.
+        // Cap sleep to permit a fresh probe right at the notice boundary; if a
+        // pre-boundary attempt already straddled the boundary, probe promptly.
         if !self.announced
             && let Some(start) = self.started_at
         {
             let boundary = start.saturating_add(self.config.notice_after);
             let until_boundary = boundary.saturating_sub(now);
-            if until_boundary > Duration::ZERO && delay > until_boundary {
+            if until_boundary == Duration::ZERO {
+                return Duration::ZERO;
+            }
+            if delay > until_boundary {
                 delay = until_boundary;
             }
         }
@@ -718,6 +790,7 @@ impl OutageState {
             self.announced = false;
             self.all_bare_404 = false;
             self.last_bare_404 = false;
+            self.failed_at_or_after_boundary = false;
             self.healthy_since = None;
             self.saw_events = false;
             self.saw_renew = false;
@@ -838,15 +911,39 @@ mod tests {
         assert!(!reset.is_proven_pre_send_transient());
         assert!(reset.may_have_acted());
 
-        let perm = ExchangeError::Transport {
-            kind: TransportKind::Permanent,
+        let perm_pre = ExchangeError::Transport {
+            kind: TransportKind::PermanentPreSend,
             method: "POST".into(),
             route: "/v1/connect".into(),
             base: "https://example.com".into(),
             hint: "tls".into(),
         };
-        assert!(!perm.is_transient());
-        assert!(!perm.is_proven_pre_send_transient());
+        assert!(!perm_pre.is_transient());
+        assert!(!perm_pre.is_proven_pre_send_transient());
+        assert!(!perm_pre.may_have_acted());
+
+        let perm_io = ExchangeError::Transport {
+            kind: TransportKind::PermanentIo,
+            method: "POST".into(),
+            route: "/v1/connect".into(),
+            base: "https://example.com".into(),
+            hint: "tls".into(),
+        };
+        assert!(!perm_io.is_transient());
+        assert!(!perm_io.is_proven_pre_send_transient());
+        assert!(perm_io.may_have_acted());
+
+        // Recognized 4xx refusals did not commit; unrecognized 4xx and InvalidShape may have acted.
+        let rec_409 = http_err(409, "conflict", "Already connected", true);
+        assert!(rec_409.is_recognized_refusal());
+        assert!(!rec_409.may_have_acted());
+        let unrec_400 = http_err(400, "", "", false);
+        assert!(!unrec_400.is_recognized_refusal());
+        assert!(unrec_400.may_have_acted());
+        let bad_shape = ExchangeError::invalid_shape("POST", "connect", "Missing lease");
+        assert!(!bad_shape.is_transient());
+        assert!(bad_shape.may_have_acted());
+        assert!(bad_shape.to_string().contains("POST /v1/connect"));
 
         // Parser EOF vs complete malformed JSON
         let eof_err: serde_json::Error =
@@ -917,6 +1014,10 @@ mod tests {
             parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
             None
         );
+        assert_eq!(
+            parse_retry_after(Some("999999999999")),
+            Some(MAX_RETRY_AFTER)
+        );
         assert_eq!(parse_retry_after(Some("")), None);
         assert_eq!(parse_retry_after(None), None);
     }
@@ -947,11 +1048,31 @@ mod tests {
         let d = s.next_delay(Duration::from_millis(129_900), None, None, 1.0);
         assert_eq!(d, Duration::from_millis(100));
 
-        // Fresh probe fails at exactly 120.0s elapsed (t=130.0s): announce ONCE
+        // A pre-boundary attempt straddling t=130.0s must NOT announce yet;
+        // next_delay returns ZERO so a fresh post-boundary probe runs promptly.
         assert_eq!(
             s.on_failure(
                 Duration::from_millis(129_950),
-                Duration::from_secs(130),
+                Duration::from_millis(130_200),
+                false
+            ),
+            OutageAction::None
+        );
+        assert_eq!(
+            s.next_delay(
+                Duration::from_millis(130_200),
+                Some(Duration::from_secs(60)),
+                None,
+                1.0
+            ),
+            Duration::ZERO
+        );
+
+        // Fresh probe begun at or after 120.0s elapsed (t=130.2s): announce ONCE
+        assert_eq!(
+            s.on_failure(
+                Duration::from_millis(130_200),
+                Duration::from_millis(130_250),
                 false
             ),
             OutageAction::AnnounceUnreachable {
@@ -986,6 +1107,15 @@ mod tests {
             OutageAction::None
         );
         assert!(s.is_active());
+
+        // Lease invalidation during probation clears probation while preserving episode & announced flag
+        s.on_lease_invalidated();
+        assert!(s.is_active());
+        assert!(s.is_announced());
+        assert_eq!(
+            s.on_renew_success(Duration::from_secs(175)),
+            OutageAction::None
+        );
 
         // Failure during probation at t=168s resets probation while preserving episode & announced flag
         assert_eq!(
@@ -1026,12 +1156,40 @@ mod tests {
 
     #[test]
     fn silent_recovery_under_120s_and_sleep_wake_probe_first() {
+        // Case 1: Single delayed/suspended request started at t=0s fails at t=250s,
+        // then fresh post-boundary probe succeeds -> completely silent!
+        let mut delayed = OutageState::new(RetryConfig::default());
+        assert_eq!(
+            delayed.on_failure(Duration::from_secs(0), Duration::from_secs(250), false),
+            OutageAction::None
+        );
+        assert!(!delayed.is_announced());
+        assert_eq!(
+            delayed.next_delay(
+                Duration::from_secs(250),
+                Some(Duration::from_secs(120)),
+                None,
+                1.0
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            delayed.on_events_success(Duration::from_secs(251)),
+            OutageAction::None
+        );
+        assert_eq!(
+            delayed.on_renew_success(Duration::from_secs(261)),
+            OutageAction::None
+        );
+        assert!(!delayed.is_active());
+        assert!(!delayed.is_announced());
+
+        // Case 2: Sleep gap between attempts; succeeding probe after wake emits NO notice.
         let mut s = OutageState::new(RetryConfig::default());
         assert_eq!(
             s.on_failure(Duration::from_secs(0), Duration::from_secs(1), false),
             OutageAction::None
         );
-        // Even if clock advances past 120s (e.g. scheduling gap), a succeeding probe emits NO notice!
         assert_eq!(
             s.on_events_success(Duration::from_secs(150)),
             OutageAction::None
@@ -1104,14 +1262,18 @@ mod tests {
     fn startup_bare_404_aborts_at_120s_but_mixed_failures_do_not() {
         let mut s = OutageState::new(RetryConfig::default());
         s.on_failure(Duration::ZERO, Duration::from_secs(1), true);
-        assert!(!s.should_abort_startup_bare_404(Duration::from_secs(119)));
-        s.on_failure(Duration::from_secs(119), Duration::from_secs(120), true);
-        assert!(s.should_abort_startup_bare_404(Duration::from_secs(120)));
+        assert!(!s.should_abort_startup_bare_404());
+        // Pre-boundary straddling request must NOT abort yet.
+        s.on_failure(Duration::from_secs(119), Duration::from_secs(125), true);
+        assert!(!s.should_abort_startup_bare_404());
+        // Fresh probe begun at or after 120s aborts startup.
+        s.on_failure(Duration::from_secs(125), Duration::from_secs(126), true);
+        assert!(s.should_abort_startup_bare_404());
 
         let mut mixed = OutageState::new(RetryConfig::default());
         mixed.on_failure(Duration::ZERO, Duration::from_secs(1), true);
         mixed.on_failure(Duration::from_secs(5), Duration::from_secs(5), false);
         mixed.on_failure(Duration::from_secs(120), Duration::from_secs(120), true);
-        assert!(!mixed.should_abort_startup_bare_404(Duration::from_secs(120)));
+        assert!(!mixed.should_abort_startup_bare_404());
     }
 }

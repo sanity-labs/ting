@@ -691,7 +691,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 Err(e) => {
                     let h = e.downcast_ref::<http::HttpError>();
                     let Some(h) = h.filter(|h| {
-                        h.recognized && (400..500).contains(&h.code) && !matches!(h.code, 408 | 429)
+                        h.recognized
+                            && (400..500).contains(&h.code)
+                            && !matches!(h.code, 401 | 408 | 429)
                     }) else {
                         return Err(e);
                     };
@@ -852,6 +854,17 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                         let rendered = h.to_string();
                         anyhow::anyhow!(
                             "Not sent ({}).{hint} Fix the command and rerun with --request-id {key}.{kept}",
+                            rendered.trim_end_matches('.')
+                        )
+                    }
+                    // Proven pre-send transport/local failure: request bytes never reached the server.
+                    _ if e
+                        .downcast_ref::<retry::ExchangeError>()
+                        .is_some_and(|ex| !ex.may_have_acted()) =>
+                    {
+                        let rendered = format!("{e:#}");
+                        anyhow::anyhow!(
+                            "Not sent ({}). Fix the problem and rerun with --request-id {key}.{kept}",
                             rendered.trim_end_matches('.')
                         )
                     }

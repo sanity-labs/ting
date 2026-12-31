@@ -263,13 +263,14 @@ struct WorkerReq {
     method: &'static str,
     path: String,
     body: Option<String>,
-    unpooled: bool,
     timeout: Duration,
     reply: mpsc::Sender<std::result::Result<Value, ExchangeError>>,
 }
 
 /// Single-operation HTTP worker thread so STOP cancels waits promptly without
-/// abandoning a thread that could initiate any later operation.
+/// abandoning a thread that could initiate any later operation. Uses an unpooled
+/// agent for every connector request so ureq can never resend a signed request
+/// with a reused RFC 9421 nonce on a recycled keep-alive socket.
 struct TransportWorker {
     tx: Option<mpsc::Sender<WorkerReq>>,
     handle: Option<thread::JoinHandle<()>>,
@@ -283,18 +284,15 @@ enum CallOutcome {
 
 impl TransportWorker {
     fn new(client: &Client, granularity: Duration) -> Self {
-        let mut pooled = client.duplicate();
         let mut unpooled = client.duplicate_unpooled();
         let (tx, rx) = mpsc::channel::<WorkerReq>();
         let handle = thread::spawn(move || {
             while let Ok(req) = rx.recv() {
-                let target = if req.unpooled {
-                    &mut unpooled
-                } else {
-                    &mut pooled
-                };
-                target.lease = req.lease;
-                let res = target.exchange_json_with_timeout(
+                if STOP.load(Ordering::SeqCst) {
+                    continue;
+                }
+                unpooled.lease = req.lease;
+                let res = unpooled.exchange_json_with_timeout(
                     req.method,
                     &req.path,
                     req.body.as_deref(),
@@ -317,7 +315,6 @@ impl TransportWorker {
         method: &'static str,
         path: String,
         body: Option<String>,
-        unpooled: bool,
         timeout: Duration,
     ) -> CallOutcome {
         if STOP.load(Ordering::SeqCst) {
@@ -333,7 +330,6 @@ impl TransportWorker {
                 method,
                 path,
                 body,
-                unpooled,
                 timeout,
                 reply: reply_tx,
             })
@@ -363,36 +359,374 @@ impl TransportWorker {
 }
 
 /// Sleep up to `duration`, waking at `granularity` intervals to check STOP.
-/// Returns `true` if STOP was observed.
+/// Returns `true` if STOP was observed. Uses elapsed math to avoid `Instant` overflow.
 fn sleep_interruptible(duration: Duration, granularity: Duration) -> bool {
-    let deadline = Instant::now() + duration;
+    if duration.is_zero() {
+        return STOP.load(Ordering::SeqCst);
+    }
+    let start = Instant::now();
     while !STOP.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
+        let elapsed = start.elapsed();
+        if elapsed >= duration {
             return false;
         }
-        thread::sleep((deadline - now).min(granularity));
+        thread::sleep((duration - elapsed).min(granularity));
     }
     true
 }
 
+/// Run a single cleanup HTTP call with an actual wall-clock wait bound covering
+/// DNS lookup, dial, and response reading. Returns `true` only if the operation
+/// finished successfully within `budget`, `false` on timeout or transport error
+/// so cleanup never queues a second call after a stalled/failing first call.
+fn run_bounded_cleanup_op(
+    client: &Client,
+    method: &'static str,
+    path: &'static str,
+    body: Option<String>,
+    budget: Duration,
+) -> bool {
+    let clean = client.duplicate_unpooled_with_connect_timeout(budget);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let ok = clean
+            .exchange_json_with_timeout(method, path, body.as_deref(), None, budget)
+            .is_ok();
+        let _ = tx.send(ok);
+    });
+    matches!(rx.recv_timeout(budget), Ok(true))
+}
+
 /// Best-effort bounded cleanup on STOP or clean exit: confirm any known
-/// successful handoff on the current lease, then release the lease.
+/// successful handoff on the current lease, then release the lease. Never
+/// queues a second operation after the first times out.
 fn cleanup(client: &Client, lease_live: bool, pending_ack: Option<i64>, timeout: Duration) {
     if !lease_live || client.lease.is_empty() {
         return;
     }
-    let clean = client.duplicate_unpooled();
-    if let Some(through) = pending_ack {
-        let _ = clean.exchange_json_with_timeout(
+    if let Some(through) = pending_ack
+        && !run_bounded_cleanup_op(
+            client,
             "POST",
             "connection/delivered",
-            Some(&json!({"through": through}).to_string()),
-            None,
+            Some(json!({"through": through}).to_string()),
             timeout,
-        );
+        )
+    {
+        return;
     }
-    let _ = clean.exchange_json_with_timeout("DELETE", "connection", None, None, timeout);
+    let _ = run_bounded_cleanup_op(client, "DELETE", "connection", None, timeout);
+}
+
+struct ValidatedNativePage {
+    raw: Value,
+    through: Option<i64>,
+    reoffered: bool,
+    brief_resume: Option<Value>,
+}
+
+struct ValidatedRawPage {
+    rows: Vec<Value>,
+    offered_bound: i64,
+}
+
+fn validate_connect_response(
+    state: &mut Value,
+    path: &str,
+    expected_actor: Option<&str>,
+) -> std::result::Result<(String, String), ExchangeError> {
+    let Some(obj) = state.as_object_mut() else {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            path,
+            "Expected JSON object from connect",
+        ));
+    };
+    let lease = match obj
+        .remove("lease")
+        .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        Some(l) if !l.is_empty() => l,
+        _ => return Err(ExchangeError::invalid_shape("POST", path, "Missing lease")),
+    };
+    let actor_id = match obj.get("actor_id").and_then(Value::as_str) {
+        Some(a) if !a.is_empty() => a.to_owned(),
+        _ => {
+            return Err(ExchangeError::invalid_shape(
+                "POST",
+                path,
+                "Missing actor_id",
+            ));
+        }
+    };
+    if let Some(expected) = expected_actor
+        && expected != actor_id
+    {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            path,
+            format!("Connected actor changed from {expected} to {actor_id}"),
+        ));
+    }
+    Ok((lease, actor_id))
+}
+
+fn validate_renew_response(
+    val: &Value,
+    expected_actor: Option<&str>,
+) -> std::result::Result<(), ExchangeError> {
+    let Some(obj) = val.as_object() else {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/renew",
+            "Expected JSON object from renew",
+        ));
+    };
+    let Some(actor) = obj.get("actor_id").and_then(Value::as_str) else {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/renew",
+            "Missing actor_id in renew response",
+        ));
+    };
+    if let Some(expected) = expected_actor
+        && actor != expected
+    {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/renew",
+            format!("Renew actor mismatch: expected {expected}, got {actor}"),
+        ));
+    }
+    if obj.get("connected").and_then(Value::as_bool) != Some(true) {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/renew",
+            "Renew response did not confirm connected state",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_delivered_response(
+    val: &Value,
+    requested: i64,
+) -> std::result::Result<i64, ExchangeError> {
+    let Some(delivered) = val
+        .as_object()
+        .and_then(|m| m.get("delivered"))
+        .and_then(Value::as_i64)
+    else {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/delivered",
+            "Missing integer delivered cursor in acknowledgement response",
+        ));
+    };
+    if delivered < requested {
+        return Err(ExchangeError::invalid_shape(
+            "POST",
+            "connection/delivered",
+            format!("Acknowledgement returned delivered={delivered}, below requested {requested}"),
+        ));
+    }
+    Ok(delivered)
+}
+
+fn validate_native_page(
+    val: Value,
+    path: &str,
+    once: bool,
+) -> std::result::Result<Option<ValidatedNativePage>, ExchangeError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Expected null or prepared brief object",
+        ));
+    };
+    if obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Missing non-empty brief id",
+        ));
+    }
+    if obj
+        .get("text")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Missing non-empty brief text",
+        ));
+    }
+    let through = match obj.get("through") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return Err(ExchangeError::invalid_shape(
+                    "GET",
+                    path,
+                    "Expected positive integer through ordinal",
+                ));
+            }
+        },
+    };
+    let reoffered = match obj.get("reoffered") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return Err(ExchangeError::invalid_shape(
+                    "GET",
+                    path,
+                    "Expected boolean reoffered marker",
+                ));
+            }
+        },
+    };
+    if reoffered && through.is_none() {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Re-offered brief must include a positive through ordinal",
+        ));
+    }
+    let brief_resume = match obj.get("brief_resume") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(_) => {
+            return Err(ExchangeError::invalid_shape(
+                "GET",
+                path,
+                "Expected object for brief_resume",
+            ));
+        }
+    };
+    if once && through.is_none() {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Expected activity with through ordinal for one-shot delivery",
+        ));
+    }
+    Ok(Some(ValidatedNativePage {
+        raw: val,
+        through,
+        reoffered,
+        brief_resume,
+    }))
+}
+
+fn validate_raw_page(
+    val: Value,
+    method: &str,
+    path: &str,
+) -> std::result::Result<Option<ValidatedRawPage>, ExchangeError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(ExchangeError::invalid_shape(
+            method,
+            path,
+            "Expected null or raw events page object",
+        ));
+    };
+    let Some(rows) = obj.get("events").and_then(Value::as_array) else {
+        return Err(ExchangeError::invalid_shape(
+            method,
+            path,
+            "Missing events array in raw page",
+        ));
+    };
+    if rows.is_empty() {
+        return Err(ExchangeError::invalid_shape(
+            method,
+            path,
+            "Raw page returned empty events array",
+        ));
+    }
+    let Some(offered_bound) = obj.get("next").and_then(Value::as_i64).filter(|&n| n > 0) else {
+        return Err(ExchangeError::invalid_shape(
+            method,
+            path,
+            "Missing positive next ordinal in raw page",
+        ));
+    };
+    let mut prev = 0i64;
+    for row in rows {
+        let Some(ord) = row
+            .as_object()
+            .and_then(|m| m.get("ordinal"))
+            .and_then(Value::as_i64)
+        else {
+            return Err(ExchangeError::invalid_shape(
+                method,
+                path,
+                "Missing integer event ordinal in raw page",
+            ));
+        };
+        if ord <= prev {
+            return Err(ExchangeError::invalid_shape(
+                method,
+                path,
+                format!("Non-ascending or non-positive event ordinal {ord}"),
+            ));
+        }
+        prev = ord;
+    }
+    if offered_bound != prev {
+        return Err(ExchangeError::invalid_shape(
+            method,
+            path,
+            format!("Raw page next={offered_bound} does not match last ordinal {prev}"),
+        ));
+    }
+    Ok(Some(ValidatedRawPage {
+        rows: rows.clone(),
+        offered_bound,
+    }))
+}
+
+fn validate_inline_body(
+    val: Value,
+    path: &str,
+    expected_mid: &str,
+) -> std::result::Result<Value, ExchangeError> {
+    let Some(obj) = val.as_object() else {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Expected event JSON object when fetching body",
+        ));
+    };
+    if obj.get("id").and_then(Value::as_str) != Some(expected_mid) {
+        return Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Fetched event id did not match requested reference",
+        ));
+    }
+    match obj.get("body") {
+        Some(v @ (Value::String(_) | Value::Null)) => Ok(v.clone()),
+        _ => Err(ExchangeError::invalid_shape(
+            "GET",
+            path,
+            "Missing string or null body field in event response",
+        )),
+    }
 }
 
 enum StepResult<T> {
@@ -431,7 +765,9 @@ struct Connector {
     pending_raw_ack: Option<i64>,
     // Outage & flap state:
     outage: OutageState,
-    stale_since_poll: bool,
+    stale_flap_armed: bool,
+    lease_saw_valid_poll: bool,
+    lease_saw_valid_renew: bool,
 }
 
 impl Connector {
@@ -469,6 +805,17 @@ impl Connector {
         )
     }
 
+    fn maybe_disarm_stale_flap(&mut self) {
+        if self.lease_saw_valid_poll
+            && self.lease_saw_valid_renew
+            && self.handed_off_through.is_none()
+            && self.pending_native_ack.is_none()
+            && self.pending_raw_ack.is_none()
+        {
+            self.stale_flap_armed = false;
+        }
+    }
+
     fn record_failure_and_sleep(
         &mut self,
         attempt_started: Duration,
@@ -479,7 +826,7 @@ impl Connector {
         let action = self
             .outage
             .on_failure(attempt_started, now, err.is_bare_404());
-        if allow_startup_bare_404_abort && self.outage.should_abort_startup_bare_404(now) {
+        if allow_startup_bare_404_abort && self.outage.should_abort_startup_bare_404() {
             self.client.emit_warnings(err.warnings());
             bail!("Cannot connect to Ting: {err}");
         }
@@ -496,44 +843,60 @@ impl Connector {
         self.pending_native_ack = None;
         self.pending_raw_ack = None;
         self.pending_request = None;
-        if self.stale_since_poll {
+        self.lease_saw_valid_poll = false;
+        self.lease_saw_valid_renew = false;
+        // Always cancel active recovery probation on invalidation while keeping
+        // the episode's start time and announcement state intact.
+        self.outage.on_lease_invalidated();
+        if self.stale_flap_armed {
             let now = self.now();
             let action = self.outage.on_failure(attempt_started, now, false);
             self.emit_notice(action);
             let delay = self.outage.next_delay_random(now, None, None);
             return sleep_interruptible(delay, self.config.sleep_granularity);
         }
-        self.stale_since_poll = true;
+        self.stale_flap_armed = true;
         false
     }
 
-    fn maybe_renew(&mut self) -> StepResult<()> {
-        if !self.lease_live || self.last_renewed.elapsed() < self.config.renew_interval {
-            return StepResult::Ok(());
-        }
+    /// Execute one lease-bound HTTP operation with STOP checking, optional
+    /// pre-attempt renewal, transient backoff retry, and stale-lease handling.
+    /// Returns `Ok(Ok(val))` for a 2xx JSON payload or `Ok(Err(err))` for a
+    /// non-transient, non-stale error so callers can apply endpoint-specific
+    /// shape validation or per-row error policy.
+    fn lease_exchange(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        body: Option<&str>,
+        renew_first: bool,
+    ) -> StepResult<std::result::Result<Value, ExchangeError>> {
         loop {
             if STOP.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
+            if renew_first {
+                match self.maybe_renew() {
+                    StepResult::Ok(()) => {}
+                    StepResult::StaleLease => return StepResult::StaleLease,
+                    StepResult::Stopped => return StepResult::Stopped,
+                    StepResult::OutputClosed => return StepResult::OutputClosed,
+                    StepResult::Fatal(e) => return StepResult::Fatal(e),
+                }
+            }
             let attempt_started = self.now();
             let res = match self.worker.call(
                 &self.client.lease,
-                "POST",
-                "connection/renew".to_owned(),
-                Some("{}".to_owned()),
-                false,
+                method,
+                path.to_owned(),
+                body.map(str::to_owned),
                 self.config.request_timeout,
             ) {
                 CallOutcome::Stopped => return StepResult::Stopped,
                 CallOutcome::Done(r) => r,
             };
             match res {
-                Ok(_) => {
-                    self.last_renewed = Instant::now();
-                    let action = self.outage.on_renew_success(self.now());
-                    self.emit_notice(action);
-                    return StepResult::Ok(());
-                }
+                Ok(v) => return StepResult::Ok(Ok(v)),
                 Err(e) if e.is_stale_lease() => {
                     if self.invalidate_lease(attempt_started) {
                         return StepResult::Stopped;
@@ -547,12 +910,39 @@ impl Connector {
                         Err(err) => return StepResult::Fatal(err),
                     }
                 }
-                Err(e) => {
-                    self.client.emit_warnings(e.warnings());
-                    return StepResult::Fatal(e.into_anyhow());
-                }
+                Err(e) => return StepResult::Ok(Err(e)),
             }
         }
+    }
+
+    fn renew_now(&mut self) -> StepResult<()> {
+        let val = match self.lease_exchange("POST", "connection/renew", Some("{}"), false) {
+            StepResult::Ok(Ok(v)) => v,
+            StepResult::Ok(Err(e)) => {
+                self.client.emit_warnings(e.warnings());
+                return StepResult::Fatal(e.into_anyhow());
+            }
+            StepResult::StaleLease => return StepResult::StaleLease,
+            StepResult::Stopped => return StepResult::Stopped,
+            StepResult::OutputClosed => return StepResult::OutputClosed,
+            StepResult::Fatal(e) => return StepResult::Fatal(e),
+        };
+        if let Err(e) = validate_renew_response(&val, self.actor_id.as_deref()) {
+            return StepResult::Fatal(e.into_anyhow());
+        }
+        self.last_renewed = Instant::now();
+        self.lease_saw_valid_renew = true;
+        self.maybe_disarm_stale_flap();
+        let action = self.outage.on_renew_success(self.now());
+        self.emit_notice(action);
+        StepResult::Ok(())
+    }
+
+    fn maybe_renew(&mut self) -> StepResult<()> {
+        if !self.lease_live || self.last_renewed.elapsed() < self.config.renew_interval {
+            return StepResult::Ok(());
+        }
+        self.renew_now()
     }
 
     /// Obtain the initial lease or reacquire a stale lease without replaying
@@ -560,6 +950,8 @@ impl Connector {
     fn acquire_lease(&mut self) -> StepResult<()> {
         self.client.lease.clear();
         self.lease_live = false;
+        self.lease_saw_valid_poll = false;
+        self.lease_saw_valid_renew = false;
         let path = if !self.started && self.route == "stdout" {
             "connect?view=orientation"
         } else {
@@ -580,40 +972,29 @@ impl Connector {
                 }
                 b
             };
-            let unpooled = !self.started && self.has_replacement;
             let attempt_started = self.now();
             let res = match self.worker.call(
                 "",
                 "POST",
                 path.to_owned(),
                 Some(body.to_string()),
-                unpooled,
                 self.config.request_timeout,
             ) {
                 CallOutcome::Stopped => return StepResult::Stopped,
                 CallOutcome::Done(r) => r,
             };
-            match res {
+            let validated = match res {
                 Ok(mut state) => {
-                    let lease = match state
-                        .as_object_mut()
-                        .and_then(|m| m.remove("lease"))
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                    {
-                        Some(l) if !l.is_empty() => l,
-                        _ => return StepResult::Fatal(anyhow::anyhow!("Missing lease")),
-                    };
-                    let new_actor = match state["actor_id"].as_str() {
-                        Some(a) if !a.is_empty() => a.to_owned(),
-                        _ => return StepResult::Fatal(anyhow::anyhow!("Missing actor_id")),
-                    };
-                    if let Some(expected) = &self.actor_id {
-                        if expected != &new_actor {
-                            return StepResult::Fatal(anyhow::anyhow!(
-                                "Connected actor changed from {expected} to {new_actor}"
-                            ));
-                        }
-                    } else {
+                    match validate_connect_response(&mut state, path, self.actor_id.as_deref()) {
+                        Ok((lease, actor_id)) => Ok((state, lease, actor_id)),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match validated {
+                Ok((state, lease, new_actor)) => {
+                    if self.actor_id.is_none() {
                         self.actor_id = Some(new_actor);
                     }
                     self.client.lease = lease;
@@ -643,7 +1024,7 @@ impl Connector {
                         }
                     }
                     self.client.emit_warnings(e.warnings());
-                    if e.is_transient() {
+                    if e.may_have_acted() {
                         return StepResult::Fatal(anyhow::anyhow!(
                             "Outcome unknown: {e}. Check joined tings with ting status, then run ting connect without a ting list if they are already right."
                         ));
@@ -667,52 +1048,26 @@ impl Connector {
 
     fn confirm_native_ack(&mut self, through: i64) -> StepResult<()> {
         let body = json!({"through": through}).to_string();
-        loop {
-            if STOP.load(Ordering::SeqCst) {
-                return StepResult::Stopped;
+        let val = match self.lease_exchange("POST", "connection/delivered", Some(&body), true) {
+            StepResult::Ok(Ok(v)) => v,
+            StepResult::Ok(Err(e)) => {
+                self.client.emit_warnings(e.warnings());
+                return StepResult::Fatal(e.into_anyhow());
             }
-            match self.maybe_renew() {
-                StepResult::Ok(()) => {}
-                other => return other,
-            }
-            let attempt_started = self.now();
-            let res = match self.worker.call(
-                &self.client.lease,
-                "POST",
-                "connection/delivered".to_owned(),
-                Some(body.clone()),
-                false,
-                self.config.request_timeout,
-            ) {
-                CallOutcome::Stopped => return StepResult::Stopped,
-                CallOutcome::Done(r) => r,
-            };
-            match res {
-                Ok(_) => {
-                    self.pending_native_ack = None;
-                    self.handed_off_through = None;
-                    return StepResult::Ok(());
-                }
-                Err(e) if e.is_stale_lease() => {
-                    // Keep `handed_off_through` intact so the next lease reconciles.
-                    if self.invalidate_lease(attempt_started) {
-                        return StepResult::Stopped;
-                    }
-                    return StepResult::StaleLease;
-                }
-                Err(e) if e.is_transient() => {
-                    match self.record_failure_and_sleep(attempt_started, &e, false) {
-                        Ok(true) => return StepResult::Stopped,
-                        Ok(false) => continue,
-                        Err(err) => return StepResult::Fatal(err),
-                    }
-                }
-                Err(e) => {
-                    self.client.emit_warnings(e.warnings());
-                    return StepResult::Fatal(e.into_anyhow());
-                }
-            }
+            StepResult::StaleLease => return StepResult::StaleLease,
+            StepResult::Stopped => return StepResult::Stopped,
+            StepResult::OutputClosed => return StepResult::OutputClosed,
+            StepResult::Fatal(e) => return StepResult::Fatal(e),
+        };
+        if let Err(e) = validate_delivered_response(&val, through) {
+            // Do NOT clear `handed_off_through` or `pending_native_ack` on invalid confirmation.
+            return StepResult::Fatal(e.into_anyhow());
         }
+        self.pending_native_ack = None;
+        self.handed_off_through = None;
+        self.lease_saw_valid_poll = true;
+        self.maybe_disarm_stale_flap();
+        StepResult::Ok(())
     }
 
     fn deliver_native_with_retry(&mut self, page: &Value) -> StepResult<()> {
@@ -729,41 +1084,9 @@ impl Connector {
                     return StepResult::Stopped;
                 }
                 // Verify the lease is still valid before retrying delivery on an invalidated offer.
-                let attempt_started = self.now();
-                let res = match self.worker.call(
-                    &self.client.lease,
-                    "POST",
-                    "connection/renew".to_owned(),
-                    Some("{}".to_owned()),
-                    false,
-                    self.config.request_timeout,
-                ) {
-                    CallOutcome::Stopped => return StepResult::Stopped,
-                    CallOutcome::Done(r) => r,
-                };
-                match res {
-                    Ok(_) => {
-                        self.last_renewed = Instant::now();
-                        let action = self.outage.on_renew_success(self.now());
-                        self.emit_notice(action);
-                    }
-                    Err(e) if e.is_stale_lease() => {
-                        if self.invalidate_lease(attempt_started) {
-                            return StepResult::Stopped;
-                        }
-                        return StepResult::StaleLease;
-                    }
-                    Err(e) if e.is_transient() => {
-                        match self.record_failure_and_sleep(attempt_started, &e, false) {
-                            Ok(true) => return StepResult::Stopped,
-                            Ok(false) => continue,
-                            Err(err) => return StepResult::Fatal(err),
-                        }
-                    }
-                    Err(e) => {
-                        self.client.emit_warnings(e.warnings());
-                        return StepResult::Fatal(e.into_anyhow());
-                    }
+                match self.renew_now() {
+                    StepResult::Ok(()) => {}
+                    other => return other,
                 }
             }
             match deliver_native(&self.client, &self.route, page, self.once) {
@@ -815,79 +1138,46 @@ impl Connector {
             self.once
         );
 
-        let page = loop {
-            if STOP.load(Ordering::SeqCst) {
-                return StepResult::Stopped;
+        let raw_page = match self.lease_exchange("GET", &path, None, true) {
+            StepResult::Ok(Ok(v)) => {
+                self.pending_request = None;
+                v
             }
-            match self.maybe_renew() {
-                StepResult::Ok(()) => {}
-                StepResult::StaleLease => return StepResult::StaleLease,
-                StepResult::Stopped => return StepResult::Stopped,
-                StepResult::OutputClosed => return StepResult::OutputClosed,
-                StepResult::Fatal(e) => return StepResult::Fatal(e),
+            StepResult::Ok(Err(e)) => {
+                self.client.emit_warnings(e.warnings());
+                return StepResult::Fatal(e.into_anyhow());
             }
-            let attempt_started = self.now();
-            let res = match self.worker.call(
-                &self.client.lease,
-                "GET",
-                path.clone(),
-                None,
-                false,
-                self.config.request_timeout,
-            ) {
-                CallOutcome::Stopped => return StepResult::Stopped,
-                CallOutcome::Done(r) => r,
-            };
-            match res {
-                Ok(v) => {
-                    self.pending_request = None;
-                    self.stale_since_poll = false;
-                    break v;
-                }
-                Err(e) if e.is_stale_lease() => {
-                    if self.invalidate_lease(attempt_started) {
-                        return StepResult::Stopped;
-                    }
-                    return StepResult::StaleLease;
-                }
-                Err(e) if e.is_transient() => {
-                    match self.record_failure_and_sleep(attempt_started, &e, false) {
-                        Ok(true) => return StepResult::Stopped,
-                        Ok(false) => continue,
-                        Err(err) => return StepResult::Fatal(err),
-                    }
-                }
-                Err(e) => {
-                    self.client.emit_warnings(e.warnings());
-                    return StepResult::Fatal(e.into_anyhow());
-                }
-            }
+            StepResult::StaleLease => return StepResult::StaleLease,
+            StepResult::Stopped => return StepResult::Stopped,
+            StepResult::OutputClosed => return StepResult::OutputClosed,
+            StepResult::Fatal(e) => return StepResult::Fatal(e),
         };
 
-        if page.is_null() {
-            if reconciling_once {
-                // Durable cursor already reached the previously printed bound.
+        let validated = match validate_native_page(raw_page, &path, self.once) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                if reconciling_once {
+                    // Durable cursor already reached the previously printed bound.
+                    self.handed_off_through = None;
+                    return StepResult::Ok(true);
+                }
                 self.handed_off_through = None;
-                return StepResult::Ok(true);
+                self.lease_saw_valid_poll = true;
+                self.maybe_disarm_stale_flap();
+                let action = self.outage.on_events_success(self.now());
+                self.emit_notice(action);
+                return StepResult::Ok(false);
             }
-            self.handed_off_through = None;
-            let action = self.outage.on_events_success(self.now());
-            self.emit_notice(action);
-            return StepResult::Ok(false);
-        }
-
-        let through = page["through"].as_i64();
-        let reoffered = page["reoffered"].as_bool().unwrap_or(false);
+            Err(e) => return StepResult::Fatal(e.into_anyhow()),
+        };
 
         // Skip the second harness call ONLY for a server-marked exact re-offer
         // matching the bound this process already handed off for this actor.
-        if reoffered
-            && let Some(bound) = through
+        if validated.reoffered
+            && let Some(bound) = validated.through
             && Some(bound) == self.handed_off_through
         {
-            if page.get("brief_resume").is_some_and(Value::is_object) {
-                self.brief_resume = Some(page["brief_resume"].clone());
-            }
+            self.brief_resume = validated.brief_resume;
             self.pending_native_ack = Some(bound);
             return match self.confirm_native_ack(bound) {
                 StepResult::Ok(()) => {
@@ -915,11 +1205,7 @@ impl Connector {
         // Any prior handoff has now been superseded/confirmed on the server.
         self.handed_off_through = None;
 
-        if self.once && through.is_none() {
-            return StepResult::Fatal(anyhow::anyhow!("Expected activity for one-shot delivery"));
-        }
-
-        match self.deliver_native_with_retry(&page) {
+        match self.deliver_native_with_retry(&validated.raw) {
             StepResult::Ok(()) => {}
             StepResult::StaleLease => return StepResult::StaleLease,
             StepResult::Stopped => return StepResult::Stopped,
@@ -928,11 +1214,10 @@ impl Connector {
         }
 
         // Record continuation and handoff proof ONLY after successful harness handoff.
+        // Replace with None when a legacy server omits brief_resume.
         self.native_oriented = true;
-        if page.get("brief_resume").is_some_and(Value::is_object) {
-            self.brief_resume = Some(page["brief_resume"].clone());
-        }
-        if let Some(bound) = through {
+        self.brief_resume = validated.brief_resume;
+        if let Some(bound) = validated.through {
             self.handed_off_through = Some(bound);
             self.pending_native_ack = Some(bound);
             return match self.confirm_native_ack(bound) {
@@ -949,6 +1234,8 @@ impl Connector {
                 StepResult::Fatal(e) => StepResult::Fatal(e),
             };
         }
+        self.lease_saw_valid_poll = true;
+        self.maybe_disarm_stale_flap();
         let action = self.outage.on_events_success(self.now());
         self.emit_notice(action);
         StepResult::Ok(false)
@@ -967,56 +1254,37 @@ impl Connector {
             }
         };
         let path = format!("tings/{ting}/events/{mid}");
-        loop {
-            if STOP.load(Ordering::SeqCst) {
-                return StepResult::Stopped;
+        let res = match self.lease_exchange("GET", &path, None, true) {
+            StepResult::Ok(r) => r,
+            StepResult::StaleLease => return StepResult::StaleLease,
+            StepResult::Stopped => return StepResult::Stopped,
+            StepResult::OutputClosed => return StepResult::OutputClosed,
+            StepResult::Fatal(e) => return StepResult::Fatal(e),
+        };
+        match res {
+            Ok(full) => match validate_inline_body(full, &path, mid) {
+                Ok(body) => {
+                    row["body"] = body;
+                    StepResult::Ok(row)
+                }
+                Err(e) => StepResult::Fatal(e.into_anyhow()),
+            },
+            // Only recognized per-row unavailability (non-auth 403/404) becomes body_error;
+            // fatal auth, closed identity, malformed JSON, and protocol faults abort.
+            Err(e)
+                if !e.is_fatal_auth()
+                    && matches!(
+                        &e,
+                        ExchangeError::Http(h) if h.recognized && matches!(h.code, 403 | 404)
+                    ) =>
+            {
+                self.client.emit_warnings(e.warnings());
+                row["body_error"] = json!(e.to_string());
+                StepResult::Ok(row)
             }
-            match self.maybe_renew() {
-                StepResult::Ok(()) => {}
-                StepResult::StaleLease => return StepResult::StaleLease,
-                StepResult::Stopped => return StepResult::Stopped,
-                StepResult::OutputClosed => return StepResult::OutputClosed,
-                StepResult::Fatal(e) => return StepResult::Fatal(e),
-            }
-            let attempt_started = self.now();
-            let res = match self.worker.call(
-                &self.client.lease,
-                "GET",
-                path.clone(),
-                None,
-                false,
-                self.config.request_timeout,
-            ) {
-                CallOutcome::Stopped => return StepResult::Stopped,
-                CallOutcome::Done(r) => r,
-            };
-            match res {
-                Ok(full) => {
-                    row["body"] = full["body"].clone();
-                    return StepResult::Ok(row);
-                }
-                Err(e) if e.is_stale_lease() => {
-                    if self.invalidate_lease(attempt_started) {
-                        return StepResult::Stopped;
-                    }
-                    return StepResult::StaleLease;
-                }
-                Err(e) if e.is_transient() => {
-                    match self.record_failure_and_sleep(attempt_started, &e, false) {
-                        Ok(true) => return StepResult::Stopped,
-                        Ok(false) => continue,
-                        Err(err) => return StepResult::Fatal(err),
-                    }
-                }
-                Err(e) if e.is_fatal_auth() => {
-                    self.client.emit_warnings(e.warnings());
-                    return StepResult::Fatal(e.into_anyhow());
-                }
-                Err(e) => {
-                    self.client.emit_warnings(e.warnings());
-                    row["body_error"] = json!(e.to_string());
-                    return StepResult::Ok(row);
-                }
+            Err(e) => {
+                self.client.emit_warnings(e.warnings());
+                StepResult::Fatal(e.into_anyhow())
             }
         }
     }
@@ -1027,74 +1295,46 @@ impl Connector {
             Some(through) => ("POST", Some(json!({"through": through}).to_string())),
             None => ("GET", None),
         };
-        let page = loop {
-            if STOP.load(Ordering::SeqCst) {
-                return StepResult::Stopped;
+        let path = "connection/events?wait=1";
+        let raw_page = match self.lease_exchange(method, path, body.as_deref(), true) {
+            StepResult::Ok(Ok(v)) => v,
+            StepResult::Ok(Err(e)) => {
+                self.client.emit_warnings(e.warnings());
+                return StepResult::Fatal(e.into_anyhow());
             }
-            match self.maybe_renew() {
-                StepResult::Ok(()) => {}
-                other => return other,
-            }
-            let attempt_started = self.now();
-            let res = match self.worker.call(
-                &self.client.lease,
-                method,
-                "connection/events?wait=1".to_owned(),
-                body.clone(),
-                false,
-                self.config.request_timeout,
-            ) {
-                CallOutcome::Stopped => return StepResult::Stopped,
-                CallOutcome::Done(r) => r,
-            };
-            match res {
-                Ok(v) => {
-                    self.pending_raw_ack = None;
-                    self.stale_since_poll = false;
-                    break v;
-                }
-                Err(e) if e.is_stale_lease() => {
-                    if self.invalidate_lease(attempt_started) {
-                        return StepResult::Stopped;
-                    }
-                    return StepResult::StaleLease;
-                }
-                Err(e) if e.is_transient() => {
-                    match self.record_failure_and_sleep(attempt_started, &e, false) {
-                        Ok(true) => return StepResult::Stopped,
-                        Ok(false) => continue,
-                        Err(err) => return StepResult::Fatal(err),
-                    }
-                }
-                Err(e) => {
-                    self.client.emit_warnings(e.warnings());
-                    return StepResult::Fatal(e.into_anyhow());
-                }
-            }
+            StepResult::StaleLease => return StepResult::StaleLease,
+            StepResult::Stopped => return StepResult::Stopped,
+            StepResult::OutputClosed => return StepResult::OutputClosed,
+            StepResult::Fatal(e) => return StepResult::Fatal(e),
         };
 
-        if page.is_null() {
+        let validated = match validate_raw_page(raw_page, method, path) {
+            Ok(opt) => opt,
+            Err(e) => return StepResult::Fatal(e.into_anyhow()),
+        };
+
+        // Only clear the previous raw ack after validating the server's response.
+        self.pending_raw_ack = None;
+
+        let Some(page) = validated else {
+            self.lease_saw_valid_poll = true;
+            self.maybe_disarm_stale_flap();
             let action = self.outage.on_events_success(self.now());
             self.emit_notice(action);
             return StepResult::Ok(());
-        }
-        let offered_bound = match page["next"].as_i64() {
-            Some(n) => n,
-            None => return StepResult::Fatal(anyhow::anyhow!("Missing feed ordinal")),
-        };
-        let rows = match page["events"].as_array() {
-            Some(r) => r,
-            None => return StepResult::Fatal(anyhow::anyhow!("Missing events")),
         };
 
-        for event in rows {
+        if ack.is_some() {
+            self.lease_saw_valid_poll = true;
+            self.maybe_disarm_stale_flap();
+        }
+
+        let mut flushed_new = false;
+        for event in &page.rows {
             if STOP.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
-            let ord = match event["ordinal"].as_i64() {
-                Some(n) => n,
-                None => return StepResult::Fatal(anyhow::anyhow!("Missing event ordinal")),
-            };
+            let ord = event["ordinal"].as_i64().unwrap();
             if ord <= self.flushed_through {
                 continue;
             }
@@ -1117,6 +1357,7 @@ impl Connector {
                 Ok(()) => {
                     self.flushed_through = self.flushed_through.max(ord);
                     self.pending_raw_ack = Some(ord);
+                    flushed_new = true;
                 }
                 Err(e) => {
                     eprintln!("Output closed: {e}. Reconnect to resume delivery.");
@@ -1126,9 +1367,11 @@ impl Connector {
         }
         // Every row in this page is flushed (or already flushed earlier in this process);
         // acknowledge through the exact bound offered on this generation.
-        self.pending_raw_ack = Some(offered_bound);
-        let action = self.outage.on_events_success(self.now());
-        self.emit_notice(action);
+        self.pending_raw_ack = Some(page.offered_bound);
+        if ack.is_some() || flushed_new {
+            let action = self.outage.on_events_success(self.now());
+            self.emit_notice(action);
+        }
         StepResult::Ok(())
     }
 
@@ -1253,7 +1496,169 @@ pub fn connect(
         flushed_through: 0,
         pending_raw_ack: None,
         outage: OutageState::new(config),
-        stale_since_poll: false,
+        stale_flap_armed: false,
+        lease_saw_valid_poll: false,
+        lease_saw_valid_renew: false,
     };
     connector.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validators_reject_malformed_success_shapes() {
+        // Connect response
+        let mut missing_lease = json!({"actor_id": "iam-abcde"});
+        let err = validate_connect_response(&mut missing_lease, "connect", None).unwrap_err();
+        assert!(!err.is_transient());
+        assert!(err.may_have_acted());
+        assert!(err.to_string().contains("POST /v1/connect"));
+
+        let mut wrong_actor = json!({"lease": "l1", "actor_id": "iam-other"});
+        assert!(validate_connect_response(&mut wrong_actor, "connect", Some("iam-abcde")).is_err());
+
+        let mut good_connect = json!({"lease": "l1", "actor_id": "iam-abcde"});
+        assert_eq!(
+            validate_connect_response(&mut good_connect, "connect", Some("iam-abcde")).unwrap(),
+            ("l1".to_owned(), "iam-abcde".to_owned())
+        );
+        assert!(good_connect.get("lease").is_none());
+
+        // Renew response
+        assert!(validate_renew_response(&Value::Null, Some("iam-abcde")).is_err());
+        assert!(
+            validate_renew_response(
+                &json!({"actor_id": "iam-other", "connected": true}),
+                Some("iam-abcde")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_renew_response(
+                &json!({"actor_id": "iam-abcde", "connected": false}),
+                Some("iam-abcde")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_renew_response(
+                &json!({"actor_id": "iam-abcde", "connected": true}),
+                Some("iam-abcde")
+            )
+            .is_ok()
+        );
+
+        // Delivered response
+        assert!(validate_delivered_response(&Value::Null, 5).is_err());
+        assert!(validate_delivered_response(&json!({}), 5).is_err());
+        assert!(validate_delivered_response(&json!({"delivered": 4}), 5).is_err());
+        assert_eq!(
+            validate_delivered_response(&json!({"delivered": 5}), 5).unwrap(),
+            5
+        );
+        assert_eq!(
+            validate_delivered_response(&json!({"delivered": 7}), 5).unwrap(),
+            7
+        );
+
+        // Native brief page
+        assert!(
+            validate_native_page(Value::Null, "connection/events?view=brief", false)
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            json!({}),
+            json!({"id": "msg_1"}),
+            json!({"id": "", "text": "hi"}),
+            json!({"id": "msg_1", "text": "hi", "through": 0}),
+            json!({"id": "msg_1", "text": "hi", "through": -2}),
+            json!({"id": "msg_1", "text": "hi", "reoffered": true}),
+            json!({"id": "msg_1", "text": "hi", "reoffered": "yes", "through": 1}),
+            json!({"id": "msg_1", "text": "hi", "brief_resume": "bad"}),
+        ] {
+            assert!(
+                validate_native_page(bad.clone(), "connection/events?view=brief", false).is_err(),
+                "expected invalid native page for {bad}"
+            );
+        }
+        // once=true requires positive through
+        assert!(
+            validate_native_page(
+                json!({"id": "msg_1", "text": "hi"}),
+                "connection/events?view=brief",
+                true
+            )
+            .is_err()
+        );
+        // Legacy omitted brief_resume is allowed
+        let legacy = validate_native_page(
+            json!({"id": "msg_1", "text": "hi", "through": 3}),
+            "connection/events?view=brief",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(legacy.through, Some(3));
+        assert!(legacy.brief_resume.is_none());
+
+        // Raw events page
+        assert!(
+            validate_raw_page(Value::Null, "GET", "connection/events?wait=1")
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            json!({}),
+            json!({"events": [], "next": 5}),
+            json!({"events": [{"ordinal": 0}], "next": 0}),
+            json!({"events": [{"ordinal": 2}, {"ordinal": 2}], "next": 2}),
+            json!({"events": [{"ordinal": 2}, {"ordinal": 1}], "next": 1}),
+            json!({"events": [{"ordinal": 1}], "next": 2}),
+        ] {
+            assert!(
+                validate_raw_page(bad.clone(), "GET", "connection/events?wait=1").is_err(),
+                "expected invalid raw page for {bad}"
+            );
+        }
+        let good_raw = validate_raw_page(
+            json!({"events": [{"ordinal": 1}, {"ordinal": 2}], "next": 2}),
+            "GET",
+            "connection/events?wait=1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(good_raw.offered_bound, 2);
+        assert_eq!(good_raw.rows.len(), 2);
+
+        // Inline body response
+        assert!(validate_inline_body(Value::Null, "tings/t-1/events/m-1", "m-1").is_err());
+        assert!(
+            validate_inline_body(
+                json!({"id": "m-2", "body": "x"}),
+                "tings/t-1/events/m-1",
+                "m-1"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_inline_body(
+                json!({"id": "m-1", "body": 123}),
+                "tings/t-1/events/m-1",
+                "m-1"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_inline_body(
+                json!({"id": "m-1", "body": "hello"}),
+                "tings/t-1/events/m-1",
+                "m-1"
+            )
+            .unwrap(),
+            json!("hello")
+        );
+    }
 }
