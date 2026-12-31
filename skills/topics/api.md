@@ -39,10 +39,14 @@ returned `lease` as `X-Ting-Lease` on connection requests. Renew with
 `DELETE /v1/connection`. Choose one view per lease.
 
 - Raw `GET /v1/connection/events?wait=10` returns up to four events and `next`.
-- Native `GET /v1/connection/events?view=brief&request=R` returns `id`, `text`
-  and optional `through`. Use a fresh request ID per poll and reuse on retry.
-  Add `wait=10` on subsequent polls. Null means nothing due. Orientation
-  without `through` needs no confirmation. See `ting skill connect` for timing.
+- Native `GET /v1/connection/events?view=brief&request=R` returns `id`, `text`,
+  optional `through`, and an opaque advisory `brief_resume` object (and
+  `"reoffered": true` when reconciling an unconfirmed bound on a replaced lease).
+  Use a fresh request ID per poll and reuse on retry. Add `wait=10` on
+  subsequent polls. Null means nothing due. Orientation without `through` needs
+  no confirmation. On stale-lease replacement (`409 stale_lease`), echo the last
+  delivered `brief_resume` unchanged in `POST /v1/connect` to continue silently
+  without repeating orientation. See `ting skill connect` for timing.
 - After successful handoff, `POST /v1/connection/delivered` with
   `{"through":42}` using the offered `through` or raw `next`. Retry lost
   acknowledgements. A brief covers all events through that exact ordinal,

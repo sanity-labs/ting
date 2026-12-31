@@ -64,8 +64,12 @@ and `has_body`. Add `--bodies` to put each body into its line as `body`
 (`body_error` if one could not be read). Native deliveries never carry bodies.
 
 Delivery advances automatically in feed order across all tings. If a
-handoff fails, the connector retries before sending later events. Reconnect
-to resume after interruption. A crash can repeat a notice. Deduplicate by
+handoff fails, the connector retries before sending later events. A running
+connector silently rides out short daemon restarts and transient proxy errors
+for up to two minutes without repeating startup output or connection briefs;
+after two minutes unreachable it posts one status notice and keeps retrying
+until reconnected. Fatal auth or identity errors exit immediately. Reconnect
+to resume after a process crash. A crash can repeat a notice. Deduplicate by
 feed ordinal. A crash can leave the connector lease live for 45 seconds.
 
 Use `ting read REF` or `ting feed show 42` for the body and routing details. See

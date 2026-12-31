@@ -295,6 +295,28 @@ manual feed consumers and application WebSockets independent. A private
 OpenCode one-shot has no continuing lease between invocations. Each
 explicit reconnect follows the connection brief rules.
 
+### Restart and outage resilience
+
+A running `ting connect` retains its live lease across transient HTTP/transport
+failures (including connection loss, timeouts, truncated JSON responses, 408,
+429, 5xx, and unrecognized bare 404 responses) and retries the same operation
+with jittered exponential backoff (250 ms to 5 s) and fresh RFC 9421 nonces.
+Only a recognized `409 stale_lease` triggers immediate lease reacquisition with
+the same instance, route, and optional `brief_resume` continuation (see
+[Silent continuation across daemon restarts](connection-brief.md#silent-continuation-across-daemon-restarts)).
+
+Outages shorter than two minutes are completely silent: no stderr lines, no
+repeated startup status, and no harness notices. If the server is still
+unreachable on a fresh probe at or after two minutes, the connector emits one
+unreachable notice on stderr (and one best-effort notice on persistent native
+routes, never on stdout or private OpenCode) and continues retrying. Once
+events and renewal stay healthy for a 10-second probation window, it emits one
+`Ting reconnected.` notice and clears the outage episode. Fatal errors (such as
+revoked credentials, closed identities, competing live connectors, or a startup
+endpoint returning only bare 404 for two minutes) exit nonzero with the failing
+method and route. On `SIGINT`/`SIGTERM`, backoff cancels promptly and cleanup
+attempts one bounded confirmation/release before exiting.
+
 ### Verification
 
 Use a controlled clock for every row of the timing table, deadlines with

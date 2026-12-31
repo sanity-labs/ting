@@ -204,6 +204,34 @@ On a live join, compare join epochs to identify newly joined tings for
 orientation. Preserve the live schedule for pending rows. A repeated join
 is silent. Heartbeats and poll retries never generate another welcome.
 
+### Silent continuation across daemon restarts
+
+Each non-null prepared native offer includes an optional, versioned
+`brief_resume` object (opaque to the client) recording the visible join-epoch
+snapshot used for that offer, its `once` mode, and its exact `through` bound
+when present. Idle `null` responses omit it.
+
+The connector retains the latest `brief_resume` in memory only after a
+successful harness handoff. When an established connector reacquires a lease
+after a stale generation (such as a `tingd` restart or lease expiry), it echoes
+that object unchanged in the signed `POST /v1/connect` body without replaying
+initial profile or join-set mutations. The daemon validates `brief_resume` as
+an advisory presentation hint only—never as a visibility grant or cursor
+mutation—and seeds the new lease's seen-epoch map so unchanged joins do not
+repeat welcomes or full task snapshots. New joins or leave/rejoin epoch changes
+still receive normal `Ting joined` orientation, and unread activity continues
+through normal routing and packing.
+
+If an acknowledgement was lost before the lease went stale and durable delivery
+has not yet reached the hint's `through` bound, the first poll under the new
+lease freezes and returns an exact re-offer ending at that pending ordinal
+marked with `"reoffered": true`, without mixing in new join orientation. The
+connector skips a second harness call only for a marked re-offer matching the
+actor and bound it already handed off, then confirms that exact bound under the
+new lease. A legacy server ignores the extra field and a legacy lease without
+continuation falls back to a normal reconnect brief, so upgrade the server
+first for full restart silence.
+
 ## Harness behavior
 
 Use the existing Claude, Codex, Spinor and shared OpenCode routes. Keep
