@@ -3461,6 +3461,49 @@ class CommandRetries(unittest.TestCase):
         msgs_t2 = self.cli("messages", "--in", ting2, "--bodies", env=self.env_b, json_out=True)["items"]
         self.assertEqual([m for m in msgs_t2 if m["tldr"] == "private-dm"], [])
 
+        # While actor A has still left ting1, following the pinned guidance gets a real
+        # 403 from tingd before receipt lookup. Because the saved draft records prior
+        # ambiguity, CLI MUST report `Outcome unknown` (never `Not sent`), preserve the
+        # 403 cause and pinned scope/key guidance, and keep the original draft intact.
+        self._reset_proxy()
+        p403 = self.cli(
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--request-id",
+            "scope-pin-1",
+            env=self.env_a,
+            expect_error="Outcome unknown",
+        )
+        self.assertNotIn("Not sent", p403.stderr)
+        self.assertIn("403", p403.stderr)
+        self.assertIn(f"--in {self.ting1}", p403.stderr)
+        self.assertIn("--request-id scope-pin-1", p403.stderr)
+
+        # Even if a rejected manual retry supplies a different body, the original
+        # ambiguous draft body must NOT be overwritten.
+        p403_alt = self.cli(
+            "send",
+            "--in",
+            self.ting1,
+            "--to",
+            self.actor_b,
+            "--tldr",
+            "private-dm",
+            "--body",
+            "different-body-on-rejected-retry",
+            "--request-id",
+            "scope-pin-1",
+            env=self.env_a,
+            expect_error="Outcome unknown",
+        )
+        self.assertNotIn("Not sent", p403_alt.stderr)
+        self.assertIn("403", p403_alt.stderr)
+
         # Rejoin ting1 and follow the pinned guidance `--in <ting1> --request-id scope-pin-1`
         # without supplying stdin/body: recovers the original receipt with 1 copy in ting1, 0 in ting2.
         self.cli("join", self.ting1, env=self.env_a, json_out=True)

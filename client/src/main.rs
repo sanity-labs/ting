@@ -981,6 +981,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             if let Some(body) = &text {
                 b["body"] = json!(body)
             }
+            let prior_ambiguous = existing_draft.as_ref().is_some_and(|d| d.ambiguous);
             let mut saved = false;
             let body_json = b.to_string();
             let sent = client.execute_json_with_policy(
@@ -1001,18 +1002,10 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                             retry::ExchangeError::Http(h)
                                 if h.recognized && (h.kind == "no_identity" || h.kind == "structure")
                         );
-                    let key_reused = !fail.may_have_committed
-                        && matches!(
-                            &fail.error,
-                            retry::ExchangeError::Http(h)
-                                if h.recognized
-                                    && h.code == 409
-                                    && h.msg.contains("Request key reused")
-                        );
-                    let prior_ambiguous = existing_draft.as_ref().is_some_and(|d| d.ambiguous);
-                    if key_reused && prior_ambiguous {
-                        // Preserve the original ambiguous draft untouched so the user can still
-                        // recover the original message with the original body.
+                    if prior_ambiguous {
+                        // Preserve the original ambiguous draft untouched until a valid receipt
+                        // confirms the send, even if this manual retry failed or passed a
+                        // different body.
                         saved = existing_draft.as_ref().is_some_and(|d| d.body.is_some());
                     } else if !skip && (text.is_some() || fail.may_have_committed) {
                         let ok = keys::save_draft(
@@ -1020,24 +1013,34 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                             &key,
                             text.as_deref(),
                             Some(&resolved_ting),
-                            fail.may_have_committed || prior_ambiguous,
+                            fail.may_have_committed,
                         );
                         saved = ok && text.is_some();
                     }
                 }
             }
             sent.map_err(|fail| {
+                let had_body = if prior_ambiguous {
+                    existing_draft.as_ref().is_some_and(|d| d.body.is_some())
+                } else {
+                    text.is_some()
+                };
                 let kept = if saved {
                     " The body is kept and reused if you omit --body and stdin."
-                } else if text.is_some() {
+                } else if had_body {
                     " The body could not be saved. Supply it again with --body or stdin."
                 } else {
                     ""
                 };
-                // Sticky uncertainty: any earlier ambiguous attempt means we must never
-                // report `Not sent` or pass through a later rejection as a clean refusal.
-                if fail.may_have_committed {
-                    let resolved = ting_skills::escape(&resolved_ting);
+                // Sticky uncertainty: any earlier ambiguous attempt (in this invocation
+                // or recorded in the saved draft for this key) means a later refusal or
+                // pre-send error never proves the earlier send failed.
+                if fail.may_have_committed || prior_ambiguous {
+                    let pinned = existing_draft
+                        .as_ref()
+                        .and_then(|d| d.ting.as_deref())
+                        .unwrap_or(&resolved_ting);
+                    let resolved = ting_skills::escape(pinned);
                     return anyhow::anyhow!(
                         "Outcome unknown: {}. The message may have been sent. Rerun the same command with --in {resolved} --request-id {key} (with the same actor, credentials, arguments and input) to retry safely.{kept}",
                         fail.error

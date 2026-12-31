@@ -44,17 +44,21 @@ fn identity_dir(base: &str) -> Result<PathBuf> {
 }
 
 const DRAFT_DAYS: u64 = 7;
-fn draft_path(scope: &str, key: &str) -> Option<PathBuf> {
+fn draft_stem(scope: &str, key: &str) -> Option<String> {
     let ok = !key.is_empty()
         && key
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
-    ok.then(|| {
-        directory()
-            .ok()
-            .map(|d| d.join("drafts").join(hash(&format!("{scope}\n{key}"))))
-    })
-    .flatten()
+    ok.then(|| hash(&format!("{scope}\n{key}")))
+}
+fn draft_v1_path_in(dir: &std::path::Path, scope: &str, key: &str) -> Option<PathBuf> {
+    Some(dir.join(format!("{}.v1.json", draft_stem(scope, key)?)))
+}
+fn legacy_draft_path_in(dir: &std::path::Path, scope: &str, key: &str) -> Option<PathBuf> {
+    Some(dir.join(draft_stem(scope, key)?))
+}
+fn drafts_dir() -> Option<PathBuf> {
+    directory().ok().map(|d| d.join("drafts"))
 }
 fn expired(path: &std::path::Path) -> bool {
     fs::metadata(path)
@@ -73,17 +77,17 @@ pub struct Draft {
 /// Keep the body and target scope of a failed send for this server and sender so
 /// a retry with its request ID can reuse it safely without redirecting to another
 /// ting. Returns whether the draft was written completely.
-pub fn save_draft(
+fn save_draft_in(
+    dir: &std::path::Path,
     scope: &str,
     key: &str,
     body: Option<&str>,
     ting: Option<&str>,
     ambiguous: bool,
 ) -> bool {
-    let Some(path) = draft_path(scope, key) else {
+    let Some(path) = draft_v1_path_in(dir, scope, key) else {
         return false;
     };
-    let dir = path.parent().unwrap();
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
@@ -93,7 +97,6 @@ pub fn save_draft(
         }
     }
     let payload = json!({
-        "ting_draft_v1": true,
         "body": body,
         "ting": ting,
         "ambiguous": ambiguous,
@@ -124,34 +127,64 @@ pub fn save_draft(
         let _ = fs::remove_file(&temp);
         return false;
     }
+    if let Some(legacy) = legacy_draft_path_in(dir, scope, key) {
+        let _ = fs::remove_file(legacy);
+    }
     fs::read_to_string(&path).is_ok_and(|saved| saved == payload)
 }
-pub fn load_draft(scope: &str, key: &str) -> Option<Draft> {
-    let path = draft_path(scope, key)?;
-    if expired(&path) {
-        let _ = fs::remove_file(&path);
+pub fn save_draft(
+    scope: &str,
+    key: &str,
+    body: Option<&str>,
+    ting: Option<&str>,
+    ambiguous: bool,
+) -> bool {
+    drafts_dir().is_some_and(|dir| save_draft_in(&dir, scope, key, body, ting, ambiguous))
+}
+fn load_draft_in(dir: &std::path::Path, scope: &str, key: &str) -> Option<Draft> {
+    if let Some(path) = draft_v1_path_in(dir, scope, key)
+        && path.exists()
+    {
+        if expired(&path) {
+            let _ = fs::remove_file(&path);
+        } else if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && v.is_object()
+        {
+            return Some(Draft {
+                body: v["body"].as_str().map(str::to_owned),
+                ting: v["ting"].as_str().map(str::to_owned),
+                ambiguous: v["ambiguous"].as_bool().unwrap_or(false),
+            });
+        }
+    }
+    let legacy = legacy_draft_path_in(dir, scope, key)?;
+    if expired(&legacy) {
+        let _ = fs::remove_file(&legacy);
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
-    if let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && v.is_object()
-        && v["ting_draft_v1"] == true
-    {
-        return Some(Draft {
-            body: v["body"].as_str().map(str::to_owned),
-            ting: v["ting"].as_str().map(str::to_owned),
-            ambiguous: v["ambiguous"].as_bool().unwrap_or(false),
-        });
-    }
+    // Legacy draft files store raw user text verbatim without JSON parsing.
+    let raw = fs::read_to_string(legacy).ok()?;
     Some(Draft {
         body: Some(raw),
         ting: None,
         ambiguous: false,
     })
 }
-pub fn remove_draft(scope: &str, key: &str) {
-    if let Some(path) = draft_path(scope, key) {
+pub fn load_draft(scope: &str, key: &str) -> Option<Draft> {
+    load_draft_in(&drafts_dir()?, scope, key)
+}
+fn remove_draft_in(dir: &std::path::Path, scope: &str, key: &str) {
+    if let Some(path) = draft_v1_path_in(dir, scope, key) {
         let _ = fs::remove_file(path);
+    }
+    if let Some(legacy) = legacy_draft_path_in(dir, scope, key) {
+        let _ = fs::remove_file(legacy);
+    }
+}
+pub fn remove_draft(scope: &str, key: &str) {
+    if let Some(dir) = drafts_dir() {
+        remove_draft_in(&dir, scope, key);
     }
 }
 
@@ -313,5 +346,52 @@ mod tests {
         fs::write(&path, [2; 64]).unwrap();
         old.retire().unwrap();
         assert_eq!(fs::read(path).unwrap(), [2; 64]);
+    }
+
+    #[test]
+    fn versioned_drafts_and_legacy_json_body_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("drafts");
+        fs::create_dir_all(&dir).unwrap();
+
+        // A legacy draft whose raw user body happens to look like JSON metadata
+        // must be loaded verbatim without JSON interpretation.
+        let legacy_body = r#"{"ting_draft_v1":true,"body":"not-wrapper","ambiguous":true}"#;
+        let legacy_path = legacy_draft_path_in(&dir, "scope-a", "req-legacy").unwrap();
+        fs::write(&legacy_path, legacy_body).unwrap();
+        let loaded = load_draft_in(&dir, "scope-a", "req-legacy").unwrap();
+        assert_eq!(
+            loaded,
+            Draft {
+                body: Some(legacy_body.to_owned()),
+                ting: None,
+                ambiguous: false,
+            }
+        );
+        remove_draft_in(&dir, "scope-a", "req-legacy");
+        assert!(!legacy_path.exists());
+
+        // Versioned draft round-trips metadata cleanly and cleans up any legacy file.
+        let legacy_stale = legacy_draft_path_in(&dir, "scope-a", "req-v1").unwrap();
+        fs::write(&legacy_stale, "old-raw").unwrap();
+        assert!(save_draft_in(
+            &dir,
+            "scope-a",
+            "req-v1",
+            Some(legacy_body),
+            Some("t-abc12"),
+            true
+        ));
+        assert!(!legacy_stale.exists());
+        assert_eq!(
+            load_draft_in(&dir, "scope-a", "req-v1"),
+            Some(Draft {
+                body: Some(legacy_body.to_owned()),
+                ting: Some("t-abc12".to_owned()),
+                ambiguous: true,
+            })
+        );
+        remove_draft_in(&dir, "scope-a", "req-v1");
+        assert_eq!(load_draft_in(&dir, "scope-a", "req-v1"), None);
     }
 }
