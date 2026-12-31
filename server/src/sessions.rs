@@ -388,33 +388,10 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         ));
     }
     let (name, desc) = profile(req)?;
-    // Remember an IAM already registered for this selector: `iam` never renames it.
-    let existing_iam = if matches!(op, ("POST", ["iam"]) | ("PATCH", ["me"])) && name.is_some() {
-        match resolve(&db, req, false) {
-            Ok((existing, _)) => {
-                let current: String = db.query_row(
-                    "SELECT display_name FROM agents WHERE agent_id=?",
-                    [&existing],
-                    |r| r.get(0),
-                )?;
-                Some((existing, current))
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
     let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let grant = &req.auth.policy;
     locked(name, grant.name.as_deref())?;
     locked(desc, grant.description.as_deref())?;
-    if let (Some((existing, current)), Some(new)) = (&existing_iam, name)
-        && current != new
-    {
-        return Err(conflict(&format!(
-            "This identity already has an IAM ({current}, {existing}). Names are fixed. Edit the description with ting iam --description."
-        )));
-    }
     let policy = req.access(&db, Some(&a))?;
     let kind = kind(req)?;
     let replacement = req.body.get("tings");

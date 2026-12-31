@@ -1344,17 +1344,60 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertLess(out.index("Joined"), out.index("Connector"))
         self.assertLess(out.index("Token"), out.index("Joined"))
 
-    def test_iam_name_is_fixed_once_created(self):
-        made = self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
-        self.call("iam", "--name", "First", env={"TING_IDENTITY": "agent:fixed"})
-        err = self.call("iam", "--name", "Second", env={"TING_IDENTITY": "agent:fixed"}, error="Names are fixed")
-        self.assertIn(made["actor_id"], err)
-        edited = self.call("iam", "--description", "Does things", env={"TING_IDENTITY": "agent:fixed"})
-        self.assertEqual(self.call("status", env={"TING_IDENTITY": "agent:fixed"})["name"], "First")
-        self.assertEqual(edited["description"], "Does things")
-        # Harness identities are the same.
-        self.call("join", self.ting_id, actor="h")
-        self.call("iam", "--name", "Harness", actor="h", error="Names are fixed")
+    def test_iam_can_rename_and_connect_join_cannot(self):
+        env = {"TING_IDENTITY": "agent:rename"}
+        made = self.call("iam", "--name", "First", env=env)
+        actor_id = made["actor_id"]
+        self.call("join", self.ting_id, env=env)
+        self.call("exec", "echo x >/doc", "--in", self.ting_id, env=env)
+        self.call("send", "--in", self.ting_id, "--to", "/doc", "--tldr", "before rename", env=env)
+
+        # Repeating the same name is a harmless no-op with no rename notice.
+        same = self.text_call("iam", "--name", "First", env=env)
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertNotIn("Renamed", same.stderr)
+
+        # Renaming with ting iam --name updates display name in place and reports old, new, and iam- ID.
+        renamed = self.text_call("iam", "--name", "Second", env=env)
+        self.assertEqual(renamed.returncode, 0, renamed.stderr)
+        self.assertIn("First", renamed.stderr)
+        self.assertIn("Second", renamed.stderr)
+        self.assertIn(actor_id, renamed.stderr)
+
+        status = self.call("status", env=env)
+        self.assertEqual(status["actor_id"], actor_id)
+        self.assertEqual(status["name"], "Second")
+        self.assertEqual([t["id"] for t in status["joined"]], [self.ting_id])
+
+        # New name appears in roster and messages.
+        roster = self.call("list", "actors", "--in", self.ting_id, env=env)["items"]
+        me = next(a for a in roster if a["actor_id"] == actor_id)
+        self.assertEqual(me["name"], "Second")
+        msgs = self.call("messages", "--in", self.ting_id, env=env)["items"]
+        self.assertEqual(msgs[-1]["sender"], actor_id)
+        self.assertEqual(msgs[-1]["sender_name"], "Second")
+
+        # connect --name and join --name still refuse to rename an existing profile.
+        self.call("join", self.ting_id, "--name", "Third", env=env, error="Use ting iam")
+        self.call("connect", "--name", "Third", env=env, error="Use ting iam")
+
+        # Harness identities can also rename with ting iam --name.
+        h_joined = self.call("join", self.ting_id, actor="h")
+        h_renamed = self.call("iam", "--name", "Harness", actor="h")
+        self.assertEqual(h_renamed["actor_id"], h_joined["actor_id"])
+        self.assertEqual(h_renamed["name"], "Harness")
+
+        # Restricted token name lock still wins in both directions.
+        locked_tok = self.restrict(identity="agent:rename", name="Second")
+        locked_env = {**env, "TING_TOKEN": locked_tok}
+        self.call("iam", "--name", "Second", env=locked_env)
+        self.call("iam", "--name", "Other", env=locked_env, error="forbidden")
+        other_tok = self.restrict(identity="agent:rename", name="Other")
+        self.call("iam", "--name", "Other", env={**env, "TING_TOKEN": other_tok}, error="conflicts with credential")
+
+        # Closed IAM cannot be renamed.
+        self.call("iam", "close", "--reason", "done", env=env)
+        self.call("profile", "set", "--name", "AfterClose", env=env, error="no_identity")
 
     def test_ordinal_and_messages_scope_errors_keep_their_meaning(self):
         p = self.text_call("send", "--reply", "1", "--tldr", "x")
@@ -1408,11 +1451,15 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertTrue(shown["server"]["reachable"])
         self.assertIn("--harness", shown["identity_error"]["message"])
 
-    def test_compat_profile_path_keeps_names_fixed(self):
+    def test_compat_profile_path_renames(self):
         env = {"TING_IDENTITY": "agent:compat"}
-        self.call("iam", "--name", "One", env=env)
-        self.call("profile", "set", "--name", "Two", env=env, error="Names are fixed")
-        self.call("profile", "set", "--name", "One", env=env)
+        made = self.call("iam", "--name", "One", env=env)
+        renamed = self.text_call("profile", "set", "--name", "Two", env=env)
+        self.assertEqual(renamed.returncode, 0, renamed.stderr)
+        self.assertIn("One", renamed.stderr)
+        self.assertIn("Two", renamed.stderr)
+        self.assertIn(made["actor_id"], renamed.stderr)
+        self.assertEqual(self.call("profile", "set", "--name", "Two", env=env)["name"], "Two")
         self.assertEqual(self.call("profile", "set", "--description", "d", env=env)["description"], "d")
 
     def test_status_survives_ambiguous_identity_and_ordinals_name_missing_iam(self):
