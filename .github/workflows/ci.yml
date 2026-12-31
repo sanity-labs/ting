@@ -63,9 +63,11 @@ jobs:
   release:
     name: Release
     needs: [verify, packages]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.repository == 'sanity-labs/ting'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Waits for the 4-runner Release workflow inside the concurrency group so
+    # normal automatic releases publish in order and the newest becomes "latest".
+    timeout-minutes: 120
     # One release at a time; a waiting run is replaced by a newer one, which
     # releases everything before it too.
     concurrency:
@@ -85,11 +87,30 @@ jobs:
           BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/release.sh
-      - name: Start cargo-dist
+      - name: Start cargo-dist and wait for publication
         if: steps.release.outputs.tag
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.release.outputs.tag }}
         run: |
+          started=$(date -u -d "30 seconds ago" +%Y-%m-%dT%H:%M:%SZ) # margin for clock skew
           # Pushes with GITHUB_TOKEN do not start another push workflow.
           gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
+
+          # Locate the Release run dispatched for this tag (created at or after
+          # dispatch) so we can wait for it inside this job's concurrency group.
+          run_id=
+          for _ in $(seq 1 30); do
+            run_id=$(gh run list --workflow release.yml --event workflow_dispatch \
+              --branch "$TAG" --limit 20 --json databaseId,createdAt \
+              --jq "[.[] | select(.createdAt >= \"$started\")] | sort_by(.createdAt) | last | .databaseId // empty")
+            [ -n "$run_id" ] && break
+            sleep 5
+          done
+          [ -n "$run_id" ] || { echo "::error::Release run for $TAG did not appear"; exit 1; }
+
+          # Wait inside the concurrency group so normal automatic releases
+          # finish in order and the newest version becomes GitHub's "latest".
+          echo "Waiting for Release run $run_id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id)"
+          gh run watch "$run_id" --exit-status --interval 30
