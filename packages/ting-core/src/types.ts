@@ -42,10 +42,6 @@ export interface JoinedTing {
   last_connected_ms: number | null;
   last_activity_ms: number | null;
   tasks?: AssignedTaskSummary[] | null;
-  commands?: {
-    count: number;
-    services: number;
-  };
 }
 
 export interface MeStatus {
@@ -58,6 +54,9 @@ export interface MeStatus {
   protected: boolean;
   route: string | null;
   connected: boolean;
+  slug?: string | null;
+  commands?: ActorCommand[];
+  join_all?: boolean;
   joined: JoinedTing[];
   identity?: string;
   session?: string;
@@ -86,7 +85,26 @@ export interface CloseIdentityResult {
 
 export type ActorFilter = "active" | "all" | "inactive" | "connected";
 
+export interface ActorCommand {
+  name: string;
+  doc: string;
+  params?: {
+    name: string;
+    type: "text" | "number" | "flag" | "enum";
+    doc?: string;
+    required?: boolean;
+    values?: string[];
+  }[];
+}
+
+export interface CommandInvocation {
+  name: string;
+  args: Record<string, string | boolean | number>;
+}
+
 export interface Actor {
+  slug?: string | null;
+  commands?: ActorCommand[];
   id: string;
   actor_id: string;
   agent_id: string;
@@ -101,6 +119,17 @@ export interface Actor {
   connected: boolean;
   active: boolean;
 }
+
+export type ActorProfile = Pick<Actor, "id" | "name" | "description" | "kind" | "connected"> & {
+  slug: string | null;
+  commands: ActorCommand[];
+};
+
+export type PublishedActor = Pick<Actor, "id" | "name" | "description" | "connected"> & {
+  slug: string;
+};
+
+export type ListServicesParams = Pick<ListActorsParams, "ting" | "cursor" | "limit">;
 
 export interface ListActorsParams {
   ting?: string;
@@ -172,6 +201,8 @@ export interface EventCause {
 }
 
 export interface TingEvent {
+  command?: CommandInvocation;
+  result?: Record<string, unknown>;
   id: string;
   type: string;
   ting: string;
@@ -291,12 +322,14 @@ export interface ListMessagesParams {
 }
 
 export interface SendMessageParams {
+  command?: CommandInvocation;
   to: string[];
   tldr: string;
   body?: string;
 }
 
 export interface ReplyMessageParams {
+  result?: Record<string, unknown>;
   reply_to: string;
   tldr: string;
   body?: string;

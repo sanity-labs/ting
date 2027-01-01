@@ -714,6 +714,27 @@ describe("ting-core client against real tingd", () => {
     assert.ok(skills !== null && typeof skills === "object");
   });
 
+  it("publishes an actor and exchanges a command and result through ordinary messages", async () => {
+    await bob.me.joinAll();
+    await bob.me.declare([{ name: "sync", doc: "Import issues" }]);
+    await bob.services.publish("github");
+    const directory = await alice.services.list({ ting: mainTingId });
+    assert.equal(directory.items[0]?.id, bobActorId);
+    assert.equal((await alice.actors.get("github")).commands[0]?.name, "sync");
+    const command = { name: "sync", args: {} };
+    const sent = await alice.in(mainTingId).messages.send({
+      to: ["github"], tldr: "/github sync", command,
+    });
+    assert.deepEqual((await bob.in(mainTingId).messages.get(sent.id)).command, command);
+    const reply = await bob.in(mainTingId).messages.reply({
+      reply_to: sent.id, tldr: "Synchronized", result: { updated: 3 },
+    });
+    assert.deepEqual((await alice.in(mainTingId).messages.get(reply.id)).result, { updated: 3 });
+    await bob.services.unpublish("github");
+    assert.equal((await alice.services.list()).items.length, 0);
+    await bob.me.declare([]);
+  });
+
   it("me.close permanently closes an identity and rejects later calls with 410", async () => {
     const temp = createClient({
       transport: signedTransport({

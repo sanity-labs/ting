@@ -167,6 +167,19 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
         }
         db.execute_batch(include_str!("tree/created.sql"))?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 16 {
+        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id {
+            return Err(unavailable());
+        }
+        db.execute_batch(
+            "BEGIN;
+            CREATE TABLE IF NOT EXISTS message_data(
+              seq INTEGER PRIMARY KEY REFERENCES events(seq), data TEXT NOT NULL
+            ) STRICT;
+            PRAGMA user_version=17;
+            COMMIT;",
+        )?;
+    }
     verify(db, id)?;
     db.execute_batch(include_str!("tree/automation/timers.sql"))?;
     db.execute_batch(include_str!("tree/automation/retries.sql"))?;
@@ -177,7 +190,7 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
 }
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 16
+    if version != 17
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());

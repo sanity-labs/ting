@@ -15,7 +15,7 @@ pub struct StartOptions {
     /// Short instructions for this work
     #[arg(long)]
     pub description: Option<String>,
-    /// Reserve for me or an IAM without changing state
+    /// Reserve for me, an IAM or an actor slug without changing state
     #[arg(long)]
     pub assign: Option<String>,
     /// Initial state (default pending)
@@ -55,7 +55,7 @@ pub enum Workflow {
     Update {
         /// Workflow ID
         id: String,
-        /// me, none or an IAM. Guard with expected:new, e.g. none:me
+        /// me, none, an IAM or an actor slug. Guard with expected:new, e.g. none:me
         #[arg(long)]
         assign: Option<String>,
         /// pending, in-progress, completed or cancelled. Accepts expected:new
@@ -86,7 +86,7 @@ pub enum Workflow {
         /// Select a single state, including a terminal one
         #[arg(long, value_parser = ["pending","in-progress","in_progress","completed","cancelled"])]
         state: Option<String>,
-        /// Only show work assigned to me or an IAM
+        /// Only show work assigned to me, an IAM or an actor slug
         #[arg(long, conflicts_with = "unassigned")]
         assigned_to: Option<String>,
         /// Only show work without an assignee

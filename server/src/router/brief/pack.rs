@@ -248,6 +248,11 @@ fn message(v: &Value, me: &str, names: &BTreeMap<String, String>) -> String {
             write!(s, " · thread {root}").unwrap();
         }
     }
+    if v["command"].is_object() {
+        write!(s, " · command arguments · ting feed show {ordinal}").unwrap();
+    } else if v["result"].is_object() {
+        write!(s, " · command result · ting feed show {ordinal}").unwrap();
+    }
     if v["has_body"] == true {
         write!(s, " · body available · ting feed show {ordinal}").unwrap();
     }

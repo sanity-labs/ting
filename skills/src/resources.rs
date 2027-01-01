@@ -53,13 +53,13 @@ pub struct Search {
     /// File or folder
     #[arg(long,value_parser=["file","folder"])]
     pub kind: Vec<String>,
-    /// Owner IAM or me
+    /// Owner IAM, actor slug or me
     #[arg(long)]
     pub owner: Vec<String>,
-    /// Assignee IAM or me
+    /// Assignee IAM, actor slug or me
     #[arg(long)]
     pub assigned_to: Vec<String>,
-    /// Subscriber IAM or me
+    /// Subscriber IAM, actor slug or me
     #[arg(long)]
     pub subscribed_by: Vec<String>,
     /// Active workflow state, pending or in-progress

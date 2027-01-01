@@ -45,15 +45,80 @@ impl Tree {
                 let value = self.action(op)?;
                 return self.format_result(value, format);
             }
+            Command::Shared(Shared::Commands(mut opt)) => {
+                let actor = opt
+                    .actor
+                    .clone()
+                    .ok_or_else(|| invalid("Supply an actor ID or slug"))?;
+                if actor == "declare" {
+                    return Err(invalid("Declare commands on the host CLI"));
+                }
+                let row = actors::profile(
+                    &*self.app.db()?,
+                    &actor,
+                    &self.policy,
+                    Some(&self.actor),
+                    Some(&self.ting),
+                )?;
+                let mut raw = json;
+                let Some(name) = opt.args.first().cloned() else {
+                    return Ok((
+                        if raw {
+                            format!("{row}\n")
+                        } else {
+                            ting_skills::actors::describe(&row)
+                        },
+                        String::new(),
+                    ));
+                };
+                let decl: ting_skills::actors::Declaration =
+                    serde_json::from_value(json!({"commands":row["commands"]}))
+                        .map_err(|_| unavailable())?;
+                let command = decl.find(&name).map_err(invalid)?;
+                let call = command.parse(&mut opt, &mut raw).map_err(invalid)?;
+                if opt.ting.is_some() || opt.request_id.is_some() {
+                    return Err(invalid("Supply --in and --request-id on ting exec"));
+                }
+                if opt.help {
+                    let text = if raw {
+                        format!("{}\n", json!(command))
+                    } else {
+                        command.help(&actor, false)
+                    };
+                    return Ok((text, String::new()));
+                }
+                let receipt = self.post_message(messages::SendInput {
+                    to: Some(vec![row["id"].as_str().ok_or_else(unavailable)?.into()]),
+                    tldr: format!("/{actor} {name}"),
+                    body: None,
+                    reply_to: None,
+                    command: Some(call),
+                    result: None,
+                })?;
+                return self.format_result(receipt, Format::Json);
+            }
             Command::Shared(Shared::Send {
                 to,
                 reply,
                 tldr,
                 body,
+                result,
                 ..
             }) => {
                 let body = body.or_else(|| stdin.filter(|s| !s.is_empty()).map(str::to_owned));
-                let receipt = self.post(to, tldr, body, reply)?;
+                let result = result
+                    .map(|s| {
+                        serde_json::from_str(&s).map_err(|_| invalid("Expected JSON result object"))
+                    })
+                    .transpose()?;
+                let receipt = self.post_message(messages::SendInput {
+                    to: Some(to),
+                    tldr,
+                    body,
+                    reply_to: reply,
+                    command: None,
+                    result,
+                })?;
                 return self.format_result(receipt, Format::Json);
             }
             Command::Shared(Shared::Query { query }) => {
@@ -201,6 +266,11 @@ impl Tree {
                 policy::require(self.personal_feed)?;
                 let mut q = page_params(&feed.page, &self.ting);
                 q.extend(feed.filters().map(|(key, value)| (key.to_owned(), value)));
+                for k in ["from", "to"] {
+                    if let Some(s) = q.get_mut(k) {
+                        actors::selector(&self.app, s)?
+                    }
+                }
                 empty = "No deliveries yet. See skill connect.\n";
                 router::feed_page(
                     &self.app,
@@ -327,6 +397,7 @@ impl Tree {
             return Err(invalid("Only this ting is available inside exec"));
         }
         input["ting"] = json!(self.ting);
+        actors::query(&mut input, |s| actors::selector(&self.app, s))?;
         let query = query::parse(input)?;
         let after = query.stream().and_then(|s| s.after);
         let page = match &query {

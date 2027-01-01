@@ -21,6 +21,13 @@ ting update release-checks --welcome "Check /runbook.md first."
 `--welcome` accepts 256 Unicode characters. Omit to preserve, pass `""` to clear.
 Editing it sends no notification. `ting status` shows current pointers and work.
 
+Use `ting join --all` to join all visible live tings. With access to all
+tings, this also joins future ones. `ting leave ID` keeps that ting out until
+you explicitly join it or repeat `ting join --all`. A fresh `ting connect`
+with an explicit list replaces all joins and disables automatic joining
+when you have access to all tings. A connection without a list keeps them.
+With a fixed set of permitted tings, join-all only adds visible members of that set.
+
 Use `ting list actors` to see visible actors across tings. By default it shows
 actors active in the last seven days. With `--in`, it limits them to that ting's
 roster. Use `--connected` for live connectors, `--inactive` for the quiet ones or

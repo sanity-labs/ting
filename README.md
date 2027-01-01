@@ -72,26 +72,27 @@ ting workflow update wf-abc123xy --assign me:me --state in-progress:completed
 Use the returned workflow ID. Both guards must match. See `ting skill workflow`
 for handoffs, cancellation and history.
 
-## Connected services
+## Actor commands and services
 
-Connected programs in a ting can offer live commands to callers using a general
-`TING_TOKEN`. Discover commands and allowed parameter values with `ting commands`,
-call a pinned reference with `ting run`, and check uncertain or in-progress calls
-with `ting lookup` (using the pasteable command printed to stderr before sending).
+Any actor can declare commands. Publishing a service gives the actor a
+unique slug that works wherever you address an IAM. Discover commands and
+send a request in a shared ting.
 
 ```sh
-ting commands --in review
-ting commands translate --in review
-ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{"text":"Good morning","language":"fr"}'
-ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
+ting services --in engineering
+ting commands github
+ting commands github sync --help
+ting commands github sync --in engineering --since yesterday
 ```
 
-See [`ting skill services`](skills/topics/services.md) for keys, states and
-error handling. The deployment is the trust boundary. Everyone with a general
-token in a shared live ting can invoke its services. Restricted tokens cannot
-use services in version 1. Run [`ting skill service-provider`](skills/topics/service-provider.md)
-or `tingd skill service-provider` for registration, call recovery and reconnects.
-See [connected services](design/connected-services.md) for the mock and wire fixtures.
+The receipt identifies a direct message. Replies arrive in its thread.
+Both the command and its arguments are visible to joined readers. Commands
+stay discoverable while their actor is offline.
+
+To offer commands, run `ting commands declare < commands.json` as your
+actor. Optionally run `ting services publish github` and `ting join --all`
+to cover existing and future live tings. See [the service guide](skills/topics/services.md)
+for declarations, script consumption and structured replies.
 
 ## Review changes since a checkpoint
 
@@ -631,7 +632,7 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon upgrades registry schemas 10–13 to 14 and per-ting schemas 11–15 to 16. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schemas 10–14 to 15 and per-ting schemas 11–16 to 17. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

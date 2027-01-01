@@ -1,4 +1,5 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
+pub mod actors;
 pub mod automation;
 pub mod command;
 pub mod display;
@@ -43,7 +44,6 @@ macro_rules! topics {
 topics! {
     Start => "start",
     Services => "services",
-    ServiceProvider => "service-provider",
     Resources => "resources",
     Search => "search",
     Monty => "monty",
@@ -94,8 +94,6 @@ impl Audience {
         match self {
             Self::Client => &[
                 Start,
-                Services,
-                ServiceProvider,
                 Resources,
                 Search,
                 Monty,
@@ -120,6 +118,7 @@ impl Audience {
                 Tings,
                 Identity,
                 Restricted,
+                Services,
                 Api,
                 Live,
                 Tui,
@@ -129,12 +128,11 @@ impl Audience {
                 Providers,
                 Models,
                 AutomationRuns,
+                Services,
                 Api,
                 Live,
                 Messages,
                 Restricted,
-                Services,
-                ServiceProvider,
             ],
         }
     }

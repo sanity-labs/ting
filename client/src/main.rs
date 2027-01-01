@@ -1,3 +1,4 @@
+mod actors;
 mod automation;
 mod channel;
 mod cli;
@@ -11,7 +12,6 @@ mod resources;
 mod restricted;
 mod retry;
 mod self_update;
-mod services;
 mod tui;
 mod update_notice;
 
@@ -134,6 +134,12 @@ fn status_parts(v: &Value) -> (String, String) {
         attribution(v),
         if desc.is_empty() { "(none)" } else { &desc }
     );
+    if v["join_all"] == true {
+        s += "\nMembership   All live tings except explicit leaves"
+    }
+    if let Some(slug) = v["slug"].as_str() {
+        s += &format!("\nService      {slug}")
+    }
     if let Some(d) = v["harness_detection"].as_object() {
         let list = |k: &str| {
             d[k].as_array()
@@ -174,20 +180,6 @@ fn status_parts(v: &Value) -> (String, String) {
                     "\nWelcome      {}",
                     ting_skills::escape(&item["welcome"].to_string())
                 )
-            }
-            if let Some(cmds) = item.get("commands").and_then(Value::as_object)
-                && let (Some(count), Some(services)) = (
-                    cmds.get("count").and_then(Value::as_u64).filter(|&n| n > 0),
-                    cmds.get("services")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0),
-                )
-            {
-                let s = if services == 1 { "" } else { "s" };
-                t += &format!(
-                    "\nCommands     {count} from {services} service{s} · ting commands --in {}",
-                    ting_skills::escape(handle(item))
-                );
             }
             if let Some(value) = item.get("tasks") {
                 match value.as_array() {
@@ -334,6 +326,12 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         std::process::exit(2);
     };
     match cmd_ref {
+        Cmd::Shared(Shared::Commands(opt)) if opt.actor.is_none() => {
+            let mut root = <Cli as clap::CommandFactory>::command();
+            root.build();
+            root.find_subcommand_mut("commands").unwrap().print_help()?;
+            return Ok(());
+        }
         Cmd::Shared(Shared::Skill { topic }) => return Ok(Audience::Client.show(*topic, cli.json)?),
         Cmd::Mcp { queries } => return channel::serve(&cli, *queries),
         Cmd::SelfUpdate { check } => return self_update::run(*check),
@@ -349,6 +347,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Shared(Shared::Read { reference }) => reference.contains('.'),
         Cmd::Token(_)
         | Cmd::Restricted(_)
+        | Cmd::Services { action: None, .. }
         | Cmd::Create(_)
         | Cmd::List { .. }
         | Cmd::Update { .. } => false,
@@ -501,19 +500,6 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Shared(Shared::Resource(action)) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
         }
-        Cmd::Commands { name, ting } => {
-            return services::commands(&client, name.as_deref(), ting.as_deref(), cli.json);
-        }
-        Cmd::Run {
-            reference,
-            args,
-            request_id,
-        } => {
-            return services::run(&client, &reference, &args, request_id.as_deref(), cli.json);
-        }
-        Cmd::Lookup { ting, service, key } => {
-            return services::lookup(&client, &ting, &service, &key, cli.json);
-        }
         Cmd::Shared(Shared::Skill { .. }) => unreachable!(),
         Cmd::Mcp { .. } | Cmd::SelfUpdate { .. } => unreachable!(),
         Cmd::Shared(Shared::Query { query }) => {
@@ -647,17 +633,36 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 retry::ResponseValidation::always(&retry::require_ting_record),
             )
         }
+        Cmd::Services { action, ting, page } => {
+            return actors::services(&client, action, ting, page, cli.json);
+        }
+        Cmd::Shared(Shared::Commands(opt)) => return actors::commands(&client, opt, cli.json),
         Cmd::Connect {
+            commands,
             tings,
             profile,
             deliver,
             bodies,
-        } => return delivery::connect(client, tings, profile.body(), deliver, bodies, cli.json),
-        Cmd::Join { id, profile } => {
+        } => {
+            return delivery::connect(
+                client,
+                tings,
+                profile.body(),
+                deliver,
+                bodies,
+                cli.json,
+                commands,
+            );
+        }
+        Cmd::Join { id, profile, all } => {
+            let path = match id.as_deref() {
+                Some(id) => format!("{}/join", ting_path(id)?),
+                None => "join-all".to_owned(),
+            };
             let body = profile.body().to_string();
             let out = client.call_write(
                 "PUT",
-                &format!("{}/join", ting_path(&id)?),
+                &path,
                 Some(&body),
                 None,
                 retry::ReplayClass::ProvenPreSendOnly,
@@ -665,7 +670,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 "Check with ting status.",
                 retry::ResponseValidation::always(&retry::require_actor_snapshot),
             )?;
+            if all && !cli.json {
+                println!("Joined all visible live tings.")
+            }
             if !cli.json
+                && let Some(id) = id
                 && let Some(item) = out["joined"].as_array().and_then(|rows| {
                     rows.iter()
                         .find(|r| r["id"] == id.as_str() || r["slug"] == id.as_str())
@@ -834,6 +843,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             reply,
             tldr,
             body,
+            result,
         }) => {
             let len = tldr.chars().count();
             ensure!(
@@ -844,6 +854,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 eprintln!("TLDR exceeds the recommended 512 characters")
             }
             let mut b = json!({"tldr":tldr});
+            if let Some(data) = result {
+                b["result"] =
+                    serde_json::from_str(&data).context("Expected a JSON result object")?;
+                ensure!(b["result"].is_object(), "Expected a JSON result object");
+            }
             let (resolved_ting, target) = if let Some(r) = reply {
                 let r = resolve(r)?;
                 let (ting_id, _) = qualified(&r)?;
@@ -858,11 +873,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 b["reply_to"] = json!(r);
                 (ting_id.to_owned(), ting_path(ting_id)?)
             } else {
-                let refs = to.iter().filter_map(|s| qualifier(s));
+                let refs = to.iter().filter_map(|s| ting_skills::actors::qualifier(s));
                 let id = resources::select(&client, ting.as_deref().into_iter().chain(refs))
                     .map_err(|e| {
                         if e.to_string().starts_with("No tings joined")
-                            && to.iter().any(|t| t.starts_with("iam-"))
+                            && to.iter().any(|t| t.starts_with("iam-") || ting_skills::actors::slug(t))
                         {
                             anyhow::anyhow!(
                                 "Direct messages need a shared ting. Run ting join <TING> and pass --in <TING>. See skill tings."
@@ -1050,7 +1065,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 }
                 break 'messages get(&format!("{}/events/{mid}", ting_path(ting_id)?));
             }
-            let named = to.as_deref().and_then(qualifier);
+            let named = to.as_deref().and_then(ting_skills::actors::qualifier);
             let ting_id = resources::select(&client, ting.as_deref().into_iter().chain(named))?;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in [
@@ -1218,55 +1233,3 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
 #[cfg(test)]
 #[path = "../../tests/cli.rs"]
 mod cli_tests;
-
-#[cfg(test)]
-mod status_tests {
-    use super::*;
-
-    #[test]
-    fn status_report_shows_commands_only_when_present_and_nonzero() {
-        let base = json!({
-            "actor_id": "iam-abcde",
-            "name": "Ada",
-            "description": "",
-            "connected": false,
-            "joined": [
-                {
-                    "id": "t-12345",
-                    "slug": "review",
-                    "title": "Release review",
-                    "welcome": "",
-                    "tasks": []
-                }
-            ]
-        });
-
-        // Older server / no services: omits Commands line.
-        let plain = status_report(&base);
-        assert!(!plain.contains("Commands"), "{plain}");
-
-        // Zero counts also omit Commands line.
-        let mut zero = base.clone();
-        zero["joined"][0]["commands"] = json!({"count": 0, "services": 0});
-        assert!(!status_report(&zero).contains("Commands"));
-
-        // Singular service.
-        let mut one = base.clone();
-        one["joined"][0]["commands"] = json!({"count": 2, "services": 1});
-        let report_one = status_report(&one);
-        assert!(
-            report_one.contains("Commands     2 from 1 service · ting commands --in review"),
-            "{report_one}"
-        );
-
-        // Plural services and fallback to ting ID when no slug.
-        let mut two = base;
-        two["joined"][0]["slug"] = Value::Null;
-        two["joined"][0]["commands"] = json!({"count": 3, "services": 2});
-        let report_two = status_report(&two);
-        assert!(
-            report_two.contains("Commands     3 from 2 services · ting commands --in t-12345"),
-            "{report_two}"
-        );
-    }
-}

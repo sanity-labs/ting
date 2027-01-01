@@ -23,18 +23,24 @@ fn datetime(ms: i64) -> Result<Obj> {
 
 pub(super) fn actors(tree: &Tree, reference: Option<&str>) -> Result<Obj> {
     policy::require(tree.policy.actions.allows("resource.read"))?;
-    let actor = reference.map(|id| if id == "me" { tree.actor.as_str() } else { id });
     let reg = tree.app.db()?;
+    let actor = match reference {
+        Some("me") => Some(tree.actor.clone()),
+        Some(name) => Some(crate::actors::resolve(&reg, name)?),
+        None => None,
+    };
     let selection = "SELECT a.agent_id,a.display_name,a.description,a.kind,
-            EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND l.expires>?2)
+            EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND l.expires>?2),
+            slug,commands
         FROM agents a JOIN joined_tings j USING(agent_id)
+        LEFT JOIN actor_slugs USING(agent_id) LEFT JOIN actor_commands USING(agent_id)
         WHERE j.ting_id=?1 AND a.closed_ms IS NULL";
     let mut profiles = reg.prepare_cached(&if actor.is_some() {
         format!("{selection} AND a.agent_id=?3")
     } else {
         format!("{selection} ORDER BY a.agent_id")
     })?;
-    let mut rows = match actor {
+    let mut rows = match actor.as_deref() {
         Some(id) => profiles.query(params![tree.ting, now(), id])?,
         None => profiles.query(params![tree.ting, now()])?,
     };
@@ -49,7 +55,8 @@ pub(super) fn actors(tree: &Tree, reference: Option<&str>) -> Result<Obj> {
         }
         members.push(runtime::object(&json!({
             "id":id, "name":r.get::<_,String>(1)?, "description":r.get::<_,String>(2)?,
-            "kind":r.get::<_,String>(3)?, "connected":r.get::<_,bool>(4)?
+            "kind":r.get::<_,String>(3)?, "connected":r.get::<_,bool>(4)?,
+            "slug":r.get::<_,Option<String>>(5)?, "commands":crate::actors::decode(r.get(6)?)?.commands
         })));
     }
     Ok(if actor.is_some() {
@@ -172,11 +179,13 @@ pub(super) fn message(
             return Ok(Obj::none());
         }
     }
-    if valid(to, "iam-", 5) {
-        tree.require_member(&*tree.app.db()?, to)?;
+    let mut target = to.to_owned();
+    crate::actors::selector(&tree.app, &mut target)?;
+    if valid(&target, "iam-", 5) {
+        tree.require_member(&*tree.app.db()?, &target)?;
     }
     let sent = tree.post(
-        vec![to.to_owned()],
+        vec![target],
         tldr.into(),
         (!body.is_empty()).then(|| body.into()),
         None,

@@ -179,7 +179,7 @@ impl Proof {
     }
 }
 
-pub(crate) fn proof_error() -> Error {
+fn proof_error() -> Error {
     Error(
         403,
         "identity_proof",
@@ -325,6 +325,9 @@ pub fn close(app: &App, req: &api::Call) -> Result {
         {
             tx.execute("DELETE FROM leases WHERE agent_id=?", [&a])?;
             tx.execute("DELETE FROM joined_tings WHERE agent_id=?", [&a])?;
+            tx.execute("DELETE FROM actor_slugs WHERE agent_id=?", [&a])?;
+            tx.execute("DELETE FROM actor_commands WHERE agent_id=?", [&a])?;
+            tx.execute("DELETE FROM join_all WHERE agent_id=?", [&a])?;
             tx.execute("DELETE FROM scanned WHERE agent_id=?", [&a])?;
         }
         let receipt = tx.query_row(

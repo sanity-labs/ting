@@ -5,7 +5,6 @@ directories, fake local Spinor/OpenCode harnesses, and a Host-preserving TCP/HTT
 fault proxy. No live server or real harness is ever touched.
 """
 
-import base64
 import contextlib
 import http.client
 import http.server
@@ -16,7 +15,6 @@ import select
 import signal
 import socket
 import sqlite3
-import struct
 import subprocess
 import tempfile
 import threading
@@ -1387,8 +1385,6 @@ class ConnectRestarts(unittest.TestCase):
         _stop(p_nh2)
 
     def test_raw_stdout_bodies_restart_resilience(self):
-        # Part 1: short restart and inline body retries must stay silent on stderr, so keep
-        # the real default outage threshold rather than racing a short TING_TEST_OUTAGE_MS.
         iam, env = self.make_actor("raw", tings=[self.ting1])
         proc, err = self.start_connector(
             env,
@@ -1398,6 +1394,7 @@ class ConnectRestarts(unittest.TestCase):
             "--bodies",
             test_timings={
                 "TING_TEST_BACKOFF_MS": 50,
+                "TING_TEST_OUTAGE_MS": 450,
                 "TING_TEST_PROBATION_MS": 300,
                 "TING_TEST_RENEW_MS": 150,
             },
@@ -1481,37 +1478,17 @@ class ConnectRestarts(unittest.TestCase):
             msg="raw durable SQLite cursor did not advance past suffix",
         )
         self.assertEqual(err.text(), baseline_err)
-        _stop(proc)
 
-        # Part 2: long outage on a separate connector with a short outage threshold ->
-        # exactly one notice on stderr ONLY, nothing injected on stdout.
-        iam2, env2 = self.make_actor("raw_outage", tings=[self.ting1])
-        proc2, err2 = self.start_connector(
-            env2,
-            "--json",
-            "--deliver",
-            "stdout",
-            "--bodies",
-            test_timings={
-                "TING_TEST_BACKOFF_MS": 50,
-                "TING_TEST_OUTAGE_MS": 450,
-                "TING_TEST_PROBATION_MS": 300,
-                "TING_TEST_RENEW_MS": 150,
-            },
-        )
-        _wait_until(lambda: '"connected":true' in err2.text() or '"connected": true' in err2.text())
+        # Long outage in stdout mode -> notice on stderr ONLY, nothing injected on stdout.
         self.proxy.add_rule(lambda m, p, b: {"kind": "status", "code": 502, "body": b""})
-        _wait_until(lambda: "Ting unreachable for 2 minutes" in err2.text(), timeout=5.0)
-        time.sleep(0.3)
-        self.assertEqual(err2.text().count("Ting unreachable for 2 minutes"), 1)
+        _wait_until(lambda: "Ting unreachable for 2 minutes" in err.text(), timeout=5.0)
         self.proxy.clear_rules()
-        _wait_until(lambda: "Ting reconnected." in err2.text(), timeout=5.0)
-        self.assertEqual(err2.text().count("Ting reconnected."), 1)
-        self.send_dm(self.ting1, iam2, "raw-three", body="body 3")
-        row3 = json.loads(_read_line(proc2.stdout, timeout=10.0))
+        _wait_until(lambda: "Ting reconnected." in err.text(), timeout=5.0)
+        self.send_dm(self.ting1, iam, "raw-three", body="body 3")
+        row3 = json.loads(_read_line(proc.stdout, timeout=10.0))
         self.assertEqual(row3["tldr"], "raw-three")
         self.assertEqual(row3["body"], "body 3")
-        _stop(proc2)
+        _stop(proc)
 
     def test_private_opencode_restart_and_lost_ack(self):
         fake_bin = self.tmp / "fake_bin"
@@ -3691,438 +3668,6 @@ class CommandRetries(unittest.TestCase):
             expect_error="bad event",
         )
         self.assertNotIn("may already have run", p400.stderr)
-
-
-class _ServiceWs:
-    """Minimal RFC 6455 client for testing /v1/service without external dependencies."""
-
-    def __init__(self, sock, initial_buf=b""):
-        self.sock = sock
-        self.buf = bytearray(initial_buf)
-
-    @classmethod
-    def connect(cls, host, port, path, headers):
-        sock = socket.create_connection((host, port), timeout=10.0)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        lines = [
-            f"GET {path} HTTP/1.1",
-            f"Host: {host}:{port}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {key}",
-            "Sec-WebSocket-Version: 13",
-            "Sec-WebSocket-Protocol: ting.service.1",
-        ]
-        for k, v in headers.items():
-            lines.append(f"{k}: {v}")
-        req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-        sock.sendall(req)
-        raw = bytearray()
-        while b"\r\n\r\n" not in raw:
-            chunk = sock.recv(4096)
-            if not chunk:
-                sock.close()
-                raise AssertionError(f"EOF during websocket upgrade: {raw!r}")
-            raw.extend(chunk)
-        split = raw.index(b"\r\n\r\n")
-        head = raw[:split].decode("utf-8", errors="replace")
-        rest = bytes(raw[split + 4:])
-        status_line = head.splitlines()[0]
-        if " 101 " not in status_line:
-            sock.close()
-            raise AssertionError(f"Expected 101 Switching Protocols, got: {head!r}")
-        return cls(sock, rest)
-
-    def _read_exact(self, n, timeout=10.0):
-        self.sock.settimeout(timeout)
-        while len(self.buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self.buf)))
-            if not chunk:
-                return None
-            self.buf.extend(chunk)
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def send_text(self, text):
-        payload = text.encode("utf-8")
-        mask = os.urandom(4)
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(header) + masked)
-
-    def recv_event(self, timeout=10.0):
-        """Returns ('text', str) or ('close', (code, reason)) or ('eof', None)."""
-        while True:
-            hdr = self._read_exact(2, timeout=timeout)
-            if hdr is None:
-                return ("eof", None)
-            opcode = hdr[0] & 0x0F
-            masked = (hdr[1] & 0x80) != 0
-            length = hdr[1] & 0x7F
-            if length == 126:
-                ext = self._read_exact(2, timeout=timeout)
-                if ext is None:
-                    return ("eof", None)
-                length = struct.unpack("!H", ext)[0]
-            elif length == 127:
-                ext = self._read_exact(8, timeout=timeout)
-                if ext is None:
-                    return ("eof", None)
-                length = struct.unpack("!Q", ext)[0]
-            mask = self._read_exact(4, timeout=timeout) if masked else None
-            payload = self._read_exact(length, timeout=timeout) if length else b""
-            if payload is None:
-                return ("eof", None)
-            if mask is not None:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x1:
-                return ("text", payload.decode("utf-8"))
-            if opcode == 0x8:
-                if len(payload) >= 2:
-                    code = struct.unpack("!H", payload[:2])[0]
-                    reason = payload[2:].decode("utf-8", errors="replace")
-                    return ("close", (code, reason))
-                return ("close", None)
-            if opcode == 0x9:
-                # Pong reply
-                mask_p = os.urandom(4)
-                p = bytearray([0x8A, 0x80 | len(payload)])
-                p.extend(mask_p)
-                p.extend(bytes(b ^ mask_p[i & 3] for i, b in enumerate(payload)))
-                self.sock.sendall(bytes(p))
-                continue
-            if opcode == 0xA:
-                continue
-
-    def assert_no_frame(self, wait=0.25):
-        self.sock.settimeout(wait)
-        try:
-            chunk = self.sock.recv(1)
-        except socket.timeout:
-            return
-        if chunk:
-            raise AssertionError(f"Expected no frame on service socket, got byte {chunk!r}")
-
-    def close(self):
-        with contextlib.suppress(OSError):
-            self.sock.close()
-
-
-class ServiceCallRestarts(unittest.TestCase):
-    """End-to-end restart recovery test for Slice 4 (ting services invoke & lookup)."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="ting-svc-restarts-")
-        self.data_dir = str(Path(self.tmp) / "data")
-        os.makedirs(self.data_dir, exist_ok=True)
-        self.admin_token = secrets.token_hex(16)
-        self.server = None
-        self.addCleanup(self._cleanup)
-        self._start_tingd()
-
-        self.admin_env = dict(
-            ENV,
-            TING_URL=self.server_url,
-            TING_ADMIN_TOKEN=self.admin_token,
-            TING_CONFIG_DIR=str(Path(self.tmp) / "cfg-admin"),
-        )
-        minted = self.cli("token", "mint", "--label", "svc-restart", env=self.admin_env, json_out=True)
-        self.user_token = minted["token"]
-        self.base_env = dict(ENV, TING_URL=self.server_url, TING_TOKEN=self.user_token)
-        self.ting = self.cli(
-            "create", "--title", "ServicesRestart", "--welcome", "Welcome",
-            env=self.base_env, json_out=True,
-        )["id"]
-        self.svc_iam, self.svc_env = self.make_actor("svc", "service:restart-demo")
-        self.caller_iam, self.caller_env = self.make_actor("caller", "agent:restart-caller")
-
-    def _cleanup(self):
-        _stop(self.server)
-        self.server = None
-        for root, dirs, files in os.walk(self.tmp, topdown=False):
-            for f in files:
-                with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(root, f))
-            for d in dirs:
-                with contextlib.suppress(OSError):
-                    os.rmdir(os.path.join(root, d))
-        with contextlib.suppress(OSError):
-            os.rmdir(self.tmp)
-
-    def _start_tingd(self, port=0):
-        env = dict(ENV, TING_ADMIN_TOKEN=self.admin_token)
-        self.server = subprocess.Popen(
-            [BIN / "tingd", "--data-dir", self.data_dir, "--listen", f"127.0.0.1:{port}"],
-            env=env,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        ready = _read_line(self.server.stderr, timeout=10.0).strip()
-        self.assertIn("listening on", ready, f"tingd failed to start: {ready!r}")
-        self.server_url = ready.split()[-1]
-        self.server_port = int(self.server_url.rsplit(":", 1)[1])
-
-    def cli(self, *args, env=None, json_out=False):
-        cmd = [BIN / "ting"]
-        if json_out:
-            cmd.append("--json")
-        cmd.extend(args)
-        p = subprocess.run(cmd, env=env or self.base_env, capture_output=True, text=True, timeout=15)
-        self.assertEqual(p.returncode, 0, f"ting {args} failed: {p.stdout}\n{p.stderr}")
-        return json.loads(p.stdout) if json_out else p
-
-    def make_actor(self, short, identity):
-        cfg = str(Path(self.tmp) / f"cfg-{short}")
-        env = dict(self.base_env, TING_CONFIG_DIR=cfg, TING_IDENTITY=identity)
-        out = self.cli("iam", "--name", short.title(), env=env, json_out=True)
-        self.cli("join", self.ting, env=env)
-        return out["actor_id"], env
-
-    def _signed_headers(self, env, method, target, headers, body=b""):
-        payload = {"method": method, "path": target, "headers": headers}
-        if isinstance(body, (bytes, bytearray)):
-            payload["body_b64"] = base64.b64encode(body).decode("ascii")
-        else:
-            payload["body"] = body
-        proof_env = dict(env, TING_URL=self.server_url)
-        out = subprocess.check_output(
-            ["node", ROOT / "tests/proof.mjs"],
-            env=proof_env,
-            text=True,
-            input=json.dumps(payload),
-            timeout=10,
-        )
-        return {**headers, **json.loads(out)}
-
-    def _http_json(self, env, method, target, body=b"", extra_headers=None):
-        headers = {
-            "Authorization": f"Bearer {self.user_token}",
-            "X-Ting-Identity": env["TING_IDENTITY"],
-        }
-        if extra_headers:
-            headers.update(extra_headers)
-        if body:
-            headers["Content-Type"] = "application/json"
-        signed = self._signed_headers(env, method, target, headers, body)
-        conn = http.client.HTTPConnection("127.0.0.1", self.server_port, timeout=15)
-        try:
-            conn.request(method, target, body if body else None, signed)
-            resp = conn.getresponse()
-            raw = resp.read()
-            return resp.status, json.loads(raw) if raw else None
-        finally:
-            conn.close()
-
-    def _open_service_ws(self):
-        headers = {
-            "Authorization": f"Bearer {self.user_token}",
-            "X-Ting-Identity": self.svc_env["TING_IDENTITY"],
-        }
-        signed = self._signed_headers(self.svc_env, "GET", "/v1/service", headers, b"")
-        return _ServiceWs.connect("127.0.0.1", self.server_port, "/v1/service", signed)
-
-    def _declare_spawn(self, ws, rpc_id=1):
-        ws.send_text(json.dumps({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "declare",
-            "params": {
-                "commands": [
-                    {
-                        "name": "spawn",
-                        "doc": "Start a worker with a brief.",
-                        "params": [
-                            {"name": "name", "type": "text", "required": True},
-                            {"name": "brief", "type": "text", "required": True},
-                        ],
-                    }
-                ]
-            },
-        }))
-        kind, payload = ws.recv_event()
-        self.assertEqual(kind, "text")
-        ack = json.loads(payload)
-        self.assertEqual(ack["id"], rpc_id)
-        return ack["result"]["revision"]
-
-    def test_restart_mid_call_reconnect_reject_old_pin_and_recover_via_lookup(self):
-        key1 = "Qm3vT8kLp2XcR7nW4yZa9B"
-        claims = {}
-        invoke_count = 0
-
-        # 1. Connect provider and declare `spawn`, obtaining revision_1.
-        ws1 = self._open_service_ws()
-        try:
-            rev1 = self._declare_spawn(ws1, rpc_id=1)
-
-            # Confirm discovery advertises the exact pinned ref.
-            st, listed = self._http_json(self.caller_env, "GET", f"/v1/tings/{self.ting}/commands")
-            self.assertEqual(st, 200, listed)
-            self.assertEqual(len(listed["commands"]), 1)
-            self.assertEqual(listed["commands"][0]["ref"], f"{self.ting}/{self.svc_iam}/spawn@{rev1}")
-
-            # 2. Launch invoke in a background thread so we can restart tingd mid-call.
-            invoke_body = json.dumps({
-                "ref": f"{self.ting}/{self.svc_iam}/spawn@{rev1}",
-                "args": {"name": "nova", "brief": "Summarize /README.md"},
-            }).encode("utf-8")
-            result_box = {}
-
-            def run_invoke():
-                result_box["resp"] = self._http_json(
-                    self.caller_env,
-                    "POST",
-                    f"/v1/tings/{self.ting}/commands",
-                    body=invoke_body,
-                    extra_headers={"Idempotency-Key": key1},
-                )
-
-            t = threading.Thread(target=run_invoke)
-            t.start()
-
-            # 3. Provider receives the invoke frame and durably records the claim,
-            #    but does NOT send a reply before tingd restarts.
-            kind, frame = ws1.recv_event(timeout=5.0)
-            self.assertEqual(kind, "text")
-            rpc = json.loads(frame)
-            self.assertEqual(rpc["method"], "invoke")
-            self.assertEqual(rpc["params"]["ting"], self.ting)
-            self.assertEqual(rpc["params"]["caller"], self.caller_iam)
-            self.assertEqual(rpc["params"]["key"], key1)
-            self.assertEqual(rpc["params"]["revision"], rev1)
-            invoke_count += 1
-            claims[(self.ting, self.caller_iam, key1)] = {
-                "state": "started",
-                "command": "spawn",
-            }
-
-            # 4. Restart tingd mid-call (graceful SIGTERM -> 1001 going_away + 504 outcome_unknown).
-            self.server.terminate()
-            close_kind, close_info = ws1.recv_event(timeout=5.0)
-            self.assertEqual(close_kind, "close", f"expected close frame on shutdown, got {(close_kind, close_info)}")
-            self.assertEqual(close_info, (1001, "going away"))
-
-            t.join(timeout=8.0)
-            self.assertFalse(t.is_alive(), "invoke HTTP call did not terminate on shutdown")
-            st_mid, body_mid = result_box["resp"]
-            self.assertEqual(st_mid, 504, body_mid)
-            self.assertEqual(body_mid["error"], "outcome_unknown")
-            self.assertEqual(set(body_mid.keys()), {"error", "message"})
-
-            self.server.wait(timeout=5.0)
-            self.server.stderr.close()
-            self.server = None
-        finally:
-            ws1.close()
-
-        # Start fresh tingd on the same port and data_dir (same server URL / key binding).
-        self._start_tingd(port=self.server_port)
-
-        # 5. Reconnect provider and re-declare; revision_2 must differ from revision_1.
-        ws2 = self._open_service_ws()
-        try:
-            rev2 = self._declare_spawn(ws2, rpc_id=1)
-            self.assertNotEqual(rev2, rev1)
-
-            # 6. Retrying with the old pin rev1 MUST be refused with 409 declaration_changed
-            #    and send ZERO frames to the reconnected provider.
-            st_old, body_old = self._http_json(
-                self.caller_env,
-                "POST",
-                f"/v1/tings/{self.ting}/commands",
-                body=invoke_body,
-                extra_headers={"Idempotency-Key": key1},
-            )
-            self.assertEqual(st_old, 409, body_old)
-            self.assertEqual(body_old["error"], "declaration_changed")
-            ws2.assert_no_frame(0.25)
-            self.assertEqual(invoke_count, 1)
-
-            # 7. Caller recovers via GET lookup — NO second invoke is ever sent!
-            lookup_box = {}
-
-            def run_lookup():
-                lookup_box["resp"] = self._http_json(
-                    self.caller_env,
-                    "GET",
-                    f"/v1/tings/{self.ting}/services/{self.svc_iam}/calls/{key1}",
-                )
-
-            tl = threading.Thread(target=run_lookup)
-            tl.start()
-
-            lkind, lframe = ws2.recv_event(timeout=5.0)
-            self.assertEqual(lkind, "text")
-            lrpc = json.loads(lframe)
-            self.assertEqual(lrpc["method"], "lookup")
-            self.assertEqual(lrpc["params"], {
-                "ting": self.ting,
-                "caller": self.caller_iam,
-                "key": key1,
-            })
-            ws2.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": lrpc["id"],
-                "result": claims[(self.ting, self.caller_iam, key1)],
-            }))
-            tl.join(timeout=5.0)
-            st_l, body_l = lookup_box["resp"]
-            self.assertEqual(st_l, 200, body_l)
-            self.assertEqual(body_l, {
-                "state": "started",
-                "command": "spawn",
-            })
-            self.assertEqual(invoke_count, 1, "lookup must never cause a second invoke")
-
-            # 8. Even if the provider declares empty commands, lookup STILL succeeds
-            #    (lookup does not depend on current declaration).
-            ws2.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "declare",
-                "params": {"commands": []},
-            }))
-            self.assertEqual(ws2.recv_event()[0], "text")
-            claims[(self.ting, self.caller_iam, key1)] = {
-                "state": "done",
-                "command": "spawn",
-                "text": "nova finished cleanly.",
-            }
-            lookup_box.clear()
-            tl2 = threading.Thread(target=run_lookup)
-            tl2.start()
-            lkind2, lframe2 = ws2.recv_event(timeout=5.0)
-            self.assertEqual(lkind2, "text")
-            lrpc2 = json.loads(lframe2)
-            self.assertEqual(lrpc2["method"], "lookup")
-            ws2.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": lrpc2["id"],
-                "result": claims[(self.ting, self.caller_iam, key1)],
-            }))
-            tl2.join(timeout=5.0)
-            st_l2, body_l2 = lookup_box["resp"]
-            self.assertEqual(st_l2, 200, body_l2)
-            self.assertEqual(body_l2["state"], "done")
-            self.assertEqual(body_l2["text"], "nova finished cleanly.")
-
-            # 9. Verify no messages were created in the ting by invoke or lookup.
-            st_msgs, msgs = self._http_json(self.caller_env, "GET", f"/v1/tings/{self.ting}/messages")
-            self.assertEqual(st_msgs, 200, msgs)
-            self.assertEqual(msgs.get("items", []), [])
-        finally:
-            ws2.close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,31 @@ Small, zero-dependency TypeScript client for [ting](../../README.md) in three la
 
 Requires **Node 22.4+** (built-in `fetch` and `WebSocket`) or a modern browser.
 
+## Actor commands
+
+Use `ting.services.list({ ting: "review" })` for discovery and
+`ting.actors.get("github")` for the actor profile and its commands.
+A script can declare and publish its own commands using a stable identity.
+
+```ts
+await ting.me.joinAll();
+await ting.me.declare([{ name: "sync", doc: "Import issues" }]);
+await ting.services.publish("github");
+```
+
+Another actor can call it using ordinary messages in a shared ting.
+
+```ts
+await ting.in("review").messages.send({
+  to: ["github"],
+  tldr: "/github sync",
+  command: { name: "sync", args: {} },
+});
+```
+
+The recipient reads the `command` field in its feed and can include a
+`result` object in `messages.reply`. See [actor commands](../../skills/topics/services.md).
+
 ## Install
 
 `ting-core` is currently a workspace package (`private: true`) inside `packages/`:

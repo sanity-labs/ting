@@ -29,6 +29,21 @@ pub struct Resolver {
     extra: Vec<String>,
 }
 
+// Resolve an actor selector only under a valid credential.
+fn actor(app: &App, req: &Call, value: &mut String) -> Result<()> {
+    if ting_skills::actors::slug(value) {
+        let db = app.db()?;
+        auth::user(&db, req)?;
+        let id = actors::resolve(&db, value)?;
+        if !req.auth.policy.users.allows(&id) && sessions::optional(&db, req)?.as_ref() != Some(&id)
+        {
+            return Err(missing());
+        }
+        *value = id;
+    }
+    Ok(())
+}
+
 impl Resolver {
     pub fn warnings(&self) -> impl Iterator<Item = &str> {
         self.resolved
@@ -137,6 +152,7 @@ impl Resolver {
         {
             *name = id.into();
         }
+        actors::query(v, |s| actor(app, req, s))?;
         self.fields(app, req, v, &["to"])
     }
 
@@ -161,7 +177,25 @@ impl Resolver {
                 req.query.insert(key.into(), value);
             }
         }
+        let by_id =
+            req.path == "actors" || req.path.ends_with("/actors") || req.path.ends_with("/members");
+        for key in ["from", "to", "owner", "assigned_to", "id"] {
+            if (key != "id" || by_id) && req.param(key).is_some_and(ting_skills::actors::slug) {
+                let mut value = req.query.remove(key).unwrap();
+                actor(app, req, &mut value)?;
+                req.query.insert(key.into(), value);
+            }
+        }
         let mut body = std::mem::take(&mut req.body);
+        if req.path == "tokens/restrict"
+            && let Some(Value::Array(users)) = body.get_mut("users")
+        {
+            for user in users {
+                if let Value::String(name) = user {
+                    actor(app, req, name)?
+                }
+            }
+        }
         match req.path.as_str() {
             "connect" | "tokens/restrict" => {
                 if let Some(Value::Array(names)) = body.get_mut("tings") {

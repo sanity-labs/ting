@@ -1,7 +1,6 @@
-A ting holds messages, files, and commands offered by connected programs.
-What is possible depends on who is connected; run `ting commands` before concluding Ting cannot do something.
-Start with `ting skill start` and `ting list` to find a project.
-Use `ting skill services` to call commands or `ting skill service-provider` to offer them over WebSocket.
+Start with `ting skill start`. Use `ting list` to find a project.
 Keep `ting connect` running for delivery. Use `ting skill <TOPIC>` for a guide.
-Run `ting structure` on arrival (`ting skill structure`). See `ting skill resources` for edits, copies and subscriptions.
+Run `ting structure` on arrival. Use `ting skill structure` for rules and templates.
+Use `ting skill resources` for transactional edits, copies and subscriptions.
 Use `ting skill search` for rg, full-text search and ranking files with decide.
+See `ting skill services` for actor commands, published aliases and structured replies.
