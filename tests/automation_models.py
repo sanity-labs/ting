@@ -71,9 +71,7 @@ class AutomationModels:
                     }
                 else:
                     nonlocal batch
-                    compact = "Checkpoint this unfinished mission" in str(
-                        data["messages"][-1]
-                    )
+                    compact = not data.get("tools")
                     n = batch
                     if not compact:
                         batch += 1
@@ -133,6 +131,10 @@ class AutomationModels:
                         ],
                         "usage": {
                             "prompt_tokens": tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": 0 if compact or n == 0 else 10,
+                                "cache_write_tokens": 0 if compact else 5,
+                            },
                             "completion_tokens": 25,
                             "total_tokens": tokens + 25,
                         },
@@ -230,6 +232,8 @@ END""")
             (report["turns"], report["tools"], report["usage"]["input_tokens"]),
             (2, 1, 60),
         )
+        self.assertEqual(report["usage"]["cached_input_tokens"], 10)
+        self.assertEqual(report["usage"]["cache_creation_input_tokens"], 10)
         older = self.automation(
             "show", name=run["id"], before=run["operations"]["items"][2]["seq"]
         )
@@ -319,10 +323,10 @@ END""")
         self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
 
     def test_mission_full_context(self):
-        # Seven hundred thousand input tokens still fit. A second turn crosses
+        # 950,000 input tokens still fit. A second turn crosses
         # the threshold. The summary request itself must not trigger another.
         requests, _, resume = self.model_fixture(
-            batches=2, context_length=1_048_576, prompt_tokens=[700_000, 840_000, 841_000]
+            batches=2, context_length=1_048_576, prompt_tokens=[950_000, 1_040_000, 1_041_000]
         )
         resume.set()
         self.call("automation", "enable", "edit", actor="a")
@@ -334,8 +338,51 @@ END""")
             ["request", "result", "request", "model", "tool", "model", "tool",
              "compaction", "result"],
         )
+        summary = requests[-2][1]
+        self.assertIn("<conversation>", str(summary["messages"]))
+        self.assertNotIn("tools", summary)
         self.assertIn("Finished batch 2", str(requests[-1][1]["messages"]))
+        # Rig combines adjacent user messages on the Chat wire.
+        before = requests[1][1]["messages"]
+        after = requests[-1][1]["messages"]
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(before[1]["content"], after[1]["content"][0]["text"])
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\nedit-1\n")
+
+    def test_mission_rolling_summary(self):
+        # Six large tool results grow the history despite under-reported usage.
+        # A paired recent suffix has to survive both summary calls.
+        requests, _, resume = self.model_fixture(
+            batches=6, context_length=32_000, scripts=["cat /evidence"] * 6
+        )
+        resume.set()
+        self.shell("echo " + "a" * 26000 + " > /evidence")
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal(timeout=30)
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        calls = [data for path, data in requests if path == "/chat/completions"]
+        summaries = [n for n, data in enumerate(calls) if not data.get("tools")]
+        self.assertEqual(len(summaries), 2)
+        first, second = summaries
+        previous = "Finished batch " + str(first)
+        self.assertIn("<previous-summary>", str(calls[second]["messages"]))
+        self.assertIn(previous, str(calls[second]["messages"]))
+        for n in summaries:
+            next_turn = calls[n + 1]["messages"]
+            self.assertEqual(next_turn[0], calls[0]["messages"][0])
+            self.assertEqual(next_turn[-1]["role"], "tool")
+            self.assertEqual(next_turn[-2]["tool_calls"][0]["id"],
+                             next_turn[-1]["tool_call_id"])
+            self.assertIn("a" * 26000, next_turn[-1]["content"])
+            self.assertNotIn("a" * 26000, str(calls[n]["messages"]))
+            self.assertNotIn("tool-0", str(next_turn))
+        prefix = calls[first + 1]["messages"]
+        self.assertEqual(calls[first + 2]["messages"][:len(prefix)], prefix)
+        report = run["operations"]["items"][-1]["detail"]
+        self.assertEqual(report["tools"], 6)
+        self.assertEqual(report["usage"]["cached_input_tokens"], 60)
+        self.assertEqual(report["usage"]["cache_creation_input_tokens"], 35)
 
     def test_mission_concurrent_correction(self):
         requests, ready, resume = self.model_fixture(batches=2)

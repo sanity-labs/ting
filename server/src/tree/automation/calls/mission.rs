@@ -35,36 +35,6 @@ fn resume(mut messages: Vec<Message>) -> Result<Box<AgentRun>> {
     ))
 }
 
-fn turn_tokens(usage: &Value) -> Option<u64> {
-    let input = usage["input_tokens"].as_u64()?;
-    let output = usage["output_tokens"].as_u64()?;
-    (input > 0 && output > 0).then(|| input.saturating_add(output))
-}
-
-fn bytes(messages: &[Arc<Message>]) -> usize {
-    messages
-        .iter()
-        .map(|m| serde_json::to_vec(&**m).map_or(0, |v| v.len()))
-        .sum()
-}
-
-fn should_compact(messages: &[Arc<Message>], measured: Option<u64>, window: Option<u64>) -> bool {
-    if messages.len() <= 2 {
-        return false;
-    }
-    let window = window.unwrap_or(32_000);
-    // After a measured turn only the latest batch of tool results is new.
-    let extra = if measured.is_some() {
-        &messages[messages.len() - 1..]
-    } else {
-        messages
-    };
-    measured
-        .unwrap_or_default()
-        .saturating_add((bytes(extra) as u64).div_ceil(2))
-        >= window - window / 5
-}
-
 pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     let ctx = &mut state.context;
     if ctx.agent.is_none() {
@@ -83,7 +53,7 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         ctx.messages.clear();
     }
     let agent = ctx.agent.as_mut().ok_or_else(unavailable)?;
-    let mut messages = match agent.next_step().map_err(agent_error)? {
+    let (history, prompt) = match agent.next_step().map_err(agent_error)? {
         AgentRunStep::CallTools { calls } => {
             let call = calls.first().ok_or_else(unavailable)?;
             let (id, script) = match call {
@@ -121,41 +91,28 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
             );
         }
         AgentRunStep::CallModel {
-            mut history,
-            prompt,
-            ..
-        } => {
-            history.push(prompt);
-            history
-        }
+            history, prompt, ..
+        } => (history, prompt),
         AgentRunStep::Done(_) => return Err(unavailable()),
-    };
-    mark_inflight(app, ting, job, &state)?;
-    let ctx = &mut state.context;
-    let compact = should_compact(&messages, ctx.last_turn_tokens, state.route.context_length);
-    let (prompt, tools) = if compact {
-        (
-            Message::user(
-                "Checkpoint this unfinished mission now. Return only a concise summary of coverage, source IDs, committed changes, conflicts and next steps. Do not call tools.",
-            ),
-            vec![],
-        )
-    } else {
-        let prompt = messages.pop().ok_or_else(unavailable)?;
-        ((*prompt).clone(), vec![Arc::new(chat::exec())])
     };
     let prepared = prepare_request(
         &RunSpec::new(),
         &Default::default(),
-        prompt,
-        &messages,
-        tools,
+        (*prompt).clone(),
+        &history,
+        vec![Arc::new(chat::exec())],
         None,
         None,
     )
     .map_err(|_| invalid("Cannot prepare custodian request"))?;
-    let response =
-        tokio::runtime::Handle::current().block_on(chat::turn(&state.route, prepared.request))?;
+    let plan = memory::plan(&state.context, &state.route, &prepared.request)?;
+    let req = match &plan {
+        Some(plan) => plan.request(&state.route)?,
+        None => chat::cached(&state.route, prepared.request, &state.call),
+    };
+    mark_inflight(app, ting, job, &state)?;
+    let response = tokio::runtime::Handle::current().block_on(chat::turn(&state.route, req))?;
+    let ctx = &mut state.context;
     ctx.turns += 1;
     let usage = json!(response.usage);
     if let Some(fields) = usage.as_object() {
@@ -168,26 +125,13 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
     }
     let msg = chat::visible(&response);
     let mut skipped = Vec::new();
-    if compact {
-        let text = response.text();
-        if response.tool_calls().next().is_some() || text.trim().is_empty() {
-            return Err(invalid("Expected a compaction summary"));
-        }
-        let summary = Message::user(format!(
-            "Continue your mission using this summary of earlier work. Verify it against the ting.\n{text}"
-        ));
-        if bytes(&[Arc::new(summary.clone())]) >= bytes(&messages[2..]) {
-            return Err(invalid("Summary did not reduce context size"));
-        }
-        ctx.agent = Some(resume(vec![
-            (*messages[0]).clone(),
-            (*messages[1]).clone(),
-            summary,
-        ])?);
+    let compact = plan.is_some();
+    if let Some(plan) = plan {
+        ctx.agent = Some(resume(plan.apply(&response)?)?);
         ctx.last_turn_tokens = None;
         ctx.compacted += 1;
     } else {
-        ctx.last_turn_tokens = turn_tokens(&usage);
+        ctx.last_turn_tokens = response.usage.context_tokens().filter(|n| *n > 0);
         let agent = ctx.agent.as_mut().ok_or_else(unavailable)?;
         // Rig may already have answered calls cut off by the output limit.
         let cut_off = response
@@ -436,62 +380,4 @@ fn reject(app: &App, ting: &str, job: &Job, boundary: Boundary) -> Result<()> {
         tx.commit()?;
         Ok(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn transcript() -> Vec<Arc<Message>> {
-        vec![
-            Message::system("instructions"),
-            Message::user("mission"),
-            Message::assistant("x".repeat(270_000)),
-            Message::user("observations"),
-        ]
-        .into_iter()
-        .map(Arc::new)
-        .collect()
-    }
-
-    #[test]
-    fn full_window_and_legacy_checkpoints() {
-        let messages = transcript();
-        assert!(should_compact(&messages, None, None));
-        assert!(should_compact(&messages, None, Some(128_000)));
-        assert!(!should_compact(&messages, None, Some(1_048_576)));
-        assert!(!should_compact(&messages, None, Some(u64::MAX)));
-        assert_eq!(turn_tokens(&json!({"input_tokens": 5})), None);
-        assert_eq!(
-            turn_tokens(&json!({"input_tokens":0,"output_tokens":1})),
-            None
-        );
-    }
-
-    #[test]
-    fn measured_turn_survives_restart_and_counts_only_new_tool_results() {
-        let mut ctx = Context::default();
-        ctx.usage.insert("input_tokens".into(), 3_000_000);
-        ctx.last_turn_tokens = turn_tokens(
-            &json!({"input_tokens":799_000,"cached_input_tokens":780_000,"output_tokens":900}),
-        );
-        let restored: Context = serde_json::from_slice(&serde_json::to_vec(&ctx).unwrap()).unwrap();
-        let mut messages = transcript();
-        assert!(!should_compact(
-            &messages,
-            restored.last_turn_tokens,
-            Some(1_000_000)
-        ));
-        messages.push(Arc::new(Message::user("x".repeat(220))));
-        assert!(should_compact(
-            &messages,
-            restored.last_turn_tokens,
-            Some(1_000_000)
-        ));
-        assert!(!should_compact(
-            &messages,
-            restored.last_turn_tokens,
-            Some(1_048_576)
-        ));
-    }
 }

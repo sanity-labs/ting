@@ -1,6 +1,6 @@
 # Configure model providers in tingd
 
-Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample IDs and set `context_length` to the served window (default 32,000 tokens). Custodians compact at about 80%.
+Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample IDs and set `context_length` to the served window (default 32,000 tokens). Rig compacts older turns near the limit, reserving up to 16,384 tokens by default. Set `max_output_tokens` for a specific reply budget.
 
 ```toml
 version = 1
@@ -27,5 +27,7 @@ tingd --data-dir ./data --models-file /etc/ting/providers.toml
 The flag overrides `TING_MODELS_FILE`. Restart after edits. No file disables model access. Omitting `tings` allows **all tings**. Use `[]` to allow none.
 
 Families `openai`, `anthropic` and `openrouter` have default URLs. Use protocols `openai-responses`, `anthropic` or `openai-chat` for tools. Decisions need `systemone` or `decisions` and declared question types. Add `image` for images and `box` for localization.
+
+Custodian caching uses OpenAI prompt keys, Anthropic ephemeral caching and OpenRouter sticky sessions. Compatible gateways keep their defaults. Check `usage.cached_input_tokens` in `ting automation show RUN_ID` when reported.
 
 Use `base_url` or `base_url_env` for overrides. Only loopback permits HTTP. Choose `credential_env` or explicit `anonymous = true`. Set `list_models = false` for static lists or `expose_discovered = true` to show undeclared IDs. Only declared models can serve roles. See `ting skill models`.

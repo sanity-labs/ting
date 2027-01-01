@@ -3,12 +3,12 @@
 use super::*;
 use rig_core::{
     completion::{
-        AssistantContent, AssistantMessage, CompletionRequest, CompletionResponse, FinishReason,
-        Message, ToolDefinition,
+        AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
+        FinishReason, Message, ToolDefinition,
     },
     driver::Limits,
     message::{ToolCall, ToolName, ToolResultContent},
-    providers::{anthropic, openai},
+    providers::{anthropic, openai, openrouter},
 };
 use rig_reqwest::ReqwestClient;
 
@@ -142,8 +142,31 @@ pub(crate) fn visible(response: &CompletionResponse) -> Value {
     message
 }
 
+// Use an opaque mission ID, stable across turns and restarts. No prompt,
+// tenant name, IAM or credential goes into a cache key. Arbitrary compatible
+// servers may reject extra fields, so leave their native caching alone.
+pub(crate) fn cached(route: &Route, mut req: CompletionRequest, call: &str) -> CompletionRequest {
+    match (route.family.as_str(), route.protocol.as_str()) {
+        ("anthropic", "anthropic") => req.cache(CacheRetention::Short),
+        ("openrouter", "openai-chat" | "openai-responses") => req
+            .cache(CacheRetention::Short)
+            .opt(openrouter::extension::SESSION_ID, call.to_owned()),
+        ("openai", "openai-chat" | "openai-responses") => {
+            req.options = req.options.cache_key(call);
+            req
+        }
+        _ => req,
+    }
+}
+
 pub(crate) async fn turn(route: &Route, req: CompletionRequest) -> Result<CompletionResponse> {
-    let req = req.max_tokens(route.max_output_tokens);
+    // A bounded Rig summary may have a tighter output cap than the route.
+    let limit = req
+        .max_tokens
+        .into_iter()
+        .chain(route.max_output_tokens)
+        .min();
+    let req = req.max_tokens(limit);
     let key = route.key.clone().unwrap_or_default();
     let http = http()?;
     let limit = Limits::max_response_bytes(MAX_RESPONSE);
@@ -232,7 +255,7 @@ mod tests {
                 json!({
                     "id":"msg_123","type":"message","role":"assistant","model":"fixture-model",
                     "stop_reason":if complete {"end_turn"} else {"tool_use"},
-                    "content":content,"usage":{"input_tokens":30,"output_tokens":25}
+                    "content":content,"usage":{"input_tokens":15,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":25}
                 })
             }
             "/v1/responses" => {
@@ -246,7 +269,7 @@ mod tests {
                 json!({
                     "id":"resp_1","object":"response","created_at":100,"status":"completed",
                     "model":"fixture-model","output":output,
-                    "usage":{"input_tokens":30,"output_tokens":25,"total_tokens":55}
+                    "usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":10},"output_tokens":25,"total_tokens":55}
                 })
             }
             "/v1/chat/completions" => {
@@ -260,7 +283,7 @@ mod tests {
                     "id":"chatcmpl_1","object":"chat.completion","created":100,"model":"fixture-model",
                     "choices":[{"index":0,"finish_reason":if complete {"stop"} else {"tool_calls"},
                         "message":message}],
-                    "usage":{"prompt_tokens":30,"completion_tokens":25,"total_tokens":55}
+                    "usage":{"prompt_tokens":30,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens":25,"total_tokens":55}
                 })
             }
             _ => panic!("Unexpected model endpoint"),
@@ -281,19 +304,48 @@ mod tests {
             },
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for (family, protocol, path) in [
-            ("anthropic", "anthropic", "/v1/messages"),
-            ("openai", "openai-responses", "/v1/responses"),
-            ("openai-compatible", "openai-chat", "/v1/chat/completions"),
-            ("openrouter", "openai-chat", "/v1/chat/completions"),
+        for (family, protocol, path, model) in [
+            (
+                "anthropic",
+                "anthropic",
+                "/v1/messages",
+                "claude-sonnet-4-6",
+            ),
+            ("openai", "openai-responses", "/v1/responses", "gpt-5.4"),
+            ("openai", "openai-chat", "/v1/chat/completions", "gpt-4.1"),
+            (
+                "openai-compatible",
+                "openai-chat",
+                "/v1/chat/completions",
+                "deepseek-4.1-flash",
+            ),
+            (
+                "openrouter",
+                "openai-chat",
+                "/v1/chat/completions",
+                "anthropic/claude-sonnet-4.6",
+            ),
+            (
+                "openrouter",
+                "openai-responses",
+                "/v1/responses",
+                "openai/gpt-5.4",
+            ),
+            (
+                "openrouter",
+                "openai-chat",
+                "/v1/chat/completions",
+                "deepseek/deepseek-chat",
+            ),
         ] {
-            let route = route(family, protocol, &base);
+            let mut route = route(family, protocol, &base);
+            route.model = model.into();
             let system = Message::system("Inspect the file.");
             let user = Message::user("Check /note.");
             let req = CompletionRequest::new(user.clone())
                 .message(system.clone())
                 .tool(exec());
-            let first = turn(&route, req)
+            let first = turn(&route, cached(&route, req, "call-123"))
                 .await
                 .unwrap_or_else(|e| panic!("{family} first turn {e:?}"));
             let msg = visible(&first);
@@ -309,6 +361,7 @@ mod tests {
                 assert_eq!(headers["authorization"], "Bearer test-server-secret")
             }
             assert!(body["tools"].to_string().contains("exec"));
+            let first_body = body;
             let result = first
                 .tool_calls()
                 .next()
@@ -318,13 +371,51 @@ mod tests {
             let req = CompletionRequest::new(Message::tool_results(vec![result]))
                 .messages([system, user, assistant])
                 .tool(exec());
-            let second = turn(&route, req)
+            let second = turn(&route, cached(&route, req, "call-123"))
                 .await
                 .unwrap_or_else(|e| panic!("{family} reply {e:?}"));
             assert_eq!(second.text(), "ok");
             assert_eq!(json!(second.usage)["input_tokens"], 30);
             let (uri, _, body) = rx.try_recv().unwrap();
             assert_eq!(uri.path(), path);
+            assert_eq!(second.usage.cached_input_tokens, Some(10), "{family}");
+            if family == "anthropic" {
+                assert_eq!(second.usage.cache_creation_input_tokens, Some(5));
+            }
+            for field in [
+                "system",
+                "instructions",
+                "tools",
+                "cache_control",
+                "session_id",
+                "prompt_cache_key",
+            ] {
+                assert_eq!(first_body[field], body[field], "{family} {field}");
+            }
+            let messages = if path.ends_with("responses") {
+                "input"
+            } else {
+                "messages"
+            };
+            let prefix = first_body[messages].as_array().unwrap();
+            assert!(
+                body[messages].as_array().unwrap().starts_with(prefix),
+                "{family} {body}"
+            );
+            assert_eq!(
+                body["session_id"].as_str(),
+                (family == "openrouter").then_some("call-123")
+            );
+            assert_eq!(
+                body["prompt_cache_key"].as_str(),
+                (family == "openai").then_some("call-123")
+            );
+            let markers = family == "anthropic" || model.starts_with("anthropic/");
+            assert_eq!(
+                body["cache_control"]["type"].as_str(),
+                markers.then_some("ephemeral"),
+                "{family} {body}"
+            );
             assert!(body.to_string().matches("call_123").count() >= 2, "{body}");
             assert!(body.to_string().contains("cat /note"));
             assert!(!body.to_string().contains("_rig"));

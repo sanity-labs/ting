@@ -42,6 +42,7 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
 rig-agent = { version = "=0.48.0", default-features = false }
 rig-core = { version = "=0.48.0", default-features = false, features = ["rustls", "reqwest"] }
+rig-memory = { version = "=0.48.0", default-features = false }
 rig-reqwest = { version = "=0.48.0", default-features = false }
 fs2 = "0.4"
 tokio-stream = "0.1"

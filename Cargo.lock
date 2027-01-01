@@ -4778,6 +4778,7 @@ dependencies = [
  "reqwest",
  "rig-agent",
  "rig-core",
+ "rig-memory",
  "rig-reqwest",
  "ring",
  "ruff_python_ast",

@@ -93,6 +93,12 @@ A suspended Monty checkpoint holds the caller's place. The agent needs a separat
 - Release worker capacity between turns and while waiting for inference. Schedule work fairly across tings. Show progress, costs, throttling and the reason for any pause. Support intervention. A short command deadline applies to that command. Avoid a fixed small turn count for the whole mission.
 - Recheck authorization before model dispatch, tool execution and publication. After cancellation, reject stale results and further effects. Preserve committed work and show where execution stopped.
 
+### Context and prompt reuse
+
+Before each model turn, Rig estimates the prepared request including tools. Compare that with the last measured context plus new tool results. Use the host’s declared window. Keep the approved prompt and mission pinned and project the remaining settled turns into a temporary Rig conversation. Tag the earlier summary from the trusted checkpoint so Rig can roll it forward. Rig chooses a cut that keeps tool calls paired, builds a separate bounded summary request, validates the response and applies it only to the unchanged prefix. Retain recent exchanges verbatim when space allows. Resume from that history under the same mission ID and keep the existing receipt log, edit guards and usage totals.
+
+Keep the model, tool declaration and message order stable. Scope OpenAI cache keys and OpenRouter session IDs to the opaque mission ID. Use Rig’s short cache setting on Anthropic and OpenRouter, letting Rig omit markers on automatic upstreams. Leave custom gateways on their native settings. Summary requests have a different prefix and receive no mission cache hints. A cache miss just after compaction is expected. Inspect per-turn cache reads and writes when reported.
+
 ## How to substantiate “every relevant article”
 
 For a large collection, make the review itself useful shared work. A review file can record the notice, the initial collection version, a list of article IDs and revisions, and one disposition per article. Group it into part files if needed. Record which articles changed, which were examined and left alone, and which need human review. Link the relevant evidence.

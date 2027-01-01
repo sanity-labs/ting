@@ -370,7 +370,11 @@ tingd --data-dir ./data --models-file /etc/ting/providers.toml
 - Set `list_models = false` for a static catalogue. Set `expose_discovered = true` to list undeclared IDs after refresh. Only explicitly configured models can be used.
 - Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. Optional model fields `context_length` and `max_output_tokens` take positive token counts.
 
-Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Ting asks for a summary at about 80% of the window, using the latest turn’s input and output token counts plus an estimate for new tool results. Without usage data it estimates the transcript size. The remaining space allows for replies and summarization. A large batch of tool results can still exceed the provider window. `max_output_tokens` separately limits a single reply.
+Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Rig checks the estimated request size against the last measured turn plus new tool results, using the larger value. It normally reserves 16,384 tokens for the reply. On small windows Ting reduces that reserve to a quarter of the window. A larger configured `max_output_tokens` increases the reserve when it fits.
+
+Rig summarizes older turns separately, preserving the approved instructions, mission and roughly 20,000 recent tokens when space allows. It keeps tool calls with their results and rolls prior summaries forward. Compaction changes the working context only. Tool receipts and committed edits survive.
+
+Custodian prompt caching follows the provider. Ting uses a stable key per mission on OpenAI, ephemeral caching on Anthropic and a stable session ID with Rig’s upstream caching policy on OpenRouter. Custom OpenAI-compatible endpoints keep their native defaults. Inspect `ting automation show RUN_ID` for `usage.cached_input_tokens` and `usage.cache_creation_input_tokens` on model turns and the final report. A missing counter means unreported. Hits depend on the provider, model, prefix length and timing.
 
 ### Per-ting roles
 
