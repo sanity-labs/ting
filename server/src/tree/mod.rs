@@ -6,6 +6,7 @@ use std::path::Path;
 use ting_skills::resources::{Action, Search, Subscription, qualifier};
 
 pub(crate) mod automation;
+pub(crate) use automation::calls::answer::run as answer;
 mod blob;
 pub(crate) mod models;
 mod stream;

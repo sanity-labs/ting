@@ -3,6 +3,27 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub fn duration_ms(input: &str) -> Result<i64, &'static str> {
+    let err = || "Expected a positive duration such as 30m, 2h or 7d";
+    let (suffix, n) = input
+        .chars()
+        .next_back()
+        .map(|c| (c, &input[..input.len() - c.len_utf8()]))
+        .ok_or_else(err)?;
+    let unit = match suffix {
+        's' => 1000,
+        'm' => 60000,
+        'h' => 3600000,
+        'd' => 86400000,
+        _ => return Err(err()),
+    };
+    n.parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(err)
+}
+
 #[derive(Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchSort {

@@ -41,6 +41,8 @@ Share shell and Monty commands through `/.config/scripts/bin` and discover them 
 
 Find newly created files with `ting search -l --sort created /docs` or recent edits with `ting search -l --updated-since 24h /docs`. Run `ting meta /docs/guide.md` to see both dates.
 
+Ask a [read-only agent](#ask-a-question) to research the current ting with `ting answer -p "What is blocking release?"`. Configure a tool-capable model role first.
+
 Use [`decide`](design/file-scoring.md) inside the virtual shell to rank evidence with `-q` and estimate statements with repeated `-s`. For example, `ting exec 'ting search -l review /design | decide --paths -q "What is blocking release?"'` sends the matching file bodies and question to the configured binary model role. Run `ting skill search` for examples and `ting exec 'decide --help'` for all options.
 
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
@@ -393,6 +395,10 @@ Join the target ting with a regular user token. Check `ting models providers` an
 
 ```toml
 version = 1
+[roles.answer]
+description = "Research questions about this ting"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+
 [roles.review]
 description = "Review knowledge articles"
 routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
@@ -411,11 +417,28 @@ Create or update `/.config/models.toml` in the ting. Merge with any existing rol
 ```sh
 ting cp -p roles.toml :/.config/models.toml
 ting models roles
+ting models explain answer --supports tools
 ting models explain review --supports tools
 ting models explain decision --supports binary
 ```
 
 Shell `decide` and Monty `decision()` default to the `decision` role. Use `--role NAME` or `role="NAME"` to select another configured role. Existing custom roles keep working with explicit selection.
+
+### Ask a question
+
+Run a one-shot research agent with your IAM and read access. Select a ting with `--in`, `TING_IN` or your only join. Supply a prompt with `-p` or pipe it in on stdin.
+
+```sh
+ting answer -p "What is blocking release? Cite the relevant documents."
+ting answer --in engineering --role flash --time 45s -p "What changed in the login flow?"
+ting answer --json --time 2m < investigation.md
+```
+
+The default `answer` role needs a model with `tools` support. The model receives the prompt, the built-in [search guide](skills/topics/search.md) and tool results. It can read anything your IAM can read in the selected ting. If it uses `decide`, the selected text and questions also go to the configured Decision provider.
+
+Each `exec(bash)` gets a fresh read-only Bashkit shell with temporary scratch space. The agent cannot publish changes, send messages or change subscriptions. It sees the remaining time after each command. The default budget is 60 seconds. After that, the agent has 15 seconds to finish its report without starting new shell commands.
+
+The first valid `report(answer)` ends the run. Plain output prints the answer. JSON includes `answer`, `role`, `elapsed_ms`, `turns`, `tools` (including the report), `compactions` and model `usage`. Each invocation starts fresh. Ting keeps no automation job or conversation history for it.
 
 ### Try the library automation
 
@@ -586,6 +609,8 @@ python3 tests/e2e.py
 ```
 
 The Python tests require Python 3.10+, Node.js 22.4+ for the independent signing and WebSocket clients and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `TING_BIN=target/release` to test release builds.
+
+For a live `ting answer` smoke test, set `LUNAROUTE_BASE_URL` and `LUNAROUTE_API_KEY` and run `python3 -B tests/answer_live.py`. This sends synthetic museum documents to DeepSeek Flash through Lunaroute. It checks the answer, the cited path and the unchanged ting version.
 
 ### Performance regression check
 

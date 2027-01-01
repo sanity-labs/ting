@@ -68,6 +68,11 @@ Use `ting skill send` for the same text.
 For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 `Idempotency-Key` on mutations and inspect `commit` on success.
 
+- `answer` accepts `{"prompt":"What changed?","role":"answer","time":"60s"}`.
+  Requires `resource.read` and a tool-capable role. Returns `answer`, `role`,
+  `elapsed_ms`, `turns`, `tools`, `compactions` and `usage`. Allow 15 seconds
+  beyond the budget for reporting. A timeout returns HTTP 504. Each POST
+  starts fresh and may incur model charges.
 - `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
   `stdout` and `stderr`. A tree edit conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or

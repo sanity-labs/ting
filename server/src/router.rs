@@ -4,24 +4,7 @@ use super::*;
 use api::Call;
 
 pub fn duration(input: &str) -> Result<i64> {
-    let err = || invalid("Expected a positive duration such as 30m, 2h or 7d");
-    let (suffix, n) = input
-        .chars()
-        .next_back()
-        .map(|c| (c, &input[..input.len() - c.len_utf8()]))
-        .ok_or_else(err)?;
-    let unit = match suffix {
-        's' => 1000,
-        'm' => 60000,
-        'h' => 3600000,
-        'd' => 86400000,
-        _ => return Err(err()),
-    };
-    n.parse::<i64>()
-        .ok()
-        .filter(|n| *n > 0)
-        .and_then(|n| n.checked_mul(unit))
-        .ok_or_else(err)
+    ting_skills::resources::duration_ms(input).map_err(invalid)
 }
 
 fn actor<T>(

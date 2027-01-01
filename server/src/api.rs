@@ -238,13 +238,25 @@ pub async fn handle(
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
     loop {
+        // A blocking task can outlive a dropped HTTP request. Stop foreground
+        // inference when the caller goes away, even during a model retry.
+        let (_caller, disconnect) = (req.method == "POST" && req.path.ends_with("/answer"))
+            .then(tokio::sync::oneshot::channel::<()>)
+            .unzip();
         let a = app.clone();
         let (q, resolved, result, listener, deadline) =
             run_admitted(&app.dispatch, &mut shell, move || {
                 let mut listener = None;
                 let mut deadline = None;
                 let result = slugs.request(&a, &mut req).and_then(|()| {
-                    let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
+                    let mut result = dispatch(
+                        &a,
+                        &req,
+                        wait != 0,
+                        &mut listener,
+                        &mut deadline,
+                        disconnect,
+                    )?;
                     if req.method == "PATCH" {
                         slugs.renamed(&result);
                     }
@@ -448,6 +460,7 @@ fn dispatch(
     wait: bool,
     listener: &mut Option<Wait>,
     deadline: &mut Option<i64>,
+    disconnect: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result {
     let path = req.path.split('/').collect::<Vec<_>>();
     match (req.method.as_str(), path.as_slice()) {
@@ -519,6 +532,9 @@ fn dispatch(
                 kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages" | "files"),
             ],
         ) => tree::request(app, req, ting_id, &a, kind),
+        ("POST", ["tings", ting_id, "answer"]) => {
+            tree::answer(app, req, ting_id, &a, disconnect.ok_or_else(unavailable)?)
+        }
         ("GET", ["tings", ting_id, "models"])
         | ("POST", ["tings", ting_id, "models", "refresh"]) => {
             tree::models::request(app, req, ting_id, &a)
@@ -544,7 +560,7 @@ fn needs_shell(req: &Call) -> bool {
         return false;
     }
     match req.path.split('/').collect::<Vec<_>>().as_slice() {
-        ["tings", _, "exec"] => true,
+        ["tings", _, "exec" | "answer"] => true,
         ["tings", _, "automation"] => req.body.get("op").and_then(Value::as_str) == Some("test"),
         _ => false,
     }
