@@ -4,6 +4,12 @@ Use `ting skill api` for authorization and mutations. POST one query object
 to `/v1/query` for `{items,more,through}`. The CLI prints that JSON directly.
 With a regular token, omit the identity to watch any ting without joining it.
 
+Inside `ting exec`, omit `ting` from the query. Only the current ting is
+available. For example, `ting query '{"type":"resources","path":"/*"}'`
+includes files staged by this script. Search and workflows see staged edits
+too. Messages, events and history show committed activity. Feed queries
+read saved deliveries. Run the `tings` query on the host.
+
 ```sh
 ting query '{"type":"resources","ting":"t-12345","path":"/*","include":["children","workflow","messages"]}'
 ting query - < query.json

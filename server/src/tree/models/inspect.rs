@@ -24,15 +24,37 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         let db = app.workers.reader(ting)?;
         let config = roles(&db);
         app.workers.recycle(ting.to_owned(), db);
-        inspect(&app.models, req, ting, config)
+        inspect(&app.models, &req.params(), ting, config)
     };
     check()?;
     response
 }
 
+impl Tree {
+    pub(in crate::tree) fn inspect_models(&mut self, params: &api::Params) -> Result {
+        // Preview the role file in this execution. No provider is contacted.
+        let config = (|| {
+            let Some(node) = self.get(ROLES)? else {
+                return Ok((None, Map::new()));
+            };
+            let file = self.file(&node)?;
+            let source = file
+                .inline()
+                .ok_or_else(|| invalid("Expected a text model configuration"))?;
+            let revision = if self.staged.contains_key(ROLES) {
+                None
+            } else {
+                node.content_rev
+            };
+            Ok((revision, parse_roles(source)?))
+        })();
+        inspect(&self.app.models, params, &self.ting, config)
+    }
+}
+
 fn inspect(
     cfg: &Catalogue,
-    req: &Call,
+    req: &api::Params,
     ting: &str,
     config: Result<(Option<i64>, Map<String, Role>)>,
 ) -> Result {

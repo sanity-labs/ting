@@ -115,7 +115,11 @@ fn declares_write(script: &str) -> Result<bool> {
             let mut args = cmd.args.iter().filter_map(|s| s.as_deref());
             match cmd.name.as_deref() {
                 Some("ting") => match args.find(|s| *s != "--json") {
-                    Some("send" | "feed" | "archive" | "restore" | "flag") => true,
+                    Some("feed") => matches!(
+                        args.find(|s| *s != "--json"),
+                        Some("subscribe" | "unsubscribe")
+                    ),
+                    Some("send" | "archive" | "restore" | "flag") => true,
                     Some("meta") => {
                         args.any(|a| matches!(a.split('=').next(), Some("--set" | "--owner")))
                     }
@@ -190,6 +194,23 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_reads_can_accompany_async_commands() {
+        for read in [
+            "ting feed",
+            "ting feed show 1",
+            "ting --json feed subscriptions",
+        ] {
+            assert!(!declares_write(read).unwrap());
+        }
+        for write in [
+            "ting --json feed subscribe /",
+            "ting feed --json unsubscribe /",
+        ] {
+            assert!(declares_write(write).unwrap());
+        }
+    }
 
     #[test]
     fn conflict_names_the_actual_async_command() {

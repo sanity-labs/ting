@@ -87,67 +87,101 @@ pub fn show(app: &App, req: &Call, a: &str, key: &str) -> Result {
         return Err(invalid("Unknown feed view"));
     }
     actor(app, req, a, |db| {
-        let mut q = db.prepare_cached(&format!(
-            "SELECT {COLS},ting,body_id,subscription_ids FROM feed WHERE ordinal=?"
-        ))?;
-        let mut rows = q.query([ord])?;
-        let row = rows.next()?.ok_or_else(missing)?;
-        let mut v = delivery(row)?;
-        if view == Some("reference") {
-            return Ok(json!({"reference":v["reference"]}));
-        }
-        let ting: String = row.get(3)?;
-        let ids: String = row.get(5)?;
-        let owner_rule = (v["rule"] == "owner").then(|| v["because"].clone());
-        let direct = v["to"]
-            .as_array()
-            .is_some_and(|to| to.iter().any(|id| id == a));
-        let body: Option<String> = if view == Some("subscriptions") {
-            v = json!({});
-            None
-        } else {
-            messages::recipients(req, a, std::slice::from_mut(&mut v));
-            v["body"] = Value::Null;
-            row.get(4)?
-        };
-        v["direct"] = json!(direct);
-        v["subscriptions"] = json!([]);
-        if ids != "[]" || body.is_some() {
-            app.workers.run(&ting, |source| {
-                if ids != "[]" {
-                    v["subscriptions"] = tree::explanation(source, a, &ting, &ids)?;
-                }
-                if let Some(because) = &owner_rule {
-                    v["subscriptions"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!({"id":"system","rule":"owner","because":because}));
-                }
-                if body.is_some() {
-                    v["body"] = messages::body(source, body)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(v)
+        show_saved(app, db, a, ord, view, &req.auth.policy.users, None)
     })
 }
+
+pub(crate) fn show_saved(
+    app: &App,
+    db: &Connection,
+    a: &str,
+    ord: i64,
+    view: Option<&str>,
+    users: &policy::Selector,
+    scope: Option<(&str, &Connection)>,
+) -> Result {
+    let mut q = db.prepare_cached(&format!(
+            "SELECT {COLS},ting,body_id,subscription_ids FROM feed WHERE ordinal=?1 AND (?2 IS NULL OR ting=?2)"
+        ))?;
+    let mut rows = q.query(params![ord, scope.map(|s| s.0)])?;
+    let row = rows.next()?.ok_or_else(missing)?;
+    let mut v = delivery(row)?;
+    if view == Some("reference") {
+        return Ok(json!({"reference":v["reference"]}));
+    }
+    let ting: String = row.get(3)?;
+    let ids: String = row.get(5)?;
+    let owner_rule = (v["rule"] == "owner").then(|| v["because"].clone());
+    let direct = v["to"]
+        .as_array()
+        .is_some_and(|to| to.iter().any(|id| id == a));
+    let body: Option<String> = if view == Some("subscriptions") {
+        v = json!({});
+        None
+    } else {
+        messages::filter_recipients(users, a, std::slice::from_mut(&mut v));
+        v["body"] = Value::Null;
+        row.get(4)?
+    };
+    v["direct"] = json!(direct);
+    v["subscriptions"] = json!([]);
+    if ids != "[]" || body.is_some() {
+        let details = |source: &Connection| -> Result<()> {
+            if ids != "[]" {
+                v["subscriptions"] = tree::explanation(source, a, &ting, &ids)?;
+            }
+            if let Some(because) = &owner_rule {
+                v["subscriptions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":"system","rule":"owner","because":because}));
+            }
+            if body.is_some() {
+                v["body"] = messages::body(source, body)?;
+            }
+            Ok(())
+        };
+        if let Some((_, source)) = scope {
+            details(source)?
+        } else {
+            app.workers.run(&ting, |db| details(db))?
+        }
+    }
+    Ok(v)
+}
 pub fn feed(app: &App, req: &Call, a: &str) -> Result {
+    feed_page(app, &req.params(), a, &req.auth.policy.users, Some(req))
+}
+
+// Only the host command can refresh the connector. A shell sees saved copies.
+pub(crate) fn feed_page(
+    app: &App,
+    req: &api::Params,
+    a: &str,
+    users: &policy::Selector,
+    refresh: Option<&Call>,
+) -> Result {
     let ting = req.param("ting");
-    let live = ingest_tings(app, req, a, false)?;
+    let live = match refresh {
+        Some(call) => ingest_tings(app, call, a, false)?,
+        None => {
+            policy::require(ting.is_some())?;
+            vec![]
+        }
+    };
     let from = req.param("from");
     let to = req.param("to").map(|s| if s == "me" { a } else { s });
     if let Some(id) = to {
         if !valid(id, "iam-", 5) {
             return Err(invalid("Expected me or an IAM"));
         }
-        policy::require(id == a || req.auth.policy.users.allows(id))?;
+        policy::require(id == a || users.allows(id))?;
     }
     let thread = req.param("thread");
     let search = req.param("search");
     let since = req.param("since").map(duration).transpose()?;
     let limit = req.limit()?;
-    let after = after(req)?;
+    let after = parse_after(req.param("after"))?;
     let mut before = req
         .param("before")
         .map(ordinal)
@@ -167,10 +201,7 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
     if live.is_empty() && !app.routers.exists(a)? {
         return Ok(json!({"items":[],"next":null}));
     }
-    let mut rows = actor(app, req, a, move |db| {
-        for n in live {
-            spool::route(app, db, a, &n, req, spool::Trigger::Connector)?;
-        }
+    let load = |db: &Connection| {
         let sql = format!(
             "SELECT {COLS} FROM feed WHERE ordinal>?1 AND ordinal<?2
             AND (?3 IS NULL OR ting=?3)
@@ -193,7 +224,17 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
             limit + 1,
             to
         ])?)
-    })?;
+    };
+    let mut rows = if let Some(call) = refresh {
+        actor(app, call, a, |db| {
+            for n in live {
+                spool::route(app, db, a, &n, call, spool::Trigger::Connector)?;
+            }
+            load(db)
+        })?
+    } else {
+        app.routers.run(a, |db| load(db))?
+    };
     let next = if rows.len() > limit {
         rows.truncate(limit);
         let n = rows[limit - 1]["ordinal"]
@@ -203,12 +244,15 @@ pub fn feed(app: &App, req: &Call, a: &str) -> Result {
     } else {
         None
     };
-    messages::recipients(req, a, &mut rows);
+    messages::filter_recipients(users, a, &mut rows);
     Ok(json!({"items":rows,"next":next}))
 }
 
 fn after(req: &Call) -> Result<i64> {
-    req.param("after")
+    parse_after(req.param("after"))
+}
+fn parse_after(value: Option<&str>) -> Result<i64> {
+    value
         .unwrap_or("0")
         .parse()
         .ok()
@@ -283,20 +327,39 @@ pub(crate) fn window(
         for u in tings {
             spool::route(app, db, a, &u, &call, spool::Trigger::ManualPoll)?;
         }
-        let head = db.query_row("SELECT coalesce(max(ordinal),0) FROM feed", [], |r| {
-            r.get(0)
-        })?;
-        let mut rows = if let Some(n) = after {
-            forward(db, n, s.ting.as_deref(), s.limit + 1)?
-        } else {
-            let mut stmt=db.prepare_cached(&format!("SELECT {COLS} FROM feed WHERE ordinal<?1 AND (?2 IS NULL OR ting=?2) ORDER BY ordinal DESC LIMIT ?3"))?;
-            events(stmt.query(params![s.before.unwrap_or(i64::MAX), s.ting, s.limit + 1])?)?
-        };
-        let more = rows.len() > s.limit;
-        rows.truncate(s.limit);
-        messages::recipients(&call, a, &mut rows);
-        query::Page::stream(rows, more, after, head, "ordinal")
+        saved_window(db, a, &call.auth.policy.users, s, after, false)
     })
+}
+pub(crate) fn saved_window(
+    db: &Connection,
+    a: &str,
+    users: &policy::Selector,
+    s: &query::Stream,
+    after: Option<i64>,
+    scoped: bool,
+) -> Result<query::Page> {
+    let head = if scoped {
+        let ting = s.ting.as_deref().ok_or_else(missing)?;
+        db.query_row(
+            "SELECT coalesce(max(ordinal),0) FROM feed WHERE ting=?",
+            [ting],
+            |r| r.get(0),
+        )?
+    } else {
+        db.query_row("SELECT coalesce(max(ordinal),0) FROM feed", [], |r| {
+            r.get(0)
+        })?
+    };
+    let mut rows = if let Some(n) = after {
+        forward(db, n, s.ting.as_deref(), s.limit + 1)?
+    } else {
+        let mut stmt=db.prepare_cached(&format!("SELECT {COLS} FROM feed WHERE ordinal<?1 AND (?2 IS NULL OR ting=?2) ORDER BY ordinal DESC LIMIT ?3"))?;
+        events(stmt.query(params![s.before.unwrap_or(i64::MAX), s.ting, s.limit + 1])?)?
+    };
+    let more = rows.len() > s.limit;
+    rows.truncate(s.limit);
+    messages::filter_recipients(users, a, &mut rows);
+    query::Page::stream(rows, more, after, head, "ordinal")
 }
 
 fn check_lease(reg: &Connection, req: &Call, a: &str) -> Result<sessions::Lease> {

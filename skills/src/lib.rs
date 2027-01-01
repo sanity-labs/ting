@@ -1,6 +1,9 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
 pub mod automation;
+pub mod command;
+pub mod display;
 mod mcp;
+pub mod models;
 pub use mcp::{Extension, serve, serve_extended, serve_queries, write_message};
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -148,17 +151,19 @@ impl Audience {
     }
 
     pub fn show(self, topic: Option<Topic>, json: bool) -> io::Result<()> {
-        let mut out = io::stdout().lock();
+        io::stdout()
+            .lock()
+            .write_all(self.render(topic, json).as_bytes())
+    }
+
+    pub fn render(self, topic: Option<Topic>, json: bool) -> String {
         if json {
-            writeln!(
-                out,
-                "{}",
-                topic.map_or_else(|| self.index(), Topic::document)
-            )
+            format!("{}\n", topic.map_or_else(|| self.index(), Topic::document))
         } else if let Some(topic) = topic {
-            out.write_all(topic.markdown().as_bytes())
+            topic.markdown().to_owned()
         } else {
-            writeln!(out, "{}", self.intro())?;
+            use std::fmt::Write;
+            let mut out = format!("{}\n", self.intro());
             let width = self
                 .topics()
                 .iter()
@@ -166,9 +171,9 @@ impl Audience {
                 .max()
                 .unwrap_or(0);
             for topic in self.topics() {
-                writeln!(out, "  {:width$}  {}", topic.name(), topic.title())?;
+                writeln!(out, "  {:width$}  {}", topic.name(), topic.title()).unwrap();
             }
-            Ok(())
+            out
         }
     }
 }

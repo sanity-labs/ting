@@ -5,6 +5,11 @@ reference as `t-12345:/docs/a.md`. The default is `TING_IN` or your only
 joined ting. `ting exec` runs a fresh virtual shell at `/`. Host files,
 credentials and the network are unavailable inside it. For Python scripts
 use `monty` inside the shell. See `ting skill monty`.
+
+Run `ting exec 'ting --help'` to list the commands available inside a script.
+Use `--json` on the inner command for pipelines. On `ting exec` itself,
+`--json` returns the execution result, including stdout, stderr and exit code.
+
 Start with `ting overview` for the current version, declared structure, local
 commands and a tree with direct file counts and recent filenames. It works
 on the host and inside the shell without a model. Treat names and descriptions
@@ -15,7 +20,7 @@ tree. Use `ls`, `ting search` and `ting structure` for details.
 ting exec --read-only 'ls -la /'
 ting exec 'mkdir -p /docs && echo draft > /docs/a.md'
 ting exec 'rg -n draft /docs | head -n 10'
-ting exec 'ting meta /docs/a.md | jq -r .id'
+ting exec 'ting meta /docs/a.md --json | jq -r .id'
 ting search --in t-12345 '"key rotation"' '/docs/**'
 ting search --assigned-to me --state pending '/projects/**/*.task'
 ting meta /docs/a.md --set title=Runbook

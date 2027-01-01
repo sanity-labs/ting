@@ -17,58 +17,7 @@ use wait_timeout::ChildExt;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-pub fn summary(v: &Value) -> String {
-    let ting_id = text(&v["ting"]);
-    let reference = text(&v["reference"]);
-    let label = if let Some(destinations) = v["resources"].as_array() {
-        destinations
-            .iter()
-            .map(|r| safe(&r["reference"]))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        "DM".into()
-    };
-    let mut s = format!(
-        "Ting {label} · {} · from {}\nMessage  {}",
-        safe(&v["ting"]),
-        ting_skills::actor(text(&v["sender"]), v["sender_name"].as_str()),
-        safe(&v["reference"])
-    );
-    if let Some(n) = v["ordinal"].as_i64() {
-        s += &format!("  (#{n})");
-    }
-    if let Some(to) = v["to"].as_array().filter(|t| {
-        t.len() > 1
-            || (!t.is_empty()
-                && (v["resources"].is_array()
-                    || (v["seq"].is_number() && !v["ordinal"].is_number())))
-    }) {
-        s += &format!(
-            "\nTo       {}",
-            to.iter().map(safe).collect::<Vec<_>>().join(", ")
-        )
-    }
-    if let Some(parent) = v["reply_to"].as_str() {
-        let root = format!("{ting_id}.{}", text(&v["thread_id"]));
-        s += &format!("\nReply to {}", safe(&v["reply_to"]));
-        if root != parent {
-            s += &format!("\nThread   {}", safe(&json!(root)))
-        }
-    }
-    if v["rule"] == "owner" {
-        s += &format!("\nBecause  {}", safe(&v["because"]));
-    }
-    s += &format!("\nTLDR     {}", v["tldr"]);
-    if v["has_body"] == true && v.get("body").is_none() && qualified(reference).is_ok() {
-        if let Some(n) = v["ordinal"].as_i64() {
-            s += &format!("\nRead more  ting feed show {n}")
-        } else {
-            s += &format!("\nRead more  ting read {reference}")
-        }
-    }
-    s
-}
+pub use ting_skills::display::summary;
 
 pub fn render(page: &Value) -> String {
     page["events"]

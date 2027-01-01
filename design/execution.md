@@ -51,6 +51,14 @@ BASH
 - Bind the ting, actor and credential outside the interpreter. Neither shell paths nor virtual `ting` arguments can switch tings. Resolve [cross-ting references](resources.md#a-link-is-passive) on the host before starting a separate request.
 - Keep connector control, [client transfers with `ting cp`](resources.md#copying-between-hosts-and-tings), token administration and nested `ting exec` outside the shell. Never expose credentials, identity overrides, subprocesses, host files or network access.
 
+Add new `ting` commands to [`Shared`](../skills/src/command.rs) by default. Both dispatchers match that enum, so the compiler checks that each handles the new command. Use [`Cmd`](../client/src/cli.rs) for host-only operations and `Builtin` for exec-only operations. Record exceptions in the `command_availability` test. For a command with different capabilities, share the common arguments. For example, both forms of `feed` use `Subscription`, while only the host can poll the actor's feed across tings.
+
+### What a script can observe
+
+Use the existing tree and its SQLite read transaction for service reads. Resource lookups, search, workflow filters, subscriptions and model role previews include earlier edits in the script. A new subscription has no creation time until commit. History, messages, message counts and events cover committed activity only. A provisional send receipt can be used in the script before its message appears in the ledger.
+
+The actor registry, provider catalogue and delivery database are separate from the tree snapshot. `status` and `list actors` describe the current ting. A direct `exec` can read the actor's saved deliveries for this ting without routing, waiting or advancing a cursor. Delivery can lag publication. Model tool shells cannot read the caller's personal feed or private subscription list. Provider refresh, feed polling and cross-ting queries belong on the host.
+
 ### Output and redirection
 
 Send results to stdout and diagnostics to stderr. The location of a redirect determines where the bytes go.
@@ -156,7 +164,7 @@ Use a monotonically increasing resource-tree revision per ting as a fast check. 
 | Listing, glob, `find`, `rg` or ranked search | Relevant membership, content, ordering and counts, including newly matching resources |
 | Domain operation | Relevant state, destination IDs and eligibility under current grants |
 
-Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of subscription metadata also validate the ting subscription sequence.
+Record base observations separately from the script's own writes. For a query, retain enough scope and predicate information to detect a matching insertion even if the original result was empty. Compare against the same staged view and fixed time cutoff. Use directory revisions or changed paths to narrow rechecks. If a broad observation cannot be validated within budget, fail closed and identify the affected scope. Direct file edits validate only their dependencies. Search currently validates its whole scope conservatively. An unrelated change inside that scope can cause a conflict. Reads of subscription metadata also validate the ting subscription sequence. Matching by stable ID observes its path. History queries observe the entire tree. Message and event queries and message counts conservatively validate the ting's event sequence, so even an unrelated new event can require a retry.
 
 Report all detected conflicts the caller may still inspect, in one response. Include the path, kind of change, expected and actual revisions, and actor and time when visible. Return machine-readable details alongside a compact diagnostic. Never disclose newly inaccessible resources.
 
@@ -173,7 +181,7 @@ The [writer pool](../server/src/workers.rs) serializes commits per ting. Executi
 
 The atomic boundary is one ting database. The same SQLite transaction publishes inline bytes and durable blob references, revisions, metadata, index entries and events. The shared registry, actor feeds and remote servers are outside that transaction.
 
-Initially expose only mutations that can commit in this boundary. Registry-backed operations such as today's subscription changes require a durable coordination design before they can join a script. Do not call a separately committing HTTP endpoint from a builtin. Coordinate live authorization checks with revocation through the commit boundary.
+Stage resource subscriptions in the ting database alongside edits and sends. Keep registry-backed changes such as joining and leaving a ting on the host. Do not call a separately committing HTTP endpoint from a builtin. Coordinate live authorization checks with revocation through the commit boundary.
 
 ## Evidence and implementation checks
 

@@ -147,6 +147,8 @@ struct Tree {
     boundary: Option<automation::calls::Boundary>,
     readonly: bool,
     async_shell: Option<shell::AsyncShell>,
+    // Only a direct exec can read the caller's private delivery copies.
+    personal_feed: bool,
     write: bool,
     send: bool,
     subscribe: bool,
@@ -157,6 +159,7 @@ struct Tree {
     content_reads: Set<String>,
     addressed: Set<String>,
     subscription_snapshot: std::cell::Cell<Option<i64>>,
+    event_snapshot: Option<i64>,
     dirs: Set<String>,
     scopes: Set<String>,
     staged: Map<String, Option<Node>>,
@@ -227,6 +230,7 @@ impl Tree {
             boundary: None,
             readonly,
             async_shell: None,
+            personal_feed: false,
             write: policy.actions.allows("resource.write"),
             send: policy.actions.allows("message.send"),
             subscribe: policy.manage.subscriptions,
@@ -237,6 +241,7 @@ impl Tree {
             content_reads: Set::new(),
             addressed: Set::new(),
             subscription_snapshot: Default::default(),
+            event_snapshot: None,
             dirs: Set::new(),
             scopes: Set::new(),
             staged: Map::new(),
@@ -300,6 +305,9 @@ impl Tree {
         if self.staged.contains_key(&p) {
             return Err(missing());
         }
+        // Resolving a stable ID observes its path even if the caller only
+        // uses the path as a filter and never opens the resource.
+        self.paths.insert(p.clone());
         Ok(p)
     }
     fn visible(&self, actor: &str) -> bool {
@@ -394,15 +402,19 @@ impl Tree {
         }
         Ok(f.size)
     }
-    fn reserve_read(&mut self, p: &str, bytes: u64, mode: ReadMode) -> Result<usize> {
+    fn charge_read(&mut self, label: &str, bytes: u64, mode: ReadMode) -> Result<usize> {
         let left = READ_BUDGET.saturating_sub(self.reads) as u64;
         if bytes > left && (matches!(mode, ReadMode::Whole) || left == 0) {
             return self.fail(&format!(
-                "{p} exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use ting cp.", self.reads
+                "{label} exceeds the remaining shell read budget (32 MiB total, {} bytes used). Narrow the inputs or use ting cp.", self.reads
             ));
         }
         let n = bytes.min(left) as usize;
         self.reads += n;
+        Ok(n)
+    }
+    fn reserve_read(&mut self, p: &str, bytes: u64, mode: ReadMode) -> Result<usize> {
+        let n = self.charge_read(p, bytes, mode)?;
         if self.automation.is_some() && !virtual_path(p) {
             self.content_reads.insert(p.into());
         }

@@ -1,6 +1,7 @@
 //! Command grammar and short help. Longer workflows live in skills/topics.
 use crate::restricted;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+pub use ting_skills::command::{Feed, FeedAction, List, Page, Shared};
 use ting_skills::resources::{Action, Subscription};
 
 #[derive(Parser)]
@@ -29,16 +30,6 @@ pub struct Cli {
     pub harness: Option<String>,
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
-}
-
-#[derive(Args)]
-pub struct Page {
-    /// Continue with the previous page's next value and the same filters
-    #[arg(long)]
-    pub cursor: Option<String>,
-    /// Rows per page, 1 to 500 (default 100)
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
-    pub limit: Option<u16>,
 }
 
 #[derive(Args)]
@@ -114,36 +105,15 @@ pub struct Visibility {
     pub all: bool,
 }
 
-#[derive(Subcommand)]
-pub enum List {
-    /// Find actor IDs for direct messages
-    Actors {
-        /// Only members of this ting. Active in the last seven days by default
-        #[arg(long = "in")]
-        ting: Option<String>,
-        /// Only actors with a live connector
-        #[arg(long, conflicts_with_all = ["inactive", "all"])]
-        connected: bool,
-        /// Only actors with no activity in the last seven days
-        #[arg(long, conflicts_with = "all")]
-        inactive: bool,
-        /// Include inactive and closed actors
-        #[arg(long)]
-        all: bool,
-    },
+#[derive(Args)]
+pub struct Scope {
+    /// Select a ting by slug or ID
+    #[arg(long = "in")]
+    pub ting: Option<String>,
 }
 
 #[derive(Subcommand)]
-pub enum FeedAction {
-    /// Inspect one delivery, including body and routing details
-    Show {
-        /// Feed ordinal
-        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
-        ordinal: i64,
-        /// Only show direct delivery and subscriptions that matched at publication
-        #[arg(long)]
-        subscriptions: bool,
-    },
+pub enum HostFeed {
     /// Fetch events oldest first after a caller-managed ordinal
     #[command(
         after_help = "Use --json and pass next to --after on the following poll. This never moves the connector cursor."
@@ -161,19 +131,6 @@ pub enum FeedAction {
         /// Long poll for up to 30 seconds
         #[arg(long,value_name="SECONDS",default_value_t=0,value_parser=clap::value_parser!(u64).range(0..=30))]
         wait: u64,
-    },
-    #[command(flatten)]
-    Change(ting_skills::resources::Subscription),
-    /// List your active subscriptions across joined tings
-    Subscriptions {
-        /// Only this joined ting
-        #[arg(long = "in")]
-        ting: Option<String>,
-        /// Select subscriptions covering a path or resource ID now
-        #[arg(long, value_name = "RESOURCE")]
-        matching: Option<String>,
-        #[command(flatten)]
-        page: Page,
     },
 }
 
@@ -216,6 +173,11 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
     if Action::has_subcommand(cmd.get_name()) {
         return scoped(cmd);
     }
+    if cmd.get_name() == "send" {
+        return cmd.mut_arg("reply", |arg| {
+            arg.help("Feed ordinal or qualified message. Keeps the thread and its resources")
+        });
+    }
     cmd.defer(|cmd| {
         let hidden: &[&str] = match cmd.get_name() {
             "skill" | "token" => &["identity", "harness"],
@@ -232,6 +194,16 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
             }
         })
     })
+}
+
+#[derive(Args)]
+pub struct HostSend {
+    /// Ting slug or ID. Defaults to target ting, TING_IN or sole join
+    #[arg(long = "in")]
+    pub ting: Option<String>,
+    /// Reuse only to retry an identical send
+    #[arg(long, value_name = "KEY")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -254,8 +226,6 @@ pub enum Cmd {
         #[arg(long, default_value = "60s")]
         time: String,
     },
-    /// Explore providers, available models and role preferences. See ting skill models
-    Models(crate::models::Options),
     /// Inspect, operate and debug event-driven Monty handlers
     Automation {
         /// Select a ting by slug or ID
@@ -307,28 +277,13 @@ pub enum Cmd {
         dest: String,
     },
     #[command(flatten)]
-    Resource(ting_skills::resources::Action),
+    Shared(Shared<HostSend, Scope, crate::models::HostOptions>),
 
-    /// List or read built-in guides offline
-    #[command(
-        mut_subcommands = |cmd| ting_skills::Audience::Client.help(cmd),
-        subcommand_value_name = "TOPIC",
-        subcommand_help_heading = "Topics"
-    )]
-    Skill {
-        #[command(subcommand)]
-        topic: Option<ting_skills::Topic>,
-    },
     /// Serve MCP guides and supported session channels over stdio
     Mcp {
         /// Also expose the authenticated ting_query read tool
         #[arg(long)]
         queries: bool,
-    },
-    /// Run a one-off application query. See ting skill live
-    Query {
-        /// JSON query object, or - for stdin
-        query: String,
     },
     /// Watch a ting live, read its files and take part in conversations
     Tui {
@@ -348,8 +303,6 @@ pub enum Cmd {
     },
     #[command(subcommand, hide = true)]
     Profile(Edit),
-    /// Show the current actor, connection, welcomes and active assignments
-    Status,
     /// Resume delivery or replace saved tings with an explicit list
     #[command(
         after_help = "Native delivery starts with one brief, then batches live events for up to a minute. See ting skill connect."
@@ -388,7 +341,7 @@ pub enum Cmd {
         #[command(flatten)]
         page: Page,
         #[command(subcommand)]
-        kind: Option<List>,
+        kind: Option<List<Scope>>,
     },
     /// Create a ting
     Create(Details),
@@ -410,116 +363,13 @@ pub enum Cmd {
         #[arg(long,value_parser=parse_welcome)]
         welcome: Option<String>,
     },
-    /// Browse ting correspondence including direct messages (ting skill messages)
-    Messages {
-        /// Read one message instead, like ting read. Qualified (t-12345.msg-123456789abc) or with --in
-        #[arg(conflicts_with_all = ["from", "to", "thread", "search", "since", "until", "before", "after", "bodies"])]
-        reference: Option<String>,
-        /// Ting slug or ID (or TING_IN, or the only joined ting)
-        #[arg(long = "in")]
-        ting: Option<String>,
-        /// Sender IAM
-        #[arg(long)]
-        from: Option<String>,
-        /// Explicit IAM recipient, resource ID, path or quoted glob
-        #[arg(long)]
-        to: Option<String>,
-        /// Root message ID
-        #[arg(long)]
-        thread: Option<String>,
-        /// Match all words or quoted phrases across TLDR and body
-        #[arg(long)]
-        search: Option<String>,
-        /// Inclusive UTC date, RFC3339, epoch ms or age (2h)
-        #[arg(long)]
-        since: Option<String>,
-        /// Exclusive end time in the same format
-        #[arg(long)]
-        until: Option<String>,
-        /// Older than this ting sequence
-        #[arg(long,value_parser=clap::value_parser!(i64).range(1..),conflicts_with="after")]
-        before: Option<i64>,
-        /// Scan forward from this exclusive sequence
-        #[arg(long,value_parser=clap::value_parser!(i64).range(0..))]
-        after: Option<i64>,
-        /// Latest N unless scanning forward
-        #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u16).range(1..=500))]
-        limit: u16,
-        /// Include full message bodies
-        #[arg(long)]
-        bodies: bool,
-    },
-    /// Send a DM, post to a resource or reply in a thread
-    #[command(
-        override_usage = "ting send [--in TING] --to TARGET... --tldr TEXT [--body TEXT]\n       ting send [--in TING] --reply REFERENCE --tldr TEXT [--body TEXT]",
-        after_help = "ting send --in t-12345 --to iam-7h2k9 --tldr 'Ready?'\nting send --to /reports --tldr 'Results' < report.md\nting send --reply 42 --tldr 'Done'\nValues may start with -. Pipe long or multi-line bodies on stdin.\nSee ting skill send for routing and retries."
-    )]
-    Send {
-        /// Ting slug or ID. Defaults to target ting, TING_IN or sole join
-        #[arg(long = "in")]
-        ting: Option<String>,
-        /// Actor, file, folder or stable resource ID. Repeat for multiple targets
-        #[arg(long, value_name = "TARGET", required_unless_present = "reply")]
-        to: Vec<String>,
-        /// Feed ordinal or qualified message. Keeps the thread and its resources
-        #[arg(
-            long,
-            visible_alias = "reply-to",
-            conflicts_with = "to",
-            value_name = "REFERENCE"
-        )]
-        reply: Option<String>,
-        /// Pushed summary. Aim for 512 characters, maximum 1024
-        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-        tldr: String,
-        /// Optional detail for read. Defaults to redirected UTF-8 stdin
-        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-        body: Option<String>,
-        /// Reuse only to retry an identical send
-        #[arg(long, value_name = "KEY")]
-        request_id: Option<String>,
-    },
     /// Search your deliveries across tings, newest first
     #[command(
         args_conflicts_with_subcommands = true,
         mut_subcommands = |cmd| if Subscription::has_subcommand(cmd.get_name()) { scoped(cmd) } else { cmd },
         after_help = "See ting skill feed for paging, polling and subscription examples."
     )]
-    Feed {
-        #[command(subcommand)]
-        action: Option<FeedAction>,
-        #[command(flatten)]
-        page: Page,
-        /// Only this ting
-        #[arg(long = "in")]
-        ting: Option<String>,
-        /// Filter by sender
-        #[arg(long, value_name = "IAM")]
-        from: Option<String>,
-        /// Explicit recipient, including resource posts (me or IAM)
-        #[arg(long)]
-        to: Option<String>,
-        /// Filter by root message ID
-        #[arg(long, value_name = "MSG_ID")]
-        thread: Option<String>,
-        /// Match summary text
-        #[arg(long, value_name = "TEXT")]
-        search: Option<String>,
-        /// Maximum message age, e.g. 2h or 3d
-        #[arg(long, value_name = "AGE")]
-        since: Option<String>,
-        /// Older than this feed number
-        #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(1..))]
-        before: Option<i64>,
-        /// Newer than this feed number
-        #[arg(long, value_name = "ORDINAL", value_parser = clap::value_parser!(i64).range(0..))]
-        after: Option<i64>,
-    },
-    /// Fetch an event with its body or inspect a ting
-    Read {
-        /// Qualified event such as t-12345.msg-123456789abc or a ting slug or ID. For ordinals use feed show
-        reference: String,
-    },
+    Feed(Feed<Scope, HostFeed>),
     /// Issue a restricted token or run a child with it
     #[command(
         after_help = "Use --identity for a fixed actor or '*' for open selection. Omitted permissions grant nothing.\nSee ting skill restricted for examples."
@@ -551,6 +401,73 @@ fn parse_welcome(s: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
 
+    // Every new command is shared unless its environment is explicit here.
+    #[test]
+    fn command_availability() {
+        use std::collections::BTreeSet;
+        use ting_skills::command::Inside;
+
+        fn names(cmd: &clap::Command) -> BTreeSet<&str> {
+            cmd.get_subcommands().map(|c| c.get_name()).collect()
+        }
+
+        let host = Cli::command();
+        let shell = Inside::command();
+        shell.clone().debug_assert();
+        let host_only = [
+            "answer",
+            "automation",
+            "connect",
+            "cp",
+            "create",
+            "exec",
+            "iam",
+            "join",
+            "leave",
+            "mcp",
+            "profile",
+            "restricted",
+            "self-update",
+            "token",
+            "tui",
+            "update",
+        ];
+        let mut shared = names(&host);
+        for name in host_only {
+            assert!(shared.remove(name), "stale host-only command: {name}");
+        }
+        assert_eq!(shared, names(&shell));
+
+        assert_eq!(
+            names(host.find_subcommand("list").unwrap()),
+            names(shell.find_subcommand("list").unwrap())
+        );
+        let mut feed = names(host.find_subcommand("feed").unwrap());
+        assert!(feed.remove("poll"));
+        assert_eq!(
+            names(host.find_subcommand("models").unwrap()),
+            names(shell.find_subcommand("models").unwrap())
+        );
+        assert_eq!(feed, names(shell.find_subcommand("feed").unwrap()));
+    }
+
+    #[test]
+    fn exec_owns_the_ting_identity_and_retry_key() {
+        use ting_skills::command::Inside;
+
+        for flag in [
+            "--in",
+            "--identity",
+            "--session",
+            "--harness",
+            "--request-id",
+        ] {
+            let argv = ["ting", "send", "--to", "/", "--tldr", "x", flag, "codex"];
+            assert!(Cli::try_parse_from(argv).is_ok(), "{flag}");
+            assert!(Inside::try_parse_from(argv).is_err(), "{flag}");
+        }
+    }
+
     #[test]
     fn implicit_ting_for_sends() {
         for target in ["iam-12345", "/docs", "t-12345:/readme"] {
@@ -573,7 +490,7 @@ mod tests {
             "ting", "send", "--to", "/a", "--tldr", "x", "--body", "- item",
         ])
         .unwrap();
-        let Some(Cmd::Send { body, .. }) = cli.cmd else {
+        let Some(Cmd::Shared(Shared::Send { body, .. })) = cli.cmd else {
             panic!()
         };
         assert_eq!(body.as_deref(), Some("- item"));

@@ -1650,6 +1650,189 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("for the owner", text)
         self.assertNotIn("Addressed to you", text)
 
+    def test_shared_ting_commands(self):
+        self.call("join", self.ting_id, actor="a")
+        self.call("exec", "echo draft > /note", actor="a")
+        for args in [
+            ("skill",), ("skill", "--json"), ("skill", "send"),
+            ("scripts",), ("workflow", "list"), ("search", "-l", "draft"),
+            ("history", "current"), ("flag", "/note"),
+        ]:
+            with self.subTest(args=args):
+                host = self.text(*args, actor="a")
+                self.assertEqual(host.returncode, 0, host.stderr)
+                shell = self.call("exec", "ting " + " ".join(args), actor="a")
+                self.assertEqual(shell["stdout"], host.stdout)
+                self.assertEqual(shell["stderr"], host.stderr)
+
+        self.call("join", self.ting_id, actor="b")
+        post = self.call("send", "--to", "/note", "--tldr", "draft", actor="a")
+        reply = self.call("exec", f"ting send --json --reply-to {post['reference']} "
+                          "--tldr '- ready' --body '- reviewed'", actor="b")
+        receipt = json.loads(reply["stdout"])
+        self.assertEqual(receipt["thread_id"], post["id"])
+        message = self.call("read", receipt["reference"], actor="a")
+        self.assertEqual(message["tldr"], "- ready")
+        self.assertEqual(message["body"], "- reviewed")
+        self.call("feed", "subscribe", "/note", actor="a")
+        self.call("feed", "poll", actor="a")
+        for args in [
+            ("read", self.ting_id), ("read", receipt["reference"]),
+            ("messages", "--limit", "1"), ("list", "actors", "--all"),
+            ("feed",), ("feed", "subscriptions"), ("models", "roles"),
+        ]:
+            with self.subTest(args=args):
+                scope = () if args[0] == "read" else ("--in", self.ting_id)
+                host = self.text(*args, *scope, actor="a")
+                self.assertEqual(host.returncode, 0, host.stderr)
+                shell = self.shell("ting " + " ".join(args), read_only=True)
+                self.assertEqual(shell["exit_code"], 0, shell)
+                self.assertEqual(shell["stdout"], host.stdout)
+                self.assertEqual(shell["stderr"], host.stderr)
+
+    def test_shell_restricted_reads(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        self.call("exec", "echo example > /note", actor="b")
+        post = self.call("send", "--to", "/note", "--tldr", "private", actor="b")
+        token = self.restrict(identity="codex:a", tings=[self.ting_id],
+                              actions=["resource.read"], users=[])
+
+        def run(script):
+            return self.http("POST", f"tings/{self.ting_id}/exec",
+                             {"script": script, "read_only": True}, token=token)
+
+        for script in ["ting --json messages", "ting --json list actors --all",
+                       """ting query '{"type":"events"}'"""]:
+            result = run(script)
+            self.assertEqual(result["exit_code"], 0, result)
+            self.assertEqual(json.loads(result["stdout"])["items"], [])
+        for script in ["ting read " + post["reference"], "ting messages --from " + b,
+                       "ting feed --to " + b]:
+            result = run(script)
+            self.assertNotEqual(result["exit_code"], 0, result)
+            self.assertEqual(result["stdout"], "")
+
+    def test_shell_query_overlay_and_history(self):
+        me = self.call("join", self.ting_id, actor="a")["actor_id"]
+        self.shell("mkdir /docs; echo old >/docs/b; echo gone >/docs/c; echo keep >/docs/d")
+        old = self.call("meta", "/docs/b", actor="a")["id"]
+        roots = self.shell("""set -e
+ting meta / --set foo=bar >/tmp/result
+ting query '{"type":"resources","path":"/*"}'
+exit 1""")
+        self.assertEqual([r["path"] for r in json.loads(roots["stdout"])["items"]], ["/docs"])
+        result = self.shell("""set -e
+mv /docs/b /docs/e
+rm /docs/c
+echo staged >/docs/a
+echo private >/tmp/private
+ting workflow start /docs/a --claim >/tmp/work
+ting feed subscribe '/docs/**' >/tmp/sub
+ting query '{"type":"resources","path":"/docs/*","include":["workflow","subscribers"],"limit":2}'
+ting query '{"type":"resources","path":"/docs/*","start":"/docs/d"}'
+ting query '{"type":"resource","path":"/docs","include":["children"]}'
+ting query '{"type":"resources","path":"/docs/*","assigned_to":"me"}'
+ting query '{"type":"search","text":"staged"}'
+echo '{"type":"resource","path":"/docs/a","include":["content"]}' | ting query -
+ting send --to /docs/a --tldr pending >/tmp/msg
+ting --json messages
+ting query '{"type":"history"}'
+ting query '{"type":"resources","path":"/tmp/*"}'
+""")
+        self.assertEqual(result["exit_code"], 0, result)
+        first, rest, folder, assigned, hits, single, messages, history, scratch = map(
+            json.loads, result["stdout"].splitlines())
+        self.assertEqual([r["path"] for r in first["items"]], ["/docs/a", "/docs/d"])
+        self.assertTrue(first["more"])
+        self.assertEqual(first["items"][0]["workflow"]["assignee"], me)
+        self.assertEqual(first["items"][0]["subscribers"], [me])
+        self.assertEqual(rest["items"][0]["id"], old)
+        self.assertEqual(folder["items"][0]["children"], 3)
+        self.assertEqual([r["path"] for r in assigned["items"]], ["/docs/a"])
+        self.assertEqual(hits["items"][0]["path"], "/docs/a")
+        self.assertEqual(single["items"][0]["content"], "staged\n")
+        self.assertEqual(messages["items"], [])
+        self.assertEqual(len(history["items"]), 1)
+        self.assertEqual(scratch["items"], [])
+        self.assertEqual(self.call("messages", actor="a")["items"][0]["tldr"], "pending")
+        # Changes to an existing workflow must affect filters even with no file edit.
+        key = first["items"][0]["workflow"]["id"]
+        ended = self.shell(f"ting workflow update {key} --state completed >/tmp/result; "
+                           """ting query '{"type":"resources","path":"/docs/*","assigned_to":"me"}'""")
+        self.assertEqual(json.loads(ended["stdout"])["items"], [])
+
+    def test_shell_subscriptions_follow_staged_state(self):
+        self.call("join", self.ting_id, actor="a")
+        self.shell("echo hello >/a")
+        rid = self.call("meta", "/a", actor="a")["id"]
+        stable = self.call("feed", "subscribe", rid, actor="a")
+        old = self.call("feed", "subscribe", "/a", actor="a")
+        result = self.shell(f"""set -e
+mv /a /b
+ting feed unsubscribe {old['id']} >/tmp/dropped
+ting feed subscribe /b --events message --because staging >/tmp/new
+ting feed subscriptions --matching {rid} --json
+ting feed subscriptions --matching /a --json
+ting feed subscriptions --limit 1 --json
+exit 1""")
+        self.assertEqual(result["exit_code"], 1, result)
+        found, gone, page = map(json.loads, result["stdout"].splitlines())
+        self.assertEqual([s["target"] for s in found["items"]], ["/b", rid])
+        self.assertEqual(found["items"][0]["because"], "staging")
+        self.assertEqual(found["items"][1]["path"], "/b")
+        self.assertEqual(found["items"][1]["id"], stable["id"])
+        self.assertEqual(gone["items"], [])
+        self.assertTrue(page["next"])
+        self.assertEqual([s["target"] for s in self.call("feed","subscriptions", actor="a")["items"]], ["/a", rid])
+
+    def test_shell_read_scope_and_saved_feed(self):
+        other = self.call("create", "--title", "Elsewhere", "--slug", "elsewhere")["id"]
+        for ting in [self.ting_id, other]:
+            a = self.call("join", ting, actor="a")["actor_id"]
+            b = self.call("join", ting, actor="b")["actor_id"]
+            post = self.call("send", "--in", ting, "--to", a, "--tldr", ting,
+                             "--body", "body " + ting, actor="b")
+            if ting == self.ting_id:
+                here = post
+            else:
+                away = post
+
+        def run(script):
+            out = self.shell(script, read_only=True)
+            self.assertEqual(out["exit_code"], 0, out)
+            return json.loads(out["stdout"])
+
+        self.assertEqual(run("ting feed --json")["items"], [])
+        self.assertEqual(run("""ting query '{"type":"feed"}'""")["items"], [])
+        self.assertEqual(run("ting feed --json")["items"], [])
+        events = self.call("feed", "poll", actor="a")["events"]
+        self.assertEqual(len(events), 2)
+        ords = {e["ting"]:e["ordinal"] for e in events}
+        for script in ["ting feed --json", """ting query '{"type":"feed"}'""",
+                       "ting --json messages --from "+b, """ting query '{"type":"messages"}'"""]:
+            self.assertEqual([r["id"] for r in run(script)["items"]], [here["id"]])
+        for script in ["ting read "+here["reference"], "ting messages "+here["id"],
+                       "ting feed show "+str(ords[self.ting_id])]:
+            self.assertEqual(run(script+" --json")["body"], "body "+self.ting_id)
+        self.assertTrue(run("ting --json feed show %d --subscriptions"%ords[self.ting_id])["direct"])
+        self.assertEqual(run("ting --json status")["actor_id"], a)
+        roster = self.call("list", "actors", "--all", "--in", self.ting_id, actor="a")["items"]
+        self.assertIn(b, {row["id"] for row in roster})
+        for script in ["ting --json list actors --all", """ting query '{"type":"actors","filter":"all"}'"""]:
+            self.assertEqual(run(script)["items"], roster)
+        for script in ["ting read "+away["reference"], "ting read elsewhere",
+                       "ting feed show "+str(ords[other]), "ting messages --in elsewhere",
+                       "ting feed poll", "ting models --refresh --provider gateway",
+                       """ting query '{"type":"tings"}'""",
+                       """ting query '{"type":"actors","ting":"elsewhere"}'""",
+                       """ting query '{"type":"feed","ting":"%s"}'""" % other,
+                       """ting query '{"type":"messages","ting":"%s"}'""" % other]:
+            out = self.shell(script, read_only=True)
+            self.assertNotEqual(out["exit_code"],0,script)
+            self.assertEqual(out["stdout"],"",script)
+        self.assertEqual(self.call("feed", "poll", actor="a")["events"],events)
+
     def test_ting_shell(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)
