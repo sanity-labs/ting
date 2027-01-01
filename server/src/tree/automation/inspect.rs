@@ -149,6 +149,7 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
             "actor": r.get::<_,String>(5)?,
             "at": r.get::<_,i64>(6)?,
             "actions": value(r.get(7)?)["actions"],
+            "approval":value(r.get(7)?)["approval"],
             "failed": r.get::<_,bool>(8)?
         }))
     })?;

@@ -575,6 +575,9 @@ impl Tree {
                 }
             }
             let changed = definitions.install(&tx, &self.actor)?;
+            if !self.staged.is_empty() {
+                automation::approval::invalidate(&self.app, &tx, &self.ting, Some(&self.staged))?;
+            }
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;
             if let Some(req) = req {

@@ -88,9 +88,10 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                     params![actor, ting],
                     |r| r.get(0),
                 )?;
+                let approval=approval::collect(app,&tx,ting,&name)?;
                 let iam = super::actor::bind(app, &tx, ting, &name, revision)?;
                 let grants =
-                    json!({"iam":iam,"token":token,"actions":actions,"membership":membership});
+                    json!({"approval":approval,"iam":iam,"token":token,"actions":actions,"membership":membership});
                 switch(&tx, actor, &name, Some(grants), because, revision)?
             }
             Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
@@ -159,7 +160,7 @@ pub(super) fn transition(
     }
     inspect::status(db)
 }
-fn switch(
+pub(super) fn switch(
     db: &Connection,
     actor: &str,
     name: &str,

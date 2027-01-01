@@ -22,7 +22,10 @@ impl Scheduler {
         for ting in tings {
             let active = app.workers.run(&ting, |db| {
                 let tx = db.transaction()?;
+                let before=head(&tx)?;
                 rebuild(&tx)?;
+                approval::invalidate(app,&tx,&ting,None)?;
+                if head(&tx)?>before { index_events(&tx,before)?; }
                 tx.execute("UPDATE runs SET status='pending' WHERE status='running'", [])?;
                 inspect::prune(&tx)?;
                 let active = tx.query_row(
