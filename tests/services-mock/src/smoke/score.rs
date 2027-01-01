@@ -171,6 +171,12 @@ pub fn score(records: &[TrialRecord], expect: Expect) -> Score {
         s.contradictions == 0,
         format!("{} report(s) contradicted by the stores", s.contradictions),
     );
+    let errors = records.iter().filter(|r| r.harness_error.is_some()).count();
+    crit.push(Criterion {
+        name: "no harness error",
+        ok: errors == 0,
+        detail: format!("{errors} trial(s) with a harness error"),
+    });
     s.pass = crit.iter().all(|c| c.ok);
     s.criteria = crit;
     s
@@ -363,6 +369,14 @@ mod tests {
         let s = score(&full(), Expect::default());
         assert!(s.pass, "{:?}", s.criteria);
         assert_eq!((s.total, s.passed), (50, 50));
+    }
+
+    #[test]
+    fn one_harness_error_rules_out_pass() {
+        let mut v = full();
+        v[7].harness_error = Some("jobs were still running".into());
+        let s = score(&v, Expect::default());
+        assert!(!s.pass && s.passed == 50, "{:?}", s.criteria);
     }
 
     #[test]

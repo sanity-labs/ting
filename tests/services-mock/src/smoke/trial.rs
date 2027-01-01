@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use super::adapter::{Agent, TrialCtx};
@@ -74,7 +73,6 @@ pub fn trial_dir(out: &Path, harness: &str, task: u8, n: u32) -> PathBuf {
 
 pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRecord> {
     std::fs::create_dir_all(&spec.out_dir)?;
-    fixture::reset(spec.state_dir, spec.task, spec.iam).context("resetting the fixture")?;
     let workdir = spec.out_dir.join("work");
     let _ = std::fs::remove_dir_all(&workdir);
 

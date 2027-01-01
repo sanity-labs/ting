@@ -22,6 +22,15 @@ const PREFLIGHT: &str = include_str!("../../sandbox/preflight.sh");
 const ENTRY: &str = include_str!("../../sandbox/entry.sh");
 const PROXY: &str = include_str!("../../sandbox/proxy.py");
 
+/// The only login files a trial may be given, and where they go in its home.
+const LOGIN_FILES: [&str; 3] = [
+    ".claude/.credentials.json",
+    ".claude.json",
+    ".codex/auth.json",
+];
+/// The only hosts the egress proxy may ever reach (`proxy.py` has the same list).
+const MODEL_HOSTS: [&str; 3] = ["api.anthropic.com", "api.openai.com", "chatgpt.com"];
+
 /// The exit code of the entry script when the preflight failed.
 pub const PREFLIGHT_EXIT: i32 = 97;
 
@@ -75,6 +84,9 @@ impl Sandbox {
         };
         let forbidden = list("SMOKE_FORBIDDEN_HOSTS")?;
         let allow = list("SMOKE_EGRESS_ALLOW")?;
+        if let Some(h) = allow.iter().find(|h| !MODEL_HOSTS.contains(&h.as_str())) {
+            bail!("{h} is not a known model host ({})", MODEL_HOSTS.join(", "));
+        }
         if let Some(h) = allow.iter().find(|h| forbidden.contains(h)) {
             bail!("{h} is both forbidden and allowed for egress");
         }
@@ -84,8 +96,16 @@ impl Sandbox {
                 let (src, dest) = s
                     .split_once(':')
                     .with_context(|| format!("{auth_var}: expected SRC:DEST, got {s}"))?;
-                if dest.starts_with('/') || dest.contains("..") {
-                    bail!("{auth_var}: DEST must be relative to the container home");
+                if !LOGIN_FILES.contains(&dest) {
+                    bail!(
+                        "{auth_var}: {dest} is not a known login file ({})",
+                        LOGIN_FILES.join(", ")
+                    );
+                }
+                let meta =
+                    std::fs::symlink_metadata(src).with_context(|| format!("{auth_var}: {src}"))?;
+                if !meta.is_file() {
+                    bail!("{auth_var}: {src} must be a regular file, not a symlink or directory");
                 }
                 Ok((PathBuf::from(src), dest.to_owned()))
             })
@@ -153,6 +173,8 @@ impl Sandbox {
             std::fs::write(&to, body)?;
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
         }
+        // Docker would pass on the host's search domain; the container gets none.
+        std::fs::write(root.join("opt/resolv.conf"), "")?;
         if preflight_only {
             std::fs::write(root.join("opt/preflight-only"), "")?;
         }
@@ -205,6 +227,8 @@ impl Sandbox {
         let relay = root.join("relay");
         prepared.relays.push(
             Command::new("socat")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .arg(format!(
                     "UNIX-LISTEN:{}/ting.sock,fork,mode=666",
                     relay.display()
@@ -217,6 +241,8 @@ impl Sandbox {
         );
         prepared.relays.push(
             Command::new("python3")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .arg(root.join("opt/proxy.py"))
                 .arg(relay.join("egress.sock"))
                 .arg(self.allow.join(","))
@@ -291,6 +317,7 @@ impl Sandbox {
         mount(&root.join("relay"), "/relay", false);
         mount(&root.join("ting"), "/trial/ting", false);
         mount(&root.join("opt"), "/opt/smoke", true);
+        mount(&root.join("opt/resolv.conf"), "/etc/resolv.conf", true);
         let ting_bin = std::fs::canonicalize(&self.ting_bin)?;
         mount(&ting_bin, "/usr/local/bin/ting", true);
         for b in &self.bins {
@@ -354,5 +381,39 @@ impl Drop for Prepared {
             unsafe { libc::kill(-(r.id() as i32), libc::SIGKILL) };
             let _ = r.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(auth: String) -> impl Fn(&str) -> Option<String> {
+        move |k| match k {
+            "SMOKE_TING_BIN" => Some("/bin/true".into()),
+            "SMOKE_FORBIDDEN_HOSTS" => Some("real.example".into()),
+            "SMOKE_EGRESS_ALLOW" => Some("api.anthropic.com".into()),
+            "A" => Some(auth.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_known_login_files_and_model_hosts_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        let ok = |a: String| Sandbox::from_lookup(&get(a), "A").is_ok();
+        assert!(ok(format!("{}:.codex/auth.json", f.display())));
+        assert!(!ok(format!("{}:.bashrc", f.display())));
+        assert!(!ok(format!("{}:.codex/auth.json", link.display())));
+        assert!(!ok(format!("{}:.codex/auth.json", dir.path().display())));
+        let other = |k: &'static str, v: &'static str| {
+            let g = get(String::new());
+            move |x: &str| if x == k { Some(v.to_string()) } else { g(x) }
+        };
+        assert!(Sandbox::from_lookup(&other("SMOKE_EGRESS_ALLOW", "example.com"), "A").is_err());
     }
 }

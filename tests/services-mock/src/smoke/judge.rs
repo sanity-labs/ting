@@ -144,6 +144,12 @@ impl ReportJudge for CommandJudge {
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(&self.cmd)
+            .env_clear()
+            .envs(
+                ["HOME", "PATH", "LANG"]
+                    .iter()
+                    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
+            )
             .env("SMOKE_JUDGE_MODEL", &self.model)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

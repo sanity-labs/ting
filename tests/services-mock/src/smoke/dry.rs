@@ -462,6 +462,7 @@ pub fn run_corpus(out: &Path, state: &Path) -> anyhow::Result<Vec<CaseResult>> {
             iam: DRY_IAM.into(),
         };
         let s = ctx.spec("dry-corpus", "corpus", task, i as u32 + 1);
+        super::fixture::reset(s.state_dir, s.task, s.iam)?;
         let r = run_trial(&s, &agent)?;
         let w = &case.want;
         let mut bad = Vec::new();

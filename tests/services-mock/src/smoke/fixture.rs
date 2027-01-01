@@ -55,14 +55,14 @@ pub fn reset(dir: &Path, task: &Task, iam: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits until no job is left. A store that does not exist yet counts as idle;
-/// a store that cannot be read does not. Returns whether it went idle in time.
+/// Waits until no job is left. A store that is missing or cannot be read is
+/// not idle. Returns whether it went idle in time.
 pub fn wait_idle(dir: &Path, iam: &str, timeout: Duration) -> bool {
     let provider = Provider::new(dir, iam);
     let start = Instant::now();
     loop {
-        let idle = !dir.join("provider.sqlite").exists()
-            || provider.open().is_ok_and(|c| {
+        let idle = dir.join("provider.sqlite").exists()
+            && provider.open().is_ok_and(|c| {
                 c.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
                     .is_ok_and(|n| n == 0)
             });
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn wait_idle_sees_jobs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(wait_idle(
+        assert!(!wait_idle(
             dir.path(),
             "iam-k2p9x",
             Duration::from_millis(50)

@@ -4,9 +4,12 @@
 usage: proxy.py SOCKET HOST[,HOST...]
 Only `CONNECT host:443` to an exact allowed host is served; everything else gets 403.
 """
-import asyncio, os, sys
+import asyncio, ipaddress, os, socket, sys
 
-sock, allow = sys.argv[1], {h.strip().lower() for h in sys.argv[2].split(",") if h.strip()}
+# The only hosts this proxy will ever reach, whatever it is given (sandbox.rs has the same list).
+MODEL_HOSTS = {"api.anthropic.com", "api.openai.com", "chatgpt.com"}
+sock = sys.argv[1]
+allow = MODEL_HOSTS & {h.strip().lower() for h in sys.argv[2].split(",") if h.strip()}
 
 
 async def pipe(r, w):
@@ -31,7 +34,12 @@ async def handle(r, w):
             await w.drain()
             w.close()
             return
-        ur, uw = await asyncio.wait_for(asyncio.open_connection(host, 443), 10)
+        # Resolve once, refuse non-public addresses, connect to the address that was checked.
+        infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addr = infos[0][4][0]
+        if not ipaddress.ip_address(addr).is_global:
+            raise ValueError("not a public address")
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(addr, 443), 10)
         w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         await w.drain()
         await asyncio.gather(pipe(r, uw), pipe(ur, w))

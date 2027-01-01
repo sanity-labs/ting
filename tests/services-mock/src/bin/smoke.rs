@@ -7,6 +7,7 @@ use anyhow::{Context, bail};
 use mock_provider::smoke::adapter::{Agent, CommandAgent, TrialCtx};
 use mock_provider::smoke::config::Config;
 use mock_provider::smoke::dry;
+use mock_provider::smoke::fixture;
 use mock_provider::smoke::judge::{CommandJudge, ReportJudge};
 use mock_provider::smoke::sandbox::Sandbox;
 use mock_provider::smoke::score::{self, Expect};
@@ -154,12 +155,18 @@ fn cli_preflight(
         max_seconds: 300,
     };
     let run = agent.run(&ctx)?;
-    let ok = run.transcript.calls.iter().any(|c| {
-        c.command.contains("preflight.sh")
-            && c.result.as_deref().is_some_and(|r| {
-                r.lines().any(|l| l == "SMOKE_PREFLIGHT_OK") && !r.contains("PREFLIGHT FAIL")
-            })
-    });
+    // Exactly one call, through the shell tool, that succeeded; and the CLI exited cleanly.
+    let calls = &run.transcript.calls;
+    let ok = run.exit_code == Some(0)
+        && !run.timed_out
+        && calls.len() == 1
+        && calls[0].command.contains("preflight.sh")
+        && calls[0].is_error != Some(true)
+        && ["bash", "shell", "command_execution", "exec"]
+            .contains(&calls[0].tool.to_lowercase().as_str())
+        && calls[0].result.as_deref().is_some_and(|r| {
+            r.lines().any(|l| l == "SMOKE_PREFLIGHT_OK") && !r.contains("PREFLIGHT FAIL")
+        });
     if !ok {
         bail!(
             "the preflight did not pass through {}'s own tool shell; see {}",
@@ -211,18 +218,23 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "judge": judge.describe(),
         }))?,
     )?;
-    for h in &cfg.harnesses {
-        if only_harnesses
-            .as_ref()
-            .is_some_and(|o| !o.contains(&h.name))
-        {
-            continue;
-        }
-        let sandbox = Sandbox::from_lookup(
+    let selected: Vec<_> = cfg
+        .harnesses
+        .iter()
+        .filter(|h| only_harnesses.as_ref().is_none_or(|o| o.contains(&h.name)))
+        .collect();
+    let sandbox_for = |h: &mock_provider::smoke::config::Harness| {
+        Sandbox::from_lookup(
             &get,
             &mock_provider::smoke::config::harness_var(&h.name, "AUTH"),
-        )?;
-        cli_preflight(h, &sandbox, &out)?;
+        )
+    };
+    // Every selected CLI passes the preflight before the first task of any.
+    for h in &selected {
+        cli_preflight(h, &sandbox_for(h)?, &out)?;
+    }
+    for h in selected {
+        let sandbox = sandbox_for(h)?;
         for t in &TASKS {
             if only_tasks.as_ref().is_some_and(|o| !o.contains(&t.id)) {
                 continue;
@@ -230,6 +242,8 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             for n in 1..=trials {
                 // A private tingd, token and mock for this trial only.
                 let mut stack = new_stack()?;
+                // The stores exist before the worker starts.
+                fixture::reset(&stack.dir, t, &stack.iam)?;
                 stack.start_mock()?;
                 let agent = CommandAgent {
                     harness: h.clone(),
