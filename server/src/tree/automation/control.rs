@@ -215,6 +215,19 @@ pub(super) fn switch(
         return Err(conflict("Definition revision changed"));
     }
     if on {
+        if db
+            .prepare_cached("SELECT 1 FROM handlers WHERE definition=? AND flag IS NOT NULL")?
+            .exists([prev])?
+            && !grants.as_ref().is_some_and(|v| {
+                v["actions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == "resource.write"))
+            })
+        {
+            return Err(invalid(
+                "File processors require resource.write to set their flag",
+            ));
+        }
         Tree::live(db, &rid)?;
     } else if !enabled {
         return inspect::definition(db, name);
@@ -248,6 +261,10 @@ pub(super) fn switch(
         SELECT ?,resource,revision,name,description,?,?,?,?,? FROM definitions WHERE seq=?",
         params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
     db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because,exclude_self FROM hooks WHERE definition=?",params![seq,prev])?;
+    db.execute("INSERT INTO handlers SELECT ?,handler,concurrency,target,flag,ordering,on_failure FROM handlers WHERE definition=?",params![seq,prev])?;
+    if on {
+        processors::seed(db, seq)?;
+    }
     timers::switch(db, prev, seq, on, now())?;
     inspect::definition(db, name)
 }

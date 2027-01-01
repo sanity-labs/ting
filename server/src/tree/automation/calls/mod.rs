@@ -421,9 +421,11 @@ fn execute(app: &App, ting: &str, job: &Job) -> Result<()> {
         mission::step(app, ting, job, call)
     }
 }
+pub(super) const OPERATION_SLOTS: usize = 8;
+
 pub(super) async fn run(app: App, ting: String, job: Job, guard: crate::shutdown::Guard) {
     static SLOTS: OnceLock<Semaphore> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| Semaphore::new(8));
+    let slots = SLOTS.get_or_init(|| Semaphore::new(OPERATION_SLOTS));
     let Ok(permit) = slots.acquire().await else {
         return;
     };

@@ -179,6 +179,13 @@ impl Tree {
         }
         if let Some(flags) = v.get_mut("flags").and_then(Value::as_object_mut) {
             for flag in flags.values_mut() {
+                flag["status"] = json!(
+                    if n.content_rev.is_some_and(|rev| flag["revision"] == rev) {
+                        "current"
+                    } else {
+                        "superseded"
+                    }
+                );
                 if flag["actor"].as_str().is_some_and(|id| !self.visible(id)) {
                     flag["actor"] = Value::Null;
                 }
@@ -296,7 +303,6 @@ impl Tree {
                 self.create(&path, false)?;
                 self.stage(&path, Some(n.clone()))?;
             }
-            n.meta.as_object_mut().unwrap().remove("flags");
             n.content_rev = None;
             self.stage(&path, Some(n.clone()))?;
             self.install_file(&path, self.version(&n.id, rev)?)?;
@@ -325,7 +331,25 @@ impl Tree {
         if list.len() > ITEMS {
             return Err(invalid("History exceeds result limit"));
         }
-        Ok(json!({"id":n.id,"deleted":deleted,"items":list}))
+        let mut flags = self.db.prepare_cached(
+            "SELECT revision,name,actor,at,cleared FROM flag_history WHERE resource=? ORDER BY change_seq DESC LIMIT 8193")?;
+        let mut rows = flags.query([&n.id])?;
+        let mut history = Map::<i64, Vec<Value>>::new();
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let actor: String = row.get(2)?;
+            history.entry(row.get(0)?).or_default().push(json!({
+                "name":row.get::<_,String>(1)?,"actor":self.visible(&actor).then_some(actor),
+                "at":row.get::<_,i64>(3)?,"cleared":row.get::<_,bool>(4)?
+            }));
+            count += 1;
+        }
+        for item in &mut list {
+            if let Some(changes) = history.remove(&item["revision"].as_i64().unwrap()) {
+                item["flag_history"] = json!(changes);
+            }
+        }
+        Ok(json!({"id":n.id,"deleted":deleted,"items":list,"flag_history_truncated":count>ITEMS}))
     }
     pub(super) fn action(&mut self, op: Action) -> Result {
         let key = op.target().unwrap_or("/").to_string();

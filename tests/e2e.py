@@ -1998,6 +1998,7 @@ echo after >>/docs/a.md
         # Recreate schema 15 with an old first commit and a recent mutation.
         with sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")) as db:
             db.executescript("""
+                DROP VIEW outstanding;
                 ALTER TABLE resources DROP COLUMN created;
                 ALTER TABLE deleted DROP COLUMN created;
                 UPDATE commits SET created=1000 WHERE seq=(SELECT min(commit_seq) FROM changes);
@@ -4739,7 +4740,7 @@ BODY
         self.call("commands", "declare", data='{"commands":[{"name":"stop","doc":"Pause."}]}', actor="b")
         self.call("commands", "worker", "stop", actor="a")
         with closing(sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite"))) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (17,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (18,))
 
     def test_actor_command_validation(self):
         self.call("join", self.ting_id, actor="a")

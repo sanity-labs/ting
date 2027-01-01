@@ -39,7 +39,7 @@ Start with [`ting skill shell`](skills/topics/shell.md) for shell tools and chec
 
 Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
 
-Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
+Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event handlers, schedules and file processors in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
 Find newly created files with `ting search -l --sort created /docs` or recent edits with `ting search -l --updated-since 24h /docs`. Run `ting meta /docs/guide.md` to see both dates.
 
@@ -482,6 +482,26 @@ Both answer agents and custodians see a 64 KiB preview per `exec`, shared across
 
 The first valid `report(answer)` ends the run. Plain output prints the answer. JSON includes `answer`, `role`, `elapsed_ms`, `turns`, `tools` (including the report), `compactions` and model `usage`. Each invocation starts fresh. Ting keeps no automation job or conversation history for it.
 
+### Process a collection of files
+
+Use a subscription for each event, a schedule for time, or a [file processor](design/automation/processors.md) for existing and incoming files. Save this as `mail.py` under `/.config/scripts/automations`. Enable it with `resource.write` so Ting can acknowledge each successful input.
+
+```python
+from ting import process, resource
+
+@process("/mail/**/*.md", flag="processed:mail", order="createdDate",
+         concurrency="folder", on_failure="pause")
+def index(item):
+    text = resource.read(item.id, revision=item.content_revision)
+    print(item.kind, item.path, len(text))
+```
+
+The glob selects files. Each parent folder can progress independently. Use `one` (default) for a shared projection or `any` for independent work. Select by full path (`lexical`, default) or oldest first (`createdDate`, ties by path). A successful handler return marks the input revision. An edit makes the flag superseded and queues the latest content. A new flag starts fresh. Inspect flags with `ting meta PATH` and `ting history PATH`.
+
+A failed input stays outstanding. The default `continue` lets later files proceed. `pause` holds the affected serial stream. Review earlier effects before retrying. Inspect `ting automation show mail` and `ting automation explain PATH`. Preview `ting automation reconcile mail` before adding `--apply`. See `ting skill automation-events` for item fields and recovery options.
+
+Subscriptions also accept `concurrency="one"` (serial per handler) and `"any"` (overlap allowed). Unconfigured handlers continue to serialize together within their file.
+
 ### Try the library automation
 
 In a disposable ting, create `/changes`, `/knowledge` and `/reviews`. Add a sample article under `/knowledge`. From the repository root, install the [prompt](design/automation/example/prompts/librarian.md) and [script](design/automation/example/library.py). A scheduled preview discards writes and stops before contacting any model.
@@ -505,7 +525,7 @@ Inspect the report under `/reviews` and the tool receipts with `ting automation 
 
 Clipping a preview leaves the command’s effects intact. A clipped tool receipt records bytes shown, complete lines shown and totals under `truncated` for each affected stream. To see more, issue a separate read. The shell itself rejects output over 1 MiB on stdout or 128 KiB on stderr and rolls the command back. These shell limits also apply to manual `ting exec`, which has no agent preview.
 
-Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. Custodian chat and summary requests are non-streaming. Set `chat_timeout_seconds` per chat model to allow for queueing and generation (positive integer, default 1800 seconds). Connection setup has a separate ten-second limit. Check the effective value with `ting models show PROVIDER MODEL`. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
+Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. Custodian chat and summary requests are non-streaming. Set `chat_timeout_seconds` per chat model to allow for queueing and generation (positive integer, default 1800 seconds). Connection setup has a separate ten-second limit. Check the effective value with `ting models show PROVIDER MODEL`. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Serial handlers keep their place during the wait. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
 
 An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. Multiple `decide` commands share 64 scores and five seconds of active shell execution. Provider waits pause that clock. Up to four scores run concurrently. Transient inference failures retry only the affected score. A failed tool returns control to the custodian.
 

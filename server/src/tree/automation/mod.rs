@@ -4,6 +4,7 @@ pub(super) mod approval;
 pub(super) mod calls;
 mod cron;
 mod parse;
+mod processors;
 mod queries;
 mod timers;
 const DIR: &str = "/.config/scripts/automations";
@@ -148,7 +149,7 @@ impl Changes {
             let seq:i64=db.query_row("SELECT max(t.seq) FROM event_targets t JOIN events e USING(seq) WHERE t.resource=? AND e.type LIKE 'resource.%'",[&n.id],|r|r.get(0))?;
             install(db, &n, path, m, seq, actor)?;
         }
-        let hooks:i64=db.query_row("SELECT (SELECT count(*) FROM definitions d JOIN hooks h ON h.definition=d.seq WHERE end_seq IS NULL) + (SELECT count(*) FROM definitions d JOIN schedules s ON s.definition=d.seq WHERE end_seq IS NULL)",[],|r|r.get(0))?;
+        let hooks:i64=db.query_row("SELECT (SELECT count(*) FROM definitions d JOIN hooks h ON h.definition=d.seq WHERE end_seq IS NULL) + (SELECT count(*) FROM definitions d JOIN schedules s ON s.definition=d.seq WHERE end_seq IS NULL) + (SELECT count(*) FROM definitions d JOIN handlers h ON d.seq=h.definition WHERE end_seq IS NULL AND h.flag IS NOT NULL)",[],|r|r.get(0))?;
         if hooks > 512 {
             return Err(invalid("At most 512 automation subscriptions per ting"));
         }
@@ -162,6 +163,26 @@ fn install(db: &Connection, n: &Node, path: &str, m: &Module, seq: i64, actor: &
     hooks(db, seq, m)
 }
 fn hooks(db: &Connection, seq: i64, m: &Module) -> Result<()> {
+    for (handler, mode) in &m.concurrency {
+        db.execute(
+            "INSERT OR IGNORE INTO handlers(definition,handler,concurrency) VALUES(?,?,?)",
+            params![seq, handler, mode],
+        )?;
+    }
+    for p in &m.processors {
+        db.execute(
+            "INSERT OR IGNORE INTO handlers VALUES(?,?,?,?,?,?,?)",
+            params![
+                seq,
+                p.handler,
+                p.concurrency,
+                p.target,
+                p.flag,
+                p.order,
+                p.on_failure
+            ],
+        )?;
+    }
     for s in &m.schedules {
         s.install(db, seq)?;
     }

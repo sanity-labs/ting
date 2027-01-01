@@ -1,5 +1,10 @@
 # Imported bindings for one fresh Monty interpreter.
-def subscribe(target, events=None, because=None, exclude_self=False):
+def process(target, *, flag, concurrency="one", order="lexical", on_failure="continue"):
+    def identity(handler):
+        return handler
+    return identity
+
+def subscribe(target, events=None, because=None, exclude_self=False, concurrency=None):
     def identity(handler):
         return handler
     return identity

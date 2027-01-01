@@ -569,7 +569,6 @@ impl Tree {
         };
         if n.file.as_ref().is_none_or(|old| old.digest != f.digest) {
             n.content_rev = None;
-            n.meta.as_object_mut().unwrap().remove("flags");
         }
         n.file = Some(f);
         self.stage(p, Some(n))

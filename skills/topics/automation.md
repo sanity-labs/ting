@@ -26,4 +26,6 @@ Inspect the script, triggers, prompt files and destinations. Substitute the retu
 
 First enable creates a stable IAM, `automation:<ting-id>:<initial-slug>`. The pragma sets its display name. Renames keep the IAM. Disable keeps membership. Removal ends it.
 
+Use `@subscribe` for events, `@process` for outstanding files and `@schedule` for time. See `ting skill automation-events` for file ordering, concurrency and processing flags.
+
 Use `ting skill` with `automation-events`, `schedules`, `automation-runs`, `monty-workflow`, `models`, `decisions` or `custodians`.

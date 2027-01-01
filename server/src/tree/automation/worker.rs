@@ -225,16 +225,21 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
             [cursor],
             |r| r.get(0),
         )?;
-        let end = if count == 0 {
+        let processor_count = processors::count(&tx)?;
+        let processors = processor_count > 0;
+        let end = if count == 0 && !processors {
             before
         } else {
-            before.min(cursor + (512 / count).clamp(1, 32))
+            before.min(cursor + (512 / (count + processor_count)).clamp(1, 32))
         };
         if end > cursor && count > 0 {
             tx.execute(
                 include_str!("queue.sql"),
                 params![cursor, end, epoch, now()],
             )?;
+        }
+        if end > cursor && processors {
+            processors::refresh(&tx, cursor, end)?;
         }
         if end > cursor {
             tx.execute("UPDATE automation_progress SET cursor=?", [end])?;
@@ -248,11 +253,47 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
             )?;
         }
         let at = now();
-        let step = if running {
+        let mut step = if running {
             dispatch(&tx, at)?
         } else {
             Step::Idle
         };
+        let mut resume_files = None;
+        if running
+            && processors
+            && end == before
+            && matches!(step, Step::Idle)
+            && engine(&tx)?.1
+            && tx.query_row(
+                "SELECT count(*) FROM runs WHERE status='running'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? < PER_TING
+            && tx.query_row(
+                "SELECT count(*) FROM runs WHERE status='calling'",
+                [],
+                |r| r.get::<_, usize>(0),
+            )? < calls::OPERATION_SLOTS
+        {
+            // A legitimate import can easily exceed the event loop breaker.
+            // Pace fresh files, leaving headroom for continuations and events.
+            resume_files = tx
+                .query_row(
+                    "SELECT min(at) + ?1 + 1 FROM attempts WHERE at>?2 HAVING count(*)>=?3",
+                    params![WINDOW, at - WINDOW, RATE / 2],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+            if resume_files.is_none() && processors::offer(&tx, epoch, at)? {
+                // Claim the selected revision while the same writer is held.
+                step = dispatch(&tx, at)?;
+                if matches!(step, Step::Idle) {
+                    // An archived ancestor can invalidate a discovered candidate.
+                    step = Step::More;
+                }
+            }
+        }
         let idle = matches!(step, Step::Idle);
         let alarm = if idle && running {
             // A due retry that could not claim a slot wakes on worker completion.
@@ -261,7 +302,11 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
                 [at],
                 |r| r.get(0),
             )?;
-            timers::next(&tx)?.into_iter().chain(retry).min()
+            timers::next(&tx)?
+                .into_iter()
+                .chain(retry)
+                .chain(resume_files)
+                .min()
         } else {
             None
         };
@@ -302,13 +347,19 @@ fn dispatch(db: &Connection, at: i64) -> Result<Step> {
             "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
                 r.attempt,r.epoch,r.root,r.depth,r.status
          FROM runs r JOIN definitions d ON d.seq=r.definition
+         LEFT JOIN handlers h ON h.definition=r.definition AND h.handler=r.handler
          WHERE r.status IN ('pending','waiting','ready')
+           AND (r.status='ready' OR d.end_seq IS NOT NULL OR
+              (r.status='pending' AND coalesce(h.concurrency,'one')='one') OR
+              (SELECT count(*) FROM runs WHERE status='calling')<?2)
            AND (r.status<>'waiting' OR d.end_seq IS NOT NULL OR NOT EXISTS(
-             SELECT 1 FROM inference_retries c WHERE c.run=r.id AND c.retry_at>?))
-           AND NOT EXISTS(
-           SELECT 1 FROM runs a WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id)
-         ORDER BY r.source LIMIT 1",
-            [at],
+             SELECT 1 FROM inference_retries c WHERE c.run=r.id AND c.retry_at>?1))
+           AND (h.concurrency IN ('folder','any') OR NOT EXISTS(
+             SELECT 1 FROM runs a LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
+             WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id
+               AND (a.handler=r.handler OR (h.concurrency IS NULL AND b.concurrency IS NULL))))
+         ORDER BY r.source,r.rowid LIMIT 1",
+            params![at,calls::OPERATION_SLOTS],
             |r| {
                 Ok((Job {
                     id: r.get(0)?,
@@ -513,7 +564,14 @@ impl Job {
             self.link(db, before)?;
             return boundary.save(db, self, &data);
         }
-        self.health(db, false)?;
+        if !db
+            .prepare_cached(
+                "SELECT 1 FROM processor_work WHERE definition=? AND failed IS NOT NULL",
+            )?
+            .exists([self.definition])?
+        {
+            self.health(db, false)?;
+        }
         self.link(db, before)?;
         self.record(db, "succeeded", &outcome, base, &data)
     }
@@ -562,6 +620,7 @@ impl Job {
                 "failed"
             };
             if status == "failed" {
+                processors::failed(&tx, self)?;
                 self.health(&tx, true)?;
             }
             self.link(&tx, before)?;
@@ -600,18 +659,19 @@ pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result
     }
     let count: i64 = db.query_row(
         "SELECT count(*) FROM runs r JOIN definitions d ON d.seq=r.definition
-        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=r.id) AND d.enabled AND d.end_seq IS NULL",
+        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM processor_inputs WHERE run=r.id) AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=r.id) AND d.enabled AND d.end_seq IS NULL",
         params![from, to],
         |r| r.get(0),
     )?;
     if apply {
         db.execute("UPDATE runs SET epoch=?,status='pending',ended=NULL,outcome=NULL
-            WHERE source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=runs.id) AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
+            WHERE source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM processor_inputs WHERE run=runs.id) AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=runs.id) AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
     }
     Ok(json!({"from":from,"to":to,"eligible":count,"submitted":if apply{count}else{0}}))
 }
 
 pub(super) struct Plan {
+    failed: Vec<String>,
     head: i64,
     targets: Vec<(String, String, i64, String, i64, String)>,
 }
@@ -641,7 +701,14 @@ pub(super) fn plan(db: &Connection, name: Option<&str>) -> Result<Plan> {
             "Reconciliation exceeds 512 evaluations. Narrow the selection",
         ));
     }
+    let failed = strings(
+        db,
+        "SELECT w.failed FROM processor_work w JOIN definitions d ON d.seq=w.definition
+      WHERE w.failed IS NOT NULL AND (?1 IS NULL OR d.name=?1)",
+        [name],
+    )?;
     Ok(Plan {
+        failed,
         head: head(db)?,
         targets,
     })
@@ -656,9 +723,15 @@ pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -
     if !on && apply {
         return Err(conflict("Start the engine before reconciliation"));
     }
-    let count = targets.len();
+    let count = targets.len() + plan.failed.len();
     let ranges = inspect::status(db)?["pauses"].clone();
     if apply {
+        for run in plan.failed {
+            db.execute(
+                "UPDATE processor_work SET failed=NULL WHERE failed=?",
+                [run],
+            )?;
+        }
         for (path, rid, d, resource, revision, handler) in targets {
             db.execute("INSERT INTO events(id,type,actor_id,created_ms) VALUES(?,'automation.reconcile',?,?)",params![id("evt-",12),actor,now()])?;
             let seq = db.last_insert_rowid();
@@ -768,8 +841,12 @@ pub(super) fn test(
                 )));
             }
             if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status IN ('running','waiting','ready','calling'))",
-                [&job.resource],
+                "SELECT EXISTS(SELECT 1 FROM runs a
+                  LEFT JOIN handlers h ON h.definition=?2 AND h.handler=?3
+                  LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
+                  WHERE a.resource=?1 AND a.status IN ('running','waiting','ready','calling')
+                  AND (h.concurrency IS NULL AND b.concurrency IS NULL OR h.concurrency='one' AND a.handler=?3))",
+                params![job.resource,job.definition,job.handler],
                 |r| r.get::<_, bool>(0),
             )? {
                 return Err(conflict("Another run of this automation is in progress. Retry"));

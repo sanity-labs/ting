@@ -215,6 +215,36 @@ impl Tree {
         for (p, new) in &self.staged {
             let Some(n) = new else { continue };
             let before = old.get(&n.id);
+            if let Some((_, prior)) = before
+                && prior.meta["flags"] != n.meta["flags"]
+            {
+                let names = [&prior.meta, &n.meta]
+                    .into_iter()
+                    .filter_map(|m| m["flags"].as_object())
+                    .flat_map(|m| m.keys())
+                    .collect::<Set<_>>();
+                for key in names {
+                    let prev = &prior.meta["flags"][key];
+                    let next = &n.meta["flags"][key];
+                    if prev != next {
+                        let rev = if next.is_null() {
+                            &prev["revision"]
+                        } else {
+                            &next["revision"]
+                        };
+                        tx.prepare_cached("INSERT INTO flag_history VALUES(?,?,?,?,?,?,?)")?
+                            .execute(params![
+                                n.id,
+                                rev.as_i64(),
+                                key,
+                                a,
+                                at,
+                                next.is_null(),
+                                seq
+                            ])?;
+                    }
+                }
+            }
             let data = n.file.as_ref().and_then(FileData::inline);
             let restored = self
                 .actions

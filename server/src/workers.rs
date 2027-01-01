@@ -180,6 +180,12 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 17 {
+        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id {
+            return Err(unavailable());
+        }
+        db.execute_batch(include_str!("tree/automation/processors.sql"))?;
+    }
     verify(db, id)?;
     db.execute_batch(include_str!("tree/automation/timers.sql"))?;
     db.execute_batch(include_str!("tree/automation/retries.sql"))?;
@@ -190,7 +196,7 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
 }
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 17
+    if version != 18
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());
