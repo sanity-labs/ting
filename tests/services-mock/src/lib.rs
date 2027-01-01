@@ -15,4 +15,5 @@ pub mod service;
 pub mod smoke;
 pub mod states;
 pub mod trace;
+pub mod wire;
 pub mod worker;

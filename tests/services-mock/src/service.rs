@@ -71,6 +71,13 @@ impl Service {
         &self.provider
     }
 
+    /// Records a received frame that the wire layer answers itself.
+    pub fn trace_frame(&self, text: &str) {
+        if let Some(trace) = &self.trace {
+            trace.record(text);
+        }
+    }
+
     /// Handles one received text frame.
     pub fn handle_frame(&self, text: &str) -> Result<Reply, ProtocolError> {
         if let Some(trace) = &self.trace {

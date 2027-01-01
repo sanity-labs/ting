@@ -11,6 +11,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --bin smoke -- dry                  # the harness checked with simulated agents, no ting needed
 ```
 
+## The socket layer
+
+`mock-provider run --dir DIR --iam IAM` connects to tingd (`TING_URL`, `TING_TOKEN`, `MOCK_IDENTITY`, `MOCK_KEY_SEED`) on `/v1/service` with subprotocol `ting.service.1`, sends a raw login frame with an RFC 9421 proof, declares, then answers `invoke` and `lookup` by revision. A close with code 4000 (`replaced`) ends it; any other end is retried with backoff. `tests/contract.rs` replays the provider side of every fixture in `tests/fixtures/services/v1` (states, codes and `data.name`, never prose). `tests/socket.rs` runs the client against a scripted stand-in for tingd on localhost.
+
 ## What a trial does
 
 1. Resets `provider.sqlite`, `controller.sqlite`, `trace.jsonl` and `faults.json` in the state directory from the task's fixture (seeded sessions, faults).
