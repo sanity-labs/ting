@@ -4,7 +4,7 @@
   "transport": "http+ws",
   "direction": "service_to_ting",
   "method": "declare",
-  "description": "Crossed redeclaration where the provider already retired rev A handlers: provider refuses the rev A invoke with JSON-RPC -32602 without acting, and tingd returns HTTP 502 service_error.",
+  "description": "Crossed redeclaration where the provider already retired rev A handlers: provider refuses the rev A invoke on the socket with JSON-RPC -32602 without acting, and because rev B became active in step 3 before release, tingd withholds the -32602 payload and answers the caller with payload-free HTTP 504 outcome_unknown.",
   "preconditions": {
     "active_revision": "Vx3q9k7DfPz2Lm8RtY4wAb"
   },
@@ -73,22 +73,22 @@
       "transport": "http",
       "direction": "ting_to_caller",
       "kind": "http_response",
-      "status": 502,
+      "status": 504,
       "headers": [
         [
           "content-type",
           "application/json"
         ]
       ],
-      "raw_body": "{\"error\":\"service_error\",\"message\":\"The service refused the call\",\"service\":{\"code\":-32602,\"message\":\"Revision Vx3q9k7DfPz2Lm8RtY4wAb is no longer available\"}}"
+      "raw_body": "{\"error\":\"outcome_unknown\",\"message\":\"The call outcome could not be confirmed. Use ting lookup.\"}"
     }
   ],
   "expected": {
-    "disposition": "error",
-    "http_status": 502,
-    "http_error": "service_error",
+    "disposition": "unknown_outcome",
+    "http_status": 504,
+    "http_error": "outcome_unknown",
     "rpc_error_code": -32602,
     "wire_valid": true,
-    "notes": "Provider must refuse without acting or mutating claims when rev A handlers are unavailable."
+    "notes": "Provider refuses rev A without acting or mutating claims using JSON-RPC -32602 on the socket. Because rev B became active in step 3, tingd rechecks the pinned revision A at release (including for error replies) and returns payload-free HTTP 504 outcome_unknown with no service details. See case 60 for HTTP 502 when the pin remains current."
   }
 }
