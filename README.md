@@ -37,7 +37,7 @@ ting cp -r :/design ./snapshot
 
 Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
 
-Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for a review gate, grants and log tailing.
+Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
 

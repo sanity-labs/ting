@@ -1,4 +1,4 @@
-# Trigger Monty handlers on ting events
+# Run Monty handlers on events and schedules
 
 Save a text file such as `/.config/scripts/automations/review.py`.
 Use literal selectors and event types as in `ting feed subscribe`.
@@ -23,9 +23,11 @@ def check(event):
 ```
 
 Inspect each revision before enabling it with a regular token.
-Reads are implicit. Add `--allow resource.write,message.send` only as
-needed. Edits require fresh authorization. Each invocation gets a new
-snapshot. Its effects commit together. A stage key survives completion.
+The CLI grants read, write and send by default. To narrow access use
+`--allow resource.read` for reads alone, or list the extra actions to allow.
+Reads are implicit. Edits require fresh authorization. Each local step
+gets a new snapshot and commits its effects together. A stage key
+survives completion.
 
 ```sh
 ting automation list
@@ -48,6 +50,26 @@ A loop stops the ting's engine. Inspect the trace, disable the offending
 definition and start explicitly. Paused events stay skipped. Preview
 `replay --from N --to M` or `reconcile` before adding `--apply`.
 
+## Identity and approval
+
+Put `# ting: name = Library editor` before the first statement in the file.
+The first enable creates an IAM with identity `automation:<ting-id>:<slug>`.
+Without a pragma the display name comes from the filename. A rename keeps
+the original IAM and identity. A different file cannot take over that name.
+Disable preserves membership. Removing the definition ends membership.
+
+Use `@subscribe("me", events="message")` to receive direct messages,
+`message.reply(event.reference, "Received")` for a threaded reply and
+`exclude_self=True` on a subscription to ignore this automation's own posts
+and edits. Automations cannot edit root configuration.
+
+`ting automation show review` includes a `review_id`, the exact prompt
+dependencies and model destinations. Inspect the files and routes before
+enabling. Pass that ID to `ting automation enable review --review ID` to
+reject changes between inspection and authorization. Editing a bound
+prompt or role disables dependent automations. Recheck them after a host
+configuration change.
+
 ## The event a handler receives
 
 `event` is a read-only record. Use `event.type` and `event.matches`. Print
@@ -57,7 +79,7 @@ definition and start explicitly. Paused events stay skipped. Preview
 | --- | --- |
 | `type`, `id`, `seq` | Event type such as `message`, `resource.updated` or `workflow.completed`, its ID and ledger sequence |
 | `ting`, `reference`, `created_ms` | Ting ID, `ting.id` reference and time in milliseconds |
-| `actor` (also `sender`) | Identity that caused it. `automation-res-…` for an automation, `system` for the engine |
+| `actor` (also `sender`) | Actor ID that caused it. New automations have an ordinary IAM. Older grants can still use `automation-res-…`. The engine uses `system` |
 | `tldr`, `body` | `tldr` is the summary of messages, resource changes, workflow changes and automation events, and may be null. `body` is null unless the event is a message with a body. `has_body` says whether one exists |
 | `to` | Actors the sender addressed explicitly. Empty when none, which is usual for resource posts, but a resource post may also address actors |
 | `thread_id`, `reply_to` | Thread root ID and the parent reference. A root message's `thread_id` is its own ID and `reply_to` is null. Both are null on non-message events |
@@ -182,3 +204,72 @@ exact workflow ID and one or more changes. Use `assignee="none"` to unassign.
 Guard a transition with `state="pending:in-progress"` to require a pending
 task. The returned record reflects the staged update. Earlier records keep
 their original values. All local changes commit together.
+
+## Ask a Decision and launch a custodian
+
+Configure roles first with the guide in `ting skill models`. Review every
+candidate destination. The provider receives the evidence you pass to
+a Decision. A custodian can also read ting content through its tools and
+send those results to its selected model. Use only trusted destinations.
+
+Save the plain text prompt as `/.config/scripts/automations/prompts/editor.md`.
+It might say “Read every glossary entry. Preserve historical names. Verify
+each edit. Report the articles checked, corrections and unresolved issues.”
+The automation supplies a separate mission and selects a role.
+
+```python
+# ting: name = Glossary editor
+from ting import custodian, decision, message, subscribe
+
+@subscribe("/changes/*.md", events="message", exclude_self=True)
+def update(event):
+    result = decision(
+        role="judgement",
+        state={"subject": event.tldr, "body": event.body},
+        questions={"relevant": {
+            "type": "binary",
+            "instructions": "Does this change the current glossary?",
+        }},
+    )
+    if result.answers["relevant"].probability >= 0.9:
+        work = custodian(
+            prompt="prompts/editor.md",
+            role="review",
+            mission=f"Apply notice {event.reference} to /glossary.",
+        )
+        message.reply(event.reference, f"Glossary review {work.status}", work.report)
+```
+
+Use `decision` and `custodian` directly in a handler. Roles and prompt
+paths must be literals or conditional choices of literals. Relative paths
+start in the automations folder. Each async call commits the preceding
+step, saves Python locals and releases the snapshot. The handler continues
+with fresh data. Recheck earlier observations before acting on them.
+A dry run stops at the first call without contacting a provider. Manual
+shell scripts support local operations only.
+
+A Decision accepts named questions sharing one JSON state. A binary
+answer gives a probability. For a choice, supply a `criteria` map of
+option names to descriptions. Read `choice`, `probabilities` and
+`confidence`. For a score supply an ordered list of descriptions. Read
+the fractional zero-based `score`, `legend`, `probabilities` and
+`confidence`. A box question needs image and box capabilities. Supply
+state such as `[{"type":"image","resource":"/diagram.png","revision":17}]`
+with the current content revision. The answer has normalized `box.left`,
+`box.top`, `box.right`, `box.bottom` and `confidence`.
+
+A custodian gets fresh context and executes Bashkit commands under the
+automation's IAM. Each successful command commits separately. It can
+ask for many commands over many turns. Its final text becomes `report`.
+The prefixes `PARTIAL:` and `BLOCKED:` signal incomplete work. Otherwise
+the status is `completed`. Check the report and file history for evidence.
+Save lasting work in ordinary resources. Model reports alone cannot
+establish coverage.
+
+Use `ting automation runs` then `ting automation show RUN_ID` for calls,
+tool receipts and reports. Use `--before` with `operations.next_before`
+for older records. Detailed history normally lasts one day. Earlier
+commits survive later failures. An interrupted provider request with an
+unknown outcome fails the run. Inspect the last receipts before assigning
+further work. Stopping the engine prevents a paused mission from being
+replayed from the beginning.

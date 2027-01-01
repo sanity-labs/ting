@@ -316,7 +316,7 @@ def ping(e):
         self.assertEqual(self.messages(), 2)
         self.assertEqual(self.automation("show", name=done["run"])["status"], "succeeded")
         text = self.text_call("messages", "--in", self.ting_id, "--limit", "5", actor="a")
-        self.assertIn("check (automation)", text.stdout)
+        self.assertIn(f"check ({row['identity']})", text.stdout)
         self.automation("test", name="check", event="evt-nonexistent0", code=422)
         self.automation("test", name="missing", event="1", code=422)
 

@@ -205,14 +205,6 @@ fn state(v: &Value) {
 }
 fn definition(v: &Value) {
     let name = safe(&v["name"]);
-    if v["iam"].is_string() {
-        println!(
-            "Actor  {}  {}  {}",
-            safe(&v["display_name"]),
-            safe(&v["iam"]),
-            safe(&v["identity"])
-        );
-    }
     if v["enabled"] == true {
         let allows: Vec<_> = v["actions"]
             .as_array()
@@ -229,6 +221,14 @@ fn definition(v: &Value) {
         println!("Enabled {name} at revision {} ({allows}).", v["revision"])
     } else {
         println!("Disabled {name} at revision {}.", v["revision"])
+    }
+    if v["iam"].is_string() {
+        println!(
+            "Actor  {}  {}  {}",
+            safe(&v["display_name"]),
+            safe(&v["iam"]),
+            safe(&v["identity"])
+        );
     }
 }
 fn test(v: &Value) {

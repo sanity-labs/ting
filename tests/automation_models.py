@@ -86,6 +86,12 @@ class AutomationModels:
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
+                        if "Acorn is now Oak" in str(data["messages"][-1]):
+                            calls[0]["function"]["arguments"] = json.dumps(
+                                {
+                                    "script": "echo 'The current name is Oak.' > /knowledge/today.md"
+                                }
+                            )
                         if bulk:
                             start = n * 15 // 2
                             calls = []
@@ -140,7 +146,7 @@ base_url="http://127.0.0.1:{server.server_port}"
 anonymous=true
 [providers.fixture.models.check]
 protocol="systemone"
-capabilities=["binary"]
+capabilities=["binary","box","image"]
 [providers.fixture.models.writer]
 protocol="openai-chat"
 capabilities=["tools"]
@@ -341,3 +347,123 @@ END""")
         self.assertEqual(self.terminal()["status"], "failed")
         self.assertNotEqual(self.shell("cat /started")["exit_code"], 0)
         self.assertEqual(requests, [])
+
+    def test_library_example(self):
+        requests, _, resume = self.model_fixture()
+        resume.set()
+        example = Path(__file__).resolve().parents[1] / "design/automation/example"
+        source = (example / "library.py").read_text()
+        prompt = (example / "prompts/librarian.md").read_text()
+        roles = (
+            ROLES.replace("roles.judge]", "roles.judgement]")
+            + """
+[roles.flash]
+description="Small edit"
+routes=[{provider="fixture", model="writer"}]
+"""
+        )
+        t = self.shell(f"""mkdir -p /knowledge /changes /reviews
+echo 'The current name is Acorn.' >/knowledge/today.md
+echo 'The first name was Acorn.' >/knowledge/history.md
+cat > /.config/models.toml <<'END'
+{roles}
+END
+cat > {DIR}/prompts/librarian.md <<'END'
+{prompt}
+END
+cat > {DIR}/library.py <<'END'
+{source}
+END""")
+        self.assertEqual(t["exit_code"], 0, t)
+        self.call("automation", "enable", "library", actor="a")
+        self.shell(
+            "echo 'Acorn is now Oak. Preserve historical uses.' > /changes/name.md"
+        )
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run)[:1900])
+        self.assertEqual(run["operations"]["items"][-1]["detail"]["role"], "review")
+        self.assertIn("Acorn is now Oak", requests[1][1]["messages"][-1]["content"])
+        self.assertIn("Completed article", self.shell("cat /reviews/*.md")["stdout"])
+        self.assertEqual(
+            self.shell("cat /knowledge/today.md")["stdout"],
+            "The current name is Oak.\n",
+        )
+        self.assertEqual(
+            self.shell("cat /knowledge/history.md")["stdout"],
+            "The first name was Acorn.\n",
+        )
+        next_day = self.automation("test", name="library", at="2027-01-02T06:00:00Z")
+        self.assertIsNone(next_day.get("operation"))
+        self.assertNotIn("error", next_day)
+        self.assertEqual(next_day["effects"], [])
+
+    def test_pinned_decision_image(self):
+        requests, _, _ = self.model_fixture()
+        src = Path(self.tmp) / "image.png"
+        import base64
+
+        src.write_bytes(
+            base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+        )
+        self.call("cp", str(src), ":/image.png", actor="a")
+        self.install("""from ting import subscribe, resource, decision
+@subscribe("/notice", events="resource")
+def inspect(e):
+    image = resource("/image.png")
+    r = decision(role="judge",
+        questions={"exception":{"type":"binary","instructions":"Exception?"}},
+        state=[{"type":"image","resource":image.path,"revision":image.content_revision}])
+    assert r.answers["exception"].probability > 0.5
+""")
+        self.shell("echo check >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run)[:1200])
+        self.assertEqual(
+            requests[0][1]["state"][0]["image_url"]["url"],
+            "data:image/png;base64," + base64.b64encode(src.read_bytes()).decode(),
+        )
+
+    def test_automation_upgrade_legacy_grant(self):
+        self.automation_setup()
+        self.install(
+            """from pathlib import Path
+@subscribe("/start")
+def test(event):
+    Path("/forbidden").write_text("attempt")""",
+            allow=["resource.read"],
+        )
+        self.server.terminate()
+        self.server.wait(timeout=4)
+        with sqlite3.connect(
+            Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")
+        ) as db:
+            old = db.execute("SELECT agent_id FROM automation_actors").fetchone()[0]
+            db.executescript("""
+                UPDATE definitions SET grants=json_remove(grants,'$.iam','$.approval');
+                DROP TABLE automation_actors;
+                ALTER TABLE hooks DROP COLUMN exclude_self;
+                DROP TRIGGER retire_schedule;
+                DROP TABLE occurrences;
+                DROP TABLE schedules;
+                DROP TABLE sent_once;
+                DROP TABLE continuations;
+                DROP TABLE operation_history;
+                DROP INDEX active_operations;
+                PRAGMA user_version=13;
+            """)
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            db.executescript("DROP TABLE automation_keys; PRAGMA user_version=13;")
+            for table in ("joined_tings", "identity_tings", "participation", "agents"):
+                db.execute(f"DELETE FROM {table} WHERE agent_id=?", (old,))
+        self.start_server()
+        self.shell("echo test >/start")
+        run = self.terminal()
+        self.assertTrue(run["identity"].startswith("automation-res-"))
+        self.assertEqual(run["status"], "failed")
+        self.assertNotEqual(self.shell("cat /forbidden")["exit_code"], 0)
+        record = self.automation("enable", name="check", allow=["resource.write"])
+        self.assertTrue(record["iam"].startswith("iam-"))
+        self.shell("echo again >/start")
+        self.assertEqual(self.wait_runs(2)[0]["status"], "succeeded")

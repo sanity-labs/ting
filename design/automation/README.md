@@ -6,7 +6,7 @@ A change notice arrives. Someone needs to find every affected article, correct i
 
 The **automation** owns the work and has a stable IAM. Its **script** sets the procedure and chooses a model role for each job. A **Decision** answers a bounded question. A **custodian** carries out a mission with tools, files a report and ends. The next mission starts with fresh context. The project's lasting knowledge lives in ordinary Ting resources.
 
-Start with the [implementation plan](implementation.md) for sequencing, acceptance tests and review decisions. The first proposed deliverable is [model discovery](models.md#explore-with-ting-models).
+Start with the [implementation plan](implementation.md) for sequencing, acceptance tests and review decisions. See the [implementation notes](implementation-notes.md) for current behaviour, tradeoffs, tests and remaining work on the feature branch.
 
 ## Read and review separately
 
