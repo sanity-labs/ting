@@ -4,16 +4,17 @@ use super::*;
 use models::chat;
 use rig_agent::run::{
     AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome, PendingToolCall,
-    RunSpec, prepare_request,
+    RunSpec, TurnPolicy, prepare_request,
 };
 use rig_core::{
-    completion::Message,
+    completion::{CompletionRequest, CompletionResponse, Message, ToolDefinition},
+    message::ToolCall,
     tool::{ToolExecutionError, ToolOutput, ToolResult, feedback},
 };
 use vfs::Fs;
 
-fn agent_error(_: rig_agent::run::PromptError) -> Error {
-    invalid("Invalid custodian turn or checkpoint")
+pub(super) fn agent_error(_: rig_agent::run::PromptError) -> Error {
+    invalid("Invalid agent turn or checkpoint")
 }
 
 pub(super) fn start(system: String, mission: &str) -> Box<AgentRun> {
@@ -26,13 +27,150 @@ pub(super) fn start(system: String, mission: &str) -> Box<AgentRun> {
 
 // The first two messages are always the approved instructions and mission.
 // Compaction replaces only the tail and leaves Ting's receipts and guards intact.
-fn resume(mut messages: Vec<Message>) -> Result<Box<AgentRun>> {
+pub(super) fn resume(mut messages: Vec<Message>) -> Result<Box<AgentRun>> {
     let prompt = messages.pop().ok_or_else(unavailable)?;
     Ok(Box::new(
         AgentRun::new(prompt)
             .with_history(messages)
             .max_turns(usize::MAX),
     ))
+}
+
+pub(super) fn prepare(
+    ctx: &Context,
+    route: &Route,
+    call: &str,
+    history: &[Arc<Message>],
+    prompt: Message,
+    tools: Vec<Arc<ToolDefinition>>,
+) -> Result<(CompletionRequest, TurnPolicy, Option<memory::Plan>)> {
+    let prepared = prepare_request(
+        &RunSpec::new(),
+        &Default::default(),
+        prompt,
+        history,
+        tools,
+        None,
+        None,
+    )
+    .map_err(|_| invalid("Cannot prepare agent request"))?;
+    let plan = memory::plan(ctx, route, &prepared.request)?;
+    let req = match &plan {
+        Some(plan) => plan.request(route)?,
+        None => chat::cached(route, prepared.request, call),
+    };
+    Ok((req, prepared.policy, plan))
+}
+
+// Both foreground answers and durable custodians use Rig's turn pairing,
+// context compaction and usage accounting. Only custodians persist receipts.
+pub(super) fn accept(
+    ctx: &mut Context,
+    response: CompletionResponse,
+    policy: TurnPolicy,
+    plan: Option<memory::Plan>,
+    names: &[&str],
+) -> Result<(Option<String>, Vec<Value>)> {
+    ctx.turns += 1;
+    let usage = json!(response.usage);
+    if let Some(fields) = usage.as_object() {
+        for (k, v) in fields {
+            if let Some(count) = v.as_u64() {
+                let total = ctx.usage.entry(k.clone()).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+    let mut skipped = Vec::new();
+    if let Some(plan) = plan {
+        if let Some(messages) = plan.apply(&response)? {
+            ctx.agent = Some(resume(messages)?);
+            ctx.last_turn_tokens = None;
+            ctx.compacted += 1;
+        } else {
+            // Rig can reissue the pending step. Keep the more compact
+            // original transcript and reassess after the next model turn.
+            ctx.skip_compaction = true;
+        }
+    } else {
+        ctx.skip_compaction = false;
+        ctx.last_turn_tokens = response.usage.context_tokens().filter(|n| *n > 0);
+        let agent = ctx.agent.as_mut().ok_or_else(unavailable)?;
+        // Rig may already have answered calls cut off by the output limit.
+        let cut_off = response
+            .cut_off_calls()
+            .map(|c| {
+                output(
+                    json!(c.id.to_string()),
+                    feedback::output_limit_feedback(
+                        c.function.name.as_str(),
+                        &c.function.raw_arguments(),
+                    ),
+                    false,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut turn = ModelTurn::from_response(response, policy);
+        // The typed message preserves provider metadata. Do not persist raw HTTP payloads.
+        turn.raw = Value::Null;
+        let mut outcome = agent.model_response(turn).map_err(agent_error)?;
+        while let ModelTurnOutcome::NeedsResolution(bad) = outcome {
+            let why = feedback::unknown_tool_feedback(&bad.tool_name, names.iter().copied());
+            outcome = agent
+                .resolve_invalid_tool_call(InvalidToolCallAction::skip(why))
+                .map_err(agent_error)?;
+        }
+        match agent.next_step().map_err(agent_error)? {
+            AgentRunStep::Done(report) => {
+                let text = report.output();
+                return Ok((Some(text), skipped));
+            }
+            AgentRunStep::CallModel { prompt, .. } => {
+                // Rig already answered the entire batch (e.g. an unavailable tool).
+                for r in prompt.results() {
+                    let body = r
+                        .content
+                        .iter()
+                        .filter_map(|c| c.as_text())
+                        .collect::<String>();
+                    skipped.push(output(json!(r.call.to_string()), body, false));
+                }
+            }
+            AgentRunStep::CallTools { .. } => skipped = cut_off,
+        }
+        ctx.tools += skipped.len() as u64;
+    }
+    Ok((None, skipped))
+}
+
+// Validate against this mission's advertised schema. Both expose exec,
+// with different arguments and authority.
+pub(super) fn tool_input<'a>(
+    ticket: &'a PendingToolCall,
+    tools: &[Arc<ToolDefinition>],
+) -> Result<(Value, std::result::Result<&'a ToolCall, String>)> {
+    match ticket {
+        PendingToolCall::Malformed(c) => Ok((
+            json!(c.id().to_string()),
+            Err(feedback::invalid_arguments_feedback(
+                c.name().as_str(),
+                c.raw_arguments(),
+            )),
+        )),
+        PendingToolCall::Execute(c) => {
+            let def = tools
+                .iter()
+                .find(|d| &d.name == c.name())
+                .ok_or_else(unavailable)?;
+            let tool = c.tool_call();
+            let input = match feedback::arguments_refusal(&def.parameters, tool) {
+                Some(why) => Err(why),
+                None => Ok(tool),
+            };
+            Ok((json!(c.id().to_string()), input))
+        }
+        _ => Err(unavailable()),
+    }
 }
 
 pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
@@ -56,60 +194,28 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
     let (history, prompt) = match agent.next_step().map_err(agent_error)? {
         AgentRunStep::CallTools { calls } => {
             let call = calls.first().ok_or_else(unavailable)?;
-            let (id, script) = match call {
-                PendingToolCall::Malformed(c) => (
-                    c.id(),
-                    Err(feedback::invalid_arguments_feedback(
-                        c.name().as_str(),
-                        c.raw_arguments(),
-                    )),
-                ),
-                PendingToolCall::Execute(c) => {
-                    let request = c.tool_call();
-                    let script =
-                        match feedback::arguments_refusal(&chat::exec().parameters, request) {
-                            Some(message) => Err(message),
-                            None => Ok(request
-                                .function
-                                .arguments
-                                .get("script")
-                                .and_then(Value::as_str)
-                                .ok_or_else(unavailable)?),
-                        };
-                    (c.id(), script)
-                }
-                _ => return Err(unavailable()),
+            let (id, input) = tool_input(call, &[Arc::new(chat::exec())])?;
+            let script = match input {
+                Ok(tool) => Ok(tool.function.arguments["script"]
+                    .as_str()
+                    .ok_or_else(unavailable)?),
+                Err(why) => Err(why),
             };
-            return tool(
-                app,
-                ting,
-                job,
-                state,
-                Some(call.clone()),
-                json!(id.to_string()),
-                script,
-            );
+            return tool(app, ting, job, state, Some(call.clone()), id, script);
         }
         AgentRunStep::CallModel {
             history, prompt, ..
         } => (history, prompt),
         AgentRunStep::Done(_) => return Err(unavailable()),
     };
-    let prepared = prepare_request(
-        &RunSpec::new(),
-        &Default::default(),
-        (*prompt).clone(),
+    let (req, policy, plan) = prepare(
+        &state.context,
+        &state.route,
+        &state.call,
         &history,
+        (*prompt).clone(),
         vec![Arc::new(chat::exec())],
-        None,
-        None,
-    )
-    .map_err(|_| invalid("Cannot prepare custodian request"))?;
-    let plan = memory::plan(&state.context, &state.route, &prepared.request)?;
-    let req = match &plan {
-        Some(plan) => plan.request(&state.route)?,
-        None => chat::cached(&state.route, prepared.request, &state.call),
-    };
+    )?;
     let mut kind = if plan.is_some() {
         "compaction"
     } else {
@@ -127,87 +233,25 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         return Ok(());
     };
     let ctx = &mut state.context;
-    ctx.turns += 1;
-    let usage = json!(response.usage);
-    if let Some(fields) = usage.as_object() {
-        for (k, v) in fields {
-            if let Some(count) = v.as_u64() {
-                let total = ctx.usage.entry(k.clone()).or_default();
-                *total = total.saturating_add(count);
-            }
-        }
-    }
     let msg = chat::visible(&response);
-    let mut skipped = Vec::new();
-    if let Some(plan) = plan {
-        if let Some(messages) = plan.apply(&response)? {
-            ctx.agent = Some(resume(messages)?);
-            ctx.last_turn_tokens = None;
-            ctx.compacted += 1;
+    let usage = json!(response.usage);
+    let (report, skipped) = accept(ctx, response, policy, plan, &["exec"])?;
+    if ctx.skip_compaction {
+        kind = "compaction_skipped";
+    }
+    if let Some(text) = report {
+        if text.trim().is_empty() {
+            return Err(invalid("Expected a final custodian report"));
+        }
+        let status = if text.trim_start().starts_with("PARTIAL:") {
+            "partial"
+        } else if text.trim_start().starts_with("BLOCKED:") {
+            "blocked"
         } else {
-            // Rig can reissue the pending step. Keep the more compact
-            // original transcript and reassess after the next model turn.
-            kind = "compaction_skipped";
-            ctx.skip_compaction = true;
-        }
-    } else {
-        ctx.skip_compaction = false;
-        ctx.last_turn_tokens = response.usage.context_tokens().filter(|n| *n > 0);
-        let agent = ctx.agent.as_mut().ok_or_else(unavailable)?;
-        // Rig may already have answered calls cut off by the output limit.
-        let cut_off = response
-            .cut_off_calls()
-            .map(|c| {
-                output(
-                    json!(c.id.to_string()),
-                    feedback::output_limit_feedback(
-                        c.function.name.as_str(),
-                        &c.function.raw_arguments(),
-                    ),
-                    false,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut turn = ModelTurn::from_response(response, prepared.policy);
-        // The typed message preserves provider metadata. Do not persist raw HTTP payloads.
-        turn.raw = Value::Null;
-        let mut outcome = agent.model_response(turn).map_err(agent_error)?;
-        while let ModelTurnOutcome::NeedsResolution(bad) = outcome {
-            let why = feedback::unknown_tool_feedback(&bad.tool_name, ["exec"]);
-            outcome = agent
-                .resolve_invalid_tool_call(InvalidToolCallAction::skip(why))
-                .map_err(agent_error)?;
-        }
-        match agent.next_step().map_err(agent_error)? {
-            AgentRunStep::Done(report) => {
-                let text = report.output();
-                if text.trim().is_empty() {
-                    return Err(invalid("Expected a final custodian report"));
-                }
-                let status = if text.trim_start().starts_with("PARTIAL:") {
-                    "partial"
-                } else if text.trim_start().starts_with("BLOCKED:") {
-                    "blocked"
-                } else {
-                    "completed"
-                };
-                let result = json!({"status":status,"report":text,"usage":ctx.usage,"turns":ctx.turns,"tools":ctx.tools,"compactions":ctx.compacted});
-                return finish(app, ting, job, &state, result);
-            }
-            AgentRunStep::CallModel { prompt, .. } => {
-                // Rig already answered the entire batch (e.g. an unavailable tool).
-                for r in prompt.results() {
-                    let body = r
-                        .content
-                        .iter()
-                        .filter_map(|c| c.as_text())
-                        .collect::<String>();
-                    skipped.push(output(json!(r.call.to_string()), body, false));
-                }
-            }
-            AgentRunStep::CallTools { .. } => skipped = cut_off,
-        }
-        ctx.tools += skipped.len() as u64;
+            "completed"
+        };
+        let result = json!({"status":status,"report":text,"usage":ctx.usage,"turns":ctx.turns,"tools":ctx.tools,"compactions":ctx.compacted});
+        return finish(app, ting, job, &state, result);
     }
     app.workers.run(ting, |db| {
         let tx = db.transaction()?;
@@ -236,7 +280,7 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
     })
 }
 
-fn output(id: Value, body: String, ok: bool) -> Value {
+pub(super) fn output(id: Value, body: String, ok: bool) -> Value {
     json!({"role":"tool","tool_call_id":id,"content":body,"is_error":!ok})
 }
 
@@ -270,7 +314,7 @@ pub(super) fn answer(
 
 // Bound individual streams before serializing. A noisy stdout must not hide
 // stderr, the exit status or the reason a successful command rolled back.
-fn observation(mut result: Value, ok: bool) -> String {
+pub(super) fn observation(mut result: Value, ok: bool) -> String {
     if !ok {
         result["rolled_back"] = json!(true);
     }

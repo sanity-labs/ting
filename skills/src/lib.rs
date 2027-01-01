@@ -206,6 +206,7 @@ impl Topic {
     }
 }
 
+pub mod overview;
 pub mod resources;
 pub mod structure;
 pub mod workflow;

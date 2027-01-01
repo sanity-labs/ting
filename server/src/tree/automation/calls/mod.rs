@@ -4,6 +4,7 @@ use super::*;
 use models::Route;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+pub(in crate::tree) mod answer;
 pub(in crate::tree) mod decision;
 mod memory;
 mod mission;

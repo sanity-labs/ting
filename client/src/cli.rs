@@ -236,6 +236,24 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Ask a read-only agent to investigate this ting and return a report
+    #[command(
+        after_help = "Uses a tool-capable role in /.config/models.toml. See ting skill models. The prompt and tool results go to the configured model."
+    )]
+    Answer {
+        /// Select a ting by slug or ID (defaults to TING_IN or your sole join)
+        #[arg(long = "in")]
+        ting: Option<String>,
+        /// Prompt for the agent. Omit to read stdin
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Tool-capable model role
+        #[arg(long, default_value = "answer")]
+        role: String,
+        /// Advisory time budget, e.g. 45s or 2m. Allows 15s to finish
+        #[arg(long, default_value = "60s")]
+        time: String,
+    },
     /// Explore providers, available models and role preferences. See ting skill models
     Models(crate::models::Options),
     /// Inspect, operate and debug event-driven Monty handlers

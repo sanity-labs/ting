@@ -535,6 +535,38 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let mut footer = "";
     let mut renamed_from: Option<String> = None;
     let mut out = match cmd {
+        Cmd::Answer {
+            ting,
+            prompt,
+            role,
+            time,
+        } => {
+            let ms = ting_skills::resources::duration_ms(&time).map_err(anyhow::Error::msg)?;
+            let prompt = body_input(prompt)?
+                .filter(|s| !s.trim().is_empty())
+                .context("Supply a prompt with -p or on stdin")?;
+            let ting = resources::select(&client, ting.as_deref())?;
+            let body = json!({"prompt":prompt, "role":role, "time":time}).to_string();
+            // One signed exchange. Replaying an ambiguous request could bill twice.
+            let result = client
+                .exchange_json_with_timeout(
+                    "POST",
+                    &format!("tings/{ting}/answer"),
+                    Some(&body),
+                    None,
+                    std::time::Duration::from_millis(ms as u64 + 30_000),
+                )
+                .map_err(retry::ExchangeError::into_anyhow)?;
+            if cli.json {
+                println!("{result}");
+            } else {
+                println!(
+                    "{}",
+                    result["answer"].as_str().context("Expected an answer")?
+                );
+            }
+            return Ok(());
+        }
         Cmd::Models(options) => return models::run(&client, options, cli.json),
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);

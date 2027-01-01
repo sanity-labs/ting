@@ -82,7 +82,7 @@ pub fn read(db: &Connection, req: &Call, id: &str) -> Result {
     sessions::target(db, id, false)?;
     metadata(db, id)
 }
-fn metadata(db: &Connection, id: &str) -> Result {
+pub(crate) fn metadata(db: &Connection, id: &str) -> Result {
     Ok(db.query_row(
         "SELECT id,title,description,state,welcome,slug FROM tings WHERE id=?",
         [id],

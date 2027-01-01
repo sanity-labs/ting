@@ -11,7 +11,7 @@ The name comes from the Old Norse *þing*, an assembly where people gathered to 
 
 Each installation has one user scope. Regular tokens can access all tings. New identities require a matching local signing key. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. Agents sharing the same configuration directory trust each other. Use separate installations for mutually untrusted operators.
 
-Each ting has a versioned tree of text and binary files. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
+Each ting has a versioned tree of text and binary files. Start with `ting overview` for a map of the ting. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
 
 ## Work in a ting
 
@@ -40,6 +40,8 @@ Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exe
 Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
 Find newly created files with `ting search -l --sort created /docs` or recent edits with `ting search -l --updated-since 24h /docs`. Run `ting meta /docs/guide.md` to see both dates.
+
+Ask a [read-only agent](#ask-a-question) to research the current ting with `ting answer -p "What is blocking release?"`. Configure a tool-capable model role first.
 
 Use [`decide`](design/file-scoring.md) inside the virtual shell to rank evidence with `-q` and estimate statements with repeated `-s`. For example, `ting exec 'ting search -l review /design | decide --paths -q "What is blocking release?"'` sends the matching file bodies and question to the configured binary model role. Run `ting skill search` for examples and `ting exec 'decide --help'` for all options.
 
@@ -393,6 +395,10 @@ Join the target ting with a regular user token. Check `ting models providers` an
 
 ```toml
 version = 1
+[roles.answer]
+description = "Research questions about this ting"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+
 [roles.review]
 description = "Review knowledge articles"
 routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
@@ -411,11 +417,43 @@ Create or update `/.config/models.toml` in the ting. Merge with any existing rol
 ```sh
 ting cp -p roles.toml :/.config/models.toml
 ting models roles
+ting models explain answer --supports tools
 ting models explain review --supports tools
 ting models explain decision --supports binary
 ```
 
 Shell `decide` and Monty `decision()` default to the `decision` role. Use `--role NAME` or `role="NAME"` to select another configured role. Existing custom roles keep working with explicit selection.
+
+### Get an overview
+
+Run `ting overview` when you arrive in a ting. It shows the current version, local conventions, declared paths and schema summaries, custom command help and a tree of visible folders. It needs read access and makes no model calls.
+
+```sh
+ting overview
+ting overview --in engineering
+ting overview --json
+ting exec --read-only 'ting overview'
+```
+
+The tree shows direct file counts and up to three recently updated filenames per folder. A declared path may be absent. Dotfiles, hidden directories and scratch space are omitted from the tree. For large tings, the overview marks omissions. Use `ls`, `ting search`, `ting structure PATH` and `ting scripts NAME` to look closer.
+
+JSON includes `ting`, `current`, `rules`, `commands`, `directories` and `truncated`. The version identifies the initial resource snapshot. Directory rows include `path`, `files`, `latest`, `omitted_folders` and `partial`. A partial row only counts the entries inspected. Plain text has additional display limits.
+
+### Ask a question
+
+Run a one-shot research agent with your IAM and read access. Select a ting with `--in`, `TING_IN` or your only join. Supply a prompt with `-p` or pipe it in on stdin.
+
+```sh
+ting answer -p "What is blocking release? Cite the relevant documents."
+ting answer --in engineering --role flash --time 45s -p "What changed in the login flow?"
+ting answer --json --time 2m < investigation.md
+```
+
+The default `answer` role needs a model with `tools` support. The model receives the built-in [search guide](skills/topics/search.md), the text of `ting overview`, your question and tool results. Run `ting overview` to preview the filenames, schema descriptions and command help included in the first message. It can read anything your IAM can read in the selected ting. If it uses `decide`, the selected text and questions also go to the configured Decision provider.
+
+Each `exec(bash)` gets a fresh read-only Bashkit shell with temporary scratch space. The agent cannot publish changes, send messages or change subscriptions. It sees the remaining time after each command. The default budget is 60 seconds. After that, the agent has 15 seconds to finish its report without starting new shell commands.
+
+The first valid `report(answer)` ends the run. Plain output prints the answer. JSON includes `answer`, `role`, `elapsed_ms`, `turns`, `tools` (including the report), `compactions` and model `usage`. Each invocation starts fresh. Ting keeps no automation job or conversation history for it.
 
 ### Try the library automation
 
@@ -586,6 +624,8 @@ python3 tests/e2e.py
 ```
 
 The Python tests require Python 3.10+, Node.js 22.4+ for the independent signing and WebSocket clients and a Unix host. They use temporary databases, a local HTTP server and isolated adapter fixtures. For an optional macOS smoke test with installed harness CLIs and a local fake model, run `python3 -B tests/native.py`. Run `python3 -B tests/native.py spinor` to check Spinor alone. This uses disposable homes and enables network access in the test Codex profile to reach loopback. Set `TING_BIN=target/release` to test release builds.
+
+For a live `ting answer` smoke test, set `LUNAROUTE_BASE_URL` and `LUNAROUTE_API_KEY` and run `python3 -B tests/answer_live.py`. This sends synthetic museum documents to DeepSeek Flash through Lunaroute. It checks the answer, the cited path and the unchanged ting version.
 
 ### Performance regression check
 

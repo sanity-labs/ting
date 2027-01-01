@@ -1,6 +1,7 @@
 # Discover and use a ting’s structure
 
-Run `ting structure` when you arrive. It groups named types by purpose,
+Start with `ting overview` for the folder tree and schema summaries.
+Run `ting structure` to group named types by purpose,
 locations and starting templates. `ting structure /` shows the top level,
 including entries defined inline. Select a joined ting with `--in t-12345`
 on the host, `TING_IN` or your sole join. Inside `ting exec` the ting is fixed.

@@ -3,6 +3,27 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub fn duration_ms(input: &str) -> Result<i64, &'static str> {
+    let err = || "Expected a positive duration such as 30m, 2h or 7d";
+    let (suffix, n) = input
+        .chars()
+        .next_back()
+        .map(|c| (c, &input[..input.len() - c.len_utf8()]))
+        .ok_or_else(err)?;
+    let unit = match suffix {
+        's' => 1000,
+        'm' => 60000,
+        'h' => 3600000,
+        'd' => 86400000,
+        _ => return Err(err()),
+    };
+    n.parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(err)
+}
+
 #[derive(Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchSort {
@@ -98,6 +119,8 @@ pub enum History {
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Show this ting's structure, local commands and a compact tree of recent files
+    Overview {},
     /// List custom commands or read one command's documentation
     Scripts {
         /// Command name for full documentation
@@ -207,7 +230,7 @@ impl Action {
                     .map(String::as_str)
             }),
             Self::Workflow { query } => query.target(),
-            Self::Scripts { .. } => None,
+            Self::Overview {} | Self::Scripts { .. } => None,
             Self::Flag { target, .. } => Some(target),
             Self::Meta { target, .. } | Self::Archive { target } | Self::Restore { target, .. } => {
                 Some(target)
@@ -432,6 +455,9 @@ pub fn file_paths(v: &Value) -> String {
 }
 
 pub fn render(v: &Value) -> String {
+    if v["directories"].is_array() {
+        return crate::overview::render(v);
+    }
     if is_meta(v) {
         return meta(v);
     }

@@ -18,6 +18,10 @@ Save this as `/.config/models.toml` in the ting. Use exact visible provider and 
 
 ```toml
 version = 1
+[roles.answer]
+description = "Research questions about this ting"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+
 [roles.review]
 description = "Review knowledge articles"
 routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
@@ -29,10 +33,13 @@ routes = [{ provider = "gateway", model = "djev" }]
 
 ```sh
 ting models roles
+ting models explain answer --supports tools
 ting models explain review --supports tools
 ting models explain decision --supports binary,choice
 ```
 
 Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after editing a referenced role in the ting. Host settings preserve approvals.
+
+Use `ting answer -p "What changed this week?"` for read-only research. The default `answer` role needs `tools`. Choose another with `--role NAME`. Your prompt and shell results go to the selected model. If the agent uses `decide`, selected evidence also goes to the Decision provider.
 
 Shell `decide` and Monty `decision()` default to the `decision` role. Override it with `--role NAME` or `role="NAME"`. Selection stays within that role. A custodian still needs an explicit tool-capable role. See `ting skill decisions` and `ting skill search`.

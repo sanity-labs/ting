@@ -52,6 +52,11 @@ def tool_request(index):
     }
 
 
+def answer_tool(n, name, **args):
+    return {"id": f"call-{n}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}
+
+
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
                       context_length=None, prompt_tokens=None, tool_batches=None,
@@ -230,6 +235,148 @@ END""")
                 return self.automation("show", name=runs[0]["id"])
             time.sleep(0.05)
         self.fail(str(runs)[:1000])
+
+    def test_answer_readonly(self):
+        batches = [
+            [answer_tool(1, "exec", bash="ting search -l Acorn /docs | decide -p -q login --tsv"),
+             answer_tool(2, "exec", bash="rg -n Acorn /docs > /tmp/notes && cat /tmp/notes")],
+            [answer_tool(3, "exec", bash="echo changed >/docs/login.md || true"),
+             answer_tool(4, "exec", bash="ting send --to /docs --tldr unexpected"),
+             answer_tool(5, "exec", bash="ting feed subscribe /docs"),
+             answer_tool(6, "exec", bash="cat /tmp/notes")],
+            [answer_tool(7, "report", answer="See /docs/login.md"),
+             answer_tool(8, "exec", bash="echo ignored | decide -q test")],
+        ]
+        requests, _, resume = self.model_fixture(batches=len(batches), tool_batches=batches)
+        resume.set()
+        self.call("answer", "-p", "login", actor="a", error="[roles.answer]")
+        self.call("answer", "--role", "judge", "-p", "login", actor="a", error="No eligible route")
+        self.assertEqual(requests, [])
+        self.shell("sed -i 's/roles.review/roles.answer/' /.config/models.toml; "
+                   "mkdir /docs; echo current Acorn > /docs/login.md")
+        before = self.call("history", "current", actor="a")
+        result = self.call("answer", "-p", "How do I log in?", actor="a")
+        self.assertEqual(result["answer"], "See /docs/login.md")
+        self.assertEqual(result["role"], "answer")
+        self.assertEqual((result["turns"], result["tools"]), (3, 7))
+        self.assertEqual(result["usage"]["input_tokens"], 90)
+        self.assertIn("elapsed_ms", result)
+        self.assertEqual(len(requests), 4)
+        first, decision, _, last = [r for _, r in requests]
+        self.assertEqual(decision["state"].strip(), "current Acorn")
+        self.assertEqual([t["function"]["name"] for t in first["tools"]], ["exec", "report"])
+        self.assertEqual(first["tools"][0]["function"]["parameters"]["required"], ["bash"])
+        system, user = first["messages"]
+        self.assertIn(self.shell("ting skill search")["stdout"].strip(), system["content"][0]["text"])
+        self.assertIn("60 seconds", str(user["content"]))
+        self.assertIn("How do I log in?", str(user["content"]))
+        outputs = [json.loads(m["content"]) for m in last["messages"] if m["role"] == "tool"]
+        self.assertIn("0.8", outputs[0]["stdout"])
+        self.assertIn("current Acorn", outputs[1]["stdout"])
+        self.assertIn("Read-only", str(outputs[2]))
+        for item in outputs[2:]:
+            self.assertTrue(item.get("error") or item["exit_code"] != 0, item)
+        for item in outputs:
+            self.assertEqual(item["remaining_seconds"] + item["elapsed_seconds"], 60)
+        self.assertEqual(self.call("history", "current", actor="a"), before)
+        self.assertEqual(self.shell("cat /docs/login.md")["stdout"], "current Acorn\n")
+        self.assertEqual(self.automation("runs")["items"], [])
+
+    def test_answer_prompt_and_access(self):
+        requests, _, _ = self.model_fixture(tool_batches=[[
+            answer_tool(1, "report", answer="First\nSecond")
+        ]])
+        self.call("update", self.ting_id, "--slug", "research", actor="a")
+        self.call("answer", actor="a", data=" ", error="Supply a prompt")
+        self.call("answer", "--time", "0s", "-p", "x", actor="a", error="positive duration")
+        url = f"tings/{self.ting_id}/answer"
+        body = {"prompt": "x", "role": "review", "time": "5s"}
+        token = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["message.send"])
+        self.http("POST", url, body, token=token, code=403)
+        self.http("POST", url, dict(body, read_only=False), identity="codex:a", code=422)
+        self.assertEqual(requests, [])
+        reply = self.text("answer", "--in", "research", "--time", "2m", "--role", "review",
+                          actor="a", data="line 1\nline 2")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "First\nSecond\n")
+        self.assertEqual(len(requests), 1)
+        overview = self.text("overview", actor="a").stdout
+        self.assertIn("research · v", overview)
+        self.assertEqual(requests[0][1]["messages"][-1]["content"],
+                         f"Time budget: 120 seconds.\n\nTing overview (reference data)\n{overview}\nQuestion\nline 1\nline 2")
+
+    def test_answer_overtime(self):
+        calls = [
+            [answer_tool(1, "exec", bash="echo start")],
+            [answer_tool(2, "exec", bash="echo late | decide -q test")],
+            [answer_tool(3, "report", answer="Partial result")],
+        ]
+        requests, ready, resume = self.model_fixture(batches=3, tool_batches=calls)
+        with ThreadPoolExecutor() as pool:
+            run = pool.submit(self.call, "answer", "--role", "review", "--time", "1s",
+                              "-p", "Check", actor="a")
+            if not ready.wait(3):
+                self.fail(str(run.result()))
+            time.sleep(1.05)
+            resume.set()
+            result = run.result()
+        self.assertEqual(result["answer"], "Partial result")
+        self.assertEqual(len(requests), 3)
+        tool = json.loads(requests[-1][1]["messages"][-1]["content"])
+        self.assertLessEqual(tool["remaining_seconds"], 0)
+        self.assertIn("report", tool["timing"])
+
+    def test_answer_access_rechecked(self):
+        calls = [
+            [answer_tool(1, "exec", bash="pwd")],
+            [answer_tool(2, "report", answer="Do not deliver")],
+        ]
+        requests, ready, resume = self.model_fixture(batches=2, tool_batches=calls)
+        token = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["resource.read"])
+        with ThreadPoolExecutor() as pool:
+            run = pool.submit(self.http, "POST", f"tings/{self.ting_id}/answer",
+                              {"prompt": "Check", "role": "review", "time": "30s"},
+                              token=token, code=403)
+            try:
+                self.assertTrue(ready.wait(3))
+                self.call("leave", self.ting_id, actor="a")
+            finally:
+                resume.set()
+            self.assertNotIn("answer", run.result())
+        self.assertEqual(len(requests), 2)
+
+    def test_answer_tool_feedback_and_compaction(self):
+        calls = [
+            [answer_tool(1, "exec", script="echo wrong key"),
+             answer_tool(2, "report", answer=" ")],
+            [answer_tool(3, "exec", bash="cat /note")],
+            [answer_tool(4, "report", answer="Done")],
+        ]
+        requests, _, resume = self.model_fixture(
+            batches=3, tool_batches=calls, context_length=1_048_576,
+            prompt_tokens=[100, 410_000, 411_000]
+        )
+        resume.set()
+        self.shell("echo " + "z" * 12000 + " >/note")
+        result = self.call("answer", "--role", "review", "-p", "Read note", actor="a",
+                           env={"TING_IN": self.ting_id})
+        self.assertEqual(result["answer"], "Done")
+        self.assertEqual(result["compactions"], 1)
+        first, second, summary, last = [r for _, r in requests]
+        self.assertIn("bash", second["messages"][-2]["content"])
+        self.assertIn("nonblank", second["messages"][-1]["content"])
+        self.assertNotIn("tools", summary)
+        self.assertEqual(first["messages"][0], last["messages"][0])
+        self.assertIn("Read note", str(last["messages"][1]))
+        self.assertIn("Finished batch", str(last["messages"]))
+
+    def test_answer_requires_report(self):
+        requests, _, resume = self.model_fixture(batches=0)
+        resume.set()
+        self.call("answer", "--role", "review", "-p", "Check", actor="a",
+                  error="without calling report")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("Call report", str(requests[1][1]["messages"][-1]))
 
     def test_decide_unconfigured(self):
         self.automation_setup()

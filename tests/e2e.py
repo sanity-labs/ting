@@ -489,6 +489,101 @@ parameters:
         self.call("cp", "-r", str(folder), ":/.config/", actor="a")
         return lambda *args, **kw: self.call(*args, actor="a", **kw)
 
+    def test_overview(self):
+        self.call("join", self.ting_id, actor="a")
+        empty = self.text("overview", actor="a")
+        self.assertIn(self.ting_id, empty.stdout)
+        self.assertIn("No declared structure", empty.stdout)
+        self.assertIn("/  empty", empty.stdout)
+        self.call("update", self.ting_id, "--slug", "review", "--description", "Shared research",
+                  "--welcome", "Start with the guide", actor="a")
+        self.shell("""set -e
+mkdir -p /plans /empty /.secret /.config/scripts/bin
+echo secret > /.secret/private
+echo old > /plans/old.md
+cat > /.config/scripts/bin/issues <<'EOF'
+# List issues
+#
+# issues inbox [project]    Show suggested work
+echo BODY
+EOF""")
+        self.shell("echo X >/plans/a; echo Y >/plans/b; echo Z >'/plans/c d'")
+        before = self.call("history", "current", actor="a")
+        out = self.call("overview", "--in", "review", actor="a")
+        self.assertEqual((out["ting"], out["current"]), (self.ting_id, before["current"]))
+        self.assertIsNone(out["rules"])
+        self.assertFalse(out["truncated"])
+        self.assertEqual(out["commands"][0]["command"], "issues")
+        plans = next(d for d in out["directories"] if d["path"] == "/plans")
+        self.assertEqual(plans["files"], 4)
+        self.assertEqual(plans["latest"], ["a", "b", "c d"])
+        self.assertEqual(json.loads(self.shell("ting --json overview", read_only=True)["stdout"]), out)
+        text = self.text("overview", actor="a", env={"TING_IN": "review"}).stdout
+        self.assertEqual(self.shell("ting overview", read_only=True)["stdout"], text)
+        for s in ["review · v", "Shared research", "Start with the guide", "issues inbox",
+                  "plans/  4", "empty/  empty", "… +1"]:
+            self.assertIn(s, text)
+        for s in [".secret", "private", "old.md", "BODY", ".config", "tmp/"]:
+            self.assertNotIn(s, text)
+        self.assertEqual(self.call("history", "current", actor="a"), before)
+        token = self.restrict(identity="codex:a", tings=[self.ting_id], actions=["message.send"])
+        self.http("POST", f"tings/{self.ting_id}/resources", {"op":"overview"}, token=token, code=403)
+        staged = self.shell("mv /plans /new; rm -r /empty; ting overview")
+        self.assertIn("new/  4", staged["stdout"])
+        self.assertNotIn("plans/", staged["stdout"])
+        self.assertNotIn("empty/", staged["stdout"])
+
+    def test_overview_rules(self):
+        run = self.structured()
+        out = run("overview")
+        self.assertNotIn("unbound", json.dumps(out))
+        rows = out["rules"]["entries"]
+        self.assertIn("<knowledge>/{slug}/", [p for r in rows for p in r["paths"]])
+        text = self.text("overview", actor="a").stdout
+        for s in ["/projects/{slug}/", "<issue>/issue.md", "status open | closed", "required"]:
+            self.assertIn(s, text)
+        self.assertIn("/  empty", text)
+        self.assertNotIn("template", text)
+        self.assertEqual(out, run("overview"))
+
+    def test_overview_shared_type_and_overrides(self):
+        self.call("join", self.ting_id, actor="a")
+        self.shell("""set -e
+mkdir -p /.config/structure /alpha /beta
+cat > /.config/structure/root.yaml <<'EOF'
+$usage: Check workflow state.
+alpha/: {$use: project}
+beta/: {$use: project}
+archive/: {$use: project, $purpose: Previous projects}
+EOF
+cat > /.config/structure/project.yaml <<'EOF'
+$purpose: Current project
+issue.md: {$format: markdown, $workflows: [task]}
+EOF""")
+        out = self.call("overview", actor="a")
+        rules = out["rules"]["entries"]
+        self.assertEqual([r["paths"] for r in rules if r["type"] == "project"],
+                         [["/alpha/", "/beta/"], ["/archive/"]])
+        self.assertEqual([r["purpose"] for r in rules[:2]], ["Current project", "Previous projects"])
+        self.assertEqual(rules[2]["workflows"], ["task"])
+        text = self.text("overview", actor="a").stdout
+        self.assertEqual(text.count("<project>/issue.md"), 1)
+        self.assertIn("Check workflow state.", text)
+        self.assertNotIn("archive", text.split("Visible tree")[-1])
+
+    def test_overview_limits(self):
+        self.call("join", self.ting_id, actor="a")
+        self.shell("mkdir -p /a/b/c/d; echo test >/a/b/c/d/hidden")
+        out = self.call("overview", actor="a")
+        self.assertTrue(out["truncated"])
+        self.assertEqual(out["directories"][-1]["omitted_folders"], 1)
+        self.assertNotIn("hidden", json.dumps(out))
+        self.shell("mkdir " + " ".join(f"/project-{i:03}" for i in range(100)))
+        out = self.call("overview", actor="a")
+        self.assertEqual(len(out["directories"]), 40)
+        self.assertEqual(out["directories"][0]["omitted_folders"], 62)
+        self.assertTrue(out["truncated"])
+
     def test_structure_guides(self):
         """Run embedded authoring examples in a disposable ting, never a host shell."""
         import re

@@ -954,9 +954,10 @@ impl ReplayClass {
 pub fn resource_action_replay(op: &ting_skills::resources::Action) -> ReplayClass {
     use ting_skills::{resources::Action, structure::Query as StructureQuery, workflow::Workflow};
     match op {
-        Action::Scripts { .. } | Action::Search(_) | Action::History { .. } => {
-            ReplayClass::SafeRead
-        }
+        Action::Overview {}
+        | Action::Scripts { .. }
+        | Action::Search(_)
+        | Action::History { .. } => ReplayClass::SafeRead,
         Action::Meta { set, owner, .. } => {
             if set.is_empty() && owner.is_none() {
                 ReplayClass::SafeRead
@@ -2137,6 +2138,7 @@ mod tests {
 
         // Resource Actions
         let resource_cases: Vec<(Action, ReplayClass)> = vec![
+            (Action::Overview {}, ReplayClass::SafeRead),
             (Action::Scripts { command: None }, ReplayClass::SafeRead),
             (Action::Search(Box::default()), ReplayClass::SafeRead),
             (

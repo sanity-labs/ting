@@ -377,7 +377,11 @@ pub(super) fn destinations<'a>(db: &Connection, names: impl Iterator<Item = &'a 
 }
 
 fn unknown_role(role: &str) -> Error {
-    if role == decide::DEFAULT_ROLE {
+    if role == "answer" {
+        invalid(
+            "No answer model configured. Configure [roles.answer] in /.config/models.toml or use --role. See ting skill models.",
+        )
+    } else if role == decide::DEFAULT_ROLE {
         invalid(
             "No decision model is currently configured for this ting. Configure [roles.decision] in /.config/models.toml. See ting skill models.",
         )

@@ -199,7 +199,7 @@ pub(crate) async fn turn(
             }
         }
         _ => {
-            return Err(invalid("The model protocol does not support custodian tools").into());
+            return Err(invalid("The model protocol does not support agent tools").into());
         }
     };
     let response = model
@@ -212,7 +212,7 @@ pub(crate) async fn turn(
         _ => false,
     };
     if !complete || response.error.is_some() || response.aborted.is_some() {
-        return Err(provider_error("Incomplete or refused custodian turn").into());
+        return Err(provider_error("Incomplete or refused model turn").into());
     }
     Ok(response)
 }

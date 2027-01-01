@@ -68,6 +68,11 @@ Use `ting skill send` for the same text.
 For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 `Idempotency-Key` on mutations and inspect `commit` on success.
 
+- `answer` accepts `{"prompt":"What changed?","role":"answer","time":"60s"}`.
+  Requires `resource.read` and a tool-capable role. Returns `answer`, `role`,
+  `elapsed_ms`, `turns`, `tools`, `compactions` and `usage`. Allow 15 seconds
+  beyond the budget for reporting. A timeout returns HTTP 504. Each POST
+  starts fresh and may incur model charges.
 - `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
   `stdout` and `stderr`. A tree edit conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or
@@ -76,6 +81,9 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   milliseconds. Search accepts `created_since` and `updated_since` durations
   such as `7d`. Sort by `created` or `updated` for newest first, with
   `"reverse":true` for oldest first. See `ting skill search` for defaults.
+- For the same map used by `answer`, POST `{"op":"overview"}` to `resources`.
+  It requires `resource.read` and returns the current version, rules, local
+  command help and visible directory summaries without calling a model.
 - For the structure catalog, POST `{"op":"structure"}` to `resources`. Add
   `"target":"/docs"` to inspect a path or `"query":{"kind":"validate"}` to
   check the tree. In a structured ting, the target’s `workflows` array
