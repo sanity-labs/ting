@@ -53,10 +53,14 @@ Rollback means stopping the new daemon and restoring the matched pre-upgrade cop
 
 The release automation benchmark passed with 1.76× parallel speedup, an 880 ms overlap and a 3 ms quick handler during a 781 ms calculation. Busy p95 was 2.57 ms for metadata, 4.14 ms for writes and 3.68 ms for status.
 
-The [delivery benchmark](../../research/load-optimized.md) ran on the same Apple M4 with Node 26.14.0 and no other project builds or tests. Unrelated workloads left 0–2% CPU idle. Each revision had three runs of `node tests/benchmark.mjs`. Each run verified 14,500 deliveries. Both missed the reference timing thresholds. These figures cannot establish an idle-host pass or a speed improvement. Repeat on an idle host before merge.
+The [delivery benchmark](../../research/load-optimized.md) ran on an Apple M4 with Node 26.14.0 and no other project builds or tests. Each row gives the median of three runs of `node tests/benchmark.mjs`. Each run verified all 14,500 deliveries.
 
-| Revision | Median workload | Median push p95 | Total HTTP 503s |
+| Revision and CPU idle before the run | Median workload | Median push p95 | Total HTTP 503s |
 | --- | ---: | ---: | ---: |
-| Feature `cea13a4` | 25.97 s | 246.47 ms | 0 |
-| Base `2f8ff41` | 27.26 s | 270.72 ms | 0 |
+| Feature `ee93845`, 76–78% idle | 11.13 s | 70.46 ms | 0 |
+| Base `2f8ff41`, 80–83% idle | 10.90 s | 69.47 ms | 0 |
 | Repository limits | 10.65 s | 63.45 ms | 0 |
+
+**Both revisions missed both timing limits.** The feature medians exceeded the base by 0.23 s and 0.99 ms. The ranges across runs overlap for both metrics. The performance check remains open before merge.
+
+Earlier measurements under CPU contention show why the comparison was repeated. With 0–2% CPU idle, feature `cea13a4` took 25.97 s with 246.47 ms push p95 and base `2f8ff41` took 27.26 s with 270.72 ms push p95. An intermediate feature run with 61–68% idle took 11.43 s with 75.36 ms push p95. All three sets recorded zero HTTP 503s.
