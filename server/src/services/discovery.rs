@@ -4,16 +4,23 @@
 
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use ring::hmac;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use subtle::ConstantTimeEq;
 use ting_services::{
     CommandRef, HelpCommandResponse, ListCommandItem, ListCommandsResponse, is_valid_iam_id,
     is_valid_name,
 };
 
-const CURSOR_TAG_LEN: usize = 16;
+/// Fixed plaintext buffer size: 1 length byte + up to 47 payload bytes (max valid
+/// `{iam}/{cmd}` is 9 + 1 + 32 = 42 bytes), zero-padded so neither content nor
+/// length of any scanned IAM or command leaks through the continuation token.
+const CURSOR_PLAINTEXT_LEN: usize = 48;
+const CURSOR_NONCE_LEN: usize = aead::NONCE_LEN; // 12
+const CURSOR_TAG_LEN: usize = 16; // ChaCha20-Poly1305 tag
+const CURSOR_RAW_LEN: usize = CURSOR_NONCE_LEN + CURSOR_PLAINTEXT_LEN + CURSOR_TAG_LEN; // 76
+/// Exact URL-safe unpadded base64 length of `CURSOR_RAW_LEN` (76 bytes -> 102 chars).
+const ENCODED_CURSOR_LEN: usize = (CURSOR_RAW_LEN * 4).div_ceil(3);
 const ENVELOPE_OVERHEAD: usize = r#"{"commands":[],"next":}"#.len();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,19 +35,16 @@ fn cursor_filters(req: &api::Call) -> BTreeMap<String, String> {
     filters
 }
 
-fn cursor_mac(
-    key: &[u8; 32],
-    ting_id: &str,
-    caller: &str,
-    filters: &BTreeMap<String, String>,
-    payload: &str,
-) -> [u8; CURSOR_TAG_LEN] {
-    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let input = json!([ting_id, caller, filters, payload]).to_string();
-    let tag = hmac::sign(&k, input.as_bytes());
-    let mut out = [0u8; CURSOR_TAG_LEN];
-    out.copy_from_slice(&tag.as_ref()[..CURSOR_TAG_LEN]);
-    out
+fn cursor_aad(ting_id: &str, caller: &str, filters: &BTreeMap<String, String>) -> Vec<u8> {
+    json!(["ting.service.cursor.v1", ting_id, caller, filters])
+        .to_string()
+        .into_bytes()
+}
+
+fn cursor_aead_key(key: &[u8; 32]) -> Result<LessSafeKey> {
+    UnboundKey::new(&aead::CHACHA20_POLY1305, key)
+        .map(LessSafeKey::new)
+        .map_err(|_| unavailable())
 }
 
 fn encode_cursor(
@@ -50,16 +54,38 @@ fn encode_cursor(
     filters: &BTreeMap<String, String>,
     iam: &str,
     command: Option<&str>,
-) -> String {
+) -> Result<String> {
     let payload = match command {
         Some(cmd) => format!("{iam}/{cmd}"),
         None => iam.to_owned(),
     };
-    let tag = cursor_mac(key, ting_id, caller, filters, &payload);
-    let mut raw = Vec::with_capacity(payload.len() + CURSOR_TAG_LEN);
-    raw.extend_from_slice(payload.as_bytes());
-    raw.extend_from_slice(&tag);
-    B64.encode(raw)
+    let payload_bytes = payload.as_bytes();
+    if payload_bytes.len() >= CURSOR_PLAINTEXT_LEN {
+        return Err(unavailable());
+    }
+    let mut buf = Vec::with_capacity(CURSOR_PLAINTEXT_LEN + CURSOR_TAG_LEN);
+    buf.push(payload_bytes.len() as u8);
+    buf.extend_from_slice(payload_bytes);
+    buf.resize(CURSOR_PLAINTEXT_LEN, 0);
+
+    let nonce_bytes: [u8; CURSOR_NONCE_LEN] = OsRng.r#gen();
+    let aad = cursor_aad(ting_id, caller, filters);
+    let aead_key = cursor_aead_key(key)?;
+    aead_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&aad),
+            &mut buf,
+        )
+        .map_err(|_| unavailable())?;
+
+    let mut raw = Vec::with_capacity(CURSOR_RAW_LEN);
+    raw.extend_from_slice(&nonce_bytes);
+    raw.extend_from_slice(&buf);
+    debug_assert_eq!(raw.len(), CURSOR_RAW_LEN);
+    let encoded = B64.encode(raw);
+    debug_assert_eq!(encoded.len(), ENCODED_CURSOR_LEN);
+    Ok(encoded)
 }
 
 fn decode_cursor(
@@ -69,18 +95,40 @@ fn decode_cursor(
     filters: &BTreeMap<String, String>,
     raw_cursor: &str,
 ) -> Result<CursorPos> {
+    if raw_cursor.len() != ENCODED_CURSOR_LEN {
+        return Err(invalid("Invalid cursor"));
+    }
     let bytes = B64
         .decode(raw_cursor)
         .map_err(|_| invalid("Invalid cursor"))?;
-    if bytes.len() <= CURSOR_TAG_LEN || bytes.len() > 64 {
+    if bytes.len() != CURSOR_RAW_LEN {
         return Err(invalid("Invalid cursor"));
     }
-    let (payload_bytes, tag) = bytes.split_at(bytes.len() - CURSOR_TAG_LEN);
-    let payload = std::str::from_utf8(payload_bytes).map_err(|_| invalid("Invalid cursor"))?;
-    let expected = cursor_mac(key, ting_id, caller, filters, payload);
-    if !bool::from(tag.ct_eq(&expected)) {
-        return Err(invalid("Stale or mismatched cursor"));
+    let nonce_bytes: [u8; CURSOR_NONCE_LEN] = bytes[..CURSOR_NONCE_LEN]
+        .try_into()
+        .map_err(|_| invalid("Invalid cursor"))?;
+    let mut ciphertext = bytes[CURSOR_NONCE_LEN..].to_vec();
+    let aad = cursor_aad(ting_id, caller, filters);
+    let aead_key = cursor_aead_key(key)?;
+    let plaintext = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&aad),
+            &mut ciphertext,
+        )
+        .map_err(|_| invalid("Stale or mismatched cursor"))?;
+    if plaintext.len() != CURSOR_PLAINTEXT_LEN {
+        return Err(invalid("Invalid cursor"));
     }
+    let payload_len = plaintext[0] as usize;
+    if payload_len == 0 || payload_len >= CURSOR_PLAINTEXT_LEN {
+        return Err(invalid("Invalid cursor"));
+    }
+    if plaintext[1 + payload_len..].iter().any(|&b| b != 0) {
+        return Err(invalid("Invalid cursor"));
+    }
+    let payload = std::str::from_utf8(&plaintext[1..1 + payload_len])
+        .map_err(|_| invalid("Invalid cursor"))?;
     match payload.split_once('/') {
         Some((iam, cmd)) => {
             if !is_valid_iam_id(iam) || !is_valid_name(cmd) {
@@ -207,15 +255,7 @@ pub fn list(app: &App, req: &api::Call, ting_id: &str) -> Result {
 
                 let has_more_after = more_cmds || more_iams;
                 let next_field_len = if has_more_after {
-                    let c = encode_cursor(
-                        &app.services.cursor_key,
-                        ting_id,
-                        &caller,
-                        &filters,
-                        iam,
-                        Some(cmd_name),
-                    );
-                    2 + c.len()
+                    2 + ENCODED_CURSOR_LEN
                 } else {
                     4 // "null"
                 };
@@ -255,16 +295,18 @@ pub fn list(app: &App, req: &api::Call, ting_id: &str) -> Result {
         }
     }
 
-    let next = next_pos.map(|pos| {
-        encode_cursor(
-            &app.services.cursor_key,
-            ting_id,
-            &caller,
-            &filters,
-            &pos.iam,
-            pos.command.as_deref(),
-        )
-    });
+    let next = next_pos
+        .map(|pos| {
+            encode_cursor(
+                &app.services.cursor_key,
+                ting_id,
+                &caller,
+                &filters,
+                &pos.iam,
+                pos.command.as_deref(),
+            )
+        })
+        .transpose()?;
     let resp = ListCommandsResponse {
         commands: items,
         next,

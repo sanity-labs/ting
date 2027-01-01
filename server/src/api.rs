@@ -237,6 +237,7 @@ pub async fn handle(
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
+    let service_route = services::is_service_route(&req);
     loop {
         // A blocking task can outlive a dropped HTTP request. Stop foreground
         // inference when the caller goes away, even during a model retry.
@@ -248,7 +249,6 @@ pub async fn handle(
             run_admitted(&app.dispatch, &mut shell, move || {
                 let mut listener = None;
                 let mut deadline = None;
-                let service_route = services::is_service_route(&req);
                 let gate = if service_route {
                     services::gate_general_token(&a, &req)
                 } else {
@@ -296,8 +296,11 @@ pub async fn handle(
         slugs = resolved;
         let Some(listener) = listener.filter(|_| result.as_ref().is_ok_and(|v| v.0.is_null()))
         else {
+            let suppress_slug_headers = service_route && result.is_err();
             let mut response = result.into_response();
-            slugs.headers(&mut response);
+            if !suppress_slug_headers {
+                slugs.headers(&mut response);
+            }
             return Ok(response);
         };
         let wake = deadline
