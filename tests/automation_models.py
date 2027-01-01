@@ -49,7 +49,8 @@ def tool_request(index):
 
 
 class AutomationModels:
-    def model_fixture(self, batches=1, width=1, bulk=False, scripts=None):
+    def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
+                      context_length=None, prompt_tokens=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -116,6 +117,10 @@ class AutomationModels:
                             "content": None,
                             "tool_calls": calls,
                         }
+                    # The scale fixture grows the transcript over 400 turns.
+                    tokens = len(json.dumps(data["messages"])) // 4 if bulk else 30
+                    if prompt_tokens is not None:
+                        tokens = prompt_tokens[n]
                     response = {
                         "id": f"reply-{n}",
                         "object": "chat.completion",
@@ -125,9 +130,9 @@ class AutomationModels:
                             {"index": 0, "finish_reason": reason, "message": msg}
                         ],
                         "usage": {
-                            "prompt_tokens": 30,
+                            "prompt_tokens": tokens,
                             "completion_tokens": 25,
-                            "total_tokens": 55,
+                            "total_tokens": tokens + 25,
                         },
                     }
                 self.send_response(200)
@@ -154,6 +159,7 @@ capabilities=["binary","box","image"]
 [providers.fixture.models.writer]
 protocol="openai-chat"
 capabilities=["tools"]
+{f"context_length={context_length}" if context_length is not None else ""}
 """)
         self.env["TING_MODELS_FILE"] = str(path)
         self.restart_automation()
@@ -262,6 +268,25 @@ END""")
         self.assertEqual(replay["submitted"], 0)
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
         self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
+
+    def test_mission_full_context(self):
+        # Seven hundred thousand input tokens still fit. A second turn crosses
+        # the threshold. The summary request itself must not trigger another.
+        requests, _, resume = self.model_fixture(
+            batches=2, context_length=1_048_576, prompt_tokens=[700_000, 840_000, 841_000]
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(
+            [op["kind"] for op in run["operations"]["items"]],
+            ["request", "result", "request", "model", "tool", "model", "tool",
+             "compaction", "result"],
+        )
+        self.assertIn("Finished batch 2", str(requests[-1][1]["messages"]))
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\nedit-1\n")
 
     def test_mission_concurrent_correction(self):
         requests, ready, resume = self.model_fixture(batches=2)

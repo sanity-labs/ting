@@ -28,6 +28,9 @@ pub(in crate::tree) struct Context {
     reads: Map<String, Option<i64>>,
     pending: Vec<Value>,
     compacted: usize,
+    // Last model turn only. The usage map below is cumulative across compactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_turn_tokens: Option<u64>,
     #[serde(default)]
     usage: Map<String, u64>,
     #[serde(default)]

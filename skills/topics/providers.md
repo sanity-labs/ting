@@ -1,6 +1,6 @@
 # Configure model providers in tingd
 
-Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample ting ID and model IDs.
+Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample IDs and set `context_length` to the served window (default 32,000 tokens). Custodians compact at about 80%.
 
 ```toml
 version = 1
@@ -13,6 +13,7 @@ tings = ["t-12345"]
 [providers.gateway.models."deepseek-4.1-flash"]
 protocol = "openai-chat"
 capabilities = ["tools"]
+context_length = 1048576
 
 [providers.gateway.models.djev]
 protocol = "systemone"

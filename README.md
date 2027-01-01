@@ -345,6 +345,7 @@ tings = ["t-12345"]
 [providers.gateway.models."deepseek-4.1-flash"]
 protocol = "openai-chat"
 capabilities = ["tools"]
+context_length = 1048576
 
 [providers.gateway.models.djev]
 protocol = "systemone"
@@ -368,6 +369,8 @@ tingd --data-dir ./data --models-file /etc/ting/providers.toml
 - Choose `credential_env` or explicit `anonymous = true`. Only loopback permits plain HTTP. Never put credentials in a ting.
 - Set `list_models = false` for a static catalogue. Set `expose_discovered = true` to list undeclared IDs after refresh. Only explicitly configured models can be used.
 - Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. Optional model fields `context_length` and `max_output_tokens` take positive token counts.
+
+Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Ting asks for a summary at about 80% of the window, using the latest turn’s input and output token counts plus an estimate for new tool results. Without usage data it estimates the transcript size. The remaining space allows for replies and summarization. A large batch of tool results can still exceed the provider window. `max_output_tokens` separately limits a single reply.
 
 ### Per-ting roles
 

@@ -7,21 +7,39 @@ fn request(route: &Route, messages: &[Value]) -> Result {
     tokio::runtime::Handle::current().block_on(models::chat::turn(route, messages))
 }
 
+// Rig reports the full input (including cached tokens) and output (including
+// reasoning). Only subsequent tool results still need estimating. A provider
+// may omit usage, and older checkpoints have no measurement.
+fn turn_tokens(usage: &Value) -> Option<u64> {
+    let input = usage["input_tokens"].as_u64()?;
+    let output = usage["output_tokens"].as_u64()?;
+    (input > 0 && output > 0).then(|| input.saturating_add(output))
+}
+
+fn should_compact(ctx: &Context, window: Option<u64>) -> bool {
+    if ctx.messages.len() <= 2 {
+        return false;
+    }
+    // Leave a fifth of the configured window for the reply and checkpoint.
+    let window = window.unwrap_or(32_000);
+    let target = window - window / 5;
+    let mut tokens = ctx.last_turn_tokens.unwrap_or_default();
+    for row in ctx.messages.iter().rev() {
+        if ctx.last_turn_tokens.is_some() && row["role"] != "tool" {
+            break;
+        }
+        // Conservative fallback when the provider tokenizer is unavailable.
+        tokens = tokens.saturating_add((row.to_string().len() as u64).div_ceil(2));
+    }
+    tokens >= target
+}
+
 pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     if !state.context.pending.is_empty() {
         return tool(app, ting, job, state);
     }
     let ctx = &mut state.context;
-    // Reserve room for another answer and a summary. The provider's tokenizer
-    // is not necessarily available locally, so also cap serialized history.
-    let target = state
-        .route
-        .context_length
-        .unwrap_or(32000)
-        .clamp(2048, 128000) as usize
-        * 2;
-    let bytes: usize = ctx.messages.iter().map(|m| m.to_string().len()).sum();
-    let compact = bytes > target && ctx.messages.len() > 2;
+    let compact = should_compact(ctx, state.route.context_length);
     let mut turn = if compact {
         let mut transcript = ctx.messages.clone();
         transcript.push(json!({"role":"user","content":"Checkpoint this unfinished mission now. Return only a concise summary of coverage, source IDs, committed changes, conflicts and next steps. Do not call tools."}));
@@ -45,7 +63,9 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         if !calls.is_empty() || text.trim().is_empty() {
             return Err(invalid("Expected a compaction summary"));
         }
+        let bytes: usize = ctx.messages.iter().map(|m| m.to_string().len()).sum();
         ctx.messages.truncate(2);
+        ctx.last_turn_tokens = None;
         ctx.messages.push(json!({"role":"user","content":format!("Continue your mission using this summary of earlier work. Verify it against the ting.\n{text}")}));
         ctx.compacted += 1;
         if ctx
@@ -71,6 +91,7 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         let result = json!({"status":status,"report":text,"usage":ctx.usage,"turns":ctx.turns,"tools":ctx.tools,"compactions":ctx.compacted});
         return finish(app, ting, job, &state, result);
     } else {
+        ctx.last_turn_tokens = turn_tokens(&turn["usage"]);
         ctx.pending = calls;
         ctx.messages.push(msg.clone());
     }
@@ -222,4 +243,54 @@ fn reject(app: &App, ting: &str, job: &Job, boundary: Boundary) -> Result<()> {
         tx.commit()?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transcript() -> Context {
+        Context {
+            messages: vec![
+                json!({"role":"system","content":"instructions"}),
+                json!({"role":"user","content":"mission"}),
+                json!({"role":"assistant","content":"x".repeat(270_000)}),
+                json!({"role":"tool","content":"observations"}),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_window_and_legacy_checkpoints() {
+        let json = serde_json::to_value(transcript()).unwrap();
+        assert!(json.get("last_turn_tokens").is_none());
+        let ctx: Context = serde_json::from_value(json).unwrap();
+        assert!(should_compact(&ctx, None));
+        assert!(should_compact(&ctx, Some(128_000)));
+        assert!(!should_compact(&ctx, Some(1_048_576)));
+        assert!(!should_compact(&ctx, Some(u64::MAX)));
+        assert_eq!(turn_tokens(&json!({"input_tokens": 5})), None);
+        assert_eq!(
+            turn_tokens(&json!({"input_tokens":0,"output_tokens":1})),
+            None
+        );
+    }
+
+    #[test]
+    fn measured_turn_survives_restart_and_counts_only_new_tool_results() {
+        let mut ctx = transcript();
+        ctx.usage.insert("input_tokens".into(), 3_000_000);
+        ctx.last_turn_tokens = turn_tokens(&json!({
+            "input_tokens": 799_000, "cached_input_tokens": 780_000, "output_tokens": 900
+        }));
+        let mut restored: Context =
+            serde_json::from_slice(&serde_json::to_vec(&ctx).unwrap()).unwrap();
+        assert!(!should_compact(&restored, Some(1_000_000)));
+        restored
+            .messages
+            .push(json!({"role":"tool","content":"x".repeat(220)}));
+        assert!(should_compact(&restored, Some(1_000_000)));
+        assert!(!should_compact(&restored, Some(1_048_576)));
+    }
 }
