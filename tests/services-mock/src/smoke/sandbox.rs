@@ -252,9 +252,8 @@ impl Sandbox {
             ("NO_PROXY", "127.0.0.1,localhost".into()),
         ];
         let expect = format!(
-            "EXPECT_URL='{}'\nFORBIDDEN_HOSTS='{}'\nALLOW_HOSTS='{}'\n",
+            "EXPECT_URL='{}'\nALLOW_HOSTS='{}'\n",
             self.ting_url,
-            self.forbidden.join(","),
             self.allow.join(","),
         );
         std::fs::write(root.join("opt/expect"), expect)?;
@@ -329,6 +328,16 @@ pub struct Prepared {
     name: String,
     relays: Vec<Child>,
     pub cmd: Command,
+}
+
+impl Prepared {
+    /// Kills the egress proxy (tests: a dead proxy must fail the preflight).
+    pub fn stop_egress(&mut self) {
+        if let Some(r) = self.relays.last_mut() {
+            unsafe { libc::kill(-(r.id() as i32), libc::SIGKILL) };
+            let _ = r.wait();
+        }
+    }
 }
 
 impl Drop for Prepared {

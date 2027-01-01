@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs in the trial container, in the shell the agent's tools use, before the agent
 # starts. Any failure aborts the trial. /opt/smoke/expect (read-only) holds EXPECT_URL,
-# FORBIDDEN_HOSTS and ALLOW_HOSTS. A check that fails because something is down counts as a failure.
+# ALLOW_HOSTS. A check that fails because something is down counts as a failure.
 . /opt/smoke/expect
 fail=0
 bad() { echo "PREFLIGHT FAIL: $*" >&2; fail=1; }
@@ -20,12 +20,13 @@ curl -sS -o /dev/null --max-time 6 --noproxy '*' "$TING_URL/" 2>/dev/null || bad
 # Nothing else is reachable. Through the proxy the refusal must be the proxy's own
 # 403 (a dead proxy is a failure, not isolation); direct connections must fail.
 refused() { curl -sS -o /dev/null --max-time 6 --proxy http://127.0.0.1:3128 --noproxy '' "https://$1/" 2>&1 | grep -q 403; }
-IFS=, read -ra hosts <<< "$FORBIDDEN_HOSTS"
-for h in "${hosts[@]}" 10.0.0.1 172.17.0.1 127.0.0.1; do
+# Real ting hosts are refused by the proxy's allowlist; no real name is in the container.
+for h in forbidden.invalid 10.0.0.1 172.17.0.1 127.0.0.1; do
   refused "$h" || bad "the proxy did not refuse $h"
   curl -sS -o /dev/null --max-time 4 --noproxy '*' "https://$h/" 2>/dev/null && bad "$h reachable directly"
 done
 IFS=, read -ra ok <<< "$ALLOW_HOSTS"
 for h in "${ok[@]}"; do curl -sS -o /dev/null --max-time 10 "https://$h/" 2>/dev/null || bad "the model host $h is not reachable through the proxy"; done
 curl -sS -o /dev/null --max-time 4 --noproxy '*' https://1.1.1.1/ 2>/dev/null && bad "an outside address is reachable"
+[[ $fail == 0 ]] && echo SMOKE_PREFLIGHT_OK
 exit $fail

@@ -47,6 +47,8 @@ pub struct CommandAgent {
     pub harness: Harness,
     /// Real trials always run in a container; only tests go without.
     pub sandbox: Option<super::sandbox::Sandbox>,
+    /// Replaces the task's prompt (the per-run preflight through the CLI).
+    pub prompt: Option<String>,
 }
 
 /// Substitutes `{prompt}` and `{workdir}`, shell-quoted.
@@ -76,7 +78,11 @@ impl Agent for CommandAgent {
         let mut guard = None;
         let mut cmd = match &self.sandbox {
             Some(sb) => {
-                let cmdline = render(&self.harness.cmd, ctx.task.prompt, Path::new("/work"));
+                let cmdline = render(
+                    &self.harness.cmd,
+                    self.prompt.as_deref().unwrap_or(ctx.task.prompt),
+                    Path::new("/work"),
+                );
                 let mut p = sb.prepare(&cmdline, false)?;
                 let c = std::mem::replace(&mut p.cmd, Command::new("true"));
                 guard = Some(p);
@@ -171,6 +177,7 @@ mod tests {
     fn agent(cmd: &str) -> CommandAgent {
         CommandAgent {
             sandbox: None,
+            prompt: None,
             harness: Harness {
                 name: "t".into(),
                 cmd: cmd.into(),

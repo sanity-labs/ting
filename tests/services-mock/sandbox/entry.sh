@@ -11,6 +11,6 @@ if [[ -f /opt/smoke/ting-skill.md ]]; then
   done
 fi
 sleep 0.3
-sh -c 'exec bash /opt/smoke/preflight.sh' </dev/null || { echo SMOKE_PREFLIGHT_FAILED >&2; exit 97; }
+sh -c 'exec bash /opt/smoke/preflight.sh' </dev/null >/dev/null || { echo SMOKE_PREFLIGHT_FAILED >&2; exit 97; }
 [[ -f /opt/smoke/preflight-only ]] && { echo SMOKE_PREFLIGHT_OK; exit 0; }
 exec sh -c "$1"

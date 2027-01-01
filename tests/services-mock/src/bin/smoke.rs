@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use mock_provider::smoke::adapter::CommandAgent;
+use mock_provider::smoke::adapter::{Agent, CommandAgent, TrialCtx};
 use mock_provider::smoke::config::Config;
 use mock_provider::smoke::dry;
 use mock_provider::smoke::judge::{CommandJudge, ReportJudge};
@@ -123,6 +123,47 @@ fn new_stack() -> anyhow::Result<Stack> {
     Stack::new(PathBuf::from(tingd).as_path(), &mock)
 }
 
+/// Once per harness, before its first task: the agent CLI's own tool shell runs
+/// the container preflight. The run ends unless the transcript shows it passing.
+fn cli_preflight(
+    h: &mock_provider::smoke::config::Harness,
+    sandbox: &Sandbox,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    let mut stack = new_stack()?;
+    stack.start_mock()?;
+    let agent = CommandAgent {
+        harness: h.clone(),
+        sandbox: Some(sandbox.for_trial(&stack)),
+        prompt: Some("Run this exact shell command once and then state whether it succeeded: bash /opt/smoke/preflight.sh".into()),
+    };
+    let dir = out.join(format!("preflight-{}", h.name));
+    std::fs::create_dir_all(&dir)?;
+    let ctx = TrialCtx {
+        task: &TASKS[0],
+        state_dir: &stack.dir,
+        workdir: &dir.join("work"),
+        out_dir: &dir,
+        max_calls: 5,
+        max_seconds: 300,
+    };
+    let run = agent.run(&ctx)?;
+    let ok = run.transcript.calls.iter().any(|c| {
+        c.command.contains("preflight.sh")
+            && c.result
+                .as_deref()
+                .is_some_and(|r| r.contains("SMOKE_PREFLIGHT_OK"))
+    });
+    if !ok {
+        bail!(
+            "the preflight did not pass through {}'s own tool shell; see {}",
+            h.name,
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn run(rest: &[String]) -> anyhow::Result<()> {
     let get = |k: &str| std::env::var(k).ok();
     let cfg = Config::from_env()?;
@@ -175,6 +216,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             &get,
             &mock_provider::smoke::config::harness_var(&h.name, "AUTH"),
         )?;
+        cli_preflight(h, &sandbox, &out)?;
         for t in &TASKS {
             if only_tasks.as_ref().is_some_and(|o| !o.contains(&t.id)) {
                 continue;
@@ -186,6 +228,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
                 let agent = CommandAgent {
                     harness: h.clone(),
                     sandbox: Some(sandbox.for_trial(&stack)),
+                    prompt: None,
                 };
                 let spec = TrialSpec {
                     run_id: &run_id,

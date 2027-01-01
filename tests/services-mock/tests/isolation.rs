@@ -49,7 +49,7 @@ fn a_trial_reaches_only_its_own_tingd() {
     let probe = format!(
         "curl -sS -o /dev/null --max-time 5 --noproxy '*' http://127.0.0.1:{}/ && echo OTHER_REACHABLE; \
          curl -sS -o /dev/null --max-time 5 --noproxy '*' http://1.1.1.1/ && echo OUTSIDE_REACHABLE; \
-         env | grep -c '^TING_TOKEN=' ; env | grep -F '{}' && echo FOREIGN_TOKEN; true",
+         env | grep -F '{}' && echo FOREIGN_TOKEN; true",
         b.port, b.token
     );
     let mut p = sb.prepare(&probe, false).unwrap();
@@ -79,8 +79,15 @@ fn the_preflight_fails_on_a_planted_credential_or_a_dead_tingd() {
     let (code, _o, err) = sb.run_preflight().unwrap();
     assert_eq!(code, PREFLIGHT_EXIT, "{err}");
     assert!(err.contains("PREFLIGHT FAIL"), "{err}");
-    // A dead tingd is a failure, not isolation.
-    let mut dead = sandbox("real-ting.invalid", vec![]).for_trial(&s);
-    dead.ting_url = "http://127.0.0.1:1".into();
-    assert!(dead.run_preflight().is_err());
+    // Checks from inside: the tingd or the proxy dying after setup fails the preflight.
+    let sb = sandbox("real-ting.invalid", vec![]).for_trial(&s);
+    let mut p = sb.prepare("true", true).unwrap();
+    drop(s);
+    let o = p.cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(PREFLIGHT_EXIT), "dead tingd");
+    let s2 = stack();
+    let mut p = sb.for_trial(&s2).prepare("true", true).unwrap();
+    p.stop_egress();
+    let o = p.cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(PREFLIGHT_EXIT), "dead proxy");
 }

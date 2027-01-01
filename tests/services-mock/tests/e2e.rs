@@ -263,10 +263,7 @@ fn error_name(v: &Value) -> Option<&str> {
 
 #[test]
 fn the_mock_against_a_real_tingd() {
-    let Ok(bin) = std::env::var("TINGD_BIN") else {
-        eprintln!("skipped: set TINGD_BIN to a tingd binary to run the end-to-end test");
-        return;
-    };
+    let bin = std::env::var("TINGD_BIN").expect("set TINGD_BIN to a tingd binary");
     assert!(Path::new(&bin).exists(), "TINGD_BIN does not exist: {bin}");
     let mut w = start(&bin);
     let spawn_ref = w.wait_served();

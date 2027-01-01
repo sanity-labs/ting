@@ -24,7 +24,7 @@ cargo run --bin smoke -- dry                  # the harness checked with simulat
 
 ## Protocol acceptance through the CLI
 
-`tests/cli_acceptance.rs` runs the spec's section 9 acceptance list through the real `ting` CLI against a real tingd, with the mock serving. It needs no agent. It is skipped unless both binaries are set:
+`tests/cli_acceptance.rs` runs the spec's section 9 acceptance list through the real `ting` CLI against a real tingd, with the mock serving. It needs no agent. It needs both binaries and fails without them:
 
 ```
 TINGD_BIN=.../tingd TING_BIN=.../ting ACCEPTANCE_REPORT=report.md cargo test --locked --test cli_acceptance -- --nocapture
@@ -112,7 +112,7 @@ A trial record also holds the discovery paths, every call, invented commands and
 
 ## End-to-end test against a real tingd
 
-`tests/e2e.rs` starts a local tingd on 127.0.0.1 with a throwaway data directory and a temporary HOME, enrols a caller and the mock (`enrol --join`), and drives the real HTTP endpoints. It is skipped unless `TINGD_BIN` names a tingd binary:
+`tests/e2e.rs` starts a local tingd on 127.0.0.1 with a throwaway data directory and a temporary HOME, enrols a caller and the mock (`enrol --join`), and drives the real HTTP endpoints. It needs `TINGD_BIN` and fails without it:
 
 ```
 cargo build -p tingd            # in the repository root

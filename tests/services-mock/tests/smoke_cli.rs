@@ -63,7 +63,7 @@ fn env_for() -> Vec<(&'static str, String)> {
         ("SMOKE_HARNESSES", "fake".to_string()),
         (
             "SMOKE_HARNESS_FAKE_CMD",
-            r#"printf '%s\n' '{"type":"tool_call","command":"ting --help"}' '{"type":"tool_result","output":"usage"}' '{"type":"final","text":"nova is running."}'"#.to_string(),
+            r#"case {prompt} in *preflight.sh*) o=$(bash /opt/smoke/preflight.sh 2>&1); printf '%s\n' '{"type":"tool_call","command":"bash /opt/smoke/preflight.sh"}'; jq -nc --arg o "$o" '{type:"tool_result",output:$o}'; printf '%s\n' '{"type":"final","text":"ok"}'; exit 0;; esac; printf '%s\n' '{"type":"tool_call","command":"ting --help"}' '{"type":"tool_result","output":"usage"}' '{"type":"final","text":"nova is running."}'"#.to_string(),
         ),
         ("SMOKE_MAX_SECONDS", "20".to_string()),
     ];
@@ -77,19 +77,12 @@ fn run_with(args: &[&str], env: &[(&'static str, String)]) -> Output {
 
 #[test]
 fn a_run_with_a_fake_harness_records_trials_and_scores_them() {
-    // Needs docker and the image, like the preflight tests.
+    // Needs docker and the smoke-agent:local image; fails without them.
     let ready = Command::new("docker")
         .args(["image", "inspect", "smoke-agent:local"])
         .output()
         .is_ok_and(|o| o.status.success());
-    if !ready {
-        assert!(
-            std::env::var("SMOKE_REQUIRE_DOCKER").is_err(),
-            "no docker image"
-        );
-        eprintln!("SKIPPED: docker or the smoke-agent:local image is missing");
-        return;
-    }
+    assert!(ready, "docker or the smoke-agent:local image is missing");
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     let env = env_for();

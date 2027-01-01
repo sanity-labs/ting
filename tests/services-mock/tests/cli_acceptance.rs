@@ -2,16 +2,14 @@
 //! (`commands`, `run`, `lookup`, `restricted`) against a real tingd on
 //! 127.0.0.1 with the mock serving. No agent is involved.
 //!
-//! Skipped unless `TINGD_BIN` and `TING_BIN` are set:
+//! Needs `TINGD_BIN` and `TING_BIN`:
 //!   TINGD_BIN=.../tingd TING_BIN=.../ting cargo test --locked --test cli_acceptance -- --nocapture
 //! `ACCEPTANCE_REPORT=path.md` also writes a table of every item with the
 //! exact command and an output excerpt.
 //!
 //! Isolation: every CLI process starts from an empty environment (no shell, so
 //! no rc files) with a temporary HOME and config dir and the local URL and
-//! token set explicitly. Before each run the URL must be loopback and the token
-//! must differ from the one in the operator's `managed.env` (compared in
-//! process, never printed). Otherwise the test aborts.
+//! token of this test's own private tingd set explicitly.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -98,30 +96,11 @@ struct World {
     _tmp: tempfile::TempDir,
 }
 
-/// The token in the operator's `managed.env`, if any. Read only to compare.
-fn operator_token() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let text = std::fs::read_to_string(format!("{home}/.config/ting/managed.env")).ok()?;
-    text.lines().find_map(|l| {
-        l.trim()
-            .trim_start_matches("export ")
-            .strip_prefix("TING_TOKEN=")
-            .map(|v| v.trim_matches(['"', '\'']).to_string())
-    })
-}
-
 impl World {
     /// Runs the real CLI in an empty environment. Aborts unless the target is
     /// the local tingd and the token is not the operator's.
     fn cli_as(&self, token: &str, extra_path: bool, args: &[&str]) -> Out {
-        assert!(
-            self.base.starts_with("http://127.0.0.1"),
-            "refusing: TING_URL is not loopback"
-        );
-        assert!(
-            operator_token().is_none_or(|t| t != token),
-            "refusing: the token is the operator's"
-        );
+        assert!(self.base.starts_with("http://127.0.0.1"), "not loopback");
         let mut c = Command::new(&self.ting_bin);
         c.env_clear()
             .env("HOME", &self.home)
@@ -356,11 +335,8 @@ fn validate(ctx: &str, v: &Value) -> Result<(), String> {
 
 #[test]
 fn section_9_acceptance_through_the_cli() {
-    let (Ok(tingd_bin), Ok(ting_bin)) = (std::env::var("TINGD_BIN"), std::env::var("TING_BIN"))
-    else {
-        eprintln!("SKIPPED: set TINGD_BIN and TING_BIN to run the CLI acceptance test");
-        return;
-    };
+    let tingd_bin = std::env::var("TINGD_BIN").expect("set TINGD_BIN");
+    let ting_bin = std::env::var("TING_BIN").expect("set TING_BIN");
     for b in [&tingd_bin, &ting_bin] {
         assert!(Path::new(b).exists(), "{b} does not exist");
     }
