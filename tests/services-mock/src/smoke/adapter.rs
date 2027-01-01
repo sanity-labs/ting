@@ -78,12 +78,20 @@ impl Agent for CommandAgent {
         let mut guard = None;
         let mut cmd = match &self.sandbox {
             Some(sb) => {
+                // The id the agent runs under, and the identity the CLI derives from it.
+                let session = super::stack::session_uuid();
                 let cmdline = render(
                     &self.harness.cmd,
                     self.prompt.as_deref().unwrap_or(ctx.task.prompt),
                     Path::new("/work"),
-                );
-                let mut p = sb.prepare(&cmdline, false)?;
+                )
+                .replace("{session}", &session);
+                let identity = self
+                    .harness
+                    .identity
+                    .as_ref()
+                    .map(|t| t.replace("{session}", &session));
+                let mut p = sb.prepare(&cmdline, false, identity.as_deref())?;
                 let c = std::mem::replace(&mut p.cmd, Command::new("true"));
                 guard = Some(p);
                 c
@@ -182,6 +190,7 @@ mod tests {
                 name: "t".into(),
                 cmd: cmd.into(),
                 format: Format::Events,
+                identity: None,
             },
         }
     }

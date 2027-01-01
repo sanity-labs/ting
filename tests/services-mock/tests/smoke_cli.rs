@@ -54,6 +54,7 @@ fn env_for() -> Vec<(&'static str, String)> {
         ("SMOKE_JUDGE_MODEL", "m".to_string()),
         ("TINGD_BIN", std::env::var("TINGD_BIN").expect("TINGD_BIN")),
         ("SMOKE_TING_BIN", std::env::var("TING_BIN").expect("TING_BIN")),
+        ("SMOKE_TING_COMMIT", "test-commit".to_string()),
         ("SMOKE_FORBIDDEN_HOSTS", "real-ting.invalid".to_string()),
         ("SMOKE_EGRESS_ALLOW", "api.anthropic.com".to_string()),
         ("SMOKE_HARNESSES", "fake".to_string()),
@@ -97,6 +98,11 @@ fn a_run_with_a_fake_harness_records_trials_and_scores_them() {
     assert!(o.status.success(), "{}", text(&o));
     let t = text(&o);
     assert!(t.contains("fake task 1 #1: FAIL"), "{t}");
+    let run_json = std::fs::read_to_string(out.join("run.json")).unwrap();
+    assert!(
+        run_json.contains("\"ting_commit\": \"test-commit\"") && run_json.contains("ting_sha256"),
+        "{run_json}"
+    );
     assert!(t.contains("fake task 3 #1: FAIL"), "{t}");
     let rec: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(out.join("fake/task3-1/record.json")).unwrap(),
