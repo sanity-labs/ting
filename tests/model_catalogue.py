@@ -130,3 +130,33 @@ routes = [
         cached = models("show", "openrouter", "vendor/model:variant")
         self.assertTrue(cached["stale"])
         self.assertNotIn("secret123", str(cached))
+
+    def test_embedded_model_setup(self):
+        from e2e import local, ROOT
+        import re
+
+        def examples(text):
+            return re.findall(r"```toml\n(.*?)```", text, re.S)
+
+        self.automation_setup()
+        readme = (ROOT / "README.md").read_text().split("## Configure models for automations")[1].split("## Browse and build live views")[0]
+        host, roles = examples(readme)
+        self.assertEqual(examples(local("tingd", "skill", "providers")), [host])
+        self.assertTrue(roles.startswith(examples(local("ting", "skill", "models"))[0]))
+        self.assertIn("tingd skill providers", local("tingd", "skill"))
+        self.assertIn("tingd skill providers", local("tingd", "--help"))
+        config = Path(self.tmp) / "providers.toml"
+        config.write_text(host.replace("t-12345", self.ting_id))
+        self.env.update(TING_MODELS_FILE=str(config), GATEWAY_BASE_URL="http://127.0.0.1:1/v1",
+                        GATEWAY_API_KEY="test-only")
+        self.restart_automation()
+        self.call("cp", "-p", "-", ":/.config/models.toml", data=roles, actor="a")
+        for role, caps in [("review", "tools"), ("flash", "tools"), ("judgement", "binary,choice")]:
+            preview = self.call("models", "explain", role, "--supports", caps, actor="a")
+            self.assertEqual(preview["routes"][0]["status"], "selected")
+        for topic in ["automation", "automation-events", "schedules", "monty-workflow",
+                      "decisions", "custodians"]:
+            example = re.search(r"```python\n(.*?)```", local("ting", "skill", topic), re.S)[1]
+            self.call("cp", "-p", "-", ":/.config/scripts/automations/demo.py",
+                      data=example, actor="a")
+            self.assertFalse(self.automation("show", name="demo")["enabled"])
