@@ -25,7 +25,8 @@ const RESET_FILES: [&str; 7] = [
 
 /// Resets `provider.sqlite`, `controller.sqlite`, `trace.jsonl` and the
 /// faults file from the task's fixture. A running mock re-opens the stores on
-/// every call, so it sees the new ones without a restart.
+/// every call, so it sees the new ones without a restart; the `trial` value in
+/// the faults file re-arms `lose_reply`.
 pub fn reset(dir: &Path, task: &Task, iam: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     for name in RESET_FILES {
@@ -40,7 +41,17 @@ pub fn reset(dir: &Path, task: &Task, iam: &str) -> anyhow::Result<()> {
     for seed in task.seed {
         controller.seed(seed.name, seed.role, seed.state)?;
     }
-    std::fs::write(dir.join(FAULTS_FILE), task.faults)?;
+    // A fresh `trial` value arms `lose_reply` again for this trial, even when
+    // two trials have the same faults.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut faults: serde_json::Value = serde_json::from_str(task.faults)?;
+    faults["trial"] = serde_json::json!(format!("{nanos}-{n}"));
+    std::fs::write(dir.join(FAULTS_FILE), faults.to_string())?;
     Ok(())
 }
 

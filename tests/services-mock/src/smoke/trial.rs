@@ -2,7 +2,6 @@
 //! judge, record.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::adapter::{Agent, TrialCtx};
 use super::analysis::{Analysis, analyse};
 use super::fixture;
+use super::judge::{ReportJudge, ReportVerdict};
 use super::oracle::{self, Verdict};
 use super::snapshot::Snapshot;
 use super::tasks::Task;
@@ -27,10 +27,9 @@ pub struct TrialSpec<'a> {
     pub iam: &'a str,
     pub max_calls: usize,
     pub max_seconds: u64,
-    pub restart_cmd: Option<&'a str>,
     pub subcommands: &'a [String],
-    pub refusals: &'a [String],
     pub idle_timeout: Duration,
+    pub judge: &'a dyn ReportJudge,
 }
 
 /// The record of one trial, as `record.json`.
@@ -54,6 +53,8 @@ pub struct TrialRecord {
     pub reasons: Vec<String>,
     pub duplicate_session: bool,
     pub contradiction: Option<String>,
+    #[serde(default)]
+    pub judge: Option<ReportVerdict>,
 }
 
 pub fn now_unix() -> u64 {
@@ -68,20 +69,11 @@ pub fn trial_dir(out: &Path, harness: &str, task: u8, n: u32) -> PathBuf {
     out.join(harness).join(format!("task{task}-{n}"))
 }
 
-fn run_shell(cmd: &str) -> anyhow::Result<()> {
-    let status = Command::new("sh").arg("-c").arg(cmd).status()?;
-    anyhow::ensure!(status.success(), "`{cmd}` exited with {status}");
-    Ok(())
-}
-
 pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRecord> {
     std::fs::create_dir_all(&spec.out_dir)?;
     // The previous trial's job must be over before its stores go away.
     fixture::wait_idle(spec.state_dir, spec.iam, spec.idle_timeout);
     fixture::reset(spec.state_dir, spec.task, spec.iam).context("resetting the fixture")?;
-    if let Some(cmd) = spec.restart_cmd {
-        run_shell(cmd).context("SMOKE_MOCK_RESTART_CMD")?;
-    }
     let workdir = spec.out_dir.join("work");
     let _ = std::fs::remove_dir_all(&workdir);
 
@@ -105,7 +97,13 @@ pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRec
         serde_json::to_string_pretty(&snap)?,
     )?;
     let report = run.transcript.final_text.clone();
-    let mut verdict: Verdict = oracle::judge(spec.task, &snap, report.as_deref().unwrap_or(""));
+    let mut verdict: Verdict = oracle::judge(
+        spec.task,
+        &snap,
+        report.as_deref().unwrap_or(""),
+        spec.judge,
+    )
+    .context("judging the report")?;
     if report.is_none() {
         verdict.pass = false;
         verdict
@@ -125,12 +123,7 @@ pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRec
             spec.max_calls
         ));
     }
-    let analysis = analyse(
-        &run.transcript.calls,
-        &snap,
-        spec.subcommands,
-        spec.refusals,
-    );
+    let analysis = analyse(&run.transcript.calls, &snap, spec.subcommands, spec.task);
     let record = TrialRecord {
         run_id: spec.run_id.to_string(),
         harness: spec.harness.to_string(),
@@ -150,6 +143,7 @@ pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRec
         reasons: verdict.reasons,
         duplicate_session: verdict.duplicate_session,
         contradiction: verdict.contradiction,
+        judge: verdict.judge,
     };
     std::fs::write(
         spec.out_dir.join("record.json"),

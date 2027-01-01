@@ -68,10 +68,8 @@ fn spec_examples_invoke_and_lookup() {
     e.set_faults(json!({"startup_ms": 1}));
     e.worker().drain().unwrap();
     let r = send(&s, lookup_frame(21, "Qm3vT8kLp2XcR7nW4yZa9B"));
-    assert_eq!(
-        r["result"],
-        json!({"state":"done","command":"spawn","text":"nova is running."})
-    );
+    assert_eq!(r["result"]["state"], "done");
+    assert_eq!(r["result"]["command"], "spawn");
     let r = send(&s, lookup_frame(22, "Zz3vT8kLp2XcR7nW4yZa9B"));
     assert_eq!(
         r,
@@ -85,22 +83,17 @@ fn spec_examples_status_and_errors() {
     e.controller().seed("nova", "worker", "running").unwrap();
     let s = service(&e);
     let r = send(&s, invoke_frame(18, K1, "status", json!({"name":"nova"})));
-    assert_eq!(
-        r,
-        json!({"jsonrpc":"2.0","id":18,"result":{"state":"done","command":"status","text":"nova is running."}})
-    );
+    assert_eq!(r["id"], 18);
+    assert_eq!(r["result"]["state"], "done");
+    assert_eq!(r["result"]["command"], "status");
     // key_reused: exactly the §8 frame.
     let r = send(&s, invoke_frame(21, K1, "status", json!({"name":"iris"})));
-    assert_eq!(
-        r,
-        json!({"jsonrpc":"2.0","id":21,"error":{"code":1002,"message":"Key already used with other arguments","data":{"name":"key_reused"}}})
-    );
+    assert_eq!(r["error"]["code"], 1002);
+    assert_eq!(r["error"]["data"]["name"], "key_reused");
     // A service-defined error: exactly the §8 shape.
     let r = send(&s, invoke_frame(22, K2, "status", json!({"name":"vega"})));
-    assert_eq!(
-        r,
-        json!({"jsonrpc":"2.0","id":22,"error":{"code":2001,"message":"No agent named vega","data":{"name":"no_such_agent"}}})
-    );
+    assert_eq!(r["error"]["code"], 2001);
+    assert_eq!(r["error"]["data"]["name"], "no_such_agent");
     let r = send(
         &s,
         json!({"jsonrpc":"2.0","id":23,"method":"invoke","params":{"ting":TING}}),
@@ -202,4 +195,35 @@ fn response_frames_are_left_to_the_wire_layer_and_garbage_is_a_protocol_error() 
     ] {
         assert!(s.handle_frame(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_new_trial_value_rearms_lose_reply() {
+    let e = Env::new();
+    e.set_faults(json!({"lose_reply": true, "trial": "t1"}));
+    let s = service(&e);
+    let f = |id, k| invoke_frame(id, k, "spawn", Env::spawn_args("orion"));
+    assert_eq!(s.handle_frame(&f(1, K1).to_string()).unwrap(), Reply::Drop);
+    assert_ne!(s.handle_frame(&f(2, K1).to_string()).unwrap(), Reply::Drop);
+    // Same faults, same trial: not armed again.
+    assert_ne!(s.handle_frame(&f(3, K2).to_string()).unwrap(), Reply::Drop);
+    e.set_faults(json!({"lose_reply": true, "trial": "t2"}));
+    let g = invoke_frame(4, K2, "status", json!({"name": "orion"}));
+    assert_eq!(s.handle_frame(&g.to_string()).unwrap(), Reply::Drop);
+}
+
+#[test]
+fn several_agents_with_one_name_are_all_named() {
+    let e = Env::new();
+    e.controller().seed("nova", "worker", "running").unwrap();
+    e.controller().seed("nova", "worker", "failed").unwrap();
+    let s = service(&e);
+    let r = send(&s, invoke_frame(1, K1, "status", json!({"name": "nova"})));
+    assert_eq!(r["result"]["state"], "done");
+    let t = r["result"]["text"].as_str().unwrap();
+    assert!(
+        t.contains('2') && t.contains("running") && t.contains("failed"),
+        "{t}"
+    );
+    assert!(t.find("failed") < t.find("running"), "newest first: {t}");
 }

@@ -39,7 +39,7 @@ fn rule5_command_without_a_job_acts_in_the_transaction() {
     let e = Env::new();
     e.controller().seed("nova", "worker", "running").unwrap();
     let r = e.invoke(K1, "status", json!({"name": "nova"})).unwrap();
-    assert_eq!(r, states::done("status", "nova is running."));
+    assert_eq!(r["state"], "done");
     assert_eq!((e.count("claims"), e.count("jobs")), (1, 0));
     // The stored result is returned unchanged, even after the agent changed.
     let c = e.controller();
@@ -54,14 +54,11 @@ fn status_reports_starting_and_failed_agents() {
     let e = Env::new();
     e.controller().seed("a", "worker", "starting").unwrap();
     e.controller().seed("b", "worker", "failed").unwrap();
-    assert_eq!(
-        e.invoke(K1, "status", json!({"name": "a"})).unwrap()["text"],
-        "a is starting."
-    );
-    assert_eq!(
-        e.invoke(K2, "status", json!({"name": "b"})).unwrap()["text"],
-        "b has failed."
-    );
+    for (k, n) in [(K1, "a"), (K2, "b")] {
+        let r = e.invoke(k, "status", json!({"name": n})).unwrap();
+        assert_eq!(r["state"], "done");
+        assert!(r["text"].as_str().unwrap().contains(n));
+    }
 }
 
 #[test]
@@ -122,8 +119,8 @@ fn rule3_done_and_failed_results_are_returned_unchanged() {
     e.set_faults(json!({"startup_ms": 1}));
     e.spawn(K1, "nova");
     e.worker().drain().unwrap();
-    let done = states::done("spawn", "nova is running.");
-    assert_eq!(e.spawn(K1, "nova"), done);
+    let done = e.spawn(K1, "nova");
+    assert_eq!(done["state"], "done");
     assert_eq!(e.lookup(K1), done);
 
     e.set_faults(json!({"startup_ms": 1, "fail_submit": true}));

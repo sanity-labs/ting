@@ -192,13 +192,17 @@ impl Controller {
     /// Test fixture: a session in a chosen state, for example a seeded
     /// `running` agent. The alias is `seed-<name>`.
     pub fn seed(&self, name: &str, role: &str, state: &str) -> rusqlite::Result<Session> {
+        let mut alias = format!("seed-{name}");
+        let mut n = 1;
+        while self.by_alias(&alias)?.is_some() {
+            n += 1;
+            alias = format!("seed-{name}-{n}");
+        }
         self.conn.execute(
             "INSERT INTO sessions(alias, name, role, state) VALUES (?1, ?2, ?3, ?4)",
-            params![format!("seed-{name}"), name, role, state],
+            params![alias, name, role, state],
         )?;
-        Ok(self
-            .by_alias(&format!("seed-{name}"))?
-            .expect("just inserted"))
+        Ok(self.by_alias(&alias)?.expect("just inserted"))
     }
 }
 

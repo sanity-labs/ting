@@ -17,6 +17,7 @@ pub mod analysis;
 pub mod config;
 pub mod dry;
 pub mod fixture;
+pub mod judge;
 pub mod oracle;
 pub mod score;
 pub mod snapshot;

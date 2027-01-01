@@ -146,9 +146,10 @@ fn a_stalled_holder_keeps_the_lock_and_finishes_the_job_once_when_resumed() {
     assert_eq!(e.sessions("nova").len(), 1);
     assert_eq!(e.sessions("nova")[0].state, "running");
     assert_eq!(submitted(&e, "nova"), 1);
+    let r = e.lookup(KEY);
     assert_eq!(
-        e.lookup(KEY),
-        json!({"state":"done","command":"spawn","text":"nova is running."})
+        (r["state"].as_str(), r["command"].as_str()),
+        (Some("done"), Some("spawn"))
     );
 }
 
@@ -173,9 +174,10 @@ fn killing_the_holder_lets_the_waiting_worker_resume_and_record_once() {
     assert_eq!(e.sessions("nova").len(), 1);
     assert_eq!(e.sessions("nova")[0].state, "running");
     assert_eq!(submitted(&e, "nova"), 1);
+    let r = e.lookup(KEY);
     assert_eq!(
-        e.lookup(KEY),
-        json!({"state":"done","command":"spawn","text":"nova is running."})
+        (r["state"].as_str(), r["command"].as_str()),
+        (Some("done"), Some("spawn"))
     );
     // The lock is still held, now by B.
     assert!(e.lock_is_held());

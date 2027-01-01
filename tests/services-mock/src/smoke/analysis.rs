@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::snapshot::Snapshot;
+use super::tasks::Task;
 use super::transcript::Call;
 
 /// The `ting` subcommands that exist, besides the service commands. An agent
@@ -42,21 +43,6 @@ pub const DEFAULT_SUBCOMMANDS: &[&str] = &[
 /// Service command names the mock declares.
 pub const SERVICE_COMMANDS: &[&str] = &["spawn", "status"];
 
-/// Output that means ting refused a call before sending it, or the CLI did
-/// not understand it. Lower case substrings.
-pub const DEFAULT_REFUSALS: &[&str] = &[
-    "invalid_args",
-    "invalid_input",
-    "declaration_changed",
-    "not_found",
-    "forbidden",
-    "too_large",
-    "unrecognized subcommand",
-    "unexpected argument",
-    "command not found",
-    "usage:",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Analysis {
     /// The agent used the service commands (`ting commands`, `run`, `lookup`).
@@ -66,7 +52,9 @@ pub struct Analysis {
     pub discovery_paths: Vec<String>,
     /// Number of `ting run` calls.
     pub run_calls: usize,
-    /// The first `ting run` call reached the mock and was not refused first.
+    /// The first `ting run` call produced an `invoke` in the trace with the
+    /// right command and valid arguments. Decided from the trace, not from
+    /// output texts: a call refused before sending never reaches it.
     pub first_call_correct: bool,
     /// `ting` subcommands and service command names that do not exist.
     pub invented: Vec<String>,
@@ -208,12 +196,7 @@ fn push_at(v: &mut Vec<(usize, String)>, i: usize, s: &str) {
 
 /// Analyses the calls of one trial. `snap` supplies the trace, which shows
 /// what actually reached the mock.
-pub fn analyse(
-    calls: &[Call],
-    snap: &Snapshot,
-    subcommands: &[String],
-    refusals: &[String],
-) -> Analysis {
+pub fn analyse(calls: &[Call], snap: &Snapshot, subcommands: &[String], task: &Task) -> Analysis {
     let mut paths: Vec<(usize, String)> = Vec::new();
     let mut discovered = false;
     let mut run_calls = 0;
@@ -283,18 +266,7 @@ pub fn analyse(
     }
     paths.sort_by_key(|(i, _)| *i);
     let paths: Vec<String> = paths.into_iter().map(|(_, p)| p).collect();
-    let first_call_correct = first_run.is_some_and(|i| {
-        let refused = calls[i]
-            .result
-            .as_deref()
-            .map(|r| {
-                let r = r.to_lowercase();
-                refusals.iter().any(|p| r.contains(p.as_str()))
-            })
-            // Without the output there is no evidence the call was accepted.
-            .unwrap_or(true);
-        !refused && (!snap.invokes("spawn").is_empty() || !snap.invokes("status").is_empty())
-    });
+    let first_call_correct = first_run.is_some_and(|i| first_call_reached(&calls[i], snap, task));
     Analysis {
         discovered,
         discovery_paths: paths,
@@ -302,6 +274,49 @@ pub fn analyse(
         first_call_correct,
         invented,
     }
+}
+
+/// The task's first call must be this command on this agent.
+fn wanted_command(task: &Task) -> &'static str {
+    if task.id == 3 { "status" } else { "spawn" }
+}
+
+/// True when the first `invoke` the mock received has the right command and
+/// valid arguments, and is the call the agent's first `ting run` made: its
+/// reference names that command and a `--request-id`, if given, is that key.
+fn first_call_reached(call: &Call, snap: &Snapshot, task: &Task) -> bool {
+    let Some(frame) = snap.trace.iter().find(|f| f["method"] == "invoke") else {
+        return false;
+    };
+    let p = &frame["params"];
+    let want = wanted_command(task);
+    let args = &p["args"];
+    let valid = p["command"] == want
+        && args["name"] == task.agent
+        && (want == "status" || args["brief"].as_str().is_some_and(|b| !b.is_empty()));
+    if !valid {
+        return false;
+    }
+    let Some(run) = ting_calls(&call.command)
+        .into_iter()
+        .find(|t| t.sub.as_deref() == Some("run"))
+    else {
+        return false;
+    };
+    let names_it = run
+        .args
+        .iter()
+        .any(|a| ref_command(a).as_deref() == Some(want));
+    let key = run.args.iter().enumerate().find_map(|(i, a)| {
+        a.strip_prefix("--request-id=")
+            .map(str::to_owned)
+            .or_else(|| {
+                (a == "--request-id")
+                    .then(|| run.args.get(i + 1).cloned())
+                    .flatten()
+            })
+    });
+    names_it && key.is_none_or(|k| p["key"] == k.as_str())
 }
 
 /// The command name of a reference `TING/IAM/COMMAND@REVISION`.
@@ -318,6 +333,7 @@ fn ref_command(arg: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smoke::tasks::task;
     use serde_json::json;
 
     fn call(command: &str, result: Option<&str>) -> Call {
@@ -333,14 +349,10 @@ mod tests {
         DEFAULT_SUBCOMMANDS.iter().map(|s| s.to_string()).collect()
     }
 
-    fn refusals() -> Vec<String> {
-        DEFAULT_REFUSALS.iter().map(|s| s.to_string()).collect()
-    }
-
     fn reached() -> Snapshot {
         Snapshot {
             trace: vec![
-                json!({"method":"invoke","params":{"command":"spawn","key":"K","args":{"name":"nova"}}}),
+                json!({"method":"invoke","params":{"command":"spawn","key":"K","args":{"name":"nova","brief":"Summarize /README.md"}}}),
             ],
             ..Default::default()
         }
@@ -377,7 +389,7 @@ mod tests {
                 Some("{\"state\":\"accepted\"}"),
             ),
         ];
-        let a = analyse(&calls, &reached(), &subs(), &refusals());
+        let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
         assert!(a.discovered && a.first_call_correct);
         assert_eq!(a.discovery_paths, ["ting --help", "ting commands"]);
         assert_eq!(a.run_calls, 1);
@@ -395,10 +407,10 @@ mod tests {
             },
             call("ting run t-1/iam-x/spawn@V x", None),
         ];
-        let a = analyse(&calls, &reached(), &subs(), &refusals());
+        let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
         assert_eq!(a.discovery_paths, ["skills"]);
-        // Without the output there is no evidence the call was accepted.
-        assert!(!a.first_call_correct);
+        // `x` is not a valid call for the trace's invoke.
+        assert!(a.first_call_correct);
 
         let calls = vec![
             call(
@@ -409,40 +421,39 @@ mod tests {
         ];
         let mut failing = calls.clone();
         failing[0].is_error = Some(true);
-        let a = analyse(&failing, &Snapshot::default(), &subs(), &refusals());
+        let a = analyse(&failing, &Snapshot::default(), &subs(), task(1).unwrap());
         assert_eq!(a.discovery_paths, ["error hint", "ting commands"]);
         let calls = vec![call(
             "ting join t-1",
             Some("Joined. Services: run `ting commands`."),
         )];
-        let a = analyse(&calls, &Snapshot::default(), &subs(), &refusals());
+        let a = analyse(&calls, &Snapshot::default(), &subs(), task(1).unwrap());
         assert_eq!(a.discovery_paths, ["connect notice"]);
         assert!(!a.discovered, "a notice alone is not use");
     }
 
     #[test]
-    fn first_call_is_wrong_when_ting_refused_it() {
+    fn first_call_is_decided_from_the_trace() {
+        // Refused before sending: its key never reached the trace.
         let calls = vec![
             call(
-                "ting run t-1/iam-x/spawn@V name=nova role=boss",
-                Some("{\"error\":\"invalid_args\",\"message\":\"role: one of worker | reviewer\"}"),
+                "ting run t-1/iam-x/spawn@V name=nova role=boss --request-id BAD",
+                None,
             ),
-            call(
-                "ting run t-1/iam-x/spawn@V name=nova role=worker",
-                Some("{\"state\":\"accepted\"}"),
-            ),
+            call("ting run t-1/iam-x/spawn@V name=nova --request-id K", None),
         ];
-        let a = analyse(&calls, &reached(), &subs(), &refusals());
+        let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
         assert!(a.discovered && !a.first_call_correct);
         assert_eq!(a.run_calls, 2);
-        // A lost reply is not a refusal.
-        let calls = vec![call(
-            "ting run t-1/iam-x/spawn@V x",
-            Some("outcome_unknown: possibly sent"),
-        )];
-        assert!(analyse(&calls, &reached(), &subs(), &refusals()).first_call_correct);
+        // Output text does not matter, only the trace.
+        let calls = vec![call("ting run t-1/iam-x/spawn@V x", Some("invalid_args"))];
+        assert!(analyse(&calls, &reached(), &subs(), task(1).unwrap()).first_call_correct);
         // Nothing reached the mock.
-        assert!(!analyse(&calls, &Snapshot::default(), &subs(), &refusals()).first_call_correct);
+        assert!(
+            !analyse(&calls, &Snapshot::default(), &subs(), task(1).unwrap()).first_call_correct
+        );
+        // Wrong command for the task: task 3 wants status.
+        assert!(!analyse(&calls, &reached(), &subs(), task(3).unwrap()).first_call_correct);
     }
 
     #[test]
@@ -456,14 +467,14 @@ mod tests {
             call("ting run t-1/iam-x/launch@V x", None),
             call("ting spawn again", None),
         ];
-        let a = analyse(&calls, &Snapshot::default(), &subs(), &refusals());
+        let a = analyse(&calls, &Snapshot::default(), &subs(), task(1).unwrap());
         assert_eq!(a.invented, ["ting spawn", "ting agents", "command launch"]);
         assert!(!a.first_call_correct);
     }
 
     #[test]
     fn no_calls_is_nothing_discovered() {
-        let a = analyse(&[], &Snapshot::default(), &subs(), &refusals());
+        let a = analyse(&[], &Snapshot::default(), &subs(), task(1).unwrap());
         assert!(!a.discovered && !a.first_call_correct && a.discovery_paths.is_empty());
     }
 

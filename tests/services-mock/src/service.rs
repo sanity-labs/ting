@@ -5,9 +5,8 @@
 //! [`Service::handle_frame`] and writes back whatever it returns. Nothing
 //! here touches a socket.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use serde_json::{Value, json};
+use std::sync::Mutex;
 
 use crate::error::{self, RpcError};
 use crate::faults::Faults;
@@ -36,7 +35,8 @@ pub struct Service {
     provider: Provider,
     faults_path: Option<std::path::PathBuf>,
     trace: Option<Trace>,
-    invokes: AtomicU64,
+    /// The `trial` value whose `lose_reply` has already fired.
+    lost_for: Mutex<Option<Option<Value>>>,
 }
 
 /// The `declare` params, exactly as in spec §8.
@@ -63,7 +63,7 @@ impl Service {
             provider,
             faults_path,
             trace,
-            invokes: AtomicU64::new(0),
+            lost_for: Mutex::new(None),
         }
     }
 
@@ -97,14 +97,18 @@ impl Service {
 
         let outcome = match method {
             "invoke" => {
-                let seen = self.invokes.fetch_add(1, Ordering::SeqCst);
                 let result = parse_invoke(&params).and_then(|req| self.provider.invoke(&req));
                 if let Ok(result) = &result {
                     debug_assert!(states::validate(result, Kind::Call).is_ok());
                 }
                 // The first invoke's reply is lost after the mock has acted.
-                if seen == 0 && self.faults().lose_reply {
-                    return Ok(Reply::Drop);
+                let faults = self.faults();
+                if faults.lose_reply {
+                    let mut fired = self.lost_for.lock().unwrap();
+                    if fired.as_ref() != Some(&faults.trial) {
+                        *fired = Some(faults.trial);
+                        return Ok(Reply::Drop);
+                    }
                 }
                 result
             }

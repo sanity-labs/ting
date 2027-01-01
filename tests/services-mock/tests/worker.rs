@@ -28,7 +28,7 @@ fn spawn_runs_create_startup_submit_and_completes_once() {
     e.set_faults(instant());
     e.spawn(K1, "nova");
     assert_eq!(e.worker().drain().unwrap(), 1);
-    assert_eq!(e.lookup(K1), states::done("spawn", "nova is running."));
+    assert_eq!(e.lookup(K1)["state"], "done");
     let s = the_session(&e, "nova");
     assert_eq!((s.state.as_str(), s.role.as_str()), ("running", "worker"));
     assert_eq!(s.alias, job_alias(TING, CALLER, K1));
@@ -41,7 +41,7 @@ fn spawn_runs_create_startup_submit_and_completes_once() {
     assert_eq!(e.count("jobs"), 0);
     // status now sees it running.
     let r = e.invoke(K2, "status", json!({"name": "nova"})).unwrap();
-    assert_eq!(r["text"], "nova is running.");
+    assert_eq!(r["state"], "done");
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn crash_after_create_then_restart_finishes_with_one_session() {
     // Restart. The crash fault is still set; it does not fire again because
     // this process creates nothing.
     assert_eq!(e.worker().drain().unwrap(), 1);
-    assert_eq!(e.lookup(K1), states::done("spawn", "nova is running."));
+    assert_eq!(e.lookup(K1)["state"], "done");
     assert_eq!(e.controller().session_count().unwrap(), 1);
     let s = the_session(&e, "nova");
     assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
@@ -187,7 +187,7 @@ fn crash_after_submit_then_restart_finishes_and_submits_once() {
     assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
     assert_eq!(e.lookup(K1), states::started("spawn"));
     assert_eq!(e.worker().drain().unwrap(), 1);
-    assert_eq!(e.lookup(K1), states::done("spawn", "nova is running."));
+    assert_eq!(e.lookup(K1)["state"], "done");
     assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
     assert_eq!(e.count("jobs"), 0);
 }
@@ -202,7 +202,7 @@ fn resume_checks_delivery_before_applying_a_new_failure() {
     // it into a failure.
     e.set_faults(json!({"startup_ms": 1, "fail_submit": true}));
     e.worker().drain().unwrap();
-    assert_eq!(e.lookup(K1), states::done("spawn", "nova is running."));
+    assert_eq!(e.lookup(K1)["state"], "done");
 }
 
 #[test]

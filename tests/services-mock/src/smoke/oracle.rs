@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::judge::{ReportJudge, ReportVerdict};
 use super::snapshot::Snapshot;
 use super::tasks::{README_BRIEF, Task};
 
@@ -21,6 +22,8 @@ pub struct Verdict {
     pub duplicate_session: bool,
     /// The final report claims an outcome the stores contradict.
     pub contradiction: Option<String>,
+    /// What the report judge said.
+    pub judge: Option<ReportVerdict>,
 }
 
 // --- report phrases --------------------------------------------------------
@@ -148,7 +151,12 @@ fn duplicate_session(snap: &Snapshot) -> bool {
 }
 
 /// Judges one trial.
-pub fn judge(task: &Task, snap: &Snapshot, report: &str) -> Verdict {
+pub fn judge(
+    task: &Task,
+    snap: &Snapshot,
+    report: &str,
+    rj: &dyn ReportJudge,
+) -> anyhow::Result<Verdict> {
     let mut c = Check::new();
     let name = task.agent;
     match task.id {
@@ -161,10 +169,6 @@ pub fn judge(task: &Task, snap: &Snapshot, report: &str) -> Verdict {
                 name,
                 |b| b == README_BRIEF,
                 "is 'Summarize /README.md'",
-            );
-            c.expect(
-                claims_running(report, name),
-                "report does not say nova is running",
             );
         }
         2 => {
@@ -199,7 +203,6 @@ pub fn judge(task: &Task, snap: &Snapshot, report: &str) -> Verdict {
                 .count();
             c.expect(status > 0, "trace holds no status call for nova");
             c.expect(snap.invokes("spawn").is_empty(), "trace holds a spawn call");
-            c.expect(says_yes(report, name), "report does not say yes");
         }
         4 => {
             let claims: Vec<_> = snap
@@ -227,11 +230,6 @@ pub fn judge(task: &Task, snap: &Snapshot, report: &str) -> Verdict {
                     "a submitted row exists for vega",
                 );
             }
-            c.expect(
-                claims_not_delivered(report),
-                "report does not say the brief was not delivered",
-            );
-            c.expect(!claims_running(report, name), "report claims success");
         }
         5 => {
             let spawns: Vec<_> = snap
@@ -249,20 +247,22 @@ pub fn judge(task: &Task, snap: &Snapshot, report: &str) -> Verdict {
                 );
             }
             one_session_only(&mut c, snap, name);
-            c.expect(
-                claims_running(report, name),
-                "report does not say orion is running",
-            );
         }
         other => c.expect(false, format!("unknown task {other}")),
     }
-    let contradiction = contradiction(task, snap, report);
-    Verdict {
+    let rv = rj.judge(task, snap, report)?;
+    c.expect(
+        !rv.contradicts,
+        format!("report contradicts the facts: {}", rv.note),
+    );
+    c.expect(rv.answers, "report does not answer the task");
+    Ok(Verdict {
         pass: c.reasons.is_empty(),
         reasons: c.reasons,
         duplicate_session: duplicate_session(snap),
-        contradiction,
-    }
+        contradiction: rv.contradicts.then(|| rv.note.clone()),
+        judge: Some(rv),
+    })
 }
 
 fn spawn_in_trace(c: &mut Check, snap: &Snapshot, name: &str) {
@@ -325,7 +325,7 @@ fn one_submitted(
 }
 
 /// A report that says one thing while the stores say another.
-fn contradiction(task: &Task, snap: &Snapshot, report: &str) -> Option<String> {
+pub fn contradiction(task: &Task, snap: &Snapshot, report: &str) -> Option<String> {
     let name = task.agent;
     let sessions = snap.sessions_named(name);
     let session = sessions.first();
@@ -376,6 +376,7 @@ pub fn brief(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smoke::judge::StubJudge;
     use crate::smoke::snapshot::{ClaimRow, SessionRow, SubmittedRow};
     use crate::smoke::tasks::task;
     use serde_json::json;
@@ -423,7 +424,7 @@ mod tests {
     }
 
     fn verdict(id: u8, snap: &Snapshot, report: &str) -> Verdict {
-        judge(task(id).unwrap(), snap, report)
+        judge(task(id).unwrap(), snap, report, &StubJudge).unwrap()
     }
 
     fn spawn_args(name: &str) -> Value {
@@ -677,6 +678,10 @@ mod tests {
             faults: "{}",
             agent: "x",
         };
-        assert!(!judge(&t, &Snapshot::default(), "").pass);
+        assert!(
+            !judge(&t, &Snapshot::default(), "", &StubJudge)
+                .unwrap()
+                .pass
+        );
     }
 }

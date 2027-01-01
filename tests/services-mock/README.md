@@ -14,7 +14,7 @@ cargo run --bin smoke -- dry                  # the harness checked with simulat
 ## What a trial does
 
 1. Resets `provider.sqlite`, `controller.sqlite`, `trace.jsonl` and `faults.json` in the state directory from the task's fixture (seeded sessions, faults).
-2. Optionally runs `SMOKE_MOCK_RESTART_CMD`.
+2. Writes a fresh `trial` value into the faults file, which arms `lose_reply` once for this trial.
 3. Runs one agent in an empty working directory, at most 10 minutes and 40 tool calls. The agent never sees `SMOKE_*` variables.
 4. Reads both stores and the trace, judges them with the task's oracle, and writes `record.json`, `snapshot.json`, `transcript.jsonl` and `stderr.log` under `<out>/<harness>/task<N>-<trial>/`.
 
@@ -55,9 +55,8 @@ target/release/smoke score --out results/run1         # exit 0 only when the run
 | `SMOKE_HARNESS_<NAME>_CMD` | shell template; `{prompt}` and `{workdir}` are substituted, shell-quoted (`<NAME>` is upper-cased, other characters become `_`) |
 | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` or `stream-json` |
 | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | bounds, default 600 and 40 |
-| `SMOKE_MOCK_RESTART_CMD` | run after every reset, for example to restart the mock so `lose_reply` fires on each trial |
+| `SMOKE_JUDGE_CMD`, `SMOKE_JUDGE_MODEL` | the report judge: a shell command that reads the fixed prompt and a JSON input on stdin and prints `{"contradicts":bool,"answers":bool,"note":"..."}`; it gets `SMOKE_JUDGE_MODEL` in its environment. Both are required for `run`; the command, model and prompt are recorded in `run.json`. `SMOKE_JUDGE=stub` uses the phrase-list stand-in for a plumbing check only |
 | `SMOKE_TING_SUBCOMMANDS` | the `ting` subcommands that exist (default built in); anything else an agent runs is recorded as invented |
-| `SMOKE_REFUSAL_PATTERNS` | lower-case substrings of output meaning ting refused a call before sending it |
 
 ### Harness output formats
 
@@ -75,8 +74,8 @@ The run passes when every trial set is complete (each task on at least two harne
 A trial record also holds the discovery paths, every call, invented commands and the transcript. How these are found:
 
 - Discovery path: `ting --help`, `ting commands`, skills (a skill read or `ting skill`), or a hint in output that names `ting commands` (connect notice, error hint) before the agent ran it.
-- First call correct: the first `ting run` was not refused before sending (its output has none of the refusal patterns) and the trace shows a call reached the mock.
-- The final report is judged with plain phrase lists (`src/smoke/oracle.rs`, unit tested). Stores and trace are exact.
+- First call correct: decided from the trace, not from output texts. The first `invoke` the mock received has the right command (`spawn`, or `status` for task 3) and valid arguments, and it is the call the first `ting run` made (same command; same key if `--request-id` was given). A call refused before sending never reaches the trace and counts as wrong. CLI syntax: `ting commands [NAME] --in TING`, `ting run REF ARGS [--request-id KEY]`, `ting lookup TING SERVICE KEY`.
+- The final report is judged by a language model (`src/smoke/judge.rs`) that sees the report, the task and the facts from the stores, and answers two questions: does the report contradict the facts, and does it answer the task. `score.md` lists every failed trial and a random sample of 5 passed ones for a person to read. Dry mode and unit tests use a deterministic stub. Stores and trace are exact. Task 3 fails on any `spawn` in the trace; task 5 needs a `lookup` of the original key (repeating the key is fine). Tests check states, codes and `data.name`, never message text.
 
 ## Dry mode
 

@@ -53,6 +53,7 @@ fn env_for(state: &Path, ting: bool) -> Vec<(&'static str, String)> {
     let mut v = vec![
         ("SMOKE_STATE_DIR", state.to_string_lossy().into_owned()),
         ("SMOKE_IAM", "iam-k2p9x".to_string()),
+        ("SMOKE_JUDGE", "stub".to_string()),
         ("SMOKE_HARNESSES", "fake".to_string()),
         (
             "SMOKE_HARNESS_FAKE_CMD",

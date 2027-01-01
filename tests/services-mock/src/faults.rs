@@ -21,6 +21,9 @@ pub struct Faults {
     pub crash_after_submit: bool,
     /// The reply to the first `invoke` is dropped after the mock acted.
     pub lose_reply: bool,
+    /// Arms `lose_reply` once per value: a new value re-arms it, even when the
+    /// rest of the file is identical. Absent means one value for the process.
+    pub trial: Option<serde_json::Value>,
 }
 
 impl Default for Faults {
@@ -31,6 +34,7 @@ impl Default for Faults {
             crash_after_create: false,
             crash_after_submit: false,
             lose_reply: false,
+            trial: None,
         }
     }
 }

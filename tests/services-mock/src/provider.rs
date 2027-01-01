@@ -264,15 +264,39 @@ impl Provider {
     fn status_text(&self, name: &str) -> Result<String, RpcError> {
         let controller = Controller::open(&self.controller_path).map_err(unavailable)?;
         let sessions = controller.by_name(name).map_err(unavailable)?;
-        // Several sessions may share a display name; the newest one answers.
-        let Some(session) = sessions.last() else {
+        if sessions.is_empty() {
             return Err(RpcError::no_such_agent(name));
+        }
+        // Several sessions may share a display name: name every match, newest
+        // first, at most 10, plus a count. Never pick one silently.
+        let word = |s: &str| match s {
+            "running" => "running",
+            "starting" => "starting",
+            _ => "failed",
         };
-        Ok(match session.state.as_str() {
-            "running" => format!("{name} is running."),
-            "starting" => format!("{name} is starting."),
-            _ => format!("{name} has failed."),
-        })
+        if let [only] = sessions.as_slice() {
+            return Ok(match word(&only.state) {
+                "running" => format!("{name} is running."),
+                "starting" => format!("{name} is starting."),
+                _ => format!("{name} has failed."),
+            });
+        }
+        let n = sessions.len();
+        let listed: Vec<&str> = sessions
+            .iter()
+            .rev()
+            .take(10)
+            .map(|s| word(&s.state))
+            .collect();
+        let more = if n > listed.len() {
+            format!(" (newest {} shown)", listed.len())
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "{n} agents named {name}: {}{more}",
+            listed.join(", ")
+        ))
     }
 
     /// Oldest job, for the worker.

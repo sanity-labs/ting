@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use mock_provider::smoke::adapter::CommandAgent;
 use mock_provider::smoke::config::Config;
+use mock_provider::smoke::judge::{CommandJudge, ReportJudge, StubJudge};
 use mock_provider::smoke::score::{self, Expect};
 use mock_provider::smoke::tasks::{TASKS, task};
 use mock_provider::smoke::trial::{TrialSpec, new_run_id, run_trial, trial_dir};
@@ -116,6 +117,14 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
         );
     }
     std::fs::create_dir_all(&out)?;
+    // The judge's model and prompt are fixed for the run and recorded with it.
+    let judge: Box<dyn ReportJudge> = match CommandJudge::from_env()? {
+        Some(j) => Box::new(j),
+        None if std::env::var("SMOKE_JUDGE").as_deref() == Ok("stub") => Box::new(StubJudge),
+        None => bail!(
+            "set SMOKE_JUDGE_CMD and SMOKE_JUDGE_MODEL for the report judge (SMOKE_JUDGE=stub only for a plumbing check, never for a passing run)"
+        ),
+    };
     let run_id = new_run_id();
     std::fs::write(
         out.join("run.json"),
@@ -125,6 +134,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "trials_per_cell": trials,
             "max_seconds": cfg.max_seconds,
             "max_calls": cfg.max_calls,
+            "judge": judge.describe(),
         }))?,
     )?;
     for h in &cfg.harnesses {
@@ -150,10 +160,9 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
                     iam: &cfg.iam,
                     max_calls: cfg.max_calls,
                     max_seconds: cfg.max_seconds,
-                    restart_cmd: cfg.restart_cmd.as_deref(),
                     subcommands: &cfg.subcommands,
-                    refusals: &cfg.refusals,
                     idle_timeout: cfg.idle_timeout,
+                    judge: judge.as_ref(),
                 };
                 let r = run_trial(&spec, &agent)?;
                 println!(

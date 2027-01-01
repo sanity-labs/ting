@@ -8,9 +8,7 @@
 //! | `SMOKE_HARNESS_<NAME>_CMD` | shell command template for a harness; `{prompt}` and `{workdir}` are substituted, shell-quoted |
 //! | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` (default) or `stream-json` |
 //! | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | per-trial bounds; default 600 and 40 |
-//! | `SMOKE_MOCK_RESTART_CMD` | optional shell command run after each reset, for example to restart the mock |
 //! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default: built in) |
-//! | `SMOKE_REFUSAL_PATTERNS` | comma-separated lower-case substrings meaning ting refused a call before sending |
 //! | `TING_URL`, `TING_TOKEN` | passed through to the agents; required for real runs |
 
 use std::path::PathBuf;
@@ -18,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
-use super::analysis::{DEFAULT_REFUSALS, DEFAULT_SUBCOMMANDS};
+use super::analysis::DEFAULT_SUBCOMMANDS;
 use super::transcript::Format;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +33,7 @@ pub struct Config {
     pub harnesses: Vec<Harness>,
     pub max_seconds: u64,
     pub max_calls: usize,
-    pub restart_cmd: Option<String>,
     pub subcommands: Vec<String>,
-    pub refusals: Vec<String>,
     /// How long to wait for the previous trial's job before a reset.
     pub idle_timeout: Duration,
 }
@@ -115,9 +111,7 @@ impl Config {
             harnesses,
             max_seconds: num("SMOKE_MAX_SECONDS", 600)?,
             max_calls: num("SMOKE_MAX_CALLS", 40)? as usize,
-            restart_cmd: get("SMOKE_MOCK_RESTART_CMD").filter(|s| !s.is_empty()),
             subcommands: list(get("SMOKE_TING_SUBCOMMANDS"), DEFAULT_SUBCOMMANDS),
-            refusals: list(get("SMOKE_REFUSAL_PATTERNS"), DEFAULT_REFUSALS),
             idle_timeout: Duration::from_secs(40),
         })
     }
@@ -162,7 +156,6 @@ mod tests {
         assert_eq!(c.harnesses[1].format, Format::StreamJson);
         assert_eq!((c.max_seconds, c.max_calls), (600, 40));
         assert!(c.subcommands.iter().any(|s| s == "commands"));
-        assert!(c.restart_cmd.is_none());
     }
 
     #[test]

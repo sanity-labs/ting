@@ -250,7 +250,58 @@ pub fn render(score: &Score, records: &[TrialRecord]) -> String {
             out.push('\n');
         }
     }
+    let passed: Vec<_> = records
+        .iter()
+        .filter(|r| r.pass && !r.duplicate_session && r.contradiction.is_none())
+        .collect();
+    let sample = sample_of(&passed, SAMPLE);
+    if !sample.is_empty() {
+        out.push_str(&format!(
+            "\n## Random sample of passed trials ({} of {}), for a person to read\n\n",
+            sample.len(),
+            passed.len()
+        ));
+        for r in sample {
+            out.push_str(&format!(
+                "- {} task {} #{}: first call {}, report: {:?}\n",
+                r.harness,
+                r.task,
+                r.n,
+                if r.analysis.first_call_correct {
+                    "ok"
+                } else {
+                    "wrong"
+                },
+                r.report.as_deref().unwrap_or("")
+            ));
+        }
+    }
     out
+}
+
+/// How many passed trials to show.
+const SAMPLE: usize = 5;
+
+/// A random sample, seeded from the records themselves so that scoring one
+/// run twice shows the same trials.
+fn sample_of<'a>(items: &[&'a TrialRecord], n: usize) -> Vec<&'a TrialRecord> {
+    let mut seed: u64 = items.iter().fold(0xcbf29ce484222325, |h, r| {
+        r.run_id
+            .bytes()
+            .chain(r.harness.bytes())
+            .chain([r.task, r.n as u8])
+            .fold(h, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    });
+    let mut idx: Vec<usize> = (0..items.len()).collect();
+    for i in (1..idx.len()).rev() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        idx.swap(i, (seed >> 33) as usize % (i + 1));
+    }
+    idx.truncate(n);
+    idx.sort();
+    idx.into_iter().map(|i| items[i]).collect()
 }
 
 #[cfg(test)]
@@ -260,6 +311,7 @@ mod tests {
 
     fn rec(harness: &str, task: u8, n: u32) -> TrialRecord {
         TrialRecord {
+            judge: None,
             run_id: "run-1".into(),
             harness: harness.into(),
             task,
@@ -373,5 +425,8 @@ mod tests {
         v[2].reasons = vec!["trace holds no spawn".into()];
         let text = render(&score(&v, Expect::default()), &v);
         assert!(text.contains("PASS") && text.contains("trace holds no spawn"));
+        // A random sample of passed trials is shown, the same on every render.
+        assert!(text.contains("Random sample of passed trials (5 of 49)"));
+        assert_eq!(text, render(&score(&v, Expect::default()), &v));
     }
 }

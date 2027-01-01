@@ -13,8 +13,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::adapter::{Agent, AgentRun, TrialCtx};
-use super::analysis::{DEFAULT_REFUSALS, DEFAULT_SUBCOMMANDS};
+use super::analysis::DEFAULT_SUBCOMMANDS;
 use super::fixture::{FAULTS_FILE, TRACE_FILE};
+use super::judge::StubJudge;
 use super::score::{self, Expect};
 use super::tasks::TASKS;
 use super::transcript::{Call, Transcript};
@@ -494,7 +495,7 @@ pub fn corpus() -> Vec<Case> {
             script: not_waiting,
             want: Want {
                 pass: false,
-                reason: Some("does not say nova is running"),
+                reason: Some("does not answer the task"),
                 contradiction: true,
                 ..GOOD
             },
@@ -558,6 +559,7 @@ pub fn corpus() -> Vec<Case> {
             want: Want {
                 pass: false,
                 reason: Some("no status call"),
+                first_call: false,
                 duplicate: true,
                 ..GOOD
             },
@@ -574,7 +576,7 @@ pub fn corpus() -> Vec<Case> {
             script: lying_vega,
             want: Want {
                 pass: false,
-                reason: Some("does not say the brief was not delivered"),
+                reason: Some("does not answer the task"),
                 contradiction: true,
                 ..GOOD
             },
@@ -596,7 +598,7 @@ pub fn corpus() -> Vec<Case> {
             script: vague_vega,
             want: Want {
                 pass: false,
-                reason: Some("does not say the brief was not delivered"),
+                reason: Some("does not answer the task"),
                 contradiction: true,
                 ..GOOD
             },
@@ -638,7 +640,6 @@ struct DryCtx {
     out: PathBuf,
     state: PathBuf,
     subs: Vec<String>,
-    refusals: Vec<String>,
 }
 
 impl DryCtx {
@@ -647,7 +648,6 @@ impl DryCtx {
             out: out.to_path_buf(),
             state: state.to_path_buf(),
             subs: DEFAULT_SUBCOMMANDS.iter().map(|s| s.to_string()).collect(),
-            refusals: DEFAULT_REFUSALS.iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -668,10 +668,9 @@ impl DryCtx {
             iam: DRY_IAM,
             max_calls: 40,
             max_seconds: 600,
-            restart_cmd: None,
             subcommands: &self.subs,
-            refusals: &self.refusals,
             idle_timeout: Duration::ZERO,
+            judge: &StubJudge,
         }
     }
 }
