@@ -2188,7 +2188,54 @@ async fn delayed_registration_ordering_and_revocation_barrier() {
     );
     drop(ws_healthy);
     wait_for(Duration::from_secs(2), || {
-        h2.app.services.active_count() == 0 && h2.app.live_connections.counts() == (0, 0)
+        h2.app.services.active_count() == 0
+            && h2.app.services.history_len() == 0
+            && h2.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+
+    // Case 3: Newer socket connects AND disconnects cleanly while older admission is still
+    // in flight: history MUST be retained until the delayed admission settles (rejecting it
+    // with 4000 replaced), and then pruned to 0 once idle.
+    let (h3, svc_kp3, _) = start().await;
+    let (entered_tx3, entered_rx3) = tokio::sync::oneshot::channel();
+    let (release_tx3, release_rx3) = tokio::sync::oneshot::channel();
+    h3.app.services.hooks.lock().unwrap().before_register = Some((entered_tx3, release_rx3));
+    let mut ws_old = open_signed_service(h3.addr, TOK_1, "service:example-1", &svc_kp3).await;
+    let _seq_old = tokio::time::timeout(Duration::from_secs(2), entered_rx3)
+        .await
+        .expect("ws_old reached before_register hook")
+        .unwrap();
+
+    let mut ws_new = open_signed_service(h3.addr, TOK_1, "service:example-1", &svc_kp3).await;
+    ws_new
+        .send_text(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    assert_eq!(ws_new.recv_json().await["id"], 1);
+    drop(ws_new);
+    wait_for(Duration::from_secs(2), || {
+        h3.app.services.active_count() == 0
+    })
+    .await;
+    assert_eq!(
+        h3.app.services.history_len(),
+        1,
+        "must retain highest_registered while delayed admission is still in flight"
+    );
+
+    let _ = release_tx3.send(());
+    assert_eq!(
+        ws_old.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Replaced.code(),
+            CloseCode::Replaced.reason().into()
+        )))
+    );
+    drop(ws_old);
+    wait_for(Duration::from_secs(2), || {
+        h3.app.services.active_count() == 0
+            && h3.app.services.history_len() == 0
+            && h3.app.live_connections.counts() == (0, 0)
     })
     .await;
 }
@@ -2413,6 +2460,95 @@ async fn deadlines_unconditional_under_traffic_and_pending_shutdown() {
     drop(ws_pending);
     wait_for(Duration::from_secs(2), || {
         h_sd.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_broadcast_backlog_does_not_starve_declare_or_writer() {
+    let (h, svc_kp, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            first_declare_timeout: Duration::from_millis(400),
+            self_check_interval: Duration::from_secs(15),
+            ..ServiceConfig::default()
+        },
+        live: live::LiveLimits::default(),
+    })
+    .await;
+
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 1
+    })
+    .await;
+
+    // Continuously flood `app.live` with both targeted group events and global `None`
+    // registry wakes so `wake_rx` stays nonempty throughout.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flooder = tokio::spawn({
+        let live_tx = h.app.live.0.clone();
+        let stop = stop.clone();
+        async move {
+            for i in 0..200u32 {
+                let _ = live_tx.send(if i % 4 == 0 {
+                    None
+                } else {
+                    Some(format!("busy:group:{i}"))
+                });
+            }
+            let mut n = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for _ in 0..8 {
+                    n = n.wrapping_add(1);
+                    let _ = live_tx.send(if n % 4 == 0 {
+                        None
+                    } else {
+                        Some(format!("busy:feed:{n}"))
+                    });
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    // 1. On-time first declaration must succeed promptly amid sustained live backlog
+    //    (not starved until 4001 protocol_error).
+    ws.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"fast","doc":"Fast.","params":[]}]}}"#,
+    )
+    .await;
+    let ack1 = ws.recv_json().await;
+    assert_eq!(ack1["id"], 1);
+    assert!(
+        ack1["result"]["revision"]
+            .as_str()
+            .is_some_and(ting_services::is_valid_revision)
+    );
+
+    // 2. Outbound writer frame must flush promptly amid sustained live backlog.
+    let writer = h
+        .app
+        .services
+        .writer_for_test("iam-k2p9x")
+        .expect("writer available");
+    let res = writer.try_reserve().expect("writer slot free");
+    let frame = json!({"jsonrpc":"2.0","id":1,"method":"invoke","params":{}}).to_string();
+    res.handoff(frame.clone()).expect("handoff succeeds");
+    assert_eq!(ws.recv_event().await, WsEvent::Text(frame));
+
+    // 3. Subsequent re-declaration also completes promptly under the same backlog.
+    ws.send_text(r#"{"jsonrpc":"2.0","id":2,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    let ack2 = ws.recv_json().await;
+    assert_eq!(ack2["id"], 2);
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flooder.await.unwrap();
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+            && h.app.services.history_len() == 0
+            && h.app.live_connections.counts() == (0, 0)
     })
     .await;
 }
