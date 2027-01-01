@@ -11,6 +11,7 @@ fn summary(doc: &str) -> &str {
 }
 mod control;
 mod inspect;
+mod reminders;
 pub(super) mod runtime;
 mod worker;
 pub(crate) use control::{release, request};

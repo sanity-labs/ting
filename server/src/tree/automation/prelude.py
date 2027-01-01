@@ -12,7 +12,34 @@ def schedule(cron, tz="UTC", missed="latest", because=None):
 def resource(path):
     return _ting_resource(str(path))
 
+class Actors:
+    def get(self, ref="me"):
+        return _ting_actor(ref)
+
+actor = Actors()
+
+class Messages:
+    def send(self, to, tldr, body="", *, once=None):
+        return _ting_message(to, tldr, body, once)
+
+message = Messages()
+
+class _WorkflowPage:
+    def __init__(self, rows, offset):
+        self.rows = rows
+        self.items = rows[offset:offset + 128]
+        self.offset = offset + len(self.items)
+        self.complete = self.offset == len(rows)
+
+    def next(self):
+        if self.complete:
+            raise ValueError("No further workflows")
+        return _WorkflowPage(self.rows, self.offset)
+
 class Workflows:
+    def list(self, pattern="/**", *, state=None, assignee=None):
+        return _WorkflowPage(_ting_workflows(pattern, state, assignee), 0)
+
     def ensure_task(self, project, key, description):
         return _ting_task(project.id, key, description)
 

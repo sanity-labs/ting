@@ -733,6 +733,7 @@ impl Tree {
         result["notified"] = notified;
         self.actions.push(commit::Effect::Send {
             mid,
+            once: None,
             direct,
             owners,
             resources,

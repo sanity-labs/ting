@@ -9,6 +9,7 @@ pub(super) enum Effect {
     Subscription(subscriptions::Record, bool),
     Send {
         mid: String,
+        once: Option<String>,
         direct: Set<String>,
         owners: Map<String, String>,
         resources: Set<String>,
@@ -336,6 +337,7 @@ impl Tree {
                 }
                 Effect::Send {
                     mid,
+                    once,
                     direct,
                     owners,
                     resources,
@@ -345,6 +347,9 @@ impl Tree {
                     thread,
                     reply,
                 } => {
+                    if let Some(key)=once && tx.execute("INSERT INTO sent_once(sender,key,message) VALUES(?,?,?) ON CONFLICT(sender,key) DO NOTHING", params![self.actor,key,mid])?==0 {
+                        return Err(conflict("Message already sent for this key"));
+                    }
                     tx.prepare_cached(
                         "INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id)
                          VALUES(?,'message',?,?,?,?,?,?)"

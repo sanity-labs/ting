@@ -21,6 +21,9 @@ const CURRENT: &str = "SELECT id,resource,creator,created_ms,updated_ms,state,as
                         FROM workflow_versions WHERE next_seq IS NULL";
 
 impl Record {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
     pub(super) fn start_target(&self) -> Option<(&str, &str)> {
         Some((&self.resource, self.start_kind.as_deref()?))
     }
@@ -167,6 +170,7 @@ pub(super) struct Reads {
     head: Option<i64>,
     resources: Set<String>,
     listed: bool,
+    activity: Map<String, i64>,
 }
 impl Reads {
     fn observe(&mut self, db: &Connection, resource: Option<&str>) -> Result<()> {
@@ -184,7 +188,44 @@ impl Reads {
         }
         Ok(())
     }
+    // A message need not change the file or current workflow. Check these
+    // dependencies independently so a new post invalidates a stale nudge.
+    pub(super) fn activity(
+        &mut self,
+        db: &Connection,
+        resource: &str,
+        workflow: &str,
+    ) -> Result<(i64, i64)> {
+        let row = db
+            .prepare_cached(
+                "SELECT e.seq,e.created_ms FROM events e WHERE e.seq=max(
+                coalesce((SELECT seq FROM workflow_versions WHERE id=?1 AND next_seq IS NULL),0),
+                coalesce((SELECT t.seq FROM event_targets t JOIN events v ON v.seq=t.seq
+                     WHERE t.resource=?2 AND (v.type='message' OR v.type LIKE 'resource.%')
+                       AND NOT EXISTS(SELECT 1 FROM causes c WHERE c.seq=t.seq)
+                     ORDER BY t.seq DESC LIMIT 1),0))",
+            )?
+            .query_row(params![workflow, resource], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?
+            .unwrap_or_default();
+        self.activity.insert(resource.to_owned(), row.0);
+        Ok(row)
+    }
     pub fn validate(&self, t: &Tree, db: &Connection) -> Result<()> {
+        if !self.activity.is_empty() {
+            let mut check = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM event_targets t JOIN events e ON e.seq=t.seq
+                    WHERE t.resource=? AND t.seq>? AND e.type='message'
+                      AND NOT EXISTS(SELECT 1 FROM causes c WHERE c.seq=t.seq))",
+            )?;
+            for (resource, seq) in &self.activity {
+                if check.query_row(params![resource, seq], |r| r.get::<_, bool>(0))? {
+                    return Err(conflict("Activity changed during execution"));
+                }
+            }
+        }
         let Some(head) = self.head else { return Ok(()) };
         let mut q = db.prepare_cached(&format!("{CURRENT} AND seq>? ORDER BY seq DESC"))?;
         let changed = q.query_map([head], Record::row)?;

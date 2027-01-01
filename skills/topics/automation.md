@@ -127,3 +127,45 @@ and fields `cron`, `tz`, `missed`, `scheduled_at`, `scheduled_local`,
 Times ending in `_at` are UTC RFC3339 strings. `previous_at` is null for the
 first occurrence. A schedule position tracks time covered, independent of
 whether the work succeeded.
+
+## Remind an assignee once per period of inactivity
+
+Save as `nudge.py`, preview with `ting automation test nudge --at
+2027-01-04T08:00:00Z` and enable with `ting automation enable nudge
+--allow message.send` after checking the planned messages.
+
+```python
+from datetime import datetime, timedelta, timezone
+from ting import actor, message, schedule, workflow
+
+@schedule("0 9 * * 1-5", tz="Europe/Oslo")
+def nudge(event):
+    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+    page = workflow.list("/issues/**", state="in-progress")
+    while True:
+        for work in page.items:
+            if work.assignee and work.active_at <= cutoff and actor.get(work.assignee):
+                message.send(work.assignee, f"Any update on {work.path}?",
+                             once=f"quiet:{work.id}:{work.active_seq}")
+        if page.complete:
+            break
+        page = page.next()
+```
+
+`actor.get()` looks up the caller. With an IAM it returns a visible current
+member or `None`. `workflow.get(path_or_resource_id)` looks up active work.
+A workflow ID selects the exact task, including completed work.
+
+`workflow.list(pattern="/**", state=None, assignee=None)` defaults to active
+work. Filter by an exact state or assignee (IAM or `"me"`). Pages of 128
+items share one snapshot. The entire selection must fit the script budget.
+Narrow the pattern for large boards.
+
+`active_at` is a UTC datetime. `active_seq` identifies the same event, the
+latest workflow change or non-automation edit, move, flag or post on the
+resource. A staged workflow change uses step time and has no sequence yet.
+
+`message.send(to, tldr, body="", once=None)` stages a message and returns
+its ID. A repeated key returns `None`. Keys are scoped to this ting and
+sending IAM. The key and message commit together. A concurrent update can
+cause a conflict, so read current activity again before retrying.

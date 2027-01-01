@@ -325,3 +325,106 @@ fn scheduler_wakes_in_a_quiet_ting() {
         .unwrap();
     panic!("Scheduled run did not complete: {v}");
 }
+
+fn board() -> (tempfile::TempDir, App, Call) {
+    use ting_skills::workflow::{StartOptions, Workflow};
+    let (root, app, req) = setup();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir("/issues", true).unwrap();
+    t.workflow(Workflow::Create {
+        target: "/issues/issue".into(),
+        content: "work".into(),
+        options: StartOptions {
+            claim: true,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    commit(&mut t, &req).unwrap();
+    (root, app, req)
+}
+
+#[test]
+fn reminder_preview_observes_work_and_stages_one_message() {
+    let (_root, app, mut req) = board();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir(DIR, true).unwrap();
+    t.put(&child(DIR,"nudge.py"),br#"from ting import actor, workflow, schedule, message
+from datetime import datetime, timedelta, timezone
+
+@schedule("0 9 * * *")
+def nudge(event):
+    page = workflow.list("/issues/**", state="in-progress")
+    print(len(page.items), page.complete)
+    for work in page.items:
+        assert workflow.get(work.resource).active_seq == work.active_seq
+        assert workflow.get(work.path).id == work.id
+        assert workflow.get(work.id).path == work.path
+        assert workflow.get("/missing") is None
+        assert workflow.get("wf-none0000") is None
+        person = actor.get(work.assignee)
+        print(person.name, work.path, work.active_seq > 0, work.active_at > datetime(2000, 1, 1, tzinfo=timezone.utc))
+        key = f"quiet:{work.id}:{work.active_seq}"
+        message.send(person.id, "Any updates?", once=key)
+        print(message.send(person.id, "Again?", once=key))
+"#).unwrap();
+    commit(&mut t, &req).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entry = rt.enter();
+    req.body = json!({"op":"test","name":"nudge","at":"2027-01-02T09:00:00Z"});
+    let v = request(&app, &req, TING_ID, A).unwrap();
+    assert_eq!(
+        v["stdout"], "1 True\nAlice /issues/issue True True\nNone\n",
+        "{v}"
+    );
+    assert_eq!(v["effects"].as_array().unwrap().len(), 1);
+    assert_eq!(v["effects"][0]["to"][0], A);
+}
+
+#[test]
+fn once_is_atomic_and_current_activity_prevents_a_stale_nudge() {
+    let (_root, app, req) = board();
+    let open = || Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    let mut first = open();
+    let mut concurrent = open();
+    let send = |tree: &mut Tree| {
+        reminders::message(tree, "/issues/issue", "ping", "", Some("key"))
+            .unwrap()
+            .type_name()
+            .to_owned()
+    };
+    assert_eq!(send(&mut first), "str");
+    assert_eq!(send(&mut first), "NoneType");
+    assert_eq!(send(&mut concurrent), "str");
+    commit(&mut first, &req).unwrap();
+    assert_eq!(commit(&mut concurrent, &req).unwrap_err().0, 409);
+    assert_eq!(send(&mut open()), "NoneType");
+    assert_eq!(
+        open()
+            .db
+            .query_row(
+                "SELECT count(*) FROM events WHERE type='message'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+
+    let mut nudge = open();
+    reminders::workflows(&mut nudge, "/issues/**", Some("in-progress"), None).unwrap();
+    reminders::message(&mut nudge, "/issues/issue", "ping", "", Some("second")).unwrap();
+    let mut other = open();
+    other
+        .post(vec!["/issues/issue".into()], "updated".into(), None, None)
+        .unwrap();
+    commit(&mut other, &req).unwrap();
+    assert_eq!(commit(&mut nudge, &req).unwrap_err().0, 409);
+    assert_eq!(
+        open()
+            .db
+            .query_row("SELECT count(*) FROM sent_once", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
