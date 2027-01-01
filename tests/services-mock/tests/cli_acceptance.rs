@@ -220,10 +220,17 @@ impl World {
             .sum()
     }
 
-    fn trace_invokes(&self) -> usize {
+    fn trace_lines(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("trace.jsonl"))
             .unwrap_or_default()
             .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn trace_invokes(&self) -> usize {
+        self.trace_lines()
+            .iter()
             .filter(|l| l.contains("\"invoke\""))
             .count()
     }
@@ -640,32 +647,104 @@ fn section_9_acceptance_through_the_cli() {
     );
 
     // ---- 14. busy: exceeding a tier ----------------------------------------
-    // Stop the provider's socket so 8 calls stay pending, then the 9th is refused.
+    // Hold the provider's replies so 8 calls stay pending until observed in the
+    // provider trace, then the 9th must be refused with `busy` without reaching
+    // the provider, all 8 pending calls must finish cleanly once released, and
+    // a subsequent same-generation lookup acts as a wire fence before verifying
+    // the 9th key is absent from provider invokes.
     let stref = w.ref_of("status");
-    w.run.signal(libc::SIGSTOP);
+    let before = w.trace_invokes();
+    w.set_faults(json!({"startup_ms": 50, "hold_replies": true}));
     let mut pending: Vec<Child> = (0..8)
-        .map(|i| {
+        .map(|_| {
             w.spawn_cli(&[
                 "run",
                 "--json",
                 "--request-id",
                 &rand_key(),
                 &stref,
-                &json!({"name": format!("p{i}")}).to_string(),
+                &json!({"name": "nova"}).to_string(),
             ])
         })
         .collect();
-    std::thread::sleep(Duration::from_secs(2));
-    let ninth = w.run(&stref, json!({"name": "p9"}), &rand_key());
-    w.run.signal(libc::SIGCONT);
-    for c in &mut pending {
-        let _ = c.wait();
+    wait_for("8 pending calls to reach the provider", 30, || {
+        for (i, c) in pending.iter_mut().enumerate() {
+            if let Some(status) = c.try_wait().unwrap() {
+                let mut out = String::new();
+                if let Some(mut s) = c.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut s, &mut out);
+                }
+                if let Some(mut s) = c.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut s, &mut out);
+                }
+                panic!(
+                    "pending child {i} exited early with {status:?} before 8 calls were pending: {out}"
+                );
+            }
+        }
+        (w.trace_invokes() >= before + 8).then_some(())
+    });
+    let ninth_key = rand_key();
+    let ninth = w.run(&stref, json!({"name": "nova"}), &ninth_key);
+    w.set_faults(json!({"startup_ms": 50}));
+    let mut pending_outs = Vec::with_capacity(8);
+    for c in pending {
+        let o = c.wait_with_output().unwrap();
+        pending_outs.push(Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        });
     }
+    let mut eight_ok = pending_outs.len() == 8;
+    let mut eight_bad = Vec::new();
+    for (i, o) in pending_outs.iter().enumerate() {
+        let v = o.json();
+        rep.result("call", v.clone());
+        if o.code != 0 || v["state"] != "done" || v["command"] != "status" {
+            eight_ok = false;
+            eight_bad.push(format!("#{i} code={} {}", o.code, o.excerpt()));
+        }
+    }
+    let fence = w.lookup(&ninth_key);
+    let fence_val = fence.json();
+    rep.result("lookup", fence_val.clone());
+    let same_gen = w.ref_of("status") == stref;
+    let trace_after = w.trace_lines();
+    let invokes_after_fence = trace_after
+        .iter()
+        .filter(|l| l.contains("\"invoke\""))
+        .count();
+    let ninth_absent = !trace_after
+        .iter()
+        .any(|l| l.contains("\"invoke\"") && l.contains(&ninth_key));
+    let fence_observed = trace_after
+        .iter()
+        .any(|l| l.contains("\"lookup\"") && l.contains(&ninth_key));
+    let fence_ok = fence.code == 0
+        && fence_val["state"] == "none"
+        && same_gen
+        && fence_observed
+        && ninth_absent
+        && invokes_after_fence == before + 8;
     rep.check(
         "14 busy",
-        ninth.code != 0 && ninth.all().contains("busy"),
-        "8 pending `ting run status` while the provider is stopped, then a 9th",
-        &ninth.excerpt(),
+        ninth.code != 0 && ninth.all().contains("busy") && eight_ok && fence_ok,
+        "8 pending `ting run status` while replies are held, then a 9th, then same-generation lookup fence",
+        &if eight_bad.is_empty() && fence_ok {
+            format!(
+                "{}; all 8 pending calls done; lookup fence=none on same generation, ninth key absent",
+                ninth.excerpt()
+            )
+        } else {
+            format!(
+                "{}; bad pending: {}; fence_ok={fence_ok} same_gen={same_gen} fence_code={} invokes={invokes_after_fence}/{}",
+                ninth.excerpt(),
+                eight_bad.join("; "),
+                fence.code,
+                before + 8
+            )
+        },
     );
 
     // ---- 15. restricted token: forbidden on list, call and lookup -----------

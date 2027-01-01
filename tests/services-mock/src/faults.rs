@@ -24,6 +24,8 @@ pub struct Faults {
     /// Arms `lose_reply` once per value: a new value re-arms it, even when the
     /// rest of the file is identical. Absent means one value for the process.
     pub trial: Option<serde_json::Value>,
+    /// Buffers outbound replies on the wire until cleared, keeping calls pending.
+    pub hold_replies: bool,
 }
 
 impl Default for Faults {
@@ -35,6 +37,7 @@ impl Default for Faults {
             crash_after_submit: false,
             lose_reply: false,
             trial: None,
+            hold_replies: false,
         }
     }
 }
@@ -79,9 +82,13 @@ mod tests {
     fn reads_every_time_and_rejects_typos() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f.json");
-        std::fs::write(&p, r#"{"fail_submit":true,"startup_ms":35000}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"fail_submit":true,"startup_ms":35000,"hold_replies":true}"#,
+        )
+        .unwrap();
         let f = Faults::load(Some(&p)).unwrap();
-        assert!(f.fail_submit && f.startup_ms == 35_000 && !f.lose_reply);
+        assert!(f.fail_submit && f.startup_ms == 35_000 && !f.lose_reply && f.hold_replies);
         std::fs::write(&p, "{}").unwrap();
         assert!(!Faults::load(Some(&p)).unwrap().fail_submit);
         std::fs::write(&p, r#"{"fail_submt":true}"#).unwrap();

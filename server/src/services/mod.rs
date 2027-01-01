@@ -12,6 +12,8 @@ mod tests;
 
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use ting_services::{
     CALL_TIMEOUT_SECS, CallResult, CloseCode, CommandSpec, FIRST_DECLARE_TIMEOUT_SECS,
@@ -22,6 +24,7 @@ use ting_services::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 const DEFAULT_SELF_CHECK_SECS: u64 = 15;
+const DEFAULT_WRITER_WAIT_MS: u64 = 1_000;
 
 /// Pending call/lookup tier limits across the daemon.
 #[derive(Clone, Copy)]
@@ -48,6 +51,7 @@ pub struct ServiceConfig {
     pub login_timeout: Duration,
     pub first_declare_timeout: Duration,
     pub send_timeout: Duration,
+    pub writer_wait_timeout: Duration,
     pub call_timeout: Duration,
     pub self_check_interval: Duration,
     pub max_list_commands: usize,
@@ -62,6 +66,7 @@ impl Default for ServiceConfig {
             login_timeout: Duration::from_secs(LOGIN_TIMEOUT_SECS),
             first_declare_timeout: Duration::from_secs(FIRST_DECLARE_TIMEOUT_SECS),
             send_timeout: Duration::from_secs(SEND_TIMEOUT_SECS),
+            writer_wait_timeout: Duration::from_millis(DEFAULT_WRITER_WAIT_MS),
             call_timeout: Duration::from_secs(CALL_TIMEOUT_SECS),
             self_check_interval: Duration::from_secs(DEFAULT_SELF_CHECK_SECS),
             max_list_commands: MAX_LIST_COMMANDS,
@@ -107,6 +112,7 @@ pub(crate) struct WriterReservation {
 }
 
 impl WriterHandle {
+    #[cfg(test)]
     pub(crate) fn try_reserve(&self) -> Result<WriterReservation> {
         if self.tx.is_closed() {
             return Err(missing());
@@ -116,10 +122,80 @@ impl WriterHandle {
             .clone()
             .try_acquire_owned()
             .map_err(|_| busy_error())?;
+        if self.tx.is_closed() {
+            return Err(missing());
+        }
         Ok(WriterReservation {
             tx: self.tx.clone(),
             permit,
         })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    /// Waits until `deadline` for the single writer slot to become ready without
+    /// holding any locks or dispatch permits. Honours server shutdown, socket
+    /// closure, and caller cancellation (dropping this future cancels the wait
+    /// and releases any acquired permit).
+    pub(crate) async fn reserve_wait_until(
+        &self,
+        deadline: tokio::time::Instant,
+        shutdown: &shutdown::Shutdown,
+        #[cfg(test)] registry: &Registry,
+    ) -> Result<WriterReservation> {
+        if shutdown.requested() {
+            return Err(unavailable());
+        }
+        if self.tx.is_closed() {
+            return Err(missing());
+        }
+        if let Ok(permit) = self.slot.clone().try_acquire_owned() {
+            if shutdown.requested() {
+                return Err(unavailable());
+            }
+            if self.tx.is_closed() {
+                return Err(missing());
+            }
+            return Ok(WriterReservation {
+                tx: self.tx.clone(),
+                permit,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(busy_error());
+        }
+        #[cfg(test)]
+        let acquire = TrackWait::new(
+            self.slot.clone().acquire_owned(),
+            registry.take_writer_wait_signal(),
+        );
+        #[cfg(not(test))]
+        let acquire = self.slot.clone().acquire_owned();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => Err(unavailable()),
+            _ = self.tx.closed() => Err(missing()),
+            _ = tokio::time::sleep_until(deadline) => Err(busy_error()),
+            permit = acquire => {
+                let permit = permit.map_err(|_| missing())?;
+                if shutdown.requested() {
+                    return Err(unavailable());
+                }
+                if self.tx.is_closed() {
+                    return Err(missing());
+                }
+                Ok(WriterReservation {
+                    tx: self.tx.clone(),
+                    permit,
+                })
+            }
+        }
     }
 }
 
@@ -242,48 +318,34 @@ fn dec_count(map: &mut HashMap<String, usize>, key: &str) {
     }
 }
 
-/// RAII guard for one pending call/lookup. Removes the pending map entry (if still
-/// present on the same generation) and releases every tier count on drop, covering
-/// normal completion, timeout, disconnect, shutdown, invalid reply, and client abort.
+/// RAII guard for one waiting or pending call/lookup. Removes the pending map entry
+/// (once an `rpc_id` has been attached at Step 3 handoff) and releases every tier count
+/// on drop, covering wait timeout, Step 3 rejection, normal completion, call timeout,
+/// disconnect, shutdown, invalid reply, and client abort.
 pub(crate) struct PendingGuard {
     registry: Registry,
     service_iam: String,
     generation: u64,
-    rpc_id: u64,
+    rpc_id: Option<u64>,
     caller_iam: String,
     caller_token_id: String,
     service_token_id: String,
 }
 
 impl PendingGuard {
-    pub(crate) fn new(
-        registry: Registry,
-        service_iam: String,
-        generation: u64,
-        rpc_id: u64,
-        caller_iam: String,
-        caller_token_id: String,
-        service_token_id: String,
-    ) -> Self {
-        Self {
-            registry,
-            service_iam,
-            generation,
-            rpc_id,
-            caller_iam,
-            caller_token_id,
-            service_token_id,
-        }
+    pub(crate) fn attach_rpc_id(&mut self, rpc_id: u64) {
+        self.rpc_id = Some(rpc_id);
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Ok(mut s) = self.registry.state.lock() {
-            if let Some(active) = s.active.get_mut(&self.service_iam)
+            if let Some(rpc_id) = self.rpc_id
+                && let Some(active) = s.active.get_mut(&self.service_iam)
                 && active.generation == self.generation
             {
-                active.pending.remove(&self.rpc_id);
+                active.pending.remove(&rpc_id);
             }
             s.pending_counts.decrement(
                 &self.caller_iam,
@@ -377,6 +439,68 @@ impl Drop for AdmissionGuard {
 }
 
 #[cfg(test)]
+pub(crate) struct WaitSignals {
+    pub waiting: oneshot::Sender<()>,
+    pub left: oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+struct LeftLineSignal(Option<oneshot::Sender<()>>);
+
+#[cfg(test)]
+impl Drop for LeftLineSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Test-only future wrapper that signals `waiting` strictly after `inner` has
+/// been polled to `Poll::Pending` (registered in a semaphore queue) and signals
+/// `left` strictly after `inner` has been dropped (removed from the queue).
+#[cfg(test)]
+pub(crate) struct TrackWait<F> {
+    // Dropped first so the wrapped acquisition leaves its queue before `_left` fires.
+    inner: std::pin::Pin<Box<F>>,
+    on_waiting: Option<oneshot::Sender<()>>,
+    _left: LeftLineSignal,
+}
+
+#[cfg(test)]
+impl<F> TrackWait<F> {
+    pub(crate) fn new(fut: F, signals: Option<WaitSignals>) -> Self {
+        let (on_waiting, left) = match signals {
+            Some(s) => (Some(s.waiting), Some(s.left)),
+            None => (None, None),
+        };
+        Self {
+            inner: Box::pin(fut),
+            on_waiting,
+            _left: LeftLineSignal(left),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<F: std::future::Future> std::future::Future for TrackWait<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let poll = self.inner.as_mut().poll(cx);
+        if poll.is_pending()
+            && let Some(tx) = self.on_waiting.take()
+        {
+            let _ = tx.send(());
+        }
+        poll
+    }
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
     pub before_register: Option<(
@@ -387,7 +511,7 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Sender<u64>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
-    pub before_handoff: Option<(
+    pub before_handoff: VecDeque<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
@@ -395,6 +519,9 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Sender<u64>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    pub writer_wait_signals: VecDeque<WaitSignals>,
+    pub socket_writer_wait_signals: VecDeque<WaitSignals>,
+    pub dispatch_wait_signals: VecDeque<WaitSignals>,
 }
 
 /// Process-local registry of connected service socket generations.
@@ -553,13 +680,134 @@ impl Registry {
         }
     }
 
+    /// Reserves a pending tier slot (per caller, service, distinct token, global)
+    /// for a pinned live generation before waiting for the writer or dispatch.
+    /// Released automatically by `PendingGuard` on every exit path.
+    pub(crate) fn reserve_pending(
+        &self,
+        caller_iam: &str,
+        service_iam: &str,
+        caller_token_id: &str,
+        service_token_id: &str,
+        generation: u64,
+    ) -> Result<PendingGuard> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        if !s
+            .active
+            .get(service_iam)
+            .is_some_and(|g| g.generation == generation)
+        {
+            return Err(missing());
+        }
+        if !s.pending_counts.can_admit(
+            &self.config.pending_limits,
+            caller_iam,
+            service_iam,
+            caller_token_id,
+            service_token_id,
+        ) {
+            return Err(busy_error());
+        }
+        s.pending_counts
+            .increment(caller_iam, service_iam, caller_token_id, service_token_id);
+        Ok(PendingGuard {
+            registry: self.clone(),
+            service_iam: service_iam.to_owned(),
+            generation,
+            rpc_id: None,
+            caller_iam: caller_iam.to_owned(),
+            caller_token_id: caller_token_id.to_owned(),
+            service_token_id: service_token_id.to_owned(),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_before_handoff_hook(&self) {
-        let hook = self.hooks.lock().unwrap().before_handoff.take();
+        let hook = self.hooks.lock().unwrap().before_handoff.pop_front();
         if let Some((entered, release)) = hook {
             let _ = entered.send(());
             let _ = release.await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_before_handoff_hook(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.hooks
+            .lock()
+            .unwrap()
+            .before_handoff
+            .push_back((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_writer_wait_signal(&self) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (waiting_tx, waiting_rx) = oneshot::channel();
+        let (left_tx, left_rx) = oneshot::channel();
+        self.hooks
+            .lock()
+            .unwrap()
+            .writer_wait_signals
+            .push_back(WaitSignals {
+                waiting: waiting_tx,
+                left: left_tx,
+            });
+        (waiting_rx, left_rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_writer_wait_signal(&self) -> Option<WaitSignals> {
+        self.hooks.lock().unwrap().writer_wait_signals.pop_front()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_socket_writer_wait_signal(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (waiting_tx, waiting_rx) = oneshot::channel();
+        let (left_tx, left_rx) = oneshot::channel();
+        self.hooks
+            .lock()
+            .unwrap()
+            .socket_writer_wait_signals
+            .push_back(WaitSignals {
+                waiting: waiting_tx,
+                left: left_tx,
+            });
+        (waiting_rx, left_rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_socket_writer_wait_signal(&self) -> Option<WaitSignals> {
+        self.hooks
+            .lock()
+            .unwrap()
+            .socket_writer_wait_signals
+            .pop_front()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_dispatch_wait_signal(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (waiting_tx, waiting_rx) = oneshot::channel();
+        let (left_tx, left_rx) = oneshot::channel();
+        self.hooks
+            .lock()
+            .unwrap()
+            .dispatch_wait_signals
+            .push_back(WaitSignals {
+                waiting: waiting_tx,
+                left: left_tx,
+            });
+        (waiting_rx, left_rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_dispatch_wait_signal(&self) -> Option<WaitSignals> {
+        self.hooks.lock().unwrap().dispatch_wait_signals.pop_front()
     }
 
     #[cfg(test)]

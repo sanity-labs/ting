@@ -139,6 +139,10 @@ impl Service {
         Ok(Reply::Send(frame.to_string()))
     }
 
+    pub fn hold_replies(&self) -> bool {
+        self.faults().hold_replies
+    }
+
     fn faults(&self) -> Faults {
         Faults::load(self.faults_path.as_deref()).unwrap_or_else(|e| {
             eprintln!("faults: {e:#}");

@@ -250,9 +250,24 @@ pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
     let login = login_frame(&cfg.credentials, &cfg.authority, now_unix(), &nonce);
     socket.send(Message::text(login))?;
     socket.send(Message::text(wire.declare_frame()))?;
+    let mut held: Vec<String> = Vec::new();
     loop {
         let msg = match socket.read() {
             Ok(m) => m,
+            Err(tungstenite::Error::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if !held.is_empty() && !wire.service.hold_replies() {
+                    for frame in held.drain(..) {
+                        socket.send(Message::text(frame))?;
+                    }
+                    let _ = socket.get_ref().set_read_timeout(None);
+                }
+                continue;
+            }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 return Ok(Closed::Dropped);
             }
@@ -263,7 +278,22 @@ pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
         };
         match msg {
             Message::Text(t) => match wire.handle_text(&t) {
-                Ok(Reply::Send(frame)) => socket.send(Message::text(frame))?,
+                Ok(Reply::Send(frame)) => {
+                    if wire.service.hold_replies() {
+                        held.push(frame);
+                        let _ = socket
+                            .get_ref()
+                            .set_read_timeout(Some(Duration::from_millis(50)));
+                    } else {
+                        if !held.is_empty() {
+                            for h in held.drain(..) {
+                                socket.send(Message::text(h))?;
+                            }
+                            let _ = socket.get_ref().set_read_timeout(None);
+                        }
+                        socket.send(Message::text(frame))?;
+                    }
+                }
                 Ok(Reply::Drop | Reply::Nothing) => {}
                 Err(_) => {
                     let _ = socket.close(Some(CloseFrame {

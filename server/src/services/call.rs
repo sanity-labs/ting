@@ -6,14 +6,20 @@
 //!    general-token gate, slug resolution, strict raw-JSON parsing without collapsing
 //!    duplicate keys, caller/ting/service membership & join epochs, generation pin, and
 //!    (for invoke only) declaration revision pin, argument validation, and frame size check.
-//! 2. **Reserve** ready writer slot and RAII pending tier counts (caller 8, service 64,
-//!    each distinct token 256, global 1024) — returning `429 busy` if unavailable.
-//! 3. **Check and hand over in one step** under `App.registry` -> `services::Registry.state`
-//!    (zero `.await` while locked): re-run `auth::user` and `sessions::resolve` on both
+//! 2. **Reserve** a pending tier slot (caller 8, service 64, each distinct token 256,
+//!    global 1024) via an RAII `PendingGuard` so saturated callers fail immediately with
+//!    `429 busy` and waiting + pending calls stay bounded, then wait up to one shared
+//!    `writer_wait_timeout` deadline for both the pinned generation's single ready writer
+//!    slot and an `App.dispatch` permit (honouring shutdown, socket closure, and caller
+//!    cancellation, and releasing both reservations on every failure exit).
+//! 3. **Check and hand over in one step** inside the already-admitted blocking worker
+//!    under `App.registry` -> `services::Registry.state` (zero `.await` while locked, and
+//!    never timed out once spawned): re-run `auth::user` and `sessions::resolve` on both
 //!    original admitted `api::Call`s (preserving `Arc<identity::Proof>`), re-verify both
 //!    join epochs, live ting, generation pin, and (invoke only) revision pin, allocate
-//!    monotone JSON-RPC ID, encode frame (`<= 128 KiB`), register pending call, increment
-//!    counts, and synchronously hand the frame to the reserved writer.
+//!    monotone JSON-RPC ID, encode frame (`<= 128 KiB`), synchronously hand the frame to
+//!    the already-reserved writer (zero queue of unsent calls after the checks), register
+//!    the pending call, and attach its `rpc_id` to `PendingGuard`.
 //!    **From this moment the call is sent; nothing afterward ever returns pre-send errors.**
 //! 4. **Wait asynchronously** (no locks and no `App.dispatch` permit held) up to
 //!    `call_timeout` (30 s), then re-enter admitted dispatch to repeat EVERY Step 3 check
@@ -91,6 +97,7 @@ struct ResolvedCall {
     service_token_id: String,
     service_epoch: String,
     generation: u64,
+    writer: WriterHandle,
     op: CallOp,
 }
 
@@ -137,16 +144,58 @@ async fn handle_inner(app: App, req: api::Call, raw_body: Bytes) -> Result<Respo
     app.services.wait_before_handoff_hook().await;
 
     // -------------------------------------------------------------------------
-    // Steps 2 & 3: Reserve + atomic re-check + synchronous writer handoff.
+    // Step 2: Reserve pending tier counts before waiting so waiting + pending
+    // calls stay bounded by the same RAII guard (saturated callers get `busy`
+    // immediately without queuing), then wait up to one shared deadline for the
+    // pinned generation's single writer slot and an `App.dispatch` permit.
+    // -------------------------------------------------------------------------
+    if app.shutdown.requested() {
+        return Err(unavailable());
+    }
+    let pending_guard = app.services.reserve_pending(
+        &resolved.caller_iam,
+        &resolved.service_iam,
+        &resolved.caller_token_id,
+        &resolved.service_token_id,
+        resolved.generation,
+    )?;
+
+    let wait_deadline = Instant::now() + app.services.config.writer_wait_timeout;
+    let reservation = resolved
+        .writer
+        .reserve_wait_until(
+            wait_deadline,
+            &app.shutdown,
+            #[cfg(test)]
+            &app.services,
+        )
+        .await?;
+
+    let dispatch_permit = acquire_dispatch_until(
+        &app.dispatch,
+        &resolved.writer,
+        wait_deadline,
+        &app.shutdown,
+        #[cfg(test)]
+        &app.services,
+    )
+    .await?;
+
+    // -------------------------------------------------------------------------
+    // Step 3: Atomic re-check + synchronous writer handoff inside the already-
+    // admitted blocking worker. Never wrap `spawn_blocking` in a timeout so a
+    // detached blocking job can never send after returning a pre-send error.
     // Lock order: App.registry first, then services::Registry.state.
     // -------------------------------------------------------------------------
     let app_s3 = app.clone();
     let resolved = Arc::new(resolved);
     let resolved_s3 = resolved.clone();
-    let handoff = api::run_admitted(&app.dispatch, &mut no_shell, move || {
-        check_and_handoff_step3(&app_s3, &resolved_s3)
+    let handoff = tokio::task::spawn_blocking(move || {
+        let _dispatch_permit = dispatch_permit;
+        check_and_handoff_step3(&app_s3, &resolved_s3, reservation, pending_guard)
     })
-    .await??;
+    .await
+    .map_err(|_| unavailable())??;
 
     // -------------------------------------------------------------------------
     // From here on, the frame was handed off to the reserved writer ("sent").
@@ -315,6 +364,7 @@ fn resolve_invoke(
 
     let generation = active.generation;
     let service_token_id = active.token_id.clone();
+    let writer = active.writer.clone();
     drop(svc);
     drop(db);
 
@@ -349,6 +399,7 @@ fn resolve_invoke(
         service_token_id,
         service_epoch,
         generation,
+        writer,
         op: CallOp::Invoke {
             command,
             revision,
@@ -395,6 +446,7 @@ fn resolve_lookup(
     // Lookup deliberately does NOT check `active.declaration` or any revision pin.
     let generation = active.generation;
     let service_token_id = active.token_id.clone();
+    let writer = active.writer.clone();
     drop(svc);
     drop(db);
 
@@ -414,6 +466,7 @@ fn resolve_lookup(
         service_token_id,
         service_epoch,
         generation,
+        writer,
         op: CallOp::Lookup { params },
     })
 }
@@ -512,10 +565,70 @@ fn revalidate_locked(
     Ok(())
 }
 
-/// Steps 2 & 3 combined atomically under `App.registry` -> `services::Registry.state`:
-/// re-validate both actors, reserve tier counts + ready writer, encode frame with exact
-/// monotone JSON-RPC ID, hand off synchronously to writer, and register pending entry.
-fn check_and_handoff_step3(app: &App, resolved: &ResolvedCall) -> Result<Handoff> {
+/// Acquires an `App.dispatch` permit for Step 3 bounded by the same wait deadline,
+/// shutdown, and pinned writer closure so an idle writer reservation is never held
+/// indefinitely when dispatch is saturated.
+async fn acquire_dispatch_until(
+    dispatch: &Arc<Semaphore>,
+    writer: &WriterHandle,
+    deadline: Instant,
+    shutdown: &shutdown::Shutdown,
+    #[cfg(test)] registry: &Registry,
+) -> Result<OwnedSemaphorePermit> {
+    if shutdown.requested() {
+        return Err(unavailable());
+    }
+    if writer.is_closed() {
+        return Err(missing());
+    }
+    if let Ok(permit) = dispatch.clone().try_acquire_owned() {
+        if shutdown.requested() {
+            return Err(unavailable());
+        }
+        if writer.is_closed() {
+            return Err(missing());
+        }
+        return Ok(permit);
+    }
+    if Instant::now() >= deadline {
+        return Err(busy_error());
+    }
+    #[cfg(test)]
+    let acquire = TrackWait::new(
+        dispatch.clone().acquire_owned(),
+        registry.take_dispatch_wait_signal(),
+    );
+    #[cfg(not(test))]
+    let acquire = dispatch.clone().acquire_owned();
+    tokio::select! {
+        biased;
+        _ = shutdown.wait() => Err(unavailable()),
+        _ = writer.closed() => Err(missing()),
+        _ = sleep_until(deadline) => Err(busy_error()),
+        permit = acquire => {
+            let permit = permit.map_err(|_| unavailable())?;
+            if shutdown.requested() {
+                return Err(unavailable());
+            }
+            if writer.is_closed() {
+                return Err(missing());
+            }
+            Ok(permit)
+        }
+    }
+}
+
+/// Step 3 atomically under `App.registry` -> `services::Registry.state`:
+/// re-validate both actors, encode frame with exact monotone JSON-RPC ID,
+/// hand off synchronously to the already-reserved ready writer, and register
+/// the pending entry. `pending_guard` is a parameter so local `svc` always
+/// drops before `pending_guard` on any early error return (no lock re-entry).
+fn check_and_handoff_step3(
+    app: &App,
+    resolved: &ResolvedCall,
+    reservation: WriterReservation,
+    mut pending_guard: PendingGuard,
+) -> Result<Handoff> {
     if app.shutdown.requested() {
         return Err(unavailable());
     }
@@ -526,20 +639,7 @@ fn check_and_handoff_step3(app: &App, resolved: &ResolvedCall) -> Result<Handoff
 
     revalidate_locked(&db, &svc, resolved)?;
 
-    // Check tier limits before reserving writer or allocating an ID.
-    let limits = app.services.config.pending_limits;
-    if !svc.pending_counts.can_admit(
-        &limits,
-        &resolved.caller_iam,
-        &resolved.service_iam,
-        &resolved.caller_token_id,
-        &resolved.service_token_id,
-    ) {
-        return Err(busy_error());
-    }
-
     let active = svc.active.get(&resolved.service_iam).ok_or_else(missing)?;
-    let reservation = active.writer.try_reserve()?;
 
     // Compute strictly monotone per-generation ting->service JSON-RPC ID and encode
     // before mutating any state so a 413 frame-size failure leaves state untouched.
@@ -603,27 +703,12 @@ fn check_and_handoff_step3(app: &App, resolved: &ResolvedCall) -> Result<Handoff
             tx,
         },
     );
-    svc.pending_counts.increment(
-        &resolved.caller_iam,
-        &resolved.service_iam,
-        &resolved.caller_token_id,
-        &resolved.service_token_id,
-    );
-
-    let guard = PendingGuard::new(
-        app.services.clone(),
-        resolved.service_iam.clone(),
-        resolved.generation,
-        rpc_id,
-        resolved.caller_iam.clone(),
-        resolved.caller_token_id.clone(),
-        resolved.service_token_id.clone(),
-    );
+    pending_guard.attach_rpc_id(rpc_id);
 
     Ok(Handoff {
         rpc_id,
         rx,
-        _guard: guard,
+        _guard: pending_guard,
     })
 }
 

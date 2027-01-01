@@ -280,8 +280,9 @@ async fn send_text_or_interrupt(
     }
 }
 
-/// Acquires the single writer slot for the socket task, draining any earlier
-/// already-handed-off outbound frame first so strict FIFO ordering holds.
+/// Acquires the single writer slot for the socket task with one pinned FIFO
+/// acquisition kept alive across loop iterations so draining earlier outbound
+/// frames never loses the socket's place in line to later waiters.
 async fn acquire_writer_slot(
     app: &App,
     ws: &mut WebSocket,
@@ -289,6 +290,14 @@ async fn acquire_writer_slot(
     slot: &Arc<Semaphore>,
     evict_rx: &mut watch::Receiver<Option<CloseCode>>,
 ) -> std::result::Result<OwnedSemaphorePermit, Option<CloseCode>> {
+    #[cfg(test)]
+    let acquire = TrackWait::new(
+        slot.clone().acquire_owned(),
+        app.services.take_socket_writer_wait_signal(),
+    );
+    #[cfg(not(test))]
+    let acquire = slot.clone().acquire_owned();
+    tokio::pin!(acquire);
     loop {
         if app.shutdown.requested() {
             return Err(Some(CloseCode::GoingAway));
@@ -304,12 +313,12 @@ async fn acquire_writer_slot(
                     return Err(Some(code));
                 }
             }
+            p = &mut acquire => {
+                return p.map_err(|_| None);
+            }
             Some(OutboundFrame { text, _permit }) = outbound_rx.recv() => {
                 send_text_or_interrupt(app, ws, text, evict_rx).await?;
                 drop(_permit);
-            }
-            p = slot.clone().acquire_owned() => {
-                return p.map_err(|_| None);
             }
         }
     }
@@ -1020,12 +1029,9 @@ async fn run(
                 }
                 next_self_check = next_check_instant(app, &iam, generation);
             }
-            Some(OutboundFrame { text, _permit }) = outbound_rx.recv() => {
-                if let Err(code) = send_text_or_interrupt(app, ws, text, &mut evict_rx).await {
-                    break code;
-                }
-                drop(_permit);
-            }
+            // Poll inbound frames before outbound calls so continuous call traffic
+            // cannot starve reading replies or declarations; `acquire_writer_slot`
+            // still drains any in-flight outbound frame before sending an ack/error.
             msg = ws.recv() => match msg {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Text(text))) => {
@@ -1053,6 +1059,12 @@ async fn run(
                 Some(Ok(Message::Binary(_))) => break Some(CloseCode::ProtocolError),
                 _ => break None,
             },
+            Some(OutboundFrame { text, _permit }) = outbound_rx.recv() => {
+                if let Err(code) = send_text_or_interrupt(app, ws, text, &mut evict_rx).await {
+                    break code;
+                }
+                drop(_permit);
+            }
             // Live broadcasts stay strictly below timers, outbound writer frames, and
             // incoming service traffic so busy live feeds can never starve declarations
             // or invokes; coalesce any queued wakes into at most one self-check.
