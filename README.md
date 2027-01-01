@@ -81,8 +81,8 @@ with `ting lookup` (using the pasteable command printed to stderr before sending
 
 ```sh
 ting commands --in review
-ting commands spawn --in review
-ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova","brief":"Summarize /README.md"}'
+ting commands translate --in review
+ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{"text":"Good morning","language":"fr"}'
 ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
 ```
 

@@ -311,7 +311,7 @@ pub enum Cmd {
 
     /// List connected service commands in a ting, or inspect one command's help
     #[command(
-        after_help = "Examples\n  ting commands\n  ting commands --in t-12345\n  ting commands spawn\n  ting commands iam-k2p9x/spawn\n\nRun a command with `ting run REF ARGS` using the full reference printed here.\nSee `ting skill services` for references, keys and recovery."
+        after_help = "Examples\n  ting commands\n  ting commands --in t-12345\n  ting commands translate\n  ting commands iam-k2p9x/translate\n\nRun a command with `ting run REF ARGS` using the full reference printed here.\nSee `ting skill services` for references, keys and recovery."
     )]
     Commands {
         /// Optional command name, SERVICE/NAME, or full reference to inspect
@@ -322,7 +322,7 @@ pub enum Cmd {
     },
     /// Call a connected service command by its full reference
     #[command(
-        after_help = "Examples\n  ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{\"name\":\"nova\",\"brief\":\"Summarize /README.md\"}'\n  ting run t-12345/iam-k2p9x/status@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a pasteable `ting lookup` command on its own\nstderr line. `--json` applies to results on stdout only; errors and the lookup\nline are plain text on stderr.\nIf the outcome is unknown, run that lookup command instead of starting a new\ncall. A refusal before sending (409, 422, or Ting's own `429 busy`) means\nnothing was sent, lookup gives `none`, and it is not an unknown outcome; a bare\nproxy 429 promises nothing. See `ting skill services`."
+        after_help = "Examples\n  ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{\"text\":\"Good morning\",\"language\":\"fr\"}'\n  ting run t-12345/iam-k2p9x/glossary@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a pasteable `ting lookup` command on its own\nstderr line. `--json` applies to results on stdout only; errors and the lookup\nline are plain text on stderr.\nIf the outcome is unknown, run that lookup command instead of starting a new\ncall. A refusal before sending (409, 422, or Ting's own `429 busy`) means\nnothing was sent, lookup gives `none`, and it is not an unknown outcome; a bare\nproxy 429 promises nothing. See `ting skill services`."
     )]
     Run {
         /// Full command reference TING/SERVICE-IAM/COMMAND@REVISION from `ting commands`

@@ -602,7 +602,7 @@ fn commands_with_io(
                 if !is_valid_iam_id(svc) || !is_valid_name(cmd) {
                     let clean = ting_skills::escape(selector);
                     bail!(
-                        "Invalid command selector '{clean}': expected NAME, SERVICE/NAME (e.g. iam-k2p9x/spawn), or a full reference. Nothing was sent. Run `ting commands` to list available commands."
+                        "Invalid command selector '{clean}': expected NAME, SERVICE/NAME (e.g. iam-k2p9x/translate), or a full reference. Nothing was sent. Run `ting commands` to list available commands."
                     );
                 }
                 let ting_id = resolve_canonical_ting(client, ting)?;

@@ -12,8 +12,8 @@ enum values before calling it.
 ```sh
 ting commands
 ting commands --in t-12345
-ting commands spawn --in t-12345
-ting commands iam-k2p9x/spawn --in t-12345
+ting commands translate --in t-12345
+ting commands iam-k2p9x/translate --in t-12345
 ```
 
 If two services offer the same command name, disambiguate with `SERVICE/NAME`.
@@ -27,8 +27,8 @@ Always pass the full `TING/SERVICE-IAM/COMMAND@REVISION` reference printed by
 names are never run.
 
 ```sh
-ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova","brief":"Summarize /README.md","role":"reviewer"}'
-ting run t-12345/iam-k2p9x/status@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova"}'
+ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{"text":"Good morning","language":"fr","tone":"formal"}'
+ting run t-12345/iam-k2p9x/glossary@Vx3q9k7DfPz2Lm8RtY4wAb '{"language":"fr"}'
 ```
 
 Before sending, `ting run` prints `Lookup (caller <IAM>):` followed by a
