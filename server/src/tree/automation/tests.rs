@@ -136,3 +136,192 @@ fn cumulative_limits_stop_once_and_keep_grants() {
             .unwrap()
     }
 }
+
+#[test]
+fn schedule_is_static_and_stacks_with_subscriptions() {
+    for decorator in [
+        "@schedule(expr)",
+        "@schedule('* * * * *', tz=zone)",
+        "@schedule('* * * * *', tz='no/such_zone')",
+        "@schedule('* * * * *', missed='everything')",
+        "@schedule('* * * * *')\n@schedule('0 * * * *')",
+        "@schedule('* * * * *', because=compute())",
+        "@schedule('0 0 31 2 *')",
+    ] {
+        let err = parse::parse("bad.py", &format!("{decorator}\ndef run(event): pass"))
+            .err()
+            .expect(decorator);
+        assert!(err.2.contains("bad.py:"), "{err:?}");
+    }
+    let m = parse::parse(
+        "ok.py",
+        "@subscribe('/f')\n@schedule('0 8-16 * * 1-5')\ndef check(event): pass",
+    )
+    .unwrap();
+    assert_eq!(m.hooks.len(), 1);
+    assert_eq!(m.schedules.len(), 1);
+}
+
+fn scheduled(policy: &str, enable: bool) -> (tempfile::TempDir, App, Call) {
+    let (root, app, mut req) = setup();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir(DIR, true).unwrap();
+    t.put(&child(DIR,"hourly.py"),format!("from ting import schedule\n@schedule('0 * * * *', tz='Europe/Oslo', missed='{policy}')\ndef check(event):\n    print(event.type, event.scheduled_at, event.missed_count, event.matches)\n    with open('/report', 'w') as f:\n        f.write(event.scheduled_local)").as_bytes()).unwrap();
+    commit(&mut t, &req).unwrap();
+    if enable {
+        req.body = json!({"op":"enable","name":"hourly","allow":["resource.write"]});
+        request(&app, &req, TING_ID, A).unwrap();
+    }
+    (root, app, req)
+}
+
+#[test]
+fn scheduled_downtime_restarts_and_pauses() {
+    for policy in ["latest", "skip", "each"] {
+        let (_root, app, _) = scheduled(policy, true);
+        app.workers
+            .run(TING_ID, |db| {
+                let t = timers::next(db)?.unwrap();
+                let hour = 3600000;
+                let at = t + 2 * hour + 10;
+                // Crash before commit leaves neither side of the advance.
+                let tx = db.transaction()?;
+                timers::advance(&tx, 0, at, at)?;
+                tx.rollback()?;
+                assert_eq!(timers::next(db)?, Some(t));
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM occurrences", [], |r| r
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                let n = if policy == "each" { 3 } else { 1 };
+                for i in 0..n {
+                    timers::advance(db, 0, at, at)?;
+                    let v = inspect::definition(db, "hourly")?;
+                    let top = &v["recent"][0];
+                    assert_eq!(
+                        top["status"],
+                        if policy == "skip" {
+                            "skipped"
+                        } else {
+                            "pending"
+                        }
+                    );
+                    assert_eq!(
+                        top["missed_count"],
+                        match policy {
+                            "latest" => 2,
+                            "each" => 0,
+                            _ => 3,
+                        }
+                    );
+                    assert_eq!(
+                        top["scheduled_ms"],
+                        if policy == "each" {
+                            t + i * hour
+                        } else {
+                            t + 2 * hour
+                        }
+                    );
+                    if policy != "skip" {
+                        // Another claim cannot duplicate or replace pending input.
+                        assert_eq!(timers::next(db)?, None);
+                        timers::advance(db, 0, at + hour, at)?;
+                        db.execute(
+                            "UPDATE runs SET status='succeeded' WHERE status='pending'",
+                            [],
+                        )?;
+                    }
+                    rebuild(db)?;
+                }
+                assert_eq!(timers::next(db)?, Some(t + 3 * hour));
+                timers::advance(db, 0, t, at)?;
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM occurrences", [], |r| r
+                        .get::<_, i64>(0))?,
+                    n
+                );
+
+                control::transition(db, A, false, None, None)?;
+                let started = control::transition(db, A, true, None, None)?;
+                let epoch = started["seq"].as_i64().unwrap();
+                db.execute(
+                    "UPDATE engine SET at=? WHERE seq=?",
+                    params![t + 5 * hour, epoch],
+                )?;
+                timers::advance(db, epoch, t + 5 * hour, at)?;
+                let history = inspect::definition(db, "hourly")?;
+                assert_eq!(history["recent"][0]["status"], "skipped");
+                assert_eq!(history["recent"][0]["missed_count"], 3);
+                assert_eq!(timers::next(db)?, Some(t + 6 * hour));
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn clock_preview_without_enabling_or_publishing() {
+    let (_root, app, mut req) = scheduled("latest", false);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entry = rt.enter();
+    let at = "2027-01-02T02:00:00Z";
+    req.body = json!({"op":"test","name":"hourly","at":at});
+    let v = request(&app, &req, TING_ID, A).unwrap();
+    assert_eq!(v["committed"], false);
+    assert_eq!(v["matches"], true);
+    assert_eq!(
+        v["stdout"],
+        format!("automation.schedule {at} 0 []\n"),
+        "{v}"
+    );
+    assert_eq!(v["effects"][0]["path"], "/report");
+    req.body["apply"] = json!(true);
+    assert!(request(&app, &req, TING_ID, A).is_err());
+    app.workers
+        .run(TING_ID, |db| {
+            assert!(Tree::lookup(db, "/report")?.is_none());
+            assert_eq!(timers::next(db)?, None);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn scheduler_wakes_in_a_quiet_ting() {
+    let (_root, app, _) = scheduled("latest", true);
+    let due = now() + 250;
+    app.workers
+        .run(TING_ID, |db| {
+            db.execute(
+                "UPDATE schedules SET next_ms=? WHERE next_ms IS NOT NULL",
+                [due],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entry = rt.enter();
+    app.automations.start(&app, vec![TING_ID.into()]).unwrap();
+    for _ in 0..200 {
+        if app
+            .workers
+            .run(TING_ID, |db| Ok(Tree::lookup(db, "/report")?.is_some()))
+            .unwrap()
+        {
+            app.shutdown.begin();
+            rt.block_on(app.shutdown.drained());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let v = app
+        .workers
+        .run(TING_ID, |db| inspect::definition(db, "hourly"))
+        .unwrap();
+    panic!("Scheduled run did not complete: {v}");
+}

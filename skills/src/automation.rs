@@ -110,13 +110,17 @@ pub enum Automation {
         #[serde(default)]
         apply: bool,
     },
-    /// Run a handler on a past event. Dry run unless --apply is given
+    /// Test a past event or simulate a scheduled run. Dry run unless --apply is given
     Test {
         /// Automation name without .py
         name: String,
         /// Event ledger sequence or ID (evt-… or msg-…)
-        #[arg(long)]
-        event: String,
+        #[arg(long, required_unless_present = "at", conflicts_with = "at")]
+        event: Option<String>,
+        /// Simulate the clock at an RFC3339 instant, without committing
+        #[arg(long, required_unless_present = "event", conflicts_with = "apply")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
         /// Handler function name, when the automation has several
         #[arg(long)]
         handler: Option<String>,

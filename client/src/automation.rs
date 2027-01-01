@@ -174,6 +174,20 @@ fn state(v: &Value) {
         v["cursor"],
         v["head"]
     );
+    if let Some(n) = v["backlog"]["pending"].as_i64()
+        && n > 0
+    {
+        println!("Pending {n}  oldest {}", v["backlog"]["oldest_ms"]);
+    }
+    if let Some(time) = v["next_schedule_ms"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        println!(
+            "Next schedule {}",
+            time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+    }
     if v["incident"].is_object() {
         println!(
             "Trace   ting automation trace {}",
@@ -221,11 +235,21 @@ fn test(v: &Value) {
         );
         return;
     }
-    println!(
-        "Dry run of {target} on {} (sequence {}). Nothing was committed.",
-        safe(&v["event"]),
-        v["seq"]
-    );
+    if v["at"].is_string() {
+        println!(
+            "Dry run of {target} at {} ({} {}, revision {}). Nothing was committed.",
+            safe(&v["at"]),
+            safe(&v["local"]),
+            safe(&v["tz"]),
+            v["revision"]
+        );
+    } else {
+        println!(
+            "Dry run of {target} on {} (sequence {}). Nothing was committed.",
+            safe(&v["event"]),
+            v["seq"]
+        );
+    }
     for (label, key) in [("Stdout", "stdout"), ("Stderr", "stderr")] {
         let text = v[key].as_str().unwrap_or_default();
         if !text.is_empty() {
@@ -272,5 +296,7 @@ fn test(v: &Value) {
         println!("The handler failed. Fix it and test again.");
         return;
     }
-    println!("Add --apply to commit this as a run.");
+    if v["at"].is_null() {
+        println!("Add --apply to commit this as a run.");
+    }
 }

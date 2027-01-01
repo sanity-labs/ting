@@ -188,6 +188,9 @@ fn input(t: &Tree, job: &Job) -> Result {
         )
         .optional()?
     );
+    if event["type"] == "automation.schedule" {
+        timers::enrich(db, job.source, &mut event)?;
+    }
     let targets=db.prepare("SELECT resource,path FROM event_targets WHERE seq=?1 UNION ALL SELECT resource,path FROM reconcile_targets WHERE seq=?1")?
         .query_map([job.source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut matches = vec![];
@@ -270,11 +273,20 @@ pub(super) fn handler(
     let n = t.node(&path)?;
     let source = t.content(&n)?;
     let mut m = parse::parse(&path, text(&path, &source)?)?;
-    if !m.hooks.iter().any(|h| h.handler == job.handler) {
+    if !m.hooks.iter().any(|h| h.handler == job.handler)
+        && !m.schedules.iter().any(|h| h.handler == job.handler)
+    {
         return Err(invalid("Missing declared handler"));
     }
-    data["input"] = input(&t, job)?;
+    if dry && data["at_ms"].is_i64() {
+        if n.id != job.resource || data["revision"] != n.rev {
+            return Err(conflict("Definition revision changed during preview"));
+        }
+    } else {
+        data["input"] = input(&t, job)?;
+    }
     if dry
+        && !data["at_ms"].is_i64()
         && data["input"]["matches"]
             .as_array()
             .is_some_and(Vec::is_empty)

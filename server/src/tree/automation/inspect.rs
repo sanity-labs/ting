@@ -72,6 +72,8 @@ pub(super) fn status(db: &Connection) -> Result {
             "disabled": r.get::<_,i64>(8)?
         })))?;
     v["head"] = json!(head(db)?);
+    v["next_schedule_ms"] = json!(timers::next(db)?);
+    v["backlog"] = db.query_row("SELECT count(*),min(e.created_ms) FROM runs r JOIN events e ON r.source=e.seq WHERE r.status='pending'",[],|r| Ok(json!({"pending":r.get::<_,i64>(0)?,"oldest_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["invalid"] = json!(strings(
         db,
         "SELECT path||' '||reason FROM invalid_definitions ORDER BY path LIMIT 512",
@@ -152,6 +154,7 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
         }))
     })?;
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
+    v["schedules"] = json!(timers::describe(db, name)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
     Ok(v)
 }
@@ -172,7 +175,7 @@ fn runs(
     limit: i64,
 ) -> Result<Vec<Value>> {
     let cutoff = cutoff(since)?;
-    Ok(db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id
+    let mut out=db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id
         FROM runs r JOIN definitions d ON d.seq=r.definition JOIN events e ON e.seq=r.source JOIN events root ON root.seq=r.root
         WHERE (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR r.id=?2) AND coalesce(r.started,r.ended,e.created_ms)>=?3 ORDER BY r.rowid DESC LIMIT ?4")?
         .query_map(params![name,id,cutoff,limit],|r|{
@@ -200,7 +203,13 @@ fn runs(
             "identity": format!("automation-{resource}"),
             "actor": r.get::<_,String>(16)?
         }))
-        })?.collect::<rusqlite::Result<_>>()?)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in &mut out {
+        if row["type"] == "automation.schedule" {
+            timers::enrich(db, row["seq"].as_i64().unwrap(), row)?;
+        }
+    }
+    Ok(out)
 }
 fn detail(db: &Connection, id: &str) -> Result {
     Ok(value(

@@ -2365,7 +2365,8 @@ mod tests {
             (
                 Automation::Test {
                     name: "a".into(),
-                    event: "1".into(),
+                    event: Some("1".into()),
+                    at: None,
                     handler: None,
                     apply: false,
                 },
@@ -2413,7 +2414,8 @@ mod tests {
             (
                 Automation::Test {
                     name: "a".into(),
-                    event: "1".into(),
+                    event: Some("1".into()),
+                    at: None,
                     handler: None,
                     apply: true,
                 },
