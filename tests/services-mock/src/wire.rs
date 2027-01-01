@@ -28,6 +28,8 @@ pub const SUBPROTOCOL: &str = "ting.service.1";
 pub const PATH: &str = "/v1/service";
 pub const CLOSE_REPLACED: u16 = 4000;
 pub const CLOSE_PROTOCOL_ERROR: u16 = 4001;
+/// A login that retrying cannot fix: bad keys, a refused identity proof.
+pub const CLOSE_LOGIN_REFUSED: u16 = 4004;
 
 /// What the service IAM logs in with.
 pub struct Credentials {
@@ -99,6 +101,7 @@ pub struct Wire {
     revisions: Mutex<BTreeSet<String>>,
     next_id: Mutex<u64>,
     pending_declare: Mutex<Option<u64>>,
+    declared: AtomicBool,
 }
 
 impl Wire {
@@ -108,6 +111,7 @@ impl Wire {
             revisions: Mutex::new(BTreeSet::new()),
             next_id: Mutex::new(1),
             pending_declare: Mutex::new(None),
+            declared: AtomicBool::new(false),
         }
     }
 
@@ -143,6 +147,7 @@ impl Wire {
             *self.pending_declare.lock().unwrap() = None;
             if let Some(rev) = v["result"]["revision"].as_str().filter(|r| is_opaque_id(r)) {
                 self.add_revision(rev);
+                self.declared.store(true, Ordering::SeqCst);
             }
             return Ok(Reply::Nothing);
         }
@@ -169,6 +174,8 @@ impl Wire {
 pub enum Closed {
     /// Code 4000: another copy took over. Never reconnect automatically.
     Replaced,
+    /// Code 4004: the login was refused for good. Never reconnect.
+    LoginRefused(String),
     Code(u16, String),
     /// The socket dropped without a close frame.
     Dropped,
@@ -244,6 +251,8 @@ pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
                 let _ = socket.flush();
                 return Ok(if code == CLOSE_REPLACED {
                     Closed::Replaced
+                } else if code == CLOSE_LOGIN_REFUSED {
+                    Closed::LoginRefused(reason)
                 } else {
                     Closed::Code(code, reason)
                 });
@@ -260,17 +269,23 @@ pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
     }
 }
 
-/// Runs until `replaced` or until `stop` is set. Any other end, including a
+/// Runs until `replaced` or `login_refused` (both final) or until `stop` is set. Any other end, including a
 /// failed connect, is retried with doubling backoff; a connection that got as
-/// far as login resets the backoff.
+/// far as an accepted declaration resets the backoff.
 pub fn run(cfg: &Config, wire: &Wire, stop: &AtomicBool) -> anyhow::Result<Closed> {
     let mut wait = cfg.backoff_start;
     while !stop.load(Ordering::SeqCst) {
         match run_once(cfg, wire) {
-            Ok(Closed::Replaced) => return Ok(Closed::Replaced),
+            Ok(end @ (Closed::Replaced | Closed::LoginRefused(_))) => return Ok(end),
             Ok(other) => {
                 eprintln!("wire: closed ({other:?}); reconnecting in {wait:?}");
-                wait = cfg.backoff_start;
+                // Only a connection that got its declaration accepted was
+                // healthy; a refused or expired login keeps backing off.
+                wait = if wire.declared.swap(false, Ordering::SeqCst) {
+                    cfg.backoff_start
+                } else {
+                    (wait * 2).min(cfg.backoff_max)
+                };
             }
             Err(e) => {
                 eprintln!("wire: {e:#}; reconnecting in {wait:?}");

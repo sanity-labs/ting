@@ -283,3 +283,42 @@ fn an_unparseable_frame_closes_with_protocol_error() {
         Some((4001, "protocol_error".to_string()))
     );
 }
+
+#[test]
+fn login_refused_4004_is_final_and_never_reconnects() {
+    let e = Env::new();
+    let (addr, seen) = tingd(true, |_, ws| {
+        let _ = recv(ws);
+        close_with(ws, 4004, "login_refused");
+    });
+    let stop = AtomicBool::new(false);
+    let ended = wire::run(&config(&addr), &wire(&e), &stop).unwrap();
+    assert_eq!(ended, Closed::LoginRefused("login_refused".into()));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(seen.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_persistently_bad_login_keeps_backing_off() {
+    // Closed with 4002 before any declare response: the wait grows instead of resetting.
+    let e = Env::new();
+    let (addr, seen) = tingd(true, |n, ws| {
+        let _ = recv(ws);
+        if n < 3 {
+            close_with(ws, 4002, "expired");
+        } else {
+            close_with(ws, 4004, "login_refused");
+        }
+    });
+    let stop = AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    let ended = wire::run(&config(&addr), &wire(&e), &stop).unwrap();
+    assert!(matches!(ended, Closed::LoginRefused(_)));
+    assert_eq!(seen.accepted.load(Ordering::SeqCst), 4);
+    // Waits of 20, 40 and 40 ms at least (start 10 ms, doubling, cap 40 ms).
+    assert!(
+        start.elapsed() >= Duration::from_millis(90),
+        "{:?}",
+        start.elapsed()
+    );
+}

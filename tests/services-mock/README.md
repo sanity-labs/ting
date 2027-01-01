@@ -11,9 +11,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --bin smoke -- dry                  # the harness checked with simulated agents, no ting needed
 ```
 
+## Setup order
+
+1. Start a local tingd and make a general token (never the live server).
+2. `TING_URL=http://127.0.0.1:PORT TING_TOKEN=... mock-provider enrol --dir DIR [--name NAME]`. This creates `DIR/mock.key` (the mock's own keys), enrols the mock's IAM with them (`POST /v1/iam`, signed), prints the iam id, writes `identity.txt` and `iam.txt`, and runs `init` for the stores. Do not create the IAM by hand with the CLI: its `x-ting-keys` would be the CLI's, and the mock's login proof would never match it.
+3. Start the job worker: `mock-provider worker --dir DIR --iam IAM` (with `MOCK_FAULTS`).
+4. Start the socket: `TING_URL=... TING_TOKEN=... mock-provider run --dir DIR`.
+
 ## The socket layer
 
-`mock-provider run --dir DIR --iam IAM` connects to tingd (`TING_URL`, `TING_TOKEN`, `MOCK_IDENTITY`, `MOCK_KEY_SEED`) on `/v1/service` with subprotocol `ting.service.1`, sends a raw login frame with an RFC 9421 proof, declares, then answers `invoke` and `lookup` by revision. A close with code 4000 (`replaced`) ends it; any other end is retried with backoff. `tests/contract.rs` replays the provider side of every fixture in `tests/fixtures/services/v1` (states, codes and `data.name`, never prose). `tests/socket.rs` runs the client against a scripted stand-in for tingd on localhost.
+`mock-provider run` connects to tingd on `/v1/service` with subprotocol `ting.service.1`, sends a raw login frame with an RFC 9421 proof, declares, then answers `invoke` and `lookup` by revision. Close 4000 (`replaced`) and 4004 (`login_refused`) are final: it exits with an error and does not reconnect. Any other end is retried with backoff, which resets only after an accepted declaration. `tests/contract.rs` replays the provider side of every fixture in `tests/fixtures/services/v1` (states, codes and `data.name`, never prose). `tests/socket.rs` and `tests/enrol.rs` run against scripted stand-ins on localhost.
 
 ## What a trial does
 

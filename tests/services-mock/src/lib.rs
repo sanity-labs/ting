@@ -8,8 +8,10 @@
 pub mod canon;
 pub mod clock;
 pub mod controller;
+pub mod enrol;
 pub mod error;
 pub mod faults;
+pub mod keys;
 pub mod provider;
 pub mod service;
 pub mod smoke;
