@@ -1,0 +1,103 @@
+{
+  "id": "29_lookup_none",
+  "version": "ting.service.1",
+  "transport": "http+ws",
+  "direction": "caller_to_ting",
+  "method": "GET /v1/tings/{ting}/services/{iam}/calls/{key}",
+  "description": "Lookup miss (including a key claimed in a different ting or by a different caller) returns state none with no extra fields.",
+  "preconditions": {
+    "token_kind": "general",
+    "claim_state": "absent"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-k2p9x": {
+      "role": "service_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-def23": {
+      "role": "caller_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "Qm3vT8kLp2XcR7nW4yZa9B": {
+      "role": "idempotency_key",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "caller"
+    },
+    "tok-fedcba9876543210.examplecaller": {
+      "role": "caller_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/tings/t-12345/services/iam-k2p9x/calls/Qm3vT8kLp2XcR7nW4yZa9B",
+      "headers": [
+        [
+          "authorization",
+          "Bearer tok-fedcba9876543210.examplecaller"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "ws",
+      "direction": "ting_to_service",
+      "kind": "jsonrpc_request",
+      "method": "lookup",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"lookup\",\"params\":{\"ting\":\"t-12345\",\"caller\":\"iam-def23\",\"key\":\"Qm3vT8kLp2XcR7nW4yZa9B\"}}"
+    },
+    {
+      "step": 3,
+      "transport": "ws",
+      "direction": "service_to_ting",
+      "kind": "jsonrpc_response",
+      "method": "lookup",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":25,\"result\":{\"state\":\"none\"}}"
+    },
+    {
+      "step": 4,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 200,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"state\":\"none\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "accept",
+    "http_status": 200,
+    "state": "none",
+    "sent_to_service": true,
+    "wire_valid": true,
+    "notes": "none is a snapshot; it never starts work and is never permission to auto-retry."
+  }
+}

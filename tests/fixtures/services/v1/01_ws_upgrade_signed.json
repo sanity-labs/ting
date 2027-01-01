@@ -1,0 +1,122 @@
+{
+  "id": "01_ws_upgrade_signed",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "service_to_ting",
+  "method": "GET /v1/service",
+  "description": "Service opens /v1/service with a signed HTTP upgrade, general token, stored keys, and subprotocol ting.service.1.",
+  "preconditions": {
+    "token_kind": "general",
+    "service_iam_live": true,
+    "service_iam_has_keys": true
+  },
+  "substitutions": {
+    "tok-0123456789abcdef.exampleservice": {
+      "role": "service_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "service:example-1": {
+      "role": "service_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    },
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=": {
+      "role": "proof_keys",
+      "pattern": "^[A-Za-z0-9+/=]+ [A-Za-z0-9+/=]+$",
+      "generated_by": "harness"
+    },
+    "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689600;nonce=\"0123456789abcdef0123456789abcdef\";alg=\"ed25519\";tag=\"ting-v1\"": {
+      "role": "proof_signature_input",
+      "pattern": "^ting=\\(.+\\);created=[0-9]+;nonce=\"[0-9a-f]{32}\";alg=\"ed25519\";tag=\"ting-v1\"$",
+      "generated_by": "harness"
+    },
+    "ting=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:": {
+      "role": "proof_signature",
+      "pattern": "^ting=:[A-Za-z0-9+/=]+:$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "service_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/service",
+      "headers": [
+        [
+          "connection",
+          "Upgrade"
+        ],
+        [
+          "upgrade",
+          "websocket"
+        ],
+        [
+          "sec-websocket-version",
+          "13"
+        ],
+        [
+          "sec-websocket-protocol",
+          "ting.service.1"
+        ],
+        [
+          "authorization",
+          "Bearer tok-0123456789abcdef.exampleservice"
+        ],
+        [
+          "x-ting-identity",
+          "service:example-1"
+        ],
+        [
+          "x-ting-keys",
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        ],
+        [
+          "content-digest",
+          "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+        ],
+        [
+          "signature-input",
+          "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689600;nonce=\"0123456789abcdef0123456789abcdef\";alg=\"ed25519\";tag=\"ting-v1\""
+        ],
+        [
+          "signature",
+          "ting=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_service",
+      "kind": "http_response",
+      "status": 101,
+      "headers": [
+        [
+          "connection",
+          "Upgrade"
+        ],
+        [
+          "upgrade",
+          "websocket"
+        ],
+        [
+          "sec-websocket-protocol",
+          "ting.service.1"
+        ]
+      ],
+      "raw_body": ""
+    }
+  ],
+  "expected": {
+    "disposition": "accept",
+    "http_status": 101,
+    "subprotocol": "ting.service.1",
+    "wire_valid": true,
+    "notes": "After upgrade succeeds, the service must send its first declare within 5 seconds."
+  }
+}

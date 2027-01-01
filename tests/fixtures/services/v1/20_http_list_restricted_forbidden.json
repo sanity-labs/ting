@@ -1,0 +1,70 @@
+{
+  "id": "20_http_list_restricted_forbidden",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "caller_to_ting",
+  "method": "GET /v1/tings/{ting}/commands",
+  "description": "Restricted token gets 403 forbidden on command listing before any ting or service lookup.",
+  "preconditions": {
+    "token_kind": "restricted"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "ting_eyJpIjoidGluZzp2MTp0b2stMDEyMzQ1Njc4OWFiY2RlZjp0ZXN0bm9uY2UxMjM0NTY3ODkwMTIzNCIsImMiOlt7ImkiOiJ7XCJ0aW5nc1wiOlwiKlwiLFwiYWN0aW9uc1wiOlwiKlwifSJ9XSwiczY0IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0ifQ": {
+      "role": "restricted_token",
+      "pattern": "^ting_.+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/tings/t-12345/commands",
+      "headers": [
+        [
+          "authorization",
+          "Bearer ting_eyJpIjoidGluZzp2MTp0b2stMDEyMzQ1Njc4OWFiY2RlZjp0ZXN0bm9uY2UxMjM0NTY3ODkwMTIzNCIsImMiOlt7ImkiOiJ7XCJ0aW5nc1wiOlwiKlwiLFwiYWN0aW9uc1wiOlwiKlwifSJ9XSwiczY0IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0ifQ"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 403,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"forbidden\",\"message\":\"Credential does not permit this operation\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 403,
+    "http_error": "forbidden",
+    "sent_to_service": false,
+    "wire_valid": true
+  }
+}
