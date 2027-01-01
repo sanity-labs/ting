@@ -4734,6 +4734,7 @@ dependencies = [
  "tempfile",
  "terminal-colorsaurus",
  "ting-proof",
+ "ting-services",
  "ting-skills",
  "tokio",
  "tungstenite",

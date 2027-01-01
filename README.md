@@ -72,6 +72,23 @@ ting workflow update wf-abc123xy --assign me:me --state in-progress:completed
 Use the returned workflow ID. Both guards must match. See `ting skill workflow`
 for handoffs, cancellation and history.
 
+## Connected services
+
+Connected programs in a ting can offer live commands to callers using a general
+`TING_TOKEN`. Discover commands and allowed parameter values with `ting commands`,
+call a pinned reference with `ting run`, and check uncertain or in-progress calls
+with `ting lookup` (using the `lookup:` line printed to stderr before sending).
+
+```sh
+ting commands --in review
+ting commands spawn --in review
+ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova","brief":"Summarize /README.md"}'
+ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
+```
+
+See [`ting skill services`](skills/topics/services.md) for keys, states and
+error handling. Restricted tokens cannot use services in version 1.
+
 ## Review changes since a checkpoint
 
 Each tree commit assigns one [ting version](design/resources.md#ting-versions-and-incremental-review) to all changed resources. For a first review set `previous=0`. For later runs load the checkpoint saved for this ting and scope.

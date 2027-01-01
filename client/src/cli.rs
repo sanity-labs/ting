@@ -8,7 +8,7 @@ use ting_skills::resources::{Action, Subscription};
     version,
     mut_subcommands = scope_help,
     about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
+    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nRun `ting commands` to see commands offered by connected services in a ting.\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
@@ -309,6 +309,45 @@ pub enum Cmd {
     #[command(flatten)]
     Resource(ting_skills::resources::Action),
 
+    /// List connected service commands in a ting, or inspect one command's help
+    #[command(
+        after_help = "Examples\n  ting commands\n  ting commands --in t-12345\n  ting commands spawn\n  ting commands iam-k2p9x/spawn\n\nRun a command with `ting run REF ARGS` using the full reference printed here.\nSee `ting skill services` for references, keys and recovery."
+    )]
+    Commands {
+        /// Optional command name, SERVICE/NAME, or full reference to inspect
+        name: Option<String>,
+        /// Ting slug or ID (defaults to TING_IN or the sole joined ting)
+        #[arg(long = "in")]
+        ting: Option<String>,
+    },
+    /// Call a connected service command by its full reference
+    #[command(
+        after_help = "Examples\n  ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{\"name\":\"nova\",\"brief\":\"Summarize /README.md\"}'\n  ting run t-12345/iam-k2p9x/status@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a `lookup:` command to stderr. If the outcome\nis unknown, run that `ting lookup` command instead of starting a new call.\nSee `ting skill services`."
+    )]
+    Run {
+        /// Full command reference TING/SERVICE-IAM/COMMAND@REVISION from `ting commands`
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// JSON object of named arguments, or - to read from stdin
+        #[arg(value_name = "ARGS", allow_hyphen_values = true)]
+        args: String,
+        /// Reuse an exact 22-character key for an identical repeat call
+        #[arg(long, value_name = "KEY")]
+        request_id: Option<String>,
+    },
+    /// Check the status of an earlier `ting run` call without starting work
+    #[command(
+        after_help = "Example\n  ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B\n\nUse the exact command printed to stderr by `ting run`.\nNever starts work; a `none` result is a snapshot only.\nSee `ting skill services`."
+    )]
+    Lookup {
+        /// Ting slug or ID (e.g. t-12345)
+        ting: String,
+        /// Service IAM ID (e.g. iam-k2p9x)
+        service: String,
+        /// 22-character call key printed by `ting run`
+        key: String,
+    },
+
     /// List or read built-in guides offline
     #[command(
         mut_subcommands = |cmd| ting_skills::Audience::Client.help(cmd),
@@ -577,6 +616,23 @@ mod tests {
             panic!()
         };
         assert_eq!(body.as_deref(), Some("- item"));
+    }
+    #[test]
+    fn service_subcommands_parse_args_and_stdin() {
+        for args in [
+            "commands",
+            "commands --in t-12345",
+            "commands spawn --in t-12345",
+            "commands iam-k2p9x/spawn --in t-12345",
+            "commands t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb {}",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb -",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb {} --request-id Qm3vT8kLp2XcR7nW4yZa9B",
+            "lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B",
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("ting").chain(args.split(' ')));
+            assert!(parsed.is_ok(), "{args}");
+        }
     }
     #[test]
     fn host_selector_may_precede_structure_and_history_subcommands() {

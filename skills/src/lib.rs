@@ -39,6 +39,7 @@ macro_rules! topics {
 
 topics! {
     Start => "start",
+    Services => "services",
     Resources => "resources",
     Search => "search",
     Monty => "monty",
@@ -89,6 +90,7 @@ impl Audience {
         match self {
             Self::Client => &[
                 Start,
+                Services,
                 Resources,
                 Search,
                 Monty,
@@ -126,6 +128,7 @@ impl Audience {
                 Live,
                 Messages,
                 Restricted,
+                Services,
             ],
         }
     }

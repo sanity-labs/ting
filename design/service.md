@@ -117,6 +117,9 @@ Use qualified references in notifications and reads. They route straight to one 
 | `ting feed subscriptions [--matching /checks]` | Inspect your current subscriptions across joined tings. |
 | `ting feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
 | `ting feed poll --after 421 [--in t-12345] [--wait 30]` | Return later events oldest first without moving the connector cursor. |
+| `ting commands [NAME] [--in t-12345]` | List commands offered by connected services in a ting, or show full help for one command. General tokens only. |
+| `ting run REF ARGS [--request-id KEY]` | Call a service command by its full `TING/SERVICE-IAM/COMMAND@REVISION` reference. Prints a `lookup:` command to stderr before sending. |
+| `ting lookup t-12345 iam-k2p9x KEY` | Check the status of an earlier `ting run` call without starting work. |
 
 A ting has a nonblank title, an optional description and an optional [local slug](ting.md#local-slugs). Follow the [scope rules](ting.md#scope) for `--in`, qualified references and `TING_IN`. There is no directory-wide current ting. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
@@ -250,6 +253,9 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `GET /tings/{ting_id}/messages` | [Browse the ledger](../skills/topics/messages.md) by sequence, time, addresses and thread. |
 | `POST /tings/{ting_id}/messages`, `GET /tings/{ting_id}/messages/{msg}` | Send or fetch a message. |
 | `GET /feed/poll` | Return events after a caller-supplied ordinal in ascending order. Pass `next` as `after` to resume. |
+| WebSocket `/service` | Connect a service on subprotocol `ting.service.1` (general token + live keyed IAM) to declare commands and answer `invoke`/`lookup`. |
+| `GET /tings/{ting_id}/commands`, `GET /tings/{ting_id}/commands/{service}/{name}` | List connected service commands in bounded pages or inspect full help for one command (general token). |
+| `POST /tings/{ting_id}/commands`, `GET /tings/{ting_id}/services/{iam}/calls/{key}` | Invoke a pinned service command (`Idempotency-Key`) or look up an earlier call for the resolved caller IAM (general token). |
 
 Send `Authorization: Bearer <token>` and JSON request bodies. Use `X-Ting-Identity` for an explicit or harness-derived identity. A fixed grant supplies it if omitted. Actor requests require [proof of possession](identity.md#wire-format) at creation and for every enrolled identity. An initial manual CLI profile write, join or connect returns `identity`. Older clients can still read `session`, pass `X-Ting-Session` alone or pair `X-Ting-Harness` with `X-Ting-External`. Avoid mixing selectors. Keep identities and credentials out of URLs.
 
