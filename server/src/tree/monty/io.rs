@@ -107,6 +107,7 @@ async fn request(
     };
     let charge = |n| read.charge(n);
     let text = matches!(op, Op::ReadText(_));
+    let rmdir = matches!(op, Op::Rmdir(_));
     Ok(match op {
         Op::Getenv(args) => meter.run(|| {
             ctx.env
@@ -190,7 +191,17 @@ async fn request(
             if p.is_empty() {
                 return Err(io::Error::from(io::ErrorKind::NotFound).into());
             }
-            fs.remove(&resolve(&p), false).await?;
+            // The shell's nonrecursive remove accepts both files and empty
+            // directories. Python requires the operation to match the target.
+            let path = resolve(&p);
+            let is_dir = fs.stat(&path).await?.file_type.is_dir();
+            if rmdir && !is_dir {
+                return Err(io::Error::other("not a directory").into());
+            }
+            if !rmdir && is_dir {
+                return Err(io::Error::other("is a directory").into());
+            }
+            fs.remove(&path, false).await?;
             Obj::none()
         }
         Op::Rename(a) => {

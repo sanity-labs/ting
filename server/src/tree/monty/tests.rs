@@ -156,3 +156,32 @@ decision(role="choice", questions={}, state="input")'; true"#});
     let t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
     assert!(t.original("/before").unwrap().is_none());
 }
+
+#[test]
+fn rmdir_and_unlink_require_the_right_kind_of_target() {
+    let (r, p) = call(
+        r#"
+from pathlib import Path
+file = Path('/now')
+folder = Path('/empty')
+folder.mkdir()
+try:
+    file.rmdir()
+except NotADirectoryError:
+    print(file.read_text())
+try:
+    folder.unlink()
+except IsADirectoryError:
+    print(folder.is_dir())
+file.unlink()
+folder.rmdir()
+print(file.exists(), folder.exists())
+"#,
+        42,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.exit_code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.to_string(), "42\nTrue\nFalse False\n");
+    assert!(p.is_none());
+}
