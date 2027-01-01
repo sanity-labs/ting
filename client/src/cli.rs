@@ -322,7 +322,7 @@ pub enum Cmd {
     },
     /// Call a connected service command by its full reference
     #[command(
-        after_help = "Examples\n  ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{\"text\":\"Good morning\",\"language\":\"fr\"}'\n  ting run t-12345/iam-k2p9x/glossary@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a pasteable `ting lookup` command on its own\nstderr line. `--json` applies to results on stdout only; errors and the lookup\nline are plain text on stderr.\nIf the outcome is unknown, run that lookup command instead of starting a new\ncall. A refusal before sending (409, 422, or Ting's own `429 busy`) means\nnothing was sent, lookup gives `none`, and it is not an unknown outcome; a bare\nproxy 429 promises nothing. See `ting skill services`."
+        after_help = "Examples\n  ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{\"text\":\"Good morning\",\"language\":\"fr\"}'\n  ting run t-12345/iam-k2p9x/glossary@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a pasteable `ting lookup` command on its own\nstderr line. `--json` applies to results on stdout only; errors and the lookup\nline are plain text on stderr.\nA Ting refusal before dispatch (409, 422 or 429 busy) covers this attempt\nonly. A proxy 429 leaves the outcome unknown. Check the original lookup\nbefore repeating with the same caller, ting, service, command, arguments\nand --request-id. Never use a fresh key to recover an unknown outcome.\nFailed and stranded results exit nonzero. Accepted and started exit zero\nwhile work is pending. Only done confirms success. See `ting skill services`."
     )]
     Run {
         /// Full command reference TING/SERVICE-IAM/COMMAND@REVISION from `ting commands`
@@ -337,7 +337,7 @@ pub enum Cmd {
     },
     /// Check the status of an earlier `ting run` call without starting work
     #[command(
-        after_help = "Example\n  ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B\n\nUse the exact command printed to stderr by `ting run`.\n`--json` applies to results on stdout only; errors are plain text on stderr.\nNever starts work. After a refusal before sending (409, 422, or Ting's own\n`429 busy`), nothing was sent, lookup gives `none`, and it is not an unknown\noutcome (a bare proxy 429 promises nothing). Otherwise `none` is a snapshot\nonly. See `ting skill services`."
+        after_help = "Example\n  ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B\n\nUse the exact command printed to stderr by `ting run`.\n`--json` applies to results on stdout only; errors are plain text on stderr.\nNever starts work. A refused repeat says nothing about an earlier call.\nThe state none is a snapshot. An earlier call may still arrive.\nFailed and stranded results exit nonzero. Check for done before assuming\nsuccess, even when the exit status is zero. See `ting skill services`."
     )]
     Lookup {
         /// Ting slug or ID (e.g. t-12345)

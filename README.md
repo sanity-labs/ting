@@ -87,7 +87,10 @@ ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
 ```
 
 See [`ting skill services`](skills/topics/services.md) for keys, states and
-error handling. Restricted tokens cannot use services in version 1.
+error handling. The deployment is the trust boundary. Everyone with a general
+token in a shared live ting can invoke its services. Restricted tokens cannot
+use services in version 1. The [provider guide](design/connected-services.md)
+covers registration, call recovery and reconnects.
 
 ## Review changes since a checkpoint
 

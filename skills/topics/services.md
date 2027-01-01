@@ -3,6 +3,9 @@
 A connected service is an actor in a ting that offers commands over a live
 socket. Only a general (unrestricted) `TING_TOKEN` can discover, call or look up
 service commands. Restricted tokens always receive HTTP 403 `forbidden`.
+The deployment is the trust boundary. Everyone who joins a live ting with
+a general token can use every command offered there. A service offers the
+same commands in all its joined live tings.
 
 ## Discover commands
 
@@ -24,7 +27,9 @@ they are not available inside `ting exec`.
 
 Always pass the full `TING/SERVICE-IAM/COMMAND@REVISION` reference printed by
 `ting commands` and a JSON object of named arguments (or `-` for stdin). Short
-names are never run.
+names are never run. Pass the full reference to `ting commands` to inspect that
+exact revision. If it has changed, inspect the current command by `SERVICE/NAME`
+before using the new reference.
 
 ```sh
 ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{"text":"Good morning","language":"fr","tone":"formal"}'
@@ -39,17 +44,19 @@ text on stderr.
 
 ## Check status and recover from unknown outcomes
 
-`accepted` and `started` mean the work is still running, not finished — the
-outcome is not known yet (it may still fail). Never report a result after
-`accepted` or `started`; check it with the `ting lookup` command printed to
-stderr until it reaches a terminal state (`done` or `failed`, or `stranded`).
+Only `done` confirms success. In both text and JSON mode, `ting run` and
+`ting lookup` print the result on stdout and exit nonzero for `failed` or
+`stranded`. Command errors also exit nonzero. Check the state even on exit
+zero. Work may be pending, or lookup may have found no claim yet.
 
-When a call returns `accepted` or `started`, or when an error reports an unknown
-outcome (`504 outcome_unknown`, a dropped connection, a malformed reply, or a
-proxy error), never start a new call with a fresh key. After a refusal before
-sending (`409`, `422`, or Ting's own `429 busy`), nothing was sent, `ting lookup`
-gives `none`, and it is not an unknown outcome; a bare `429` from a proxy
-promises nothing. Otherwise run the `ting lookup` command printed to stderr:
+Use the lookup printed on stderr for pending calls and unknown outcomes,
+including dropped connections, malformed replies, proxy errors and
+`504 outcome_unknown`. Never use a fresh key to recover an uncertain call.
+
+A pre-dispatch refusal from Ting (such as `409 declaration_changed`,
+`422 invalid_args` or `429 busy`) covers only that attempt. If you supplied
+`--request-id`, an earlier attempt may already have run. Check the original
+lookup before repeating.
 
 ```sh
 ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
@@ -65,7 +72,8 @@ ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
 - `none`: no claim recorded right now (snapshot only; an earlier call may still arrive). Never treat `none` as permission to act again.
 
 Pass `--request-id KEY` to `ting run` only to reuse an exact 22-character key
-for the exact same command and arguments.
+with the same caller, ting, service, command and arguments. If a declaration
+changed, confirm the new revision still performs the intended operation.
 
 ## Common errors
 
@@ -74,7 +82,7 @@ for the exact same command and arguments.
 - `409 declaration_changed`: not sent; re-run `ting commands` for the new reference.
 - `413 too_large`: not sent; arguments exceed the 128 KiB frame limit.
 - `422 invalid_args`: not sent; check parameter types and allowed enum values with `ting commands`.
-- `429 busy` from Ting: not sent; wait briefly and retry manually. A proxy `429` has an unknown outcome; run `ting lookup` first.
+- `429 busy` from Ting: not sent; check any previous attempt before retrying with the same key. A proxy `429` has an unknown outcome; run `ting lookup` first.
 - `502 service_error`: the service replied with an error (`1001 claims_unavailable`, `1002 key_reused`, `1003 claims_full`, `-32602`, or `2000`–`2999` service-defined). An unstructured proxy `502` has an unknown outcome; run `ting lookup` first.
 - `504 outcome_unknown`: possibly sent; run `ting lookup`.
 

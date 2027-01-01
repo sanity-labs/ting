@@ -128,12 +128,16 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   actor, 2,048 per user token and 8,192 globally.
 
 Connected services require a general (unrestricted) user token (restricted
-tokens receive HTTP 403 `forbidden`). See `ting skill services`.
+tokens receive HTTP 403 `forbidden`). The Ting deployment is the trust boundary.
+All joined callers with a general token can invoke the service in any shared live
+ting. The caller IAM may be unkeyed. See `ting skill services`.
 
 - `GET /v1/service` upgrades to WebSocket subprotocol `ting.service.1` using a
   signed upgrade or a pre-RPC login frame within 5 s for a live keyed IAM.
   Services send JSON-RPC 2.0 `declare {commands}` (up to 64 commands, 16 params
-  each, 128 KiB frame cap) and answer `invoke` and `lookup` requests. Close
+  each, 128 KiB frame cap) and answer `invoke` and `lookup` requests. Persist
+  claims by `(ting, caller, key)` before acting and preserve them on replacement.
+  Echo ping payloads in pong frames within 10 s. Close
   codes: `4000 replaced` and `4004 login_refused` (do not reconnect),
   `4001 protocol_error`, `4002 expired`, `4003 revoked`, and `1001` (reconnect
   with backoff).

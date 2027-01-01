@@ -5894,7 +5894,7 @@ echo text >'/docs/[draft].md'
             p = box["proc"]
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn(
-                f"Lookup (caller {caller_iam}):\nTING_URL={self.env['TING_URL']} ting --identity {caller_id} lookup {u} {svc1_iam} '{key1}'\n",
+                f"Lookup (caller {caller_iam}):\nTING_URL={self.env['TING_URL']} ting --identity={caller_id} lookup {u} {svc1_iam} '{key1}'\n",
                 p.stderr,
             )
             self.assertIn("State    accepted", p.stdout)
@@ -5931,8 +5931,8 @@ echo text >'/docs/[draft].md'
             # 10. `ting lookup` shows done, failed, stranded, none (snapshot only) and --json.
             for lookup_key, reply, expect_out, expect_err in [
                 (key1, {"state": "done", "command": "spawn", "text": "nova is running."}, "State    done", ""),
-                (key1, {"state": "failed", "command": "spawn", "step": "submit", "text": "brief not delivered"}, "Step     submit", "Call failed (recorded by service"),
-                (key1, {"state": "stranded", "command": "spawn"}, "State    stranded", "do not re-run automatically"),
+                ("F" * 22, {"state": "failed", "command": "spawn", "step": "submit", "text": "brief not delivered"}, "Step     submit", "Call failed (recorded by service"),
+                ("S" * 22, {"state": "stranded", "command": "spawn"}, "State    stranded", "do not re-run automatically"),
                 ("Hn7pW2mKv5YdQ8xB3cJf4E", {"state": "none"}, "State    none", "snapshot only"),
             ]:
                 box.clear()
@@ -5944,12 +5944,34 @@ echo text >'/docs/[draft].md'
                 ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": lrpc["id"], "result": reply}))
                 th.join(timeout=10)
                 p = box["proc"]
-                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(p.returncode, 1 if reply["state"] in ("failed", "stranded") else 0, p.stderr)
                 self.assertIn(expect_out, p.stdout)
                 if expect_err:
                     self.assertIn(expect_err, p.stderr)
 
-            # 11. Redeclare invalidates old ref -> 409 declaration_changed, nothing sent.
+            # A failed or stranded call still carries a machine-readable result.
+            for reply in [
+                {"state": "failed", "command": "spawn", "step": "submit", "text": "undelivered"},
+                {"state": "stranded", "command": "spawn"},
+            ]:
+                result_key = secrets.token_urlsafe(16)
+                for cmd in [
+                    ("run", ref1, '{"name":"nova","role":"reviewer"}', "--request-id", result_key),
+                    ("lookup", u, svc1_iam, result_key),
+                ]:
+                    box.clear()
+                    th = threading.Thread(target=bg_cli, args=(("--json", *cmd),))
+                    th.start()
+                    _, raw_req = ws1.recv_event()
+                    rpc = json.loads(raw_req)
+                    self.assertEqual(rpc["params"]["key"], result_key)
+                    ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": reply}))
+                    th.join(timeout=10)
+                    p = box["proc"]
+                    self.assertEqual(p.returncode, 1, p.stderr)
+                    self.assertEqual(json.loads(p.stdout), reply)
+
+            # 11. Redeclaration refuses the repeat without invalidating the old claim.
             ws1.send_text(json.dumps({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -5959,12 +5981,31 @@ echo text >'/docs/[draft].md'
                 ]},
             }))
             _, _ = ws1.recv_event()
-            stale = cli_run("run", ref1, '{"name":"nova"}')
+            for flags in [(), ("--json",)]:
+                help_result = cli_run(*flags, "commands", ref1)
+                self.assertNotEqual(help_result.returncode, 0)
+                self.assertEqual(help_result.stdout, "")
+                self.assertIn("Declaration changed", help_result.stderr)
+            stale = cli_run("run", ref1, '{"name":"nova","role":"reviewer"}', "--request-id", key1)
             self.assertNotEqual(stale.returncode, 0)
             self.assertIn("Declaration changed (HTTP 409 declaration_changed)", stale.stderr)
-            self.assertIn("Nothing was sent", stale.stderr)
+            self.assertIn("Nothing was sent on this attempt", stale.stderr)
+            self.assertIn(f"lookup {u} {svc1_iam} '{key1}'", stale.stderr)
             self.assertIn(f"ting commands {svc1_iam}/spawn --in {u}", stale.stderr)
             ws1.assert_no_frame(0.1)
+            box.clear()
+            th = threading.Thread(target=bg_cli, args=(("lookup", u, svc1_iam, key1),))
+            th.start()
+            _, raw_req = ws1.recv_event()
+            rpc = json.loads(raw_req)
+            self.assertEqual(rpc["method"], "lookup")
+            self.assertEqual(rpc["params"]["key"], key1)
+            ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": {
+                "state": "done", "command": "spawn", "text": "nova is running."
+            }}))
+            th.join(timeout=10)
+            self.assertEqual(box["proc"].returncode, 0)
+            self.assertIn("State    done", box["proc"].stdout)
         finally:
             if ws1 is not None:
                 ws1.close()

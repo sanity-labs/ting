@@ -12,6 +12,46 @@ use std::{
 };
 use url::Url;
 
+fn is_service_route(path: &str) -> bool {
+    let mut parts = path.split('?').next().unwrap_or_default().split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("tings"), Some(_), Some("commands" | "services"))
+    )
+}
+
+// Validate before conversion to a map can erase conflicting outcomes or error codes.
+fn service_response(
+    response: ureq::Response,
+    method: &str,
+    path: &str,
+) -> std::result::Result<Value, retry::ExchangeError> {
+    use std::io::Read;
+    // Leave room for HTTP metadata around a full service frame.
+    const LIMIT: usize = 2 * ting_services::MAX_FRAME_BYTES;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| retry::ExchangeError::Response {
+            kind: retry::ResponseErrorKind::TruncatedOrIo,
+            method: method.to_owned(),
+            route: retry::safe_route(path),
+            message: "Incomplete service response".into(),
+        })?;
+    if bytes.len() > LIMIT {
+        return Err(retry::ExchangeError::invalid_shape(
+            method,
+            path,
+            "Oversized service response",
+        ));
+    }
+    ting_services::parse_slice_no_duplicate_keys(&bytes).map_err(|_| {
+        retry::ExchangeError::invalid_shape(method, path, "Malformed service JSON response")
+    })
+}
+
 /// DNS resolver bounded by a dial timeout and cancellation flag so synchronous
 /// system DNS cannot outlive a one-shot retry deadline. Only DNS runs on the
 /// helper thread; no socket is opened or request written if resolution times out.
@@ -754,6 +794,17 @@ impl Client {
             None => req.call(),
         };
         let (response, warnings) = self.check_response(method, path, raw_result)?;
+        if is_service_route(path) {
+            if response.status() != 200 {
+                return Err(retry::ExchangeError::invalid_shape(
+                    method,
+                    path,
+                    "Unexpected service response status",
+                ));
+            }
+            // Keep service data intact for the protocol validators, even in names mode.
+            return Ok((service_response(response, method, path)?, warnings));
+        }
         let mut result: Value = serde_json::from_reader(response.into_reader()).map_err(|err| {
             let (kind, message) = retry::classify_json_error(&err);
             retry::ExchangeError::Response {
@@ -1046,7 +1097,11 @@ impl Client {
                     .map(str::to_owned)
                     .collect();
                 let retry_after = retry::parse_retry_after(response.header("Retry-After"));
-                let v = response.into_json::<Value>().unwrap_or(Value::Null);
+                let v = if is_service_route(path) {
+                    service_response(response, method, path).unwrap_or(Value::Null)
+                } else {
+                    response.into_json::<Value>().unwrap_or(Value::Null)
+                };
                 let kind = v
                     .as_object()
                     .and_then(|m| m.get("error"))
