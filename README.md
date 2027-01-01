@@ -353,6 +353,7 @@ protocol = "openai-chat"
 capabilities = ["tools"]
 context_length = 1048576
 compact_after_tokens = 400000
+chat_timeout_seconds = 1800
 
 [providers.gateway.models.djev]
 protocol = "systemone"
@@ -476,9 +477,9 @@ ting automation runs library
 
 Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Malformed calls and failed commands return errors to the same custodian. It decides whether to try again. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
 
-Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
+Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. Custodian chat and summary requests are non-streaming. Set `chat_timeout_seconds` per chat model to allow for queueing and generation (positive integer, default 1800 seconds). Connection setup has a separate ten-second limit. Check the effective value with `ting models show PROVIDER MODEL`. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
 
-An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. The shell retries individual scores within its five-second deadline. A failed pipeline returns an error to the custodian.
+An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. Multiple `decide` commands in one `exec` share a budget of 64 scores and five seconds, including retries of individual scores. A failed pipeline returns an error to the custodian.
 
 ## Browse and build live views
 

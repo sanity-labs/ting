@@ -157,6 +157,11 @@ fn inspect(
             });
             if let Some(model) = declared.filter(|_| caps.contains("tools")) {
                 item["compact_after_tokens"] = json!(model.compact_after_tokens());
+                item["chat_timeout_seconds"] = json!(
+                    model
+                        .chat_timeout_seconds
+                        .unwrap_or(DEFAULT_CHAT_TIMEOUT_SECONDS)
+                );
             }
             if show.is_some() {
                 let (_, roles) = config?;

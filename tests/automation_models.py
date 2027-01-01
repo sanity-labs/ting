@@ -106,6 +106,10 @@ class AutomationModels:
                             p = 0.9 if "current" in data["state"] else 0.1
                         if instruction == "This is historical.":
                             p = 0.9 if "old" in data["state"] else 0.1
+                        if instruction == "Discusses event types.":
+                            p = 0.9 if "events" in data["state"] else 0.1
+                        if instruction == "Mentions using channels for communication.":
+                            p = 0.9 if "channels" in data["state"] else 0.1
                         response = {"model": "check", "answers": {"q1": {"type": "noul", "noul": p}}}
                 elif self.path == "/systemone":
                     response = {
@@ -543,6 +547,27 @@ END""")
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(self.shell("echo allowed >/doc")["exit_code"], 0)
 
+    def test_decide_multiple_commands(self):
+        requests, _, _ = self.model_fixture()
+        self.shell("mkdir /docs; echo current >/docs/a; echo old >/docs/b")
+        result = self.shell("""decide --help >/dev/null
+decide -g '/docs/*.missing' -s unused
+for path in /docs/a /docs/b; do
+    decide --tsv -s 'This is current.' "$path" >> /tmp/scores
+done
+cat /tmp/scores""")
+        self.assertEqual(result["stdout"], "0.9\t/docs/a\n0.1\t/docs/b\n")
+        self.assertEqual([q["state"] for _, q in requests], ["current\n", "old\n"])
+        command = "decide -s test /docs/a"
+        failure = self.shell(f"{command}; {command}; echo bad >/docs/a", code=422)
+        self.assertIn("decide is asynchronous", failure["message"])
+        self.assertEqual(len(requests), 2)
+        self.shell("for i in 1 2 3 4 5 6 7 8; do echo x >/batch$i; done")
+        # Both commands fit individually. Reject the second before dispatch.
+        failure = self.shell(f"{command}; decide -g '/batch*'" + " -s test" * 8, code=422)
+        self.assertIn("64 scores", failure["message"])
+        self.assertEqual(len(requests), 3)
+
     def test_decide_concurrent_edit(self):
         requests, ready, resume = self.model_fixture()
         self.shell("echo old >/article")
@@ -550,7 +575,7 @@ END""")
             result = pool.submit(
                 self.call,
                 "exec",
-                "decide -s wait /article",
+                "decide -s first /article; decide -s wait /article",
                 actor="a",
                 error="Tree changed",
             )
@@ -560,26 +585,42 @@ END""")
             finally:
                 resume.set()
             result.result(timeout=6)
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), 2)
 
     def test_decide_custodian(self):
-        requests, _, resume = self.model_fixture(scripts=["echo current | decide -q test"])
+        scan = (
+            "decide -g '/project/**' -s 'Discusses event types.' "
+            "-s 'Mentions using channels for communication.'"
+        )
+        requests, _, resume = self.model_fixture(
+            scripts=[scan + "; echo current | decide -q followup"])
         resume.set()
+        self.assertIn(scan, self.shell("ting skill custodians")["stdout"])
         self.install("""from ting import subscribe, custodian
 
 @subscribe("/notice", events="resource")
 def review(event):
     custodian(prompt="prompts/editor.md", role="review", mission="Find evidence")
 """, name="edit")
-        self.shell("echo notice >/notice")
+        self.shell("""mkdir -p /project/delivery
+echo 'Send messages via channels.' >/project/delivery/guide.md
+echo 'Supported events include moves and deletions.' >/project/types.txt
+echo notice >/notice""")
         run = self.terminal()
         self.assertEqual(run["status"], "succeeded", str(run)[:2000])
         self.assertEqual(
             [p for p, _ in requests],
-            ["/chat/completions", "/systemone", "/chat/completions"],
+            ["/chat/completions"] + ["/systemone"] * 5 + ["/chat/completions"],
         )
-        self.assertIn("0.800   Relevance: test", str(requests[-1][1]["messages"][-1]))
-        self.assertEqual(requests[1][1]["state"], "current\n")
+        self.assertIn(scan, str(requests[0][1]["messages"][0]["content"]))
+        messages = requests[-1][1]["messages"]
+        result = str(messages[-1]["content"])
+        self.assertIn("0.100   0.900   /project/delivery/guide.md", result)
+        self.assertIn("0.900   0.100   /project/types.txt", result)
+        self.assertIn("0.800   Relevance: followup", result)
+        self.assertEqual(run["operations"]["items"][-1]["detail"]["tools"], 1)
+        for _, data in requests[1:-2]:
+            self.assertNotIn(data["state"].strip(), str(messages))
 
     def test_decide_custodian_retries_only_the_score(self):
         requests, _, resume = self.model_fixture(
@@ -595,7 +636,8 @@ def review(event):
         self.assertEqual(run["operations"]["items"][-1]["detail"]["tools"], 1)
 
     def test_decide_custodian_interrupted_pipeline(self):
-        requests, ready, resume = self.model_fixture(scripts=["echo current | decide -s wait"])
+        requests, ready, resume = self.model_fixture(
+            scripts=["echo old | decide -s first; echo current | decide -s wait"])
         self.call("automation", "enable", "edit", actor="a")
         self.shell("echo notice >/notice")
         self.assertTrue(ready.wait(timeout=8))
@@ -603,7 +645,9 @@ def review(event):
         resume.set()
         run = self.terminal()
         self.assertEqual(run["status"], "succeeded")
-        self.assertEqual(len(requests), 4)
+        self.assertEqual(len(requests), 5)
+        self.assertEqual([q["state"] for path, q in requests if "q1" in q.get("questions", {})],
+                         ["old\n", "current\n"])
         self.assertIn("Decision interrupted", str(requests[-1][1]["messages"][-1]))
         tools = [i for i in run["operations"]["items"] if i["kind"] == "tool"]
         self.assertEqual(len(tools), 1)

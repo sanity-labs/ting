@@ -2,7 +2,7 @@
 
 ## Score evidence in the virtual shell
 
-The standard shell includes `decide` for agents and custodians. **It sends the selected text and questions to the ting’s configured Decision model.** Run `ting exec 'decide --help'` even without a model. See `ting skill search` for candidate selection. Use one `decide` per execution and run edits separately.
+The standard shell includes `decide` for agents and custodians. **It sends the selected text and questions to the ting’s configured Decision model.** Run `ting exec 'decide --help'` even without a model. See `ting skill search` for candidate selection. You can run several `decide` commands in one read-only `exec`. Run edits separately.
 
 ```sh
 ting exec 'ting search -l Acorn /docs | decide --paths -q "How do I sign in to Acorn?"'
@@ -14,7 +14,7 @@ Repeat `-s` to estimate each statement independently. Add `-q` to sort by useful
 
 `--tsv` emits headerless rows with relevance if requested, probabilities in statement order and the path if present. `--json` includes the question, statements, scores and available source revisions. Both preserve full precision. Read the evidence before acting.
 
-Each score retries transient API failures within the shell deadline. Use Monty for durable waits. Stay within five seconds, 32 files, 64 KiB per document, eight scores per file and 64 total. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
+Each score retries transient API failures within the shell deadline. Use Monty for durable waits. Commands share five seconds and 64 scores per execution. Each accepts up to 32 files, 64 KiB per document and eight scores per file. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
 
 ## Choose a role
 

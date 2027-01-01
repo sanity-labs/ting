@@ -14,7 +14,15 @@ def update(event):
 
 Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
 
-Custodians can use `decide` in the standard shell. Selected text and questions go to the ting’s configured Decision model, which may use a different provider from the custodian. Async commands make the entire `exec` read-only. Use a separate invocation for edits or sends. See `ting skill decisions`.
+For question answering, use `decide -q` to rank evidence. For maintenance, use one `-s` per way a change could affect files. Scan a subtree in one `exec` without loading its contents into the custodian’s context.
+
+```sh
+decide -g '/project/**' -s 'Discusses event types.' -s 'Mentions using channels for communication.'
+```
+
+Each row gives a path and one probability per statement. Check every column across all batches. A file may need attention for just one reason. Verify likely matches and check for omissions with `rg` or `ting search`. The Decision model receives the selected text and instructions, possibly at another provider.
+
+Each `decide` accepts up to 32 files. Multiple calls in one `exec` share five seconds and 64 scores. Split large scans across executions. Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
 
 The call commits prior work. Each successful `exec` commits separately. Failed tools roll back and return diagnostics to the custodian. It decides whether to try again. Ting retries transient inference failures automatically. Rig summarizes older turns and keeps recent tool exchanges when space allows. Keep reusable instructions stable for prompt caching. Python resumes with a fresh snapshot. Check for changes.
 

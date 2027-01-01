@@ -66,7 +66,9 @@ decide -g '/docs/*.md' -g '/guides/**/*.md' -q 'How do I sign in?' \
 cat /notice | decide -s 'The notice lists exceptions.'
 ```
 
-Use `-p` or `--paths` for one literal path per line, including names with spaces. Plain stdin counts as one document. Limit candidates **before** scoring to save model calls. The model receives the selected bodies and your instructions. Check the top files before acting.
+Use `-p` or `--paths` for one literal path per line, including names with spaces. Plain stdin counts as one document. The model receives the selected bodies and your instructions.
+
+For question answering, narrow candidates before scoring and read the top `-q` results. For maintenance, scan the full scope in batches and repeat `-s` for each possible effect or exception. Check likely matches in every column before editing.
 
 For a complete invocation from the host, keep the pipe inside `ting exec`.
 

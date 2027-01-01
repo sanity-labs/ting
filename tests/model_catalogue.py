@@ -62,6 +62,7 @@ protocol = "openai-responses"
 capabilities = ["tools"]
 context_length = 1048576
 compact_after_tokens = 750000
+chat_timeout_seconds = 2700
 [providers.openai-compatible.models.basic]
 protocol = "openai-chat"
 capabilities = ["tools"]
@@ -106,6 +107,11 @@ tings = []
         self.assertEqual(chat["availability"], "discovered")
         self.assertTrue(chat["reported"]["tools"])
         self.assertNotIn("compact_after_tokens", chat)
+        self.assertNotIn("chat_timeout_seconds", chat)
+        self.assertIn("2700 seconds per request",
+                      self.text("models", "show", "openai", "chat", actor="a").stdout)
+        self.assertEqual(models("show", "openai", "chat")["chat_timeout_seconds"], 2700)
+        self.assertEqual(models("show", "openai-compatible", "basic")["chat_timeout_seconds"], 1800)
         self.assertEqual(models("show", "openai", "chat")["compact_after_tokens"], 750000)
         self.assertEqual(models("show", "openai-compatible", "basic")["compact_after_tokens"], 507904)
         self.assertEqual(len(models("--supports", "decision")["items"]), 2)

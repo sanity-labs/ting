@@ -18,9 +18,13 @@ fn provider_error(message: &str) -> Error {
     Error(502, "model_error", message.to_owned())
 }
 
-fn http() -> Result<ReqwestClient> {
-    static CLIENT: std::sync::OnceLock<ReqwestClient> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
+// Non-streaming chat can be silent through both queueing and generation.
+// Share connection pools across models with the same host-configured timeout.
+fn http(seconds: u32) -> Result<ReqwestClient> {
+    static CLIENTS: std::sync::LazyLock<Mutex<Map<u32, ReqwestClient>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut clients = CLIENTS.lock().map_err(|_| unavailable())?;
+    if let Some(client) = clients.get(&seconds) {
         return Ok(client.clone());
     }
     let client = reqwest::Client::builder()
@@ -28,10 +32,13 @@ fn http() -> Result<ReqwestClient> {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(seconds.into()))
         .build()
         .map_err(|_| provider_error("Cannot initialize provider transport"))?;
-    Ok(CLIENT.get_or_init(|| client.into()).clone())
+    Ok(clients
+        .entry(seconds)
+        .or_insert_with(|| client.into())
+        .clone())
 }
 
 fn tool_name() -> ToolName {
@@ -172,7 +179,7 @@ pub(crate) async fn turn(
         .min();
     let req = req.max_tokens(limit);
     let key = route.key.clone().unwrap_or_default();
-    let http = http()?;
+    let http = http(route.chat_timeout_seconds)?;
     let limit = Limits::max_response_bytes(MAX_RESPONSE);
     let model = match route.protocol.as_str() {
         "anthropic" => {
@@ -231,6 +238,7 @@ mod tests {
             base_url: base_url.into(),
             key: Some("test-server-secret".into()),
             context_length: Some(32000),
+            chat_timeout_seconds: DEFAULT_CHAT_TIMEOUT_SECONDS,
             max_output_tokens: Some(2000),
             compact_after_tokens: compact_after_tokens(32_000, Some(2000), None),
         }
@@ -415,6 +423,29 @@ mod tests {
             assert!(!body.to_string().contains("_rig"));
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_timeout_is_per_model_and_transient() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|uri: Uri| async move {
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            Json(reply(uri.path(), true))
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut short = route("openai-compatible", "openai-chat", &base);
+        short.chat_timeout_seconds = 1;
+        let patient = route("openai-compatible", "openai-chat", &base);
+        let (early, late) = tokio::join!(
+            turn(&short, CompletionRequest::new("test"), 0),
+            turn(&patient, CompletionRequest::new("test"), 0)
+        );
+        server.abort();
+        let failure = early.unwrap_err();
+        assert_eq!(failure.error.2, "Model request timed out (transport)");
+        assert!(failure.delay.is_some());
+        late.unwrap();
     }
 
     #[tokio::test]

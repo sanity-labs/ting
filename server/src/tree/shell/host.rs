@@ -56,19 +56,17 @@ async fn execute(
     let bash = interpreter(fs);
     let cancel = bash.cancellation_token();
     let mut driver = bash.start_execution(script);
-    let mut used = false;
+    // Each command rechecks access, but the crash marker belongs to the
+    // enclosing exec. Help, empty globs and failed planning never dispatch.
+    let started = std::cell::Cell::new(false);
+    let verify = |tree: &Tree, dispatch: bool| verify(tree, dispatch && !started.replace(true));
+    let mut scores_left = decide::MAX_CALLS;
     loop {
         let call = match driver.next_event().await.map_err(execution_error)? {
             ExecutionEvent::Complete(out) => return Ok(out),
             ExecutionEvent::HostCall(call) => call,
         };
         let name = call.command();
-        if used {
-            return Err(invalid(format!(
-                "Run {name} in a separate exec. Only one async command is supported per exec."
-            )));
-        }
-        used = true;
         // Help and argument errors do not dispatch an async operation.
         let command = match name {
             "decide" => decide::Command::try_parse_from(
@@ -87,7 +85,8 @@ async fn execute(
                 fs.0.lock()
                     .map_err(|_| unavailable())?
                     .require_read_only_shell(script, block)?;
-                decide_shell::dispatch(fs, command, &call, &verify, deadline).await?
+                decide_shell::dispatch(fs, command, &call, &verify, deadline, &mut scores_left)
+                    .await?
             }
         };
         driver
@@ -139,6 +138,10 @@ fn declares_write(script: &str) -> Result<bool> {
 
 impl Tree {
     fn require_read_only_shell(&mut self, script: &str, block: AsyncShell) -> Result<()> {
+        // Keep the original cause and cancellation token for the whole block.
+        if self.async_shell.is_some() {
+            return Ok(());
+        }
         if !self.actions.is_empty()
             || self.staged.keys().any(|p| !virtual_path(p))
             || self.failed.is_some()
