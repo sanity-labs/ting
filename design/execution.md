@@ -53,6 +53,10 @@ BASH
 
 Add new `ting` commands to [`Shared`](../skills/src/command.rs) by default. Both dispatchers match that enum, so the compiler checks that each handles the new command. Use [`Cmd`](../client/src/cli.rs) for host-only operations and `Builtin` for exec-only operations. Record exceptions in the `command_availability` test. For a command with different capabilities, share the common arguments. For example, both forms of `feed` use `Subscription`, while only the host can poll the actor's feed across tings.
 
+Connected services use the host CLI for `ting commands`, `ting run` and `ting lookup`.
+Calling an external program can start work outside the shell transaction.
+The caller and provider guides remain readable through `ting skill` in either context.
+
 ### What a script can observe
 
 Use the existing tree and its SQLite read transaction for service reads. Resource lookups, search, workflow filters, subscriptions and model role previews include earlier edits in the script. A new subscription has no creation time until commit. History, messages, message counts and events cover committed activity only. A provisional send receipt can be used in the script before its message appears in the ledger.
