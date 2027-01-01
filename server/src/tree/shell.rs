@@ -2,7 +2,7 @@ use super::*;
 use bashkit::hooks::HookAction;
 use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
-    ExtFunctionResult, LimitExceeded, MontyObject, Python, PythonLimits, ShellFeatures,
+    LimitExceeded, ShellFeatures,
 };
 use ting_skills::resources::render;
 use vfs::Fs;
@@ -126,47 +126,6 @@ impl Builtin for Fs {
     }
 }
 
-const MONTY_HELP: &str = "Usage: monty [-c CODE | FILE [ARG ...] | -]
-Run a Python subset in this ting. Omit FILE or use - to read code from stdin.
-Use print() for output and pathlib for files. See ting skill monty for examples.
-";
-
-struct Monty(PythonLimits);
-
-#[async_trait::async_trait]
-impl Builtin for Monty {
-    async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
-        let mut python = Python::with_limits(self.0.clone());
-        match ctx.args {
-            [flag] if matches!(flag.as_str(), "-h" | "--help") => {
-                return Ok(ExecResult::ok(MONTY_HELP));
-            }
-            [] if ctx.stdin.is_some() => {}
-            [arg] if matches!(arg.as_str(), "-" | "--version" | "-V") => {}
-            [file, ..] if !file.starts_with('-') => {
-                // Bashkit passes the script path to Monty but drops the remaining
-                // arguments. Supply them as data, separate from the script source.
-                let argv = MontyObject::list(ctx.args.iter().cloned().map(MontyObject::string));
-                python = python.with_external_handler_and_prelude(
-                    vec!["__ting_args".into()],
-                    Arc::new(move |_, _, _| {
-                        let value = argv.clone();
-                        Box::pin(async move { ExtFunctionResult::Return(value) })
-                    }),
-                    "argv = __ting_args()".into(),
-                );
-            }
-            [flag, _] if flag == "-c" => {}
-            _ => return Ok(ExecResult::err(MONTY_HELP, 2)),
-        }
-        let mut result = python.execute(ctx).await?;
-        if let Some(message) = result.stderr.strip_prefix("python3: ") {
-            result.stderr = format!("monty: {message}").into();
-        }
-        Ok(result)
-    }
-}
-
 struct PythonHint;
 
 #[async_trait::async_trait]
@@ -236,15 +195,11 @@ fn allowed(name: &str) -> bool {
     )
 }
 pub(super) fn interpreter(fs: &Fs) -> Bash {
-    build(fs, |limits| Box::new(Monty(limits)))
+    build(fs, monty::manual(fs.clone()))
 }
-pub(super) fn build(fs: &Fs, command: impl FnOnce(PythonLimits) -> Box<dyn Builtin>) -> Bash {
+pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
     let timeout = Duration::from_secs(5);
     let memory = 32 * 1024 * 1024;
-    let python = PythonLimits::default()
-        .max_duration(timeout)
-        .max_memory(memory)
-        .vfs_imports(false);
     let limits = ExecutionLimits::new()
         .timeout(timeout)
         .max_commands(2000)
@@ -274,7 +229,7 @@ pub(super) fn build(fs: &Fs, command: impl FnOnce(PythonLimits) -> Box<dyn Built
         .builtin_filter(allowed)
         // Opt in at build time without registering Bashkit's python aliases.
         .env("BASHKIT_ALLOW_INPROCESS_PYTHON", "1")
-        .builtin("monty", command(python))
+        .builtin("monty", command)
         .builtin("python", Box::new(PythonHint))
         .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))
