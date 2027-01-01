@@ -61,6 +61,6 @@ The [delivery benchmark](../../research/load-optimized.md) ran on an Apple M4 wi
 | Base `2f8ff41`, 80–83% idle | 10.90 s | 69.47 ms | 0 |
 | Repository limits | 10.65 s | 63.45 ms | 0 |
 
-**Both revisions missed both timing limits.** The feature medians exceeded the base by 0.23 s and 0.99 ms. The ranges across runs overlap for both metrics. The performance check remains open before merge.
+**Both revisions missed both timing limits.** The feature medians exceeded the base by 0.23 s and 0.99 ms. Push p95 ranges overlapped. All three feature workload times (11.10–11.26 s) exceeded all three base times (10.48–11.01 s). These small samples leave the cause uncertain. The timing exception was accepted for this branch. The repository thresholds remain unchanged.
 
 Earlier measurements under CPU contention show why the comparison was repeated. With 0–2% CPU idle, feature `cea13a4` took 25.97 s with 246.47 ms push p95 and base `2f8ff41` took 27.26 s with 270.72 ms push p95. An intermediate feature run with 61–68% idle took 11.43 s with 75.36 ms push p95. All three sets recorded zero HTTP 503s.
