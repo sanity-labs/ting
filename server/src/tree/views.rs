@@ -387,7 +387,14 @@ impl Tree {
         }
         let mut subtree_path: Option<String> = None;
         if let Some(to) = s.to.as_deref() {
-            let to = self.local(to)?;
+            let mut target = if let Some(ting) = ting_skills::actors::qualifier(to) {
+                self.check_ting(ting)?;
+                to[ting.len() + 1..].to_owned()
+            } else {
+                self.local(to)?.to_owned()
+            };
+            actors::selector(&self.app, &mut target)?;
+            let to = target.as_str();
             if valid(to, "iam-", 5) {
                 policy::require(self.visible(to))?;
                 sql.push_str(

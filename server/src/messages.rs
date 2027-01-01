@@ -10,6 +10,8 @@ pub(crate) struct SendInput {
     pub(crate) reply_to: Option<String>,
     pub(crate) tldr: String,
     pub(crate) body: Option<String>,
+    pub(crate) command: Option<ting_skills::actors::Invocation>,
+    pub(crate) result: Option<serde_json::Map<String, Value>>,
 }
 
 fn direct_targets(db: &Connection, mid: &str) -> Result<Vec<String>> {
@@ -104,8 +106,8 @@ pub struct Event {
 
 pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
-    let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,seq
-      FROM events LEFT JOIN event_bodies ON event_seq=seq WHERE id=?";
+    let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,events.seq,d.data
+      FROM events LEFT JOIN event_bodies ON event_seq=events.seq LEFT JOIN message_data d ON events.seq=d.seq WHERE id=?";
     Ok(db.prepare_cached(sql)?.query_row([mid], |r| {
         let parent: Option<String> = r.get(3)?;
         let body_id: Option<String> = r.get(5)?;
@@ -115,6 +117,10 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             "thread_id":r.get::<_,Option<String>>(2)?,"reply_to":parent.map(|p|reference(ting_id,&p)),
             "tldr":r.get::<_,Option<String>>(4)?,"has_body":body_id.is_some()
         });
+        if let Some(data)=r.get::<_,Option<String>>(9)?{
+            let fields:serde_json::Map<String,Value>=serde_json::from_str(&data).map_err(|e|rusqlite::Error::FromSqlConversionFailure(9,rusqlite::types::Type::Text,Box::new(e)))?;
+            value.as_object_mut().unwrap().extend(fields);
+        }
         if r.get_ref(7)?.as_str().is_ok() && value["tldr"].is_string(){
             let seq:i64=r.get(8)?;
             // A move records its destination before its source. Preserve that

@@ -18,7 +18,7 @@ def nudge(event):
         page = page.next()
 ```
 
-`actor.get()` selects self. Pass an IAM for a visible member or `None`. Page through `actor.list()` or `workflow.list(pattern="/**", assignee="me")`. Work defaults to active. Activity tracks workflow changes and non-automation resource activity. A staged change has no sequence yet.
+`actor.get()` selects self. Pass an IAM or a published actor slug to look up a visible member. Actor records include `slug` and `commands`. Page through `actor.list()` or `workflow.list(pattern="/**", assignee="me")`. Work defaults to active. Activity tracks workflow changes and non-automation resource activity. A staged change has no sequence yet.
 
 `workflow.get(ref)` finds active work by path or resource ID, exact work by task ID. `workflow.update(id, state="pending:in-progress", assignee="none")` guards a transition and clears assignment. Also accepts `description=`.
 

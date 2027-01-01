@@ -150,9 +150,13 @@ pub fn create(app: &App, req: &Call) -> Result {
     if let Some(a) = &creator {
         sessions::add(&db, a, &ting_id)?
     }
+    let watchers = strings(&db, "SELECT agent_id FROM join_all", [])?;
     let result = metadata(&db, &ting_id)?;
     db.commit()?;
     app.live.registry();
+    for actor in watchers {
+        app.waits.wake(&actor)
+    }
     if let Some(a) = creator {
         app.waits.wake(&a)
     }

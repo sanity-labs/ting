@@ -227,45 +227,6 @@ impl Params<'_> {
     }
 }
 
-// Classify once, before decoding the body. Ordinary traffic (including
-// long polls) should not allocate path vectors to rule out service routes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ServiceRoute {
-    Other,
-    Discovery,
-    Invoke,
-    Lookup,
-}
-
-impl ServiceRoute {
-    fn classify(method: &Method, path: &str) -> Self {
-        let Some((_, rest)) = path.strip_prefix("tings/").and_then(|s| s.split_once('/')) else {
-            return Self::Other;
-        };
-        match (method.as_str(), rest) {
-            ("POST", "commands") => Self::Invoke,
-            ("GET", "commands") => Self::Discovery,
-            ("GET", rest) => {
-                let mut parts = rest.split('/');
-                match parts.next() {
-                    Some("commands") if parts.by_ref().take(3).count() == 2 => Self::Discovery,
-                    Some("services")
-                        if parts.nth(1) == Some("calls") && parts.by_ref().take(2).count() == 1 =>
-                    {
-                        Self::Lookup
-                    }
-                    _ => Self::Other,
-                }
-            }
-            _ => Self::Other,
-        }
-    }
-
-    fn is_call(self) -> bool {
-        matches!(self, Self::Invoke | Self::Lookup)
-    }
-}
-
 pub async fn handle(
     State(app): State<App>,
     method: Method,
@@ -275,11 +236,7 @@ pub async fn handle(
     bytes: Bytes,
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
-    let (mut req, route) = parse_inner(&app, method, uri, headers, query, &bytes, true)?;
-    if route.is_call() {
-        // Keep the service call state machine out of every other request's future.
-        return Box::pin(services::call::handle(app, req, bytes)).await;
-    }
+    let mut req = parse(&app, method, uri, headers, query, &bytes)?;
     // Queue manual shells and synchronous automation test runs before they can
     // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
     // alongside the dispatch permit so client cancellation cannot release it early.
@@ -303,7 +260,6 @@ pub async fn handle(
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
-    let service_route = route == ServiceRoute::Discovery;
     loop {
         // A blocking task can outlive a dropped HTTP request. Stop foreground
         // inference when the caller goes away, even during a model retry.
@@ -315,45 +271,35 @@ pub async fn handle(
             run_admitted(&app.dispatch, &mut shell, move || {
                 let mut listener = None;
                 let mut deadline = None;
-                let gate = if service_route {
-                    services::gate_general_token(&a, &req)
-                } else {
-                    Ok(())
-                };
-                let result = gate.and_then(|()| {
-                    slugs.request(&a, &mut req).and_then(|()| {
-                        let mut result = dispatch(
-                            &a,
-                            &req,
-                            wait != 0,
-                            &mut listener,
-                            &mut deadline,
-                            disconnect,
-                        )?;
-                        if req.method == "PATCH" {
-                            slugs.renamed(&result);
-                        }
-                        // Send warnings travel as headers, like deprecated slugs.
-                        if req.method == "POST"
-                            && req.path.ends_with("/messages")
-                            && let Some(list) =
-                                result.as_object_mut().and_then(|o| o.remove("warnings"))
-                        {
-                            slugs.extend(
-                                list.as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(Value::as_str),
-                            );
-                        }
-                        if names
-                            && !service_route
-                            && (req.path.starts_with("feed") || req.path.starts_with("tings/"))
-                        {
-                            messages::with_names(&a, &mut result)?;
-                        }
-                        Ok(Json(result))
-                    })
+                let result = slugs.request(&a, &mut req).and_then(|()| {
+                    let mut result = dispatch(
+                        &a,
+                        &req,
+                        wait != 0,
+                        &mut listener,
+                        &mut deadline,
+                        disconnect,
+                    )?;
+                    if req.method == "PATCH" {
+                        slugs.renamed(&result);
+                    }
+                    // Send warnings travel as headers, like deprecated slugs.
+                    if req.method == "POST"
+                        && req.path.ends_with("/messages")
+                        && let Some(list) =
+                            result.as_object_mut().and_then(|o| o.remove("warnings"))
+                    {
+                        slugs.extend(
+                            list.as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        );
+                    }
+                    if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
+                        messages::with_names(&a, &mut result)?;
+                    }
+                    Ok(Json(result))
                 });
                 (req, slugs, result, listener, deadline)
             })
@@ -362,11 +308,8 @@ pub async fn handle(
         slugs = resolved;
         let Some(listener) = listener.filter(|_| result.as_ref().is_ok_and(|v| v.0.is_null()))
         else {
-            let suppress_slug_headers = service_route && result.is_err();
             let mut response = result.into_response();
-            if !suppress_slug_headers {
-                slugs.headers(&mut response);
-            }
+            slugs.headers(&mut response);
             return Ok(response);
         };
         let wake = deadline
@@ -398,7 +341,7 @@ pub(crate) fn parse(
     query: BTreeMap<String, String>,
     bytes: &[u8],
 ) -> Result<Call> {
-    parse_inner(app, method, uri, headers, query, bytes, true).map(|(call, _)| call)
+    parse_inner(app, method, uri, headers, query, bytes, true)
 }
 
 pub(crate) fn parse_raw(
@@ -409,7 +352,7 @@ pub(crate) fn parse_raw(
     query: BTreeMap<String, String>,
     bytes: &[u8],
 ) -> Result<Call> {
-    parse_inner(app, method, uri, headers, query, bytes, false).map(|(call, _)| call)
+    parse_inner(app, method, uri, headers, query, bytes, false)
 }
 
 fn parse_inner(
@@ -420,7 +363,7 @@ fn parse_inner(
     query: BTreeMap<String, String>,
     bytes: &[u8],
     parse_json: bool,
-) -> Result<(Call, ServiceRoute)> {
+) -> Result<Call> {
     let header = |key: &str| {
         headers
             .get(key)
@@ -443,12 +386,7 @@ fn parse_inner(
         .strip_prefix("/v1/")
         .ok_or_else(missing)?
         .to_owned();
-    let route = if parse_json {
-        ServiceRoute::classify(&method, &path)
-    } else {
-        ServiceRoute::Other
-    };
-    let body: Value = if !parse_json || route.is_call() || bytes.is_empty() {
+    let body: Value = if !parse_json || bytes.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
@@ -486,15 +424,6 @@ fn parse_inner(
         {
             return Err(invalid("Invalid or duplicate condition header"));
         }
-    }
-    if route == ServiceRoute::Invoke
-        && auth.parent.is_none()
-        && (headers.get_all("idempotency-key").iter().count() > 1
-            || headers
-                .get("idempotency-key")
-                .is_some_and(|s| s.to_str().is_err() || s.is_empty()))
-    {
-        return Err(invalid("Invalid or duplicate Idempotency-Key header"));
     }
     let mut identity = header("x-ting-identity");
     let session = header("x-ting-session");
@@ -545,7 +474,7 @@ fn parse_inner(
         query,
     };
     call.proof = identity::verify(app, &call, &method, &uri, &headers, bytes)?;
-    Ok((call, route))
+    Ok(call)
 }
 
 fn dispatch(
@@ -561,12 +490,6 @@ fn dispatch(
         ("POST", ["iam", "close"]) => return identity::close(app, req),
         ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
         ("GET", ["tings", ting_id, "messages"]) => return query::messages(app, req, ting_id),
-        ("GET", ["tings", ting_id, "commands"]) => {
-            return services::discovery::list(app, req, ting_id);
-        }
-        ("GET", ["tings", ting_id, "commands", service, name]) => {
-            return services::discovery::help(app, req, ting_id, service, name);
-        }
         _ => {}
     }
     if let ["admin", rest @ ..] = path.as_slice() {
@@ -596,6 +519,17 @@ fn dispatch(
             ("GET", ["tings", ting_id, "members" | "actors"]) => {
                 return sessions::actors(&db, req, Some(ting_id));
             }
+            ("GET", ["services"]) => return actors::directory(&db, req),
+            ("GET", ["actors", name]) => {
+                let me = sessions::optional(&db, req)?;
+                return actors::profile(
+                    &db,
+                    name,
+                    req.access(&db, me.as_deref())?.as_ref(),
+                    me.as_deref(),
+                    req.param("ting"),
+                );
+            }
             ("GET", ["actors"]) => return sessions::actors(&db, req, req.param("ting")),
             ("POST", ["tings"]) => {
                 drop(db);
@@ -607,6 +541,8 @@ fn dispatch(
             }
             (_, ["connect" | "status" | "iam" | "me" | "connection"])
             | (_, ["connection", "renew"])
+            | ("PUT", ["join-all" | "commands"])
+            | ("PUT" | "DELETE", ["services", _])
             | (_, ["tings", _, "join"]) => {
                 drop(db);
                 return sessions::change(app, req, &path);
@@ -683,7 +619,7 @@ async fn acquire_shell(
     }
 }
 
-pub(crate) async fn run_admitted<T: Send + 'static>(
+async fn run_admitted<T: Send + 'static>(
     dispatch: &Arc<Semaphore>,
     shell: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     job: impl FnOnce() -> T + Send + 'static,
@@ -708,33 +644,6 @@ pub(crate) async fn run_admitted<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn service_routes_require_exact_methods_and_segment_counts() {
-        use ServiceRoute::*;
-        for (method, path, expected) in [
-            (Method::GET, "tings/t/commands", Discovery),
-            (Method::GET, "tings/t/commands/iam/name", Discovery),
-            (Method::POST, "tings/t/commands", Invoke),
-            (Method::GET, "tings/t/services/iam/calls/key", Lookup),
-            (Method::GET, "tings/t/services/iam/calls/key/more", Other),
-            (Method::GET, "tings/t/services/iam/calls", Other),
-            (Method::GET, "tings/t/services/iam/other/key", Other),
-            (Method::POST, "tings/t/services/iam/calls/key", Other),
-            (Method::GET, "tings/t/commands/iam", Other),
-            (Method::GET, "tings/t/commands/iam/name/more", Other),
-            (Method::POST, "tings/t/commands/iam/name", Other),
-            (Method::GET, "feed/poll", Other),
-            (Method::POST, "tings/t/messages", Other),
-        ] {
-            assert_eq!(
-                ServiceRoute::classify(&method, path),
-                expected,
-                "{method} {path}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn notifications_are_targeted_coalesced_and_cleaned_up() {
         let waits = Waits::default();

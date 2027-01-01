@@ -7,6 +7,11 @@ use clap::{Args, Parser, Subcommand};
 pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = ()> {
     #[command(flatten)]
     Resource(Action),
+    /// Inspect an actor, call a command or declare your own
+    #[command(
+        after_help = "ting commands declare < commands.json\nting commands github sync --help\nting commands github sync --since yesterday\nSee ting skill services for declarations and replies."
+    )]
+    Commands(crate::actors::Options),
 
     /// List or read built-in guides offline
     #[command(
@@ -26,10 +31,10 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
         reference: Option<String>,
         #[command(flatten)]
         scope: Scope,
-        /// Sender IAM
+        /// Sender IAM or actor slug
         #[arg(long)]
         from: Option<String>,
-        /// Explicit IAM recipient, resource ID, path or quoted glob
+        /// Recipient IAM, actor slug, resource ID, path or quoted glob
         #[arg(long)]
         to: Option<String>,
         /// Root message ID
@@ -67,7 +72,7 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
         /// JSON query object, or - for stdin
         query: String,
     },
-    /// Show the current actor and ting context, including connected commands
+    /// Show the current actor and ting context
     Status,
     /// Explore providers, available models and role preferences. See ting skill models
     Models(crate::models::Options<ModelOptions>),
@@ -81,7 +86,7 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
         // options belong to the enclosing exec, so this expands to ().
         #[command(flatten)]
         options: SendOptions,
-        /// Actor, file, folder or stable resource ID. Repeat for multiple targets
+        /// Actor ID or slug, file, folder or resource ID. Repeat for multiple targets
         #[arg(long, value_name = "TARGET")]
         to: Vec<String>,
         /// Qualified message in this ting. Keeps the thread and its resources
@@ -93,6 +98,9 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
         /// Optional detail for read. Defaults to redirected UTF-8 stdin
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         body: Option<String>,
+        /// Structured JSON object returned in a reply to a command
+        #[arg(long, requires = "reply")]
+        result: Option<String>,
     },
 }
 
@@ -199,10 +207,10 @@ pub struct Feed<Scope: Args = (), Extra: Subcommand = ()> {
     pub page: Page,
     #[command(flatten)]
     pub scope: Scope,
-    /// Filter by sender
+    /// Filter by sender IAM or actor slug
     #[arg(long, value_name = "IAM")]
     pub from: Option<String>,
-    /// Explicit recipient, including resource posts (me or IAM)
+    /// Explicit recipient, including resource posts (me, IAM or actor slug)
     #[arg(long)]
     pub to: Option<String>,
     /// Filter by root message ID

@@ -97,8 +97,10 @@ impl Tree {
         Ok(())
     }
     pub(super) fn actor_ref(&mut self, s: &str) -> Result<String> {
-        let actor = if s == "me" { &self.actor } else { s };
-        self.check_actor(&*self.app.db()?, actor)?;
+        let db = self.app.db()?;
+        let resolved = actors::resolve(&db, s)?;
+        let actor = if s == "me" { &self.actor } else { &resolved };
+        self.check_actor(&db, actor)?;
         self.addressed.insert(actor.into());
         Ok(actor.into())
     }
@@ -411,6 +413,14 @@ impl Tree {
         self.metadata(&p, &n)
     }
     fn search(&mut self, mut q: Search, key: &str) -> Result {
+        for actor in q
+            .owner
+            .iter_mut()
+            .chain(&mut q.assigned_to)
+            .chain(&mut q.subscribed_by)
+        {
+            actors::selector(&self.app, actor)?;
+        }
         if q.terms.len() > 2 {
             return Err(invalid("Expected [TEXT] [SCOPE]"));
         }

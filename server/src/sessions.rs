@@ -334,18 +334,27 @@ pub fn add(db: &Connection, a: &str, ting_id: &str) -> Result<()> {
 }
 pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     let profile = "SELECT display_name,description,NULLIF(harness,'identity'),
-        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind,keys IS NOT NULL
-        FROM agents WHERE agent_id=?1";
-    let mut result = db.query_row(profile, params![a, now()], |r| {
-        Ok(json!({
-            "actor_id": a, "agent_id": a, "kind":r.get::<_,String>(4)?,
-            "name": r.get::<_,String>(0)?,
-            "description": r.get::<_,String>(1)?,
-            "harness": r.get::<_,Option<String>>(2)?,
-            "protected":r.get::<_,bool>(5)?,
-            "route": r.get::<_,Option<String>>(3)?
-        }))
-    })?;
+        (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind,keys IS NOT NULL,
+        slug,EXISTS(SELECT 1 FROM join_all WHERE agent_id=?1),commands
+        FROM agents LEFT JOIN actor_slugs USING(agent_id)
+        LEFT JOIN actor_commands USING(agent_id) WHERE agent_id=?1";
+    let (mut result, commands) = db
+        .prepare_cached(profile)?
+        .query_row(params![a, now()], |r| {
+            Ok((
+                json!({
+                    "slug":r.get::<_,Option<String>>(6)?,"join_all":r.get::<_,bool>(7)?,
+                    "actor_id": a, "agent_id": a, "kind":r.get::<_,String>(4)?,
+                    "name": r.get::<_,String>(0)?,
+                    "description": r.get::<_,String>(1)?,
+                    "harness": r.get::<_,Option<String>>(2)?,
+                    "protected":r.get::<_,bool>(5)?,
+                    "route": r.get::<_,Option<String>>(3)?
+                }),
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+    result["commands"] = json!(actors::decode(commands)?.commands);
     result["connected"] = json!(!result["route"].is_null());
     let sql =
         "SELECT n.id,n.title,p.last_connected_ms,p.last_activity_ms,n.welcome,n.slug FROM joined_tings j
@@ -374,7 +383,14 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let db = guard.transaction()?;
     let tid = auth::user(&db, req)?;
     let op = (req.method.as_str(), path);
-    let create = matches!(op, ("POST", ["connect"]) | ("PUT", ["tings", _, "join"]));
+    let create = matches!(
+        op,
+        ("POST", ["connect"])
+            | (
+                "PUT",
+                ["tings", _, "join"] | ["join-all" | "commands"] | ["services", _]
+            )
+    );
     if create
         && req.identity.is_empty()
         && req.session.is_empty()
@@ -420,6 +436,23 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let mut generation = None;
     let mut notify = true;
     match op {
+        ("PUT", ["commands"]) | ("PUT" | "DELETE", ["services", _]) => {
+            actors::change(&db, &a, req, path)?;
+        }
+        ("PUT", ["join-all"]) => {
+            require(grant.manage.subscriptions)?;
+            if policy.tings == policy::Selector::All {
+                db.execute("INSERT OR IGNORE INTO join_all VALUES(?)", [&a])?;
+            }
+            for id in strings(&db, "SELECT id FROM tings WHERE state='live'", [])? {
+                if policy.tings.allows(&id) {
+                    add(&db, &a, &id)?
+                }
+            }
+            if connected(&db, &a)? {
+                touch(&db, &a, None, &policy)?
+            }
+        }
         ("GET", ["status"]) => {
             let mut out = snapshot(&db, &a, &policy)?;
             db.commit()?;
@@ -488,6 +521,9 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             if !live && let Some(list) = replacement {
                 let targets: Vec<String> = serde_json::from_value(list.clone())
                     .map_err(|_| invalid("Expected ting ID array"))?;
+                if policy.tings == policy::Selector::All {
+                    db.execute("DELETE FROM join_all WHERE agent_id=?", [&a])?;
+                }
                 for saved in joined(&db, &a)? {
                     if policy.tings.allows(&saved) {
                         db.execute(
@@ -570,7 +606,7 @@ pub(crate) fn actor_page(
     let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),max(p.last_activity_ms),
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2)))
-        ,a.closed_ms,a.reason,a.keys FROM agents a
+        ,a.closed_ms,a.reason,a.keys,s.slug,c.commands FROM agents a LEFT JOIN actor_slugs s USING(agent_id) LEFT JOIN actor_commands c USING(agent_id)
         LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
         WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
@@ -593,7 +629,9 @@ pub(crate) fn actor_page(
             if me != Some(&id) && !policy.users.allows(&id) {
                 continue;
             }
+            let commands = actors::decode(row.get(11)?)?.commands;
             rows.push(json!({
+                "slug":row.get::<_,Option<String>>(10)?, "commands":commands,
                 "id":id,"actor_id":id,"agent_id":id,"name":row.get::<_,String>(1)?,
                 "description":row.get::<_,String>(2)?,"kind":row.get::<_,String>(3)?,
                 "closed_ms":closed,"close_reason":row.get::<_,Option<String>>(8)?,"public_keys":row.get::<_,Option<String>>(9)?,

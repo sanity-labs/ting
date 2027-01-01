@@ -63,6 +63,11 @@ pub fn summary(v: &Value) -> String {
         s += &format!("\nBecause  {}", safe(&v["because"]));
     }
     s += &format!("\nTLDR     {}", v["tldr"]);
+    for field in ["command", "result"] {
+        if let Some(data) = v.get(field) {
+            s += &format!("\n{field:9}{data}");
+        }
+    }
     if v["has_body"] == true
         && v.get("body").is_none()
         && reference.split_once('.').is_some_and(|(a, b)| {
@@ -179,6 +184,21 @@ pub fn row(v: &Value, now: i64) -> Option<String> {
             ago_value(&v["last_connected_ms"], now)
         )
         .unwrap();
+        if let Some(slug) = v["slug"].as_str() {
+            writeln!(out, "  Service  {slug}").unwrap();
+        }
+        if let Some(commands) = v["commands"].as_array().filter(|c| !c.is_empty()) {
+            writeln!(
+                out,
+                "  Commands  {}",
+                commands
+                    .iter()
+                    .map(|c| safe(&c["name"]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .unwrap();
+        }
         if v["close_reason"].is_string() {
             writeln!(out, "  {}", safe(&v["close_reason"])).unwrap();
         }

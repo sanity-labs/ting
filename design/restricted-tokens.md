@@ -31,7 +31,7 @@ The child starts with its own Ting credential. When an authorized operation firs
 
 ## Scope semantics
 
-A scope is independent. A grant in one field cannot satisfy a missing grant elsewhere. The literal `"*"` means everything the parent can delegate in that field. Services are not delegable in version 1, so a restricted token gets nothing from them, even with `"*"`. Arrays enumerate exact IDs or actions. Unknown fields, unsupported actions, malformed values and expired requests fail closed.
+A scope is independent. A grant in one field cannot satisfy a missing grant elsewhere. The literal `"*"` means everything the parent can delegate in that field. Arrays enumerate exact IDs or actions. Unknown fields, unsupported actions, malformed values and expired requests fail closed.
 
 | Field | Explicit value | Omitted |
 | --- | --- | --- |

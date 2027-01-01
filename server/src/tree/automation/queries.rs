@@ -108,11 +108,13 @@ pub(super) fn run(tree: &mut Tree, input: &str) -> Result<Obj> {
                         .ok_or_else(unavailable)
                 })
                 .transpose()?;
-            let stream = query::parse(json!({
+            let mut input = json!({
                 "type": if messages { "messages" } else { "events" },
                 "ting":tree.ting, "after":after, "limit":limit, "bodies":true,
                 "thread":thread, "to":to.map(me), "from":sender.map(me),
-            }))?;
+            });
+            actors::query(&mut input, |s| actors::selector(&tree.app, s))?;
+            let stream = query::parse(input)?;
             let mut filter = stream.stream().ok_or_else(unavailable)?.clone();
             page(tree, &mut filter, messages, after, through, cursor)?
         }
@@ -134,6 +136,7 @@ fn staged(tree: &Tree, effect: &Effect) -> Result {
         mid,
         direct,
         paths,
+        data,
         tldr,
         body,
         thread,
@@ -158,6 +161,11 @@ fn staged(tree: &Tree, effect: &Effect) -> Result {
         "thread_id":thread,"reply_to":reply.as_ref().map(reference),
         "tldr":tldr,"body":body,"has_body":body.is_some()
     });
+    if let Some(data) = data {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(data).map_err(|_| unavailable())?;
+        row.as_object_mut().ok_or_else(unavailable)?.extend(fields);
+    }
     messages::attribute(&*tree.app.db()?, &mut row)?;
     Ok(row)
 }

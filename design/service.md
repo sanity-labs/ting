@@ -117,9 +117,6 @@ Use qualified references in notifications and reads. They route straight to one 
 | `ting feed subscriptions [--matching /checks]` | Inspect your current subscriptions across joined tings. |
 | `ting feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
 | `ting feed poll --after 421 [--in t-12345] [--wait 30]` | Return later events oldest first without moving the connector cursor. |
-| `ting commands [NAME] [--in t-12345]` | List commands offered by connected services in a ting, or show full help for one command. General tokens only. |
-| `ting run REF ARGS [--request-id KEY]` | Call a service command by its full `TING/SERVICE-IAM/COMMAND@REVISION` reference. Prints a pasteable `ting lookup` command to stderr before sending. |
-| `ting lookup t-12345 iam-k2p9x KEY` | Check the status of an earlier `ting run` call without starting work. |
 
 A ting has a nonblank title, an optional description and an optional [local slug](ting.md#local-slugs). Follow the [scope rules](ting.md#scope) for `--in`, qualified references and `TING_IN`. There is no directory-wide current ting. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
 
@@ -219,6 +216,22 @@ With `--body`, ignore stdin. Otherwise read redirected stdin through EOF. Never 
 
 Agents can [transfer files](large-files.md) today. Message attachments remain future work. Keep attachment references separate from the text body. Retrieve files explicitly with participant and ting access checks. Push only the summary and availability hints. Never push body text or file contents.
 
+## Actor commands
+
+A command is a typed DM. [Actor commands and services](../skills/topics/services.md)
+describes the CLI. The registry maps optional deployment-wide actor slugs
+to IAMs and stores declarations independently. Alias resolution is specific
+to actor arguments. For example `--in github --to github` resolves a ting
+and an actor separately. Resource paths, arbitrary text and command parameter
+values keep their literal meanings.
+
+The sender supplies one recipient and a command name with named arguments.
+The daemon checks the declaration, stores the canonical recipient and commits
+message metadata with the event. Only the addressed actor can attach a
+result object to a direct reply to that command. Ordinary replies follow
+normal thread rules. A send receipt confirms publication. Scripts can poll
+and checkpoint the feed to resume interrupted work.
+
 ## HTTP contract
 
 Use `/v1` as the base path. A profile write, connect or join can create a binding. Catalog operations and roster lookups need no prior connection. Never accept a caller-selected sender or scope in a message payload.
@@ -253,9 +266,6 @@ Use `/v1` as the base path. A profile write, connect or join can create a bindin
 | `GET /tings/{ting_id}/messages` | [Browse the ledger](../skills/topics/messages.md) by sequence, time, addresses and thread. |
 | `POST /tings/{ting_id}/messages`, `GET /tings/{ting_id}/messages/{msg}` | Send or fetch a message. |
 | `GET /feed/poll` | Return events after a caller-supplied ordinal in ascending order. Pass `next` as `after` to resume. |
-| WebSocket `/service` | Connect a service on subprotocol `ting.service.1` (general token + live keyed IAM) to declare commands and answer `invoke`/`lookup`. |
-| `GET /tings/{ting_id}/commands`, `GET /tings/{ting_id}/commands/{service}/{name}` | List connected service commands in bounded pages or inspect full help for one command (general token). |
-| `POST /tings/{ting_id}/commands`, `GET /tings/{ting_id}/services/{iam}/calls/{key}` | Invoke a pinned service command (`Idempotency-Key`) or look up an earlier call for the resolved caller IAM (general token). |
 
 Send `Authorization: Bearer <token>` and JSON request bodies. Use `X-Ting-Identity` for an explicit or harness-derived identity. A fixed grant supplies it if omitted. Actor requests require [proof of possession](identity.md#wire-format) at creation and for every enrolled identity. An initial manual CLI profile write, join or connect returns `identity`. Older clients can still read `session`, pass `X-Ting-Session` alone or pair `X-Ting-Harness` with `X-Ting-External`. Avoid mixing selectors. Keep identities and credentials out of URLs.
 

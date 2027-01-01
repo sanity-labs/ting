@@ -61,4 +61,20 @@ CREATE TABLE IF NOT EXISTS automation_keys(
  ting_id TEXT REFERENCES tings(id), resource TEXT NOT NULL, agent_id TEXT UNIQUE NOT NULL REFERENCES agents(agent_id),
  seeds BLOB NOT NULL CHECK(length(seeds)=64), PRIMARY KEY(ting_id,resource)
 ) STRICT;
-PRAGMA user_version=14;
+CREATE TABLE IF NOT EXISTS actor_commands(
+ agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id), commands TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS actor_slugs(
+ slug TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL REFERENCES agents(agent_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS join_all(
+ agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id)
+) STRICT;
+-- Materialize membership on first publication, including crash recovery.
+-- A later leave is preserved until an explicit join or join-all.
+CREATE TRIGGER IF NOT EXISTS auto_join AFTER UPDATE OF state ON tings
+WHEN OLD.state='creating' AND NEW.state='live'
+BEGIN
+ INSERT INTO joined_tings SELECT agent_id,NEW.id,lower(hex(randomblob(16))) FROM join_all;
+END;
+PRAGMA user_version=15;

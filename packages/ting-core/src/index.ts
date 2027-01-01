@@ -37,6 +37,10 @@ export type {
 
 export type {
   Actor,
+  ActorCommand,
+  ActorProfile,
+  ListServicesParams,
+  PublishedActor,
   ActorFilter,
   ActorKind,
   ActorsQuery,
@@ -45,6 +49,7 @@ export type {
   ArchiveTingResult,
   AssignedTaskSummary,
   CloseIdentityResult,
+  CommandInvocation,
   ConnectionLease,
   CopyResourceParams,
   CopyResult,

@@ -317,28 +317,31 @@ impl Tree {
         let mut n = Node::new(&self.actor, true, self.at);
         n.id = p.into();
         if let Some(a) = p.strip_prefix("/.actors/") {
+            let db = self.app.db()?;
+            let Ok(id) = actors::resolve(&db, a) else {
+                return Ok(None);
+            };
+            let a = id.as_str();
             if !valid(a, "iam-", 5) || !self.visible(a) {
                 return Ok(None);
             }
-            let profile = self
-                .app
-                .db()?
-                .query_row(
-                    "SELECT display_name,description,kind,closed_ms,reason FROM agents WHERE agent_id=?",
+            let profile = db.query_row(
+                    "SELECT display_name,description,kind,closed_ms,reason,slug FROM agents LEFT JOIN actor_slugs USING(agent_id) WHERE agent_id=?",
                     [a],
                     |r| {
                         Ok(json!({
                             "id": a, "name": r.get::<_,String>(0)?,
                             "description": r.get::<_,String>(1)?, "kind": r.get::<_,String>(2)?,
                             "closed_ms": r.get::<_,Option<i64>>(3)?,
-                            "close_reason": r.get::<_,Option<String>>(4)?
+                            "close_reason": r.get::<_,Option<String>>(4)?, "slug":r.get::<_,Option<String>>(5)?
                         }))
                     },
                 )
                 .optional()?;
-            let Some(profile) = profile else {
+            let Some(mut profile) = profile else {
                 return Ok(None);
             };
+            profile["commands"] = json!(actors::declaration(&db, a)?.commands);
             let bytes = format!("{profile}\n");
             n.file = Some(FileData::new(bytes.as_bytes()));
         }
@@ -668,8 +671,34 @@ impl Tree {
         to: Vec<String>,
         tldr: String,
         body: Option<String>,
-        mut reply: Option<String>,
+        reply: Option<String>,
     ) -> Result {
+        self.post_message(messages::SendInput {
+            to: Some(to),
+            tldr,
+            body,
+            reply_to: reply,
+            command: None,
+            result: None,
+        })
+    }
+
+    fn post_message(&mut self, msg: messages::SendInput) -> Result {
+        let messages::SendInput {
+            to,
+            tldr,
+            body,
+            reply_to: mut reply,
+            command,
+            result,
+        } = msg;
+        let to = to.unwrap_or_default();
+        if command.is_some() && (to.len() != 1 || reply.is_some() || result.is_some()) {
+            return Err(invalid("Commands require exactly one direct recipient"));
+        }
+        if result.is_some() && reply.is_none() {
+            return Err(invalid("A result must reply to a command"));
+        }
         self.check_shared_effect()?;
         if !self.send || self.readonly {
             return self.fail("Sending requires message.send and writable execution");
@@ -713,8 +742,16 @@ impl Tree {
             parent = Some(p);
         } else {
             for dest in to {
-                let s = self.local(&dest)?;
-                if valid(s, "iam-", 5) {
+                let s = if let Some(ting) = ting_skills::actors::qualifier(&dest) {
+                    self.check_ting(ting)?;
+                    &dest[ting.len() + 1..]
+                } else {
+                    self.local(&dest)?
+                };
+                if valid(s, "iam-", 5) || ting_skills::actors::slug(s) {
+                    let mut actor = s.to_owned();
+                    actors::selector(&self.app, &mut actor)?;
+                    let s = actor.as_str();
                     if s == self.actor {
                         return Err(invalid("Cannot send to yourself"));
                     }
@@ -740,6 +777,33 @@ impl Tree {
         for a in &direct {
             policy::require(self.policy.users.allows(a))?;
         }
+        let data = if let Some(call) = command {
+            let actor = direct
+                .first()
+                .ok_or_else(|| invalid("A command must address an actor"))?;
+            actors::validate(&*self.app.db()?, actor, &call)?;
+            Some(json!({"command":call}).to_string())
+        } else if let Some(result) = result {
+            let sql = "SELECT 1 FROM events e JOIN message_data d USING(seq)
+                JOIN event_recipients r ON r.event_seq=e.seq
+                WHERE e.id=? AND r.actor_id=? AND json_type(d.data,'$.command')='object'";
+            if !self
+                .db
+                .prepare_cached(sql)?
+                .exists(params![parent, self.actor])?
+            {
+                return Err(invalid(
+                    "Only the recipient can return a result to a command",
+                ));
+            }
+            Some(json!({"result":result}).to_string())
+        } else {
+            None
+        };
+        if data.as_ref().is_some_and(|s| s.len() > 65536) {
+            return Err(invalid("Command or result exceeds 64 KiB"));
+        }
+        self.bytes += data.as_ref().map_or(0, String::len);
         self.bytes += body.as_ref().map_or(0, String::len) + tldr.len();
         if self.bytes > BUDGET {
             return self.fail(
@@ -766,6 +830,7 @@ impl Tree {
         self.actions.push(commit::Effect::Send {
             mid,
             once: None,
+            data,
             direct,
             owners,
             resources,
@@ -823,7 +888,7 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
             if msg.to.is_some() == msg.reply_to.is_some() {
                 return Err(invalid("Supply either to or reply_to"));
             }
-            let mut v = tree.post(msg.to.unwrap_or_default(), msg.tldr, msg.body, msg.reply_to)?;
+            let mut v = tree.post_message(msg)?;
             let mut warnings: Vec<String> = tree.warnings.borrow().iter().cloned().collect();
             warnings.extend(sessions::unconnected_warning(app, ting, a)?);
             if !warnings.is_empty() {

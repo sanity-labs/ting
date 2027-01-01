@@ -10,6 +10,10 @@ import { createLiveManager, type LiveOptions, type LiveView } from "./live.js";
 import type { TingRequest, TingResponse, Transport } from "./transport.js";
 import type {
   Actor,
+  ActorCommand,
+  ActorProfile,
+  ListServicesParams,
+  PublishedActor,
   AddSubscriptionParams,
   AddSubscriptionResult,
   ArchiveTingResult,
@@ -206,6 +210,8 @@ export interface TingScope {
 export interface TingClient {
   readonly transport: Transport;
   readonly me: {
+    joinAll(params?: JoinParams, options?: RequestOptions): Promise<MeStatus>;
+    declare(commands: ActorCommand[], options?: RequestOptions): Promise<MeStatus>;
     get(params?: MeGetParams, options?: RequestOptions): Promise<MeStatus>;
     update(params: MeUpdateParams, options?: RequestOptions): Promise<MeStatus>;
     close(params?: MeCloseParams, options?: RequestOptions): Promise<CloseIdentityResult>;
@@ -217,7 +223,13 @@ export interface TingClient {
     update(ting: string, params: UpdateTingParams, options?: RequestOptions): Promise<Ting>;
     archive(ting: string, options?: RequestOptions): Promise<ArchiveTingResult>;
   };
+  readonly services: {
+    list(params?: ListServicesParams, options?: RequestOptions): Promise<CursorPage<PublishedActor>>;
+    publish(slug: string, options?: RequestOptions): Promise<MeStatus>;
+    unpublish(slug: string, options?: RequestOptions): Promise<MeStatus>;
+  };
   readonly actors: {
+    get(actor: string, options?: RequestOptions): Promise<ActorProfile>;
     list(params?: ListActorsParams, options?: RequestOptions): Promise<CursorPage<Actor>>;
   };
   readonly feed: {
@@ -1146,6 +1158,7 @@ export function createClient(options: CreateClientOptions): TingClient {
         send(params: SendMessageParams, opts?: WriteOptions): Promise<SendMessageResult> {
           const body = compactObject({
             to: params.to,
+            command: params.command,
             tldr: params.tldr,
             body: params.body,
           });
@@ -1161,6 +1174,7 @@ export function createClient(options: CreateClientOptions): TingClient {
             : `${ting}.${params.reply_to}`;
           const body = compactObject({
             reply_to: replyTo,
+            result: params.result,
             tldr: params.tldr,
             body: params.body,
           });
@@ -1512,6 +1526,17 @@ export function createClient(options: CreateClientOptions): TingClient {
     me: {
       get: meGet,
 
+      joinAll(params: JoinParams = {}, opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>(
+          { method: "PUT", path: "/join-all", body: compactObject({ ...params }) },
+          opts,
+        );
+      },
+
+      declare(commands: ActorCommand[], opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>({ method: "PUT", path: "/commands", body: { commands } }, opts);
+      },
+
       update(params: MeUpdateParams, opts?: RequestOptions): Promise<MeStatus> {
         return callWrite<MeStatus>(
           { method: "POST", path: "/iam", body: compactObject({ ...params }) },
@@ -1577,7 +1602,31 @@ export function createClient(options: CreateClientOptions): TingClient {
       },
     },
 
+    services: {
+      list(params: ListServicesParams = {}, opts?: RequestOptions): Promise<CursorPage<PublishedActor>> {
+        return callRead<CursorPage<PublishedActor>>(
+          { method: "GET", path: "/services", query: { ...params } },
+          opts,
+        );
+      },
+
+      publish(slug: string, opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>(
+          { method: "PUT", path: `/services/${encodeSegment(slug)}`, body: {} },
+          opts,
+        );
+      },
+
+      unpublish(slug: string, opts?: RequestOptions): Promise<MeStatus> {
+        return callWrite<MeStatus>({ method: "DELETE", path: `/services/${encodeSegment(slug)}` }, opts);
+      },
+    },
+
     actors: {
+      get(actor: string, opts?: RequestOptions): Promise<ActorProfile> {
+        return callRead<ActorProfile>({ method: "GET", path: `/actors/${encodeSegment(actor)}` }, opts);
+      },
+
       list(params: ListActorsParams = {}, opts?: RequestOptions): Promise<CursorPage<Actor>> {
         return callRead<CursorPage<Actor>>(
           {

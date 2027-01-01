@@ -18,12 +18,13 @@ import re
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from automations import AutomationTests
 from automation_models import AutomationModels
 from model_catalogue import ModelCatalogueTests
-from restart_tests import CommandRetries, ConnectRestarts, ServiceCallRestarts, _ServiceWs  # noqa: F401
+from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
@@ -74,9 +75,6 @@ class Guides(unittest.TestCase):
             short = local(binary, "skill")
             help_text = local(binary, "skill", "--help")
             self.assertIn(index["intro"], short)
-            for topic in ("services", "service-provider"):
-                self.assertIn(f"{binary} skill {topic}", index["intro"])
-                self.assertIn(f"ting://skills/{topic}", [item["uri"] for item in index["items"]])
             for item in index["items"]:
                 shown.add(item["topic"])
                 self.assertIn(item["title"], short)
@@ -1348,7 +1346,7 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
 
     def test_bad_target_and_reply_errors_are_specific(self):
         self.call("join", self.ting_id, actor="a")
-        err = self.call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x", actor="a", error="not a resource")
+        err = self.call("send", "--in", self.ting_id, "--to", "smoke", "--tldr", "x", actor="a", error="Unknown actor smoke")
         self.assertNotIn("try /", err)
         self.assertIn("Not sent (HTTP 422", err)
         self.assertIn("--request-id", err)
@@ -1658,7 +1656,6 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.call("exec", "echo draft > /note", actor="a")
         for args in [
             ("skill",), ("skill", "--json"), ("skill", "send"),
-            ("skill", "services"), ("skill", "service-provider"),
             ("scripts",), ("workflow", "list"), ("search", "-l", "draft"),
             ("history", "current"), ("flag", "/note"),
         ]:
@@ -4614,6 +4611,151 @@ BODY
         self.assertEqual(bool(p.returncode), error, (args, p.stdout, p.stderr))
         return p
 
+    def test_actor_commands_upgrade(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        original = self.send(b, "before upgrade")
+        stop(self.server)
+        with closing(sqlite3.connect(Path(self.tmp) / "registry.sqlite")) as db:
+            db.executescript("""
+                DROP TRIGGER auto_join;
+                DROP TABLE join_all;
+                DROP TABLE actor_commands;
+                DROP TABLE actor_slugs;
+                PRAGMA user_version=14;
+            """)
+        with closing(sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite"))) as db:
+            db.executescript("DROP TABLE message_data; PRAGMA user_version=16;")
+        self.start_server()
+        self.assertEqual(self.call("read", original["reference"], actor="b")["tldr"], "before upgrade")
+        self.assertEqual(self.call("commands", b)["commands"], [])
+        self.call("services", "publish", "worker", actor="b")
+        self.call("commands", "declare", data='{"commands":[{"name":"stop","doc":"Pause."}]}', actor="b")
+        self.call("commands", "worker", "stop", actor="a")
+        with closing(sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite"))) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (17,))
+
+    def test_actor_command_validation(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, actor="b")["actor_id"]
+        cmd = {"name": "sync", "doc": "Import", "params": [{"name": "since", "type": "text", "required": True}]}
+        self.http("PUT", "commands", {"commands": [cmd, cmd]}, identity="codex:b", code=422)
+        self.call("commands", "declare", data=json.dumps({"commands": [cmd]}), actor="b")
+        self.call("commands", b, "sync", "--since", "--help", actor="a", error="Missing value")
+        for i, fields in enumerate([
+            {"command": {"name": "stop"}},
+            {"command": {"name": "sync", "args": {"since": 3}}},
+            {"command": {"name": "sync", "args": {"since": "now"}}, "to": [b, b]},
+            {"result": {"updated": 1}},
+        ]):
+            self.http("POST", f"tings/{self.ting_id}/messages", {"to": [b], "tldr": "run", **fields},
+                      identity="codex:a", code=422, **{"Idempotency-Key": f"bad-{i}"})
+        receipt = self.call("commands", b, "sync", "--since=--yesterday", actor="a")
+        self.call("send", "--reply", receipt["reference"], "--tldr", "OK", "--result", "{}",
+                  actor="a", error="Only the recipient")
+        self.call("commands", "declare", data='{"commands":[]}', actor="b")
+        self.call("commands", b, "sync", actor="a", error="Unknown command")
+        self.assertEqual(self.call("read", receipt["reference"], actor="b")["command"]["args"],
+                         {"since": "--yesterday"})
+
+    def test_actor_commands(self):
+        declaration = {"commands": [{"name": "sync", "doc": "Import issues", "params": [
+            {"name": "since", "type": "text", "required": True, "doc": "Start here"},
+            {"name": "count", "type": "number"},
+            {"name": "fast", "type": "flag"},
+            {"name": "state", "type": "enum", "values": ["open", "all"]},
+        ]}]}
+        self.call("update", self.ting_id, "--slug", "github")
+        a = self.call("join", "github", actor="a")["actor_id"]
+        b = self.call("join", "--all", actor="b")["actor_id"]
+        self.call("commands", "declare", actor="b", data=json.dumps(declaration))
+        self.assertEqual(self.call("services")["items"], [])
+        self.assertEqual(self.call("commands", b)["commands"][0]["name"], "sync")
+        for _ in range(2):
+            self.call("services", "publish", "github", actor="b")
+        self.call("services", "publish", "github", actor="a", error="taken")
+        self.call("services", "unpublish", "github", actor="a", error="not_found")
+        self.assertEqual(self.call("services", "--in", "github")["items"][0]["id"], b)
+        self.assertEqual(self.call("commands", "github", "sync", "--help")["doc"], "Import issues")
+        self.assertIn("--since", self.slug_cli("commands", "github", "sync", "--help").stdout)
+        self.call("commands", "github", "sync", actor="a", error="Missing --since")
+        self.call("commands", "github", "sync", "--since", "now", "--state", "bad", actor="a", error="Invalid --state")
+        args = ("commands", "github", "sync", "--since", "last week", "--in", "github",
+                "--count", "3", "--fast", "--state=open", "--request-id", "sync-once")
+        receipt = self.call(*args, actor="a")
+        self.assertEqual(self.call(*args, actor="a")["reference"], receipt["reference"])
+        stop(self.server)
+        self.start_server()
+        self.assertEqual(self.call("commands", "github")["id"], b)
+        self.send("github", "/github sync")
+        proc, _ = self.connect("b", "--commands")
+        msg = json.loads(line(proc.stdout))
+        self.assertEqual(msg["command"], {"name": "sync", "args": {
+            "since": "last week", "fast": True, "count": 3, "state": "open"}})
+        self.assertEqual((msg["reference"], msg["sender"], msg["to"]), (receipt["reference"], a, [b]))
+        result = self.call("send", "--reply", msg["reference"], "--tldr", "OK",
+                           "--result", '{"updated":3}', actor="b")
+        self.assertEqual(self.call("read", result["reference"], actor="a")["result"], {"updated": 3})
+        self.assertEqual(self.call("messages", "--from", "github", actor="a")["items"][0]["thread_id"], receipt["id"])
+        self.assertEqual(len(self.call("messages", "--to", "github", actor="a")["items"]), 2)
+        self.call("exec", "ting commands github sync --since today", actor="a")
+        self.assertEqual(json.loads(line(proc.stdout))["command"]["args"], {"since": "today"})
+        stop(proc)
+        self.call("services", "unpublish", "github", actor="b")
+        self.assertEqual(self.call("services")["items"], [])
+        self.assertEqual(self.call("commands", b)["commands"][0]["name"], "sync")
+        self.call("services", "publish", "github", actor="a")
+        self.assertEqual(self.call("read", receipt["reference"], actor="a")["to"], [b])
+        self.call("iam", "close", actor="a")
+        self.assertEqual(self.call("services")["items"], [])
+
+    def test_actor_commands_in_future_ting(self):
+        params = [{"name": key, "type": "text"} for key in ("name", "description", "prompt")]
+        declaration = {"commands": [{"name": "summon", "doc": "Start an agent.", "params": params}]}
+        b = self.call("commands", "declare", actor="b", data=json.dumps(declaration))["actor_id"]
+        self.call("services", "publish", "spinor", actor="b")
+        self.call("join", "--all", actor="b")
+        proc, _ = self.connect("b", "--commands", native=True)
+        new = self.call("create", "--title", "Project", "--slug", "project")["id"]
+        self.call("join", new, actor="a")
+        self.call("send", "--to", "spinor", "--tldr", "/spinor summon", actor="a")
+        receipt = self.call("commands", "spinor", "summon", "--name", "Orca", "--in", "project",
+                            "--description", "Spinor maintainer", "--prompt", "Review /projects/spinor", actor="a")
+        msg = json.loads(line(proc.stdout))
+        self.assertEqual((msg["reference"], msg["ting"], msg["to"]), (receipt["reference"], new, [b]))
+        self.assertEqual(msg["command"]["args"], {
+            "name": "Orca", "description": "Spinor maintainer", "prompt": "Review /projects/spinor"})
+        self.assertEqual(self.call("feed", "--from", "spinor", actor="a")["items"], [])
+        stop(proc)
+        self.connect("b", self.ting_id)
+        status = self.call("status", actor="b")
+        self.assertFalse(status["join_all"])
+        self.assertEqual([t["id"] for t in status["joined"]], [self.ting_id])
+
+    def test_join_all_and_actor_slug(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", "--all", actor="b")["actor_id"]
+        self.call("services", "publish", "worker", actor="b")
+        self.call("leave", self.ting_id, actor="b")
+        new = self.call("create", "--title", "New", "--slug", "project")["id"]
+        self.assertEqual([row["id"] for row in self.call("status", actor="b")["joined"]], [new])
+        self.assertEqual(self.call("services", "--in", self.ting_id)["items"], [])
+        self.call("join", new, actor="a")
+        self.call("send", "--to", "project:worker", "--tldr", "Hi", actor="a")
+        self.call("exec", "--in", "project", "echo x >/task", actor="a")
+        self.assertEqual(self.call("workflow", "start", "project:/task", "--assign", "worker", actor="a")["assignee"], b)
+        self.call("meta", "project:/task", "--owner", "worker", actor="a")
+        self.call("feed", "subscribe", "/task", actor="b")
+        matches = self.call("search", "--in", "project", "/**", "--owner", "worker", "--assigned-to", "worker",
+                            "--subscribed-by", "worker", actor="a")
+        self.assertEqual([r["path"] for r in matches["items"]], ["/task"])
+        q = {"type": "resources", "ting": "project", "path": "/**", "owner": "worker", "assigned_to": "worker"}
+        self.assertEqual(self.call("query", json.dumps(q), actor="a")["items"][0]["path"], "/task")
+        profile = self.call("exec", "--in", "project", "cat /.actors/worker", actor="a")
+        self.assertEqual(json.loads(profile["stdout"])["id"], b)
+        self.call("join", "--all", actor="b")
+        self.assertEqual(len(self.call("status", actor="b")["joined"]), 2)
+
     def test_slug_lifecycle(self):
         first = self.ting_id
         self.assertIsNone(self.call("read", first)["slug"])
@@ -4683,7 +4825,7 @@ BODY
         self.call("update", self.ting_id, "--slug", "notes")
         self.assertEqual(self.call("exec", "--in", "notes", "cat /note", actor="a")["stdout"], "retained\n")
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (14,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (15,))
 
     def test_slug_upgrade_preserves_reused_identity(self):
         closed = self.call("join", self.ting_id, actor="a")["actor_id"]
@@ -4852,7 +4994,7 @@ BODY
     def test_registry_requires_fresh_directory(self):
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (14,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (15,))
             db.execute("PRAGMA user_version=9")
         attempt = subprocess.run(
             [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],
@@ -5707,504 +5849,6 @@ echo text >'/docs/[draft].md'
             self.assertIn("422", resp_head.splitlines()[0])
         finally:
             sock.close()
-
-    def test_services_invoke_and_lookup(self):
-        # Register a service IAM and a caller IAM in self.ting_id using real tingd.
-        u = self.ting_id
-        svc_id = "service:e2e-demo"
-        caller_id = "codex:e2e-caller"
-        svc_iam = self.http("POST", "iam", {"name": "E2E Service"}, identity=svc_id)["actor_id"]
-        caller_iam = self.http("POST", "iam", {"name": "E2E Caller"}, identity=caller_id)["actor_id"]
-        self.http("PUT", f"tings/{u}/join", {}, identity=svc_id)
-        self.http("PUT", f"tings/{u}/join", {}, identity=caller_id)
-
-        host, port_s = self.env["TING_URL"].split("//")[1].split(":")
-        port = int(port_s)
-
-        # Open /v1/service using the login-frame auth path (no auth headers on upgrade).
-        ws = _ServiceWs.connect(host, port, "/v1/service", {})
-        try:
-            login_proof = self.signed(
-                "GET",
-                "/v1/service",
-                {"authorization": "Bearer " + self.env["TING_TOKEN"], "x-ting-identity": svc_id},
-                b"",
-            )
-            ws.send_text(json.dumps({
-                "token": self.env["TING_TOKEN"],
-                "identity": svc_id,
-                "proof": {
-                    k: v for k, v in login_proof.items()
-                    if k in ("x-ting-keys", "content-digest", "signature-input", "signature")
-                },
-            }))
-            # Declare commands.
-            ws.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "declare",
-                "params": {
-                    "commands": [
-                        {
-                            "name": "spawn",
-                            "doc": "Start a worker.\n\nReturns accepted.",
-                            "params": [
-                                {"name": "name", "type": "text", "required": True},
-                                {"name": "role", "type": "enum", "required": False, "values": ["worker", "reviewer"]},
-                            ],
-                        }
-                    ]
-                },
-            }))
-            kind, raw_ack = ws.recv_event()
-            self.assertEqual(kind, "text")
-            rev = json.loads(raw_ack)["result"]["revision"]
-
-            # Discover and inspect help.
-            listed = self.http("GET", f"tings/{u}/commands", identity=caller_id)
-            self.assertEqual(len(listed["commands"]), 1)
-            self.assertEqual(listed["commands"][0]["ref"], f"{u}/{svc_iam}/spawn@{rev}")
-            helped = self.http("GET", f"tings/{u}/commands/{svc_iam}/spawn", identity=caller_id)
-            self.assertEqual(helped["ref"], f"{u}/{svc_iam}/spawn@{rev}")
-
-            # 422 invalid_args (enum violation) sends nothing to service.
-            key1 = "Qm3vT8kLp2XcR7nW4yZa9B"
-            bad_body = json.dumps({
-                "ref": f"{u}/{svc_iam}/spawn@{rev}",
-                "args": {"name": "nova", "role": "admin"},
-            }).encode()
-            data, _ = self.raw_http(
-                "POST", f"tings/{u}/commands", bad_body,
-                identity=caller_id, code=422, **{"Idempotency-Key": key1, "Content-Type": "application/json"},
-            )
-            self.assertEqual(json.loads(data)["error"], "invalid_args")
-            ws.assert_no_frame(0.15)
-
-            # Happy-path invoke -> accepted (200).
-            ok_body = json.dumps({
-                "ref": f"{u}/{svc_iam}/spawn@{rev}",
-                "args": {"name": "nova", "role": "reviewer"},
-            }).encode()
-            box = {}
-
-            def do_invoke(body, key, expected_code):
-                d, _ = self.raw_http(
-                    "POST", f"tings/{u}/commands", body,
-                    identity=caller_id, code=expected_code,
-                    **{"Idempotency-Key": key, "Content-Type": "application/json"},
-                )
-                box["json"] = json.loads(d)
-
-            th = threading.Thread(target=do_invoke, args=(ok_body, key1, 200))
-            th.start()
-            k, f = ws.recv_event()
-            self.assertEqual(k, "text")
-            rpc = json.loads(f)
-            self.assertEqual(rpc["method"], "invoke")
-            self.assertEqual(rpc["params"]["caller"], caller_iam)
-            ws.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": rpc["id"],
-                "result": {"state": "accepted", "command": "spawn", "text": "Starting nova."},
-            }))
-            th.join(timeout=5)
-            self.assertEqual(box["json"]["state"], "accepted")
-
-            # Service error 1002 key_reused -> HTTP 502 service_error preserving service object.
-            box.clear()
-            th = threading.Thread(target=do_invoke, args=(ok_body, key1, 502))
-            th.start()
-            k, f = ws.recv_event()
-            rpc2 = json.loads(f)
-            ws.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": rpc2["id"],
-                "error": {"code": 1002, "message": "Key already used", "data": {"name": "key_reused"}},
-            }))
-            th.join(timeout=5)
-            self.assertEqual(box["json"]["error"], "service_error")
-            self.assertEqual(box["json"]["service"]["code"], 1002)
-            self.assertEqual(box["json"]["service"]["data"], {"name": "key_reused"})
-
-            # Lookup key1 -> done, and unknown key -> none.
-            def do_lookup(key):
-                d, _ = self.raw_http(
-                    "GET", f"tings/{u}/services/{svc_iam}/calls/{key}",
-                    identity=caller_id, code=200,
-                )
-                box["lookup"] = json.loads(d)
-
-            for lookup_key, reply in [
-                (key1, {"state": "done", "command": "spawn", "text": "Finished nova."}),
-                ("Hn7pW2mKv5YdQ8xB3cJf4E", {"state": "none"}),
-            ]:
-                box.clear()
-                th = threading.Thread(target=do_lookup, args=(lookup_key,))
-                th.start()
-                k, f = ws.recv_event()
-                lrpc = json.loads(f)
-                self.assertEqual(lrpc["method"], "lookup")
-                self.assertEqual(lrpc["params"], {"ting": u, "caller": caller_iam, "key": lookup_key})
-                ws.send_text(json.dumps({"jsonrpc": "2.0", "id": lrpc["id"], "result": reply}))
-                th.join(timeout=5)
-                self.assertEqual(box["lookup"], reply)
-
-            # Verify no messages were emitted to the ting.
-            msgs = self.http("GET", f"tings/{u}/messages", identity=caller_id)
-            self.assertEqual(msgs.get("items", []), [])
-        finally:
-            ws.close()
-
-    def test_services_cli_guidance_and_isolation(self):
-        # 1. Offline help, skills and MCP advertise services without network access.
-        root_help = local("ting", "--help")
-        self.assertIn("ting commands", root_help)
-        self.assertIn("commands", root_help)
-        self.assertIn("run", root_help)
-        self.assertIn("lookup", root_help)
-        for sub in ("commands", "run", "lookup"):
-            sub_help = local("ting", sub, "--help")
-            self.assertIn("ting skill services", sub_help)
-        for binary in ("ting", "tingd"):
-            self.assertIn("services", local(binary, "skill"))
-            svc_doc = local(binary, "skill", "services")
-            self.assertIn("ting skill service-provider", svc_doc)
-            provider_doc = local(binary, "skill", "service-provider")
-            self.assertIn("ting.service.1", provider_doc)
-            self.assertIn("ting skill services", provider_doc)
-            self.assertIn("ting commands", svc_doc)
-            self.assertIn("ting lookup", svc_doc)
-            mcp_req = (
-                json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "resources/read",
-                    "params": {
-                        "uri": "ting://skills/services",
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                            "io.modelcontextprotocol/clientCapabilities": {},
-                            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
-                        },
-                    },
-                })
-                + "\n"
-            )
-            mcp_resp = json.loads(local(binary, "mcp", data=mcp_req).splitlines()[0])
-            self.assertEqual(mcp_resp["result"]["contents"][0]["text"], svc_doc)
-            provider_req = mcp_req.replace("ting://skills/services", "ting://skills/service-provider")
-            provider_resp = json.loads(local(binary, "mcp", data=provider_req).splitlines()[0])
-            self.assertEqual(provider_resp["result"]["contents"][0]["text"], provider_doc)
-
-        # 2. Register two services and a caller in self.ting_id.
-        u = self.ting_id
-        svc1_id = "service:cli-one"
-        svc2_id = "service:cli-two"
-        caller_id = "codex:cli-caller"
-        svc1_iam = self.http("POST", "iam", {"name": "CLI Service 1"}, identity=svc1_id)["actor_id"]
-        svc2_iam = self.http("POST", "iam", {"name": "CLI Service 2"}, identity=svc2_id)["actor_id"]
-        caller_iam = self.http("POST", "iam", {"name": "CLI Caller"}, identity=caller_id)["actor_id"]
-        self.http("PUT", f"tings/{u}/join", {}, identity=svc1_id)
-        self.http("PUT", f"tings/{u}/join", {}, identity=svc2_id)
-        self.http("PUT", f"tings/{u}/join", {}, identity=caller_id)
-
-        def cli_run(*args, token=None, stdin_data=""):
-            env = dict(self.env)
-            if token is not None:
-                env["TING_TOKEN"] = token
-            return subprocess.run(
-                [BIN / "ting", "--identity", caller_id, *args],
-                input=stdin_data,
-                text=True,
-                capture_output=True,
-                env=env,
-            )
-
-        # 3. Host-only isolation: service commands are absent inside `ting exec`.
-        for shell_cmd in (
-            "ting commands",
-            "ting run x '{}'",
-            f"ting lookup {u} {svc1_iam} Qm3vT8kLp2XcR7nW4yZa9B",
-        ):
-            p = cli_run("exec", "--in", u, "--read-only", shell_cmd)
-            self.assertNotEqual(p.returncode, 0, f"{shell_cmd} must fail inside virtual shell")
-
-        host, port_s = self.env["TING_URL"].split("//")[1].split(":")
-        port = int(port_s)
-
-        def open_service(identity, commands):
-            ws = _ServiceWs.connect(host, port, "/v1/service", {})
-            login_proof = self.signed(
-                "GET",
-                "/v1/service",
-                {"authorization": "Bearer " + self.env["TING_TOKEN"], "x-ting-identity": identity},
-                b"",
-            )
-            ws.send_text(json.dumps({
-                "token": self.env["TING_TOKEN"],
-                "identity": identity,
-                "proof": {
-                    k: v for k, v in login_proof.items()
-                    if k in ("x-ting-keys", "content-digest", "signature-input", "signature")
-                },
-            }))
-            ws.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "declare",
-                "params": {"commands": commands},
-            }))
-            kind, raw_ack = ws.recv_event()
-            self.assertEqual(kind, "text")
-            return ws, json.loads(raw_ack)["result"]["revision"]
-
-        ws1 = ws2 = None
-        try:
-            ws1, rev1 = open_service(svc1_id, [
-                {
-                    "name": "spawn",
-                    "doc": "Start an agent\x1b[31m.\n\nReplies at once.",
-                    "params": [
-                        {"name": "name", "type": "text", "required": True, "doc": "Agent name"},
-                        {"name": "role", "type": "enum", "values": ["worker", "reviewer"], "doc": "Role"},
-                    ],
-                },
-                {
-                    "name": "status",
-                    "doc": "Check whether an agent is running.",
-                    "params": [
-                        {"name": "name", "type": "text", "required": True, "doc": "Agent name"},
-                    ],
-                },
-            ])
-            ws2, rev2 = open_service(svc2_id, [
-                {
-                    "name": "spawn",
-                    "doc": "Secondary spawner.",
-                    "params": [],
-                }
-            ])
-
-            ref1 = f"{u}/{svc1_iam}/spawn@{rev1}"
-            status_ref = f"{u}/{svc1_iam}/status@{rev1}"
-
-            # 4. Listing shows full refs, enum values, escaped control chars, and no raw ESC.
-            listed = cli_run("commands", "--in", u)
-            self.assertEqual(listed.returncode, 0, listed.stderr)
-            self.assertIn(ref1, listed.stdout)
-            self.assertIn("one of: worker | reviewer", listed.stdout)
-            self.assertIn("\\u{1b}[31m.", listed.stdout)
-            self.assertNotIn("\x1b", listed.stdout)
-
-            # JSON listing matches wire schema.
-            listed_json = cli_run("commands", "--in", u, "--json")
-            self.assertEqual(listed_json.returncode, 0, listed_json.stderr)
-            parsed_list = json.loads(listed_json.stdout)
-            self.assertEqual(len(parsed_list["commands"]), 3)
-            self.assertIsNone(parsed_list["next"])
-
-            # Ambiguous bare name refuses with disambiguation hint; unique bare name works.
-            ambig = cli_run("commands", "spawn", "--in", u)
-            self.assertNotEqual(ambig.returncode, 0)
-            self.assertIn("multiple services", ambig.stderr)
-            self.assertIn(f"ting commands {svc1_iam}/spawn", ambig.stderr)
-            self.assertIn(f"ting commands {svc2_iam}/spawn", ambig.stderr)
-
-            helped = cli_run("commands", f"{svc1_iam}/spawn", "--in", u)
-            self.assertEqual(helped.returncode, 0, helped.stderr)
-            self.assertIn(f"Description (from service {svc1_iam}):", helped.stdout)
-            self.assertIn("role  one of: worker | reviewer", helped.stdout)
-            self.assertIn(f"Call with: ting run {ref1}", helped.stderr)
-
-            uniq = cli_run("commands", "status", "--in", u, "--json")
-            self.assertEqual(uniq.returncode, 0, uniq.stderr)
-            self.assertEqual(json.loads(uniq.stdout)["ref"], status_ref)
-
-            # 5. Short names and bad JSON are refused before any frame reaches the service.
-            short = cli_run("run", "spawn", '{"name":"nova"}')
-            self.assertNotEqual(short.returncode, 0)
-            self.assertIn("Nothing was sent", short.stderr)
-            self.assertNotIn("Lookup (caller ", short.stderr)
-            ws1.assert_no_frame(0.1)
-
-            dup = cli_run("run", ref1, '{"name":"a","name":"b"}')
-            self.assertNotEqual(dup.returncode, 0)
-            self.assertIn("Duplicate", dup.stderr)
-            self.assertIn("Nothing was sent", dup.stderr)
-            ws1.assert_no_frame(0.1)
-
-            # 6. Restricted tokens (both open and identity-pinned) get 403 forbidden on list, run and lookup.
-            for restricted_tok in (
-                self.restrict(tings="*", actions="*"),
-                self.restrict(identity=caller_id, tings="*", actions="*"),
-            ):
-                for rargs in (
-                    ("commands", "--in", u),
-                    ("run", ref1, '{"name":"nova"}'),
-                    ("lookup", u, svc1_iam, "Qm3vT8kLp2XcR7nW4yZa9B"),
-                ):
-                    rp = cli_run(*rargs, token=restricted_tok)
-                    self.assertNotEqual(rp.returncode, 0)
-                    self.assertIn("general token", rp.stderr)
-                    self.assertIn("Nothing was sent", rp.stderr)
-            ws1.assert_no_frame(0.1)
-
-            # 7. Enum validation error -> 422 invalid_args, nothing sent.
-            bad_enum = cli_run("run", ref1, '{"name":"nova","role":"admin"}')
-            self.assertNotEqual(bad_enum.returncode, 0)
-            self.assertIn("invalid_args", bad_enum.stderr)
-            self.assertIn("Nothing was sent", bad_enum.stderr)
-            ws1.assert_no_frame(0.1)
-
-            # 8. Real `ting run` via stdin (`-`) with a leading-hyphen key prints a standalone pasteable
-            # lookup command to stderr and renders attributed, escaped output.
-            key1 = "-m3vT8kLp2XcR7nW4yZa9B"
-            box = {}
-
-            def bg_cli(args, stdin_data=""):
-                box["proc"] = cli_run(*args, stdin_data=stdin_data)
-
-            th = threading.Thread(
-                target=bg_cli,
-                args=(("run", ref1, "-", "--request-id", key1), '{"name":"nova","role":"reviewer"}'),
-            )
-            th.start()
-            k, raw_req = ws1.recv_event()
-            self.assertEqual(k, "text")
-            rpc = json.loads(raw_req)
-            self.assertEqual(rpc["method"], "invoke")
-            self.assertEqual(rpc["params"]["caller"], caller_iam)
-            self.assertEqual(rpc["params"]["key"], key1)
-            ws1.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": rpc["id"],
-                "result": {
-                    "state": "accepted",
-                    "command": "spawn",
-                    "text": "Starting \x1b[32mnova\x1b[0m (reviewer).",
-                },
-            }))
-            th.join(timeout=10)
-            p = box["proc"]
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn(
-                f"Lookup (caller {caller_iam}):\nTING_URL={self.env['TING_URL']} ting --identity={caller_id} lookup {u} {svc1_iam} '{key1}'\n",
-                p.stderr,
-            )
-            self.assertIn("State    accepted", p.stdout)
-            self.assertIn(f"Output from service {svc1_iam}:", p.stdout)
-            self.assertIn("\\u{1b}[32mnova\\u{1b}[0m", p.stdout)
-            self.assertNotIn("\x1b", p.stdout)
-
-            # 9. `ting run` with structured 502 service_error (2001) attributes and escapes service message.
-            box.clear()
-            key2 = "Wn8xK3mPq5TrY2vB6cDf9A"
-            th = threading.Thread(
-                target=bg_cli,
-                args=(("run", status_ref, '{"name":"vega"}', "--request-id", key2),),
-            )
-            th.start()
-            _, raw_req = ws1.recv_event()
-            rpc = json.loads(raw_req)
-            ws1.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": rpc["id"],
-                "error": {
-                    "code": 2001,
-                    "message": "No agent \x1b[31mvega\x1b[0m",
-                    "data": {"name": "no_such_agent"},
-                },
-            }))
-            th.join(timeout=10)
-            p = box["proc"]
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn("error 2001 (no_such_agent)", p.stderr)
-            self.assertIn(f"Message from service {svc1_iam}:", p.stderr)
-            self.assertNotIn("\x1b", p.stderr)
-
-            # 10. `ting lookup` shows done, failed, stranded, none (snapshot only) and --json.
-            for lookup_key, reply, expect_out, expect_err in [
-                (key1, {"state": "done", "command": "spawn", "text": "nova is running."}, "State    done", ""),
-                ("F" * 22, {"state": "failed", "command": "spawn", "step": "submit", "text": "brief not delivered"}, "Step     submit", "Call failed (recorded by service"),
-                ("S" * 22, {"state": "stranded", "command": "spawn"}, "State    stranded", "do not re-run automatically"),
-                ("Hn7pW2mKv5YdQ8xB3cJf4E", {"state": "none"}, "State    none", "snapshot only"),
-            ]:
-                box.clear()
-                th = threading.Thread(target=bg_cli, args=(("lookup", u, svc1_iam, lookup_key),))
-                th.start()
-                _, raw_req = ws1.recv_event()
-                lrpc = json.loads(raw_req)
-                self.assertEqual(lrpc["method"], "lookup")
-                ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": lrpc["id"], "result": reply}))
-                th.join(timeout=10)
-                p = box["proc"]
-                self.assertEqual(p.returncode, 1 if reply["state"] in ("failed", "stranded") else 0, p.stderr)
-                self.assertIn(expect_out, p.stdout)
-                if expect_err:
-                    self.assertIn(expect_err, p.stderr)
-
-            # A failed or stranded call still carries a machine-readable result.
-            for reply in [
-                {"state": "failed", "command": "spawn", "step": "submit", "text": "undelivered"},
-                {"state": "stranded", "command": "spawn"},
-            ]:
-                result_key = secrets.token_urlsafe(16)
-                for cmd in [
-                    ("run", ref1, '{"name":"nova","role":"reviewer"}', "--request-id", result_key),
-                    ("lookup", u, svc1_iam, result_key),
-                ]:
-                    box.clear()
-                    th = threading.Thread(target=bg_cli, args=(("--json", *cmd),))
-                    th.start()
-                    _, raw_req = ws1.recv_event()
-                    rpc = json.loads(raw_req)
-                    self.assertEqual(rpc["params"]["key"], result_key)
-                    ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": reply}))
-                    th.join(timeout=10)
-                    p = box["proc"]
-                    self.assertEqual(p.returncode, 1, p.stderr)
-                    self.assertEqual(json.loads(p.stdout), reply)
-
-            # 11. Redeclaration refuses the repeat without invalidating the old claim.
-            ws1.send_text(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "declare",
-                "params": {"commands": [
-                    {"name": "spawn", "doc": "Updated spawn.", "params": [{"name": "name", "type": "text", "required": True}]}
-                ]},
-            }))
-            _, _ = ws1.recv_event()
-            for flags in [(), ("--json",)]:
-                help_result = cli_run(*flags, "commands", ref1)
-                self.assertNotEqual(help_result.returncode, 0)
-                self.assertEqual(help_result.stdout, "")
-                self.assertIn("Declaration changed", help_result.stderr)
-            stale = cli_run("run", ref1, '{"name":"nova","role":"reviewer"}', "--request-id", key1)
-            self.assertNotEqual(stale.returncode, 0)
-            self.assertIn("Declaration changed (HTTP 409 declaration_changed)", stale.stderr)
-            self.assertIn("Nothing was sent on this attempt", stale.stderr)
-            self.assertIn(f"lookup {u} {svc1_iam} '{key1}'", stale.stderr)
-            self.assertIn(f"ting commands {svc1_iam}/spawn --in {u}", stale.stderr)
-            ws1.assert_no_frame(0.1)
-            box.clear()
-            th = threading.Thread(target=bg_cli, args=(("lookup", u, svc1_iam, key1),))
-            th.start()
-            _, raw_req = ws1.recv_event()
-            rpc = json.loads(raw_req)
-            self.assertEqual(rpc["method"], "lookup")
-            self.assertEqual(rpc["params"]["key"], key1)
-            ws1.send_text(json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": {
-                "state": "done", "command": "spawn", "text": "nova is running."
-            }}))
-            th.join(timeout=10)
-            self.assertEqual(box["proc"].returncode, 0)
-            self.assertIn("State    done", box["proc"].stdout)
-        finally:
-            if ws1 is not None:
-                ws1.close()
-            if ws2 is not None:
-                ws2.close()
 
 
 if __name__ == "__main__":

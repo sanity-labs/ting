@@ -958,6 +958,7 @@ struct Connector {
     route: String,
     native: bool,
     once: bool,
+    commands: bool,
     bodies: bool,
     structured: bool,
     instance: String,
@@ -1600,6 +1601,12 @@ impl Connector {
             if ord <= self.flushed_through {
                 continue;
             }
+            if self.commands && !event["command"].is_object() {
+                self.flushed_through = ord;
+                self.pending_raw_ack = Some(ord);
+                flushed_new = true;
+                continue;
+            }
             let row = if self.bodies {
                 match self.fetch_inline_body(event) {
                     StepResult::Ok(r) => r,
@@ -1702,7 +1709,17 @@ pub fn connect(
     deliver: String,
     bodies: bool,
     structured: bool,
+    commands: bool,
 ) -> Result<()> {
+    ensure!(
+        !commands || matches!(deliver.as_str(), "auto" | "stdout"),
+        "--commands streams to stdout only"
+    );
+    let deliver = if commands {
+        "stdout".to_owned()
+    } else {
+        deliver
+    };
     let route = match deliver.as_str() {
         "auto" if client.harness.is_empty() => {
             eprintln!(
@@ -1729,6 +1746,7 @@ pub fn connect(
     run_connector(
         client,
         ConnectorOptions {
+            commands,
             tings,
             body,
             route,
@@ -1741,6 +1759,7 @@ pub fn connect(
 }
 
 struct ConnectorOptions {
+    commands: bool,
     tings: Vec<String>,
     body: Value,
     route: String,
@@ -1762,6 +1781,7 @@ pub fn connect_channel(
             tings: Vec::new(),
             body: json!({}),
             route,
+            commands: false,
             bodies: false,
             structured: false,
             cancel,
@@ -1775,6 +1795,7 @@ fn run_connector(client: Client, options: ConnectorOptions) -> Result<()> {
         tings,
         mut body,
         route,
+        commands,
         bodies,
         structured,
         cancel,
@@ -1801,6 +1822,7 @@ fn run_connector(client: Client, options: ConnectorOptions) -> Result<()> {
         route,
         native,
         once,
+        commands,
         bodies,
         structured,
         instance,

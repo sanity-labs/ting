@@ -1,3 +1,4 @@
+mod actors;
 mod api;
 mod auth;
 mod catalog;
@@ -8,7 +9,6 @@ mod policy;
 mod query;
 mod restricted;
 mod router;
-mod services;
 mod sessions;
 mod shutdown;
 mod slugs;
@@ -97,7 +97,6 @@ struct App {
     admin: [u8; 32],
     live: live::Signals,
     live_connections: live::Connections,
-    services: services::Registry,
     waits: api::Waits,
     transfers: tree::Transfers,
     shells: Arc<Semaphore>,
@@ -243,7 +242,7 @@ fn main() -> anyhow::Result<()> {
 fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 10..=14),
+        matches!(version, 0 | 10..=15),
         "Incompatible registry schema. Start tingd with a fresh data directory."
     );
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -351,7 +350,6 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         admin: hash(&token),
         live: Default::default(),
         live_connections: Default::default(),
-        services: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
@@ -432,7 +430,6 @@ fn http_router(app: App, max_request_bytes: usize) -> Router {
                 .delete(tree::file),
         )
         .route("/v1/live", axum::routing::get(live::upgrade))
-        .route("/v1/service", axum::routing::get(services::socket::upgrade))
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .with_state(app)

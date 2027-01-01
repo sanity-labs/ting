@@ -10,6 +10,7 @@ pub(super) enum Effect {
     Send {
         mid: String,
         once: Option<String>,
+        data: Option<String>,
         direct: Set<String>,
         owners: Map<String, String>,
         resources: Set<String>,
@@ -348,6 +349,7 @@ impl Tree {
                 Effect::Send {
                     mid,
                     once,
+                    data,
                     direct,
                     owners,
                     resources,
@@ -365,6 +367,9 @@ impl Tree {
                          VALUES(?,'message',?,?,?,?,?,?)"
                     )?.execute(params![mid, self.actor, at, thread, reply, tldr, resources.first()])?;
                     let seq = tx.last_insert_rowid();
+                    if let Some(data) = data {
+                        tx.execute("INSERT INTO message_data VALUES(?,?)", params![seq, data])?;
+                    }
                     for actor in direct {
                         // A joined member is reachable at once and the message waits
                         // in its feed. Non-members, including actors who left,

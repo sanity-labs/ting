@@ -27,7 +27,7 @@ pub struct Options {
     /// Ting slug or ID (repeatable), * or subscribed
     #[arg(long)]
     ting: Vec<String>,
-    /// Addressable IAM (repeatable) or *
+    /// Addressable IAM or actor slug (repeatable) or *
     #[arg(long)]
     users: Vec<String>,
     /// Allowed action, resource.read, resource.write, message.send, identity.close or *
