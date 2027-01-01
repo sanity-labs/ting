@@ -1085,6 +1085,41 @@ impl Client {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_for_services(
+        base: &str,
+        identity: &str,
+        session: &str,
+        cfg: retry::OneShotConfig,
+    ) -> Self {
+        let mut c = Self {
+            http: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(2))
+                .build(),
+            keys: None,
+            manual: false,
+            base: base.to_owned(),
+            token: "test-secret-token".to_owned(),
+            identity: identity.to_owned(),
+            session: session.to_owned(),
+            harness: String::new(),
+            external: String::new(),
+            source: "test".to_owned(),
+            lease: String::new(),
+            names: false,
+            quiet: true,
+            warnings: Default::default(),
+            pending_warnings: Default::default(),
+            page: vec![],
+            one_shot: None,
+        };
+        c.enable_one_shot(Arc::new(Mutex::new(retry::OneShotBudget::with_cancel(
+            cfg,
+            Arc::new(AtomicBool::new(false)),
+        ))));
+        c
+    }
 }
 
 /// Which identity selectors and harness variables this process can see.

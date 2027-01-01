@@ -9,6 +9,7 @@ mod resources;
 mod restricted;
 mod retry;
 mod self_update;
+mod services;
 mod tui;
 mod update_notice;
 
@@ -588,6 +589,19 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         }
         Cmd::Resource(action) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
+        }
+        Cmd::Commands { name, ting } => {
+            return services::commands(&client, name.as_deref(), ting.as_deref(), cli.json);
+        }
+        Cmd::Run {
+            reference,
+            args,
+            request_id,
+        } => {
+            return services::run(&client, &reference, &args, request_id.as_deref(), cli.json);
+        }
+        Cmd::Lookup { ting, service, key } => {
+            return services::lookup(&client, &ting, &service, &key, cli.json);
         }
         Cmd::Skill { .. } => unreachable!(),
         Cmd::Mcp { queries: true } => {
