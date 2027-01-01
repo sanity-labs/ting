@@ -40,6 +40,7 @@ blake3 = "1"
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+rig-agent = { version = "=0.48.0", default-features = false }
 rig-core = { version = "=0.48.0", default-features = false, features = ["rustls", "reqwest"] }
 rig-reqwest = { version = "=0.48.0", default-features = false }
 fs2 = "0.4"

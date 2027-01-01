@@ -50,7 +50,7 @@ def tool_request(index):
 
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
-                      context_length=None, prompt_tokens=None):
+                      context_length=None, prompt_tokens=None, tool_batches=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -87,6 +87,8 @@ class AutomationModels:
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
+                        if tool_batches:
+                            calls = tool_batches[n]
                         if scripts:
                             calls[0]["function"]["arguments"] = json.dumps(
                                 {"script": scripts[n]}
@@ -237,6 +239,53 @@ END""")
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
         self.shell(f"echo changed >{DIR}/prompts/editor.md")
         self.assertFalse(self.automation("show", name="edit")["enabled"])
+
+    def test_mission_tool_feedback(self):
+        def call(i, raw):
+            item = tool_request(i)
+            item["function"]["arguments"] = raw
+            return item
+
+        unknown = tool_request(1)
+        unknown["function"]["name"] = "external"
+        batches = [
+            [tool_request(0)],
+            [unknown],
+            [
+                call(2, '{"script":42}'),
+                call(3, '{"script":"echo broken >> /article",'),
+                call(4, '{"script":"echo extra >> /article","extra":true}'),
+                call(5, '{"script":"   "}'),
+                call(6, '{"script":"echo rollback >> /article; false"}'),
+                tool_request(7),
+            ],
+            [tool_request(8)],
+        ]
+        requests, _, resume = self.model_fixture(
+            batches=len(batches), tool_batches=batches
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run["details"])[:500])
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        self.assertEqual(len(requests), 6)
+        # Same mission and full history, one correlated result for each call.
+        results = [m for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results],
+                         [f"tool-{n}" for n in range(9)])
+        for n, expected in enumerate(
+            ["external", "script", "JSON object", "extra", "nonblank", "exit_code"], 1
+        ):
+            self.assertIn(expected, results[n]["content"])
+        items = run["operations"]["items"]
+        receipts = [i["detail"] for i in items if i["kind"] == "tool"]
+        self.assertEqual([r["output"]["is_error"] for r in receipts],
+                         [False] + [True] * 6 + [False, False])
+        self.assertTrue(all(not r["committed"] for r in receipts[1:7]))
+        self.assertEqual(items[-1]["detail"]["tools"], 9)
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\nedit-7\nedit-8\n")
 
     def test_mission_interrupted_inference(self):
         requests, ready, resume = self.model_fixture()

@@ -14,6 +14,6 @@ def update(event):
 
 Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
 
-The call commits prior work. Each successful `exec` commits separately. Context can compact over many turns. Python resumes with a fresh snapshot. Check for changes.
+The call commits prior work. Each successful `exec` commits separately. A failed tool returns an error to the same custodian, which decides whether to try again. Context can compact over many turns. Python resumes with a fresh snapshot. Check for changes.
 
 Final reports prefixed `PARTIAL:` or `BLOCKED:` give status `partial` or `blocked`, otherwise `completed`. Verify coverage independently. Save lasting knowledge in ting files. Later missions start fresh. See `ting skill automation-runs` for receipts.

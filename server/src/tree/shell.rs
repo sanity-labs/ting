@@ -236,13 +236,11 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         .build()
 }
 
-pub(super) fn run(tree: Tree, req: &Call) -> Result {
-    let script = req.body["script"]
-        .as_str()
-        .ok_or_else(|| invalid("Expected script"))?;
+// Interactive exec and custodian tools share one sandbox, validation and
+// command result. The caller owns publication and any associated receipt.
+pub(super) fn execute(fs: &Fs, script: &str) -> Result {
     check_text(script, 128 * 1024, "Script")?;
-    let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut bash = interpreter(&fs);
+    let mut bash = interpreter(fs);
     // Live output would turn a single redirect into repeated append_file
     // calls, each staging the entire growing file.
     let r = tokio::runtime::Handle::current()
@@ -267,12 +265,22 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
     {
         stderr = format!("{reason} No changes committed.\n");
     }
-    let mut tree = fs.0.lock().map_err(|_| unavailable())?;
+    let tree = fs.0.lock().map_err(|_| unavailable())?;
     for warning in tree.warnings.borrow().iter() {
         stderr.push_str(&format!("Warning: {warning}\n"));
     }
-    let mut out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
-    if r.exit_code != 0 {
+    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    Ok(out)
+}
+
+pub(super) fn run(tree: Tree, req: &Call) -> Result {
+    let script = req.body["script"]
+        .as_str()
+        .ok_or_else(|| invalid("Expected script"))?;
+    let fs = Fs(Arc::new(Mutex::new(tree)));
+    let mut out = execute(&fs, script)?;
+    let mut tree = fs.0.lock().map_err(|_| unavailable())?;
+    if out["exit_code"] != 0 {
         if !tree.actions.is_empty() || tree.staged.keys().any(|p| !virtual_path(p)) {
             out["committed"] = json!(false);
         }
