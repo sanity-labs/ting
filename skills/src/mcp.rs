@@ -20,12 +20,22 @@ enum State {
 }
 
 type Handler<'a> = &'a dyn Fn(Value) -> Result<Value, String>;
+/// Optional, handshake-only extensions implemented by the client binary.
+pub trait Extension {
+    fn requires_handshake(&self, client_info: &Value) -> bool;
+    fn initialize(&mut self, params: &Value, result: &mut Value);
+    fn initialized(&mut self);
+    fn tool(&self) -> Option<Value>;
+    fn request(&mut self, method: &str, params: &Value) -> Option<Result<Value, String>>;
+}
+
 impl State {
     fn handle(
         &mut self,
         audience: Audience,
         request: Value,
         handler: Option<Handler<'_>>,
+        extension: &mut Option<&mut dyn Extension>,
     ) -> Option<Value> {
         let method = request["method"].as_str();
         let id = &request["id"];
@@ -36,6 +46,9 @@ impl State {
         if request.get("id").is_none() {
             if method == Some("notifications/initialized") && matches!(self, Self::Initializing) {
                 *self = Self::Ready;
+                if let Some(ext) = extension {
+                    ext.initialized();
+                }
             }
             return None;
         }
@@ -51,9 +64,18 @@ impl State {
         let version = meta.get("io.modelcontextprotocol/protocolVersion");
         let modern = version.is_some();
         if let Some(requested) = version {
-            if requested != MODERN {
+            // Unsolicited channel notifications need a persistent handshake.
+            // Clients probing discovery first can negotiate an older version.
+            let supported = if extension.as_ref().is_some_and(|ext| {
+                ext.requires_handshake(&meta["io.modelcontextprotocol/clientInfo"])
+            }) {
+                &VERSIONS[1..]
+            } else {
+                VERSIONS
+            };
+            if !supported.contains(&MODERN) || requested != MODERN {
                 let mut reply = error(id, -32022, "Unsupported protocol version");
-                reply["error"]["data"] = json!({"requested":requested,"supported":VERSIONS});
+                reply["error"]["data"] = json!({"requested":requested,"supported":supported});
                 return Some(reply);
             }
             if !meta["io.modelcontextprotocol/clientCapabilities"].is_object() {
@@ -65,6 +87,19 @@ impl State {
         let mut capabilities = json!({"resources":{}});
         if handler.is_some() {
             capabilities["tools"] = json!({});
+        }
+        let mut tool = None;
+        if !modern
+            && matches!(self, Self::Ready)
+            && let Some(ext) = extension
+        {
+            if let Some(result) = ext.request(method, params) {
+                return Some(match result {
+                    Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                    Err(message) => error(id, -32602, &message),
+                });
+            }
+            tool = ext.tool();
         }
         let mut result = match method {
             "server/discover" if modern => json!({
@@ -84,17 +119,29 @@ impl State {
                     LEGACY
                 };
                 *self = Self::Initializing;
-                json!({"protocolVersion":version, "capabilities":capabilities,
-                    "instructions":audience.intro(), "serverInfo":info()})
+                let mut result = json!({"protocolVersion":version, "capabilities":capabilities,
+                    "instructions":audience.intro(), "serverInfo":info()});
+                if let Some(ext) = extension {
+                    ext.initialize(params, &mut result);
+                }
+                result
             }
             "initialize" => return Some(error(id, -32600, "Already initialized")),
             _ if !modern && !matches!(self, Self::Ready) => {
                 return Some(error(id, -32600, "Initialize first"));
             }
-            "tools/list" if handler.is_some() => json!({"tools":[{
-                "name":"ting_query","description":"Read a Ting view. See ting://skills/live for query objects. Feed reads may ingest deliveries.",
-                "inputSchema":{"type":"object","properties":{"query":{"type":"object","required":["type"]}},"required":["query"],"additionalProperties":false}
-            }]}),
+            "tools/list" if handler.is_some() || tool.is_some() => {
+                let mut tools = Vec::new();
+                if handler.is_some() {
+                    tools.push(json!({
+                        "name":"ting_query",
+                        "description":"Read a Ting view. See ting://skills/live for query objects. Feed reads may ingest deliveries.",
+                        "inputSchema":{"type":"object","properties":{"query":{"type":"object","required":["type"]}},"required":["query"],"additionalProperties":false}
+                    }));
+                }
+                tools.extend(tool);
+                json!({"tools":tools})
+            }
             "tools/call" if handler.is_some() => {
                 if params["name"] != "ting_query" || !params["arguments"]["query"].is_object() {
                     return Some(error(id, -32602, "Expected ting_query with a query object"));
@@ -152,8 +199,21 @@ pub fn serve(audience: Audience) -> io::Result<()> {
 }
 
 pub fn serve_queries(audience: Audience, handler: Option<Handler<'_>>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    serve_extended(audience, handler, None)
+}
+
+pub fn write_message(value: &Value) -> io::Result<()> {
     let mut output = io::stdout().lock();
+    writeln!(output, "{value}")?;
+    output.flush()
+}
+
+pub fn serve_extended(
+    audience: Audience,
+    handler: Option<Handler<'_>>,
+    mut extension: Option<&mut dyn Extension>,
+) -> io::Result<()> {
+    let mut input = io::stdin().lock();
     let mut state = State::default();
     let mut line = Vec::new();
     loop {
@@ -172,12 +232,11 @@ pub fn serve_queries(audience: Audience, handler: Option<Handler<'_>>) -> io::Re
             ));
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => state.handle(audience, request, handler),
+            Ok(request) => state.handle(audience, request, handler, &mut extension),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(value) = response {
-            writeln!(output, "{value}")?;
-            output.flush()?;
+            write_message(&value)?;
         }
     }
 }

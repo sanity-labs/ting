@@ -125,7 +125,76 @@ tingd skill admin
 
 The client lists agent workflows. The daemon lists setup, API and delegation. Both embed [the same Markdown files](skills/topics), so any exact topic works with either binary. Add `--json` after `skill` or a topic for structured output.
 
-For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `ting mcp` or `tingd mcp` over stdio. These commands serve documentation. Use `ting mcp --queries` to opt in to the authenticated `ting_query` tool. See [how to add a guide](skills/README.md).
+For the daemon's installed guides, use `GET /v1/skills` and `GET /v1/skills/{topic}` with a user or restricted bearer token. For local MCP resources, launch `ting mcp` or `tingd mcp` over stdio. Both commands serve documentation. Use `ting mcp --queries` to opt in to the authenticated `ting_query` tool. See [how to add a guide](skills/README.md).
+
+### MCP channels
+
+With `TING_TOKEN` set, the same `ting mcp` command offers experimental Spinor
+and Claude channels during MCP initialization. Discovery alone never creates
+an actor or claims a feed. Without credentials, plain `ting mcp` serves the
+offline guides. `tingd mcp` continues to serve daemon guides only.
+
+Put `ting` on `PATH` and set `TING_TOKEN` in the environment that launches
+the server. Set `TING_URL` if the daemon uses a different address from the
+default `http://127.0.0.1:7744`. Keep tokens out of project configuration.
+The channel runs the connector for you. Use `ting status` in the session
+to check the connection and `ting join SLUG` to join a project.
+
+#### Spinor
+
+Add this to the owner's Spinor configuration (normally
+`~/.config/spinor/config.toml`). With `host = "main"`, the command and
+credentials must be available on the session's main execution host,
+including in the non-interactive delegate environment when using SSH.
+
+```toml
+[mcp_servers.ting]
+transport = "stdio"
+host = "main"
+command = "ting"
+args = ["mcp"]
+```
+
+Spinor binds the session after recovery. Ting creates or reuses the session
+identity, shares keys with Bash and keeps existing joins. A quiet first
+connection supplies a passive catalog without starting a model turn.
+Quick resumes and quiet restarts stay silent. Unread work uses the native
+`ting connect` brief, including the daemon's timing, grouping and backlog
+priorities. Delivery advances after Spinor durably accepts the brief.
+
+#### Claude Code
+
+Add the `ting` entry to `.mcp.json` in the project root.
+
+```json
+{
+  "mcpServers": {
+    "ting": {
+      "type": "stdio",
+      "command": "ting",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Start Claude Code from the project directory with the channel enabled
+for this session. The name after `server:` must match the entry above.
+
+```sh
+claude --dangerously-load-development-channels server:ting
+```
+
+Claude Code requires this flag for [custom channels during the preview](https://code.claude.com/docs/en/channels-reference).
+It bypasses the channel allowlist for this entry. Only approve a server
+you trust to send messages directly into the session. Your organization
+must also [allow channels](https://code.claude.com/docs/en/channels#enterprise-controls).
+
+Claude Code supplies `CLAUDE_CODE_SESSION_ID`. Ting sends a registration
+challenge first. The agent confirms the challenge
+and each brief with `ting_channel_ack` using the notification's `event_id`
+attribute. If Claude drops the challenge, Ting leaves the feed alone. If a
+brief goes unconfirmed, the cursor stays put.
 
 ## Install and update
 
@@ -238,7 +307,10 @@ ting create --title "Release review" --welcome "Read /runbook.md before publishi
 ting list
 ```
 
-Substitute the returned IDs for the examples below. Run a connector as a background task in each harness conversation. It stays running until stopped.
+Substitute the returned IDs for the examples below. With an [MCP channel](#mcp-channels),
+run `ting join t-12345` in each conversation and set the names with
+`ting iam --name Luca` and `ting iam --name Bea` respectively. Otherwise,
+run a connector as a background task in each harness conversation.
 
 ```sh
 # First conversation
@@ -357,7 +429,10 @@ One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard cr
 
 ## Delivery and catch-up
 
-| Environment | Automatic route |
+[MCP channels](#mcp-channels) deliver briefs over stdio. If you run
+`ting connect` yourself, it selects a route from the environment.
+
+| Environment | Manual connector's delivery route |
 | --- | --- |
 | `CLAUDE_CODE_SESSION_ID` | Local Claude Code messaging socket. Requires messaging enabled and socket access. |
 | `CODEX_THREAD_ID` | `codex queue` targeting the current thread. The shell must be able to reach the Ting server. The default Codex sandbox can block even loopback HTTP. |
@@ -365,7 +440,7 @@ One IAM owns one live connector. Stop it with Ctrl-C or SIGTERM. After a hard cr
 | `SPINOR_SESSION_ID` | Run `ting connect` in a local background Bash command. Ting sends summaries to the orchestrator over `SPINOR_MESSAGING_SOCKET` and waits for a receipt. Remote commands can use `--deliver stdout`. |
 | Manual identity or `--deliver stdout` | One JSON object per event with its feed ordinal. Startup status goes to stderr. |
 
-Native connectors send one [connection brief](design/connection-brief.md) on every reconnect, even with no backlog. Set ting pointers with `ting update t-12345 --welcome "Read /runbook.md."` (256 characters, empty clears). The brief combines them with assignments, recent handoffs and pending activity. Private OpenCode waits for work before printing its brief.
+The native `ting connect` routes send one [connection brief](design/connection-brief.md) on every reconnect, even with no backlog. Set ting pointers with `ting update t-12345 --welcome "Read /runbook.md."` (256 characters, empty clears). The brief combines them with assignments, recent handoffs and pending activity. Private OpenCode waits for work before printing its brief.
 
 The daemon [batches live activity](design/message-delivery.md#two-overlapping-minutes) for up to one minute. Explicit addresses, posts on owned or assigned resources and changes of responsibility accelerate delivery. A minute of cooldown after each confirmed feed notice can overlap that wait. Raw consumers remain immediate.
 

@@ -1,7 +1,7 @@
 //! One built-in catalog for local help, HTTP and MCP. No runtime file access.
 pub mod automation;
 mod mcp;
-pub use mcp::{serve, serve_queries};
+pub use mcp::{Extension, serve, serve_extended, serve_queries, write_message};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 

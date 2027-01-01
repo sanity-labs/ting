@@ -3942,6 +3942,136 @@ else:
                 self.assertIn("Claude test", notice["message"]["content"])
                 self.assertNotIn("only-local", str(notice))
 
+    def mcp(self, name, session, queries=False):
+        env = dict(self.env, SPINOR_SESSION_ID=session, CLAUDE_CODE_SESSION_ID="nested")
+        p = subprocess.Popen([BIN / "ting", "mcp", *(["--queries"] if queries else [])],
+                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, bufsize=0)
+        self.addCleanup(stop, p)
+        def request(method, params, id=1):
+            frame = dict(jsonrpc="2.0", method=method, params=params)
+            if id is not None:
+                frame["id"] = id
+            p.stdin.write((json.dumps(frame) + "\n").encode())
+            if id is not None:
+                return json.loads(line(p.stdout))
+
+        probe = request("server/discover", {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": name},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }})
+        if name == "claude-code":
+            self.assertEqual(probe["error"]["code"], -32022)
+            self.assertIn("2025-11-25", probe["error"]["data"]["supported"])
+            self.assertNotIn("2026-07-28", probe["error"]["data"]["supported"])
+        else:
+            self.assertIn("2026-07-28", probe["result"]["supportedVersions"])
+        init = request("initialize", dict(protocolVersion="2025-11-25", clientInfo={"name": name}))
+        self.assertEqual(init["result"]["capabilities"]["experimental"],
+                         {"spinor/channel": {"version": 1}, "claude/channel": {}})
+        request("notifications/initialized", {}, None)
+        return p, request
+
+    def test_mcp_spinor(self):
+        self.call("join", self.ting_id, actor="a")
+        session = "s-test"
+        env = {"SPINOR_SESSION_ID": session}
+        p, req = self.mcp("spinor-mcp-client", session, True)
+
+        self.assertIn("result", req("resources/list", {}))
+        start = dict(session_id=session, age_ms=0, reason="new")
+        self.assertEqual(req("spinor/channel/start", start)["result"], {})
+        welcome = json.loads(line(p.stdout))
+        self.assertEqual(welcome["method"], "notifications/spinor/channel")
+        intro = welcome["params"]
+        self.assertFalse(intro["wake"])
+        self.assertIn("Available", intro["content"])
+        self.assertIn(self.ting_id, intro["content"])
+        actor = self.call("iam", env=env)["actor_id"]
+        self.assertIn(actor, intro["content"])
+        self.assertIn("result", req("resources/read", {"uri": "ting://skills/send"}))
+        self.assertIn("error", req("spinor/channel/start", start))
+        self.assertIn("error", req("spinor/channel/ack", dict(event_id="wrong")))
+        self.assertEqual(req("spinor/channel/ack", dict(event_id=intro["event_id"]))["result"], {})
+        self.call("join", self.ting_id, env=env)
+        joined = json.loads(line(p.stdout))["params"]
+        self.assertIn("Ting joined", joined["content"])
+        self.assertIn("result", req("spinor/channel/ack", dict(event_id=joined["event_id"])))
+        result = req("tools/call", {"name": "ting_query", "arguments": {"query": {
+            "type": "resources", "ting": self.ting_id, "path": "/*", "kind": "file", "owner": "me"}}})
+        self.assertIn("structuredContent", result["result"])
+        self.send(actor, "first", data="unsummarized body")
+        event = json.loads(line(p.stdout))["params"]
+        self.assertTrue(event["wake"])
+        self.assertIn("first", event["content"])
+        self.assertNotIn("unsummarized body", event["content"])
+        self.assertEqual(json.loads(line(p.stdout))["params"], event)
+        self.wait_for_cursor(actor, 0)
+        self.assertIn("result", req("spinor/channel/ack", dict(event_id=event["event_id"])))
+        self.wait_for_cursor(actor, 1)
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=4), 0)
+        self.assertFalse(self.call("status", env=env)["connected"])
+        self.send(actor, "second")
+        self.send(actor, "third")
+        p, req = self.mcp("spinor-mcp-client", session)
+        self.assertIn("result", req("spinor/channel/start", dict(start, reason="restart")))
+        event = json.loads(line(p.stdout))["params"]
+        self.assertTrue(event["wake"])
+        self.assertIn("Catch-up", event["content"])
+        self.assertIn("second", event["content"])
+        self.assertIn("third", event["content"])
+        self.assertIn("result", req("spinor/channel/ack", dict(event_id=event["event_id"])))
+        self.wait_for_cursor(actor, 3)
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=4), 0)
+        p, req = self.mcp("spinor-mcp-client", session)
+        self.assertIn("result", req("spinor/channel/start", dict(start, reason="restart")))
+        self.assertFalse(select.select([p.stdout], [], [], 0.4)[0])
+        self.assertEqual(self.call("iam", env=env)["actor_id"], actor)
+        p.stdin.close()
+        p.wait(timeout=4)
+
+    def test_mcp_restricted_resume_and_competing_lease(self):
+        self.env["TING_TOKEN"] = self.restrict(
+            identity="team:agent", name="Luca", description="Monitor", tings=[self.ting_id]
+        )
+        p, req = self.mcp("spinor-mcp-client", "s-one")
+        start = dict(session_id="s-one", age_ms=86400000, idle_before_open_ms=43200000, reason="resume")
+        self.assertIn("result", req("spinor/channel/start", start))
+        welcome = json.loads(line(p.stdout))["params"]
+        self.assertIn("Luca", welcome["content"])
+        actor = self.call("iam", env={"SPINOR_SESSION_ID": "s-one"})["actor_id"]
+        self.assertIn(actor, welcome["content"])
+        self.assertIn("result", req("spinor/channel/ack", dict(event_id=welcome["event_id"])))
+        other, request = self.mcp("spinor-mcp-client", "s-two")
+        self.assertIn("result", request("spinor/channel/start", dict(start, session_id="s-two")))
+        self.assertFalse(select.select([other.stdout], [], [], 0.4)[0])
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=4), 0)
+        replacement = json.loads(line(other.stdout))["params"]
+        self.assertIn(actor, replacement["content"])
+        other.stdin.close()
+        self.assertEqual(other.wait(timeout=4), 0)
+
+    def test_mcp_claude(self):
+        p, req = self.mcp("claude-code", "s-test")
+        challenge = json.loads(line(p.stdout))
+        self.assertEqual(challenge["method"], "notifications/claude/channel")
+        self.assertIn("ting_channel_ack", str(req("tools/list", {})))
+        self.assertIn("error", req("tools/call", dict(name="ting_channel_ack", arguments={"event_id": "wrong"})))
+        self.assertFalse(Path(self.env["TING_CONFIG_DIR"]).exists())
+        def ack(notification):
+            event_id = notification["params"]["meta"]["event_id"]
+            self.assertIn("result", req("tools/call", dict(name="ting_channel_ack", arguments={"event_id": event_id})))
+        ack(challenge)
+        welcome = json.loads(line(p.stdout))
+        self.assertIn("Ting connected", welcome["params"]["content"])
+        ack(welcome)
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=4), 0)
+
     def test_spinor_delivery(self):
         self.connect("a", self.ting_id)
         env = {

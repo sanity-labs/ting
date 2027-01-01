@@ -161,6 +161,24 @@ impl Client {
     pub fn endpoint_only(cli: &Cli) -> Result<Self> {
         Self::build(cli, false, false, true)
     }
+    pub fn channel(cli: &Cli, harness: &str, session: &str) -> Result<Self> {
+        ensure!(
+            cli.identity.is_none()
+                && cli.session.is_none()
+                && cli.harness.as_deref().is_none_or(|h| h == harness),
+            "Conflicting MCP identity selectors"
+        );
+        header(session)?;
+        let mut client = Self::endpoint_only(cli)?;
+        client.harness = harness.into();
+        client.external = session.into();
+        client.identity = restricted::identity_hint(&client.token)
+            .filter(|grant| grant != "*")
+            .unwrap_or_else(|| format!("{harness}:{session}"));
+        header(&client.identity)?;
+        client.provision_keys()?;
+        Ok(client)
+    }
     pub fn new(cli: &Cli, admin: bool, identity: bool) -> Result<Self> {
         Self::build(cli, admin, identity, false)
     }

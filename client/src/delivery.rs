@@ -6,6 +6,7 @@ use std::{
     io::Write,
     process::{Command, Stdio},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -529,6 +530,7 @@ struct WorkerReq {
 /// agent for every connector request so ureq can never resend a signed request
 /// with a reused RFC 9421 nonce on a recycled keep-alive socket.
 struct TransportWorker {
+    stop: Arc<AtomicBool>,
     tx: Option<mpsc::Sender<WorkerReq>>,
     handle: Option<thread::JoinHandle<()>>,
     granularity: Duration,
@@ -540,12 +542,13 @@ enum CallOutcome {
 }
 
 impl TransportWorker {
-    fn new(client: &Client, granularity: Duration) -> Self {
+    fn new(client: &Client, granularity: Duration, stop: Arc<AtomicBool>) -> Self {
+        let cancelled = stop.clone();
         let mut unpooled = client.duplicate_unpooled();
         let (tx, rx) = mpsc::channel::<WorkerReq>();
         let handle = thread::spawn(move || {
             while let Ok(req) = rx.recv() {
-                if STOP.load(Ordering::SeqCst) {
+                if cancelled.load(Ordering::SeqCst) {
                     continue;
                 }
                 unpooled.lease = req.lease;
@@ -560,6 +563,7 @@ impl TransportWorker {
             }
         });
         Self {
+            stop,
             tx: Some(tx),
             handle: Some(handle),
             granularity,
@@ -574,7 +578,7 @@ impl TransportWorker {
         body: Option<String>,
         timeout: Duration,
     ) -> CallOutcome {
-        if STOP.load(Ordering::SeqCst) {
+        if self.stop.load(Ordering::SeqCst) {
             return CallOutcome::Stopped;
         }
         let Some(tx) = &self.tx else {
@@ -595,7 +599,7 @@ impl TransportWorker {
             return CallOutcome::Stopped;
         }
         loop {
-            if STOP.load(Ordering::SeqCst) {
+            if self.stop.load(Ordering::SeqCst) {
                 return CallOutcome::Stopped;
             }
             match reply_rx.recv_timeout(self.granularity) {
@@ -617,12 +621,12 @@ impl TransportWorker {
 
 /// Sleep up to `duration`, waking at `granularity` intervals to check STOP.
 /// Returns `true` if STOP was observed. Uses elapsed math to avoid `Instant` overflow.
-fn sleep_interruptible(duration: Duration, granularity: Duration) -> bool {
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration, granularity: Duration) -> bool {
     if duration.is_zero() {
-        return STOP.load(Ordering::SeqCst);
+        return stop.load(Ordering::SeqCst);
     }
     let start = Instant::now();
-    while !STOP.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         let elapsed = start.elapsed();
         if elapsed >= duration {
             return false;
@@ -991,7 +995,13 @@ enum StepResult<T> {
     Fatal(anyhow::Error),
 }
 
+pub trait Handoff {
+    fn deliver(&mut self, client: &Client, page: &Value, first: bool) -> Result<()>;
+    fn notice(&self, page: &Value);
+}
+
 struct Connector {
+    channel: Option<Box<dyn Handoff>>,
     client: Client,
     worker: TransportWorker,
     config: RetryConfig,
@@ -1030,7 +1040,7 @@ impl Connector {
     }
 
     fn emit_notice(&self, action: OutageAction) {
-        if STOP.load(Ordering::SeqCst) {
+        if self.worker.stop.load(Ordering::SeqCst) {
             return;
         }
         let Some(text) = action.notice_text() else {
@@ -1044,6 +1054,10 @@ impl Connector {
                 "id": format!("msg_ting_{}", key()),
                 "text": text,
             });
+            if let Some(channel) = &self.channel {
+                channel.notice(&page);
+                return;
+            }
             deliver_outage_notice(
                 &self.client,
                 &self.route,
@@ -1094,7 +1108,11 @@ impl Connector {
         let delay = self
             .outage
             .next_delay_random(now, err.retry_after(), self.renew_due_in());
-        Ok(sleep_interruptible(delay, self.config.sleep_granularity))
+        Ok(sleep_interruptible(
+            &self.worker.stop,
+            delay,
+            self.config.sleep_granularity,
+        ))
     }
 
     fn invalidate_lease(&mut self, attempt_started: Duration) -> bool {
@@ -1113,7 +1131,7 @@ impl Connector {
             let action = self.outage.on_failure(attempt_started, now, false);
             self.emit_notice(action);
             let delay = self.outage.next_delay_random(now, None, None);
-            return sleep_interruptible(delay, self.config.sleep_granularity);
+            return sleep_interruptible(&self.worker.stop, delay, self.config.sleep_granularity);
         }
         self.stale_flap_armed = true;
         false
@@ -1132,7 +1150,7 @@ impl Connector {
         renew_first: bool,
     ) -> StepResult<std::result::Result<Value, ExchangeError>> {
         loop {
-            if STOP.load(Ordering::SeqCst) {
+            if self.worker.stop.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
             if renew_first {
@@ -1218,7 +1236,7 @@ impl Connector {
             "connect"
         };
         loop {
-            if STOP.load(Ordering::SeqCst) {
+            if self.worker.stop.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
             let body = if !self.started {
@@ -1261,6 +1279,10 @@ impl Connector {
                     self.lease_live = true;
                     self.last_renewed = Instant::now();
                     if !self.started {
+                        if self.channel.is_some() {
+                            self.started = true;
+                            return StepResult::Ok(());
+                        }
                         if self.structured {
                             eprintln!("{state}");
                         } else {
@@ -1274,6 +1296,22 @@ impl Connector {
                         self.started = true;
                     }
                     return StepResult::Ok(());
+                }
+                // A replacement process can arrive before the old lease
+                // expires. Leave any live connector in control until release.
+                Err(ExchangeError::Http(h))
+                    if self.channel.is_some()
+                        && h.code == 409
+                        && h.recognized
+                        && h.msg.starts_with("Already connected") =>
+                {
+                    if sleep_interruptible(
+                        &self.worker.stop,
+                        Duration::from_secs(3),
+                        self.config.sleep_granularity,
+                    ) {
+                        return StepResult::Stopped;
+                    }
                 }
                 Err(e) if !self.started && self.has_replacement => {
                     if e.is_proven_pre_send_transient() {
@@ -1343,11 +1381,12 @@ impl Connector {
     fn deliver_native_with_retry(&mut self, page: &Value) -> StepResult<()> {
         let mut delay_tenths = 0u64;
         loop {
-            if STOP.load(Ordering::SeqCst) {
+            if self.worker.stop.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
             if delay_tenths > 0 {
                 if sleep_interruptible(
+                    &self.worker.stop,
                     Duration::from_millis(delay_tenths * 100),
                     self.config.sleep_granularity,
                 ) {
@@ -1359,7 +1398,11 @@ impl Connector {
                     other => return other,
                 }
             }
-            match deliver_native(&self.client, &self.route, page, self.once) {
+            let result = match &mut self.channel {
+                Some(channel) => channel.deliver(&self.client, page, !self.native_oriented),
+                None => deliver_native(&self.client, &self.route, page, self.once),
+            };
+            match result {
                 Ok(()) => return StepResult::Ok(()),
                 Err(e)
                     if e.downcast_ref::<io::Error>().is_some_and(|err| {
@@ -1601,7 +1644,7 @@ impl Connector {
 
         let mut flushed_new = false;
         for event in &page.rows {
-            if STOP.load(Ordering::SeqCst) {
+            if self.worker.stop.load(Ordering::SeqCst) {
                 return StepResult::Stopped;
             }
             let ord = event["ordinal"].as_i64().unwrap();
@@ -1655,7 +1698,7 @@ impl Connector {
 
     fn run(mut self) -> Result<()> {
         let result = loop {
-            if STOP.load(Ordering::SeqCst) {
+            if self.worker.stop.load(Ordering::SeqCst) {
                 break Ok(());
             }
             if !self.lease_live {
@@ -1684,8 +1727,8 @@ impl Connector {
 
         let pending_ack = self.current_cleanup_ack();
         let cleanup_ok = result.is_ok();
-        let stopped = STOP.load(Ordering::SeqCst);
-        if cleanup_ok {
+        let stopped = self.worker.stop.load(Ordering::SeqCst);
+        if cleanup_ok || self.channel.is_some() {
             cleanup(
                 &self.client,
                 self.lease_live,
@@ -1706,7 +1749,7 @@ impl Connector {
 pub fn connect(
     client: Client,
     tings: Vec<String>,
-    mut body: Value,
+    body: Value,
     deliver: String,
     bodies: bool,
     structured: bool,
@@ -1728,7 +1771,66 @@ pub fn connect(
         !bodies || route == "stdout",
         "--bodies applies to --deliver stdout only. Native deliveries stay summary-only. Read a body with ting read REF or ting feed show N"
     );
-    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    ctrlc::set_handler(move || {
+        stop.store(true, Ordering::SeqCst);
+        STOP.store(true, Ordering::SeqCst)
+    })?;
+    run_connector(
+        client,
+        ConnectorOptions {
+            tings,
+            body,
+            route,
+            bodies,
+            structured,
+            cancel,
+            channel: None,
+        },
+    )
+}
+
+struct ConnectorOptions {
+    tings: Vec<String>,
+    body: Value,
+    route: String,
+    bodies: bool,
+    structured: bool,
+    cancel: Arc<AtomicBool>,
+    channel: Option<Box<dyn Handoff>>,
+}
+
+pub fn connect_channel(
+    client: Client,
+    cancel: Arc<AtomicBool>,
+    channel: Box<dyn Handoff>,
+) -> Result<()> {
+    let route = client.harness.clone();
+    run_connector(
+        client,
+        ConnectorOptions {
+            tings: Vec::new(),
+            body: json!({}),
+            route,
+            bodies: false,
+            structured: false,
+            cancel,
+            channel: Some(channel),
+        },
+    )
+}
+
+fn run_connector(client: Client, options: ConnectorOptions) -> Result<()> {
+    let ConnectorOptions {
+        tings,
+        mut body,
+        route,
+        bodies,
+        structured,
+        cancel,
+        channel,
+    } = options;
     let native = route != "stdout";
     let once = route == "opencode" && private_opencode(&client.external)?;
     let instance = key();
@@ -1740,8 +1842,9 @@ pub fn connect(
     }
 
     let config = RetryConfig::for_connector();
-    let worker = TransportWorker::new(&client, config.sleep_granularity);
+    let worker = TransportWorker::new(&client, config.sleep_granularity, cancel);
     let connector = Connector {
+        channel,
         client,
         worker,
         config,
