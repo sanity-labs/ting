@@ -6,6 +6,8 @@ use rig_core::{
     error::ProviderError,
 };
 
+pub(crate) const QUICK_RETRIES: u32 = 3;
+
 pub(crate) type Reply<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug)]
@@ -24,7 +26,7 @@ impl From<Error> for Failure {
 // its worker, even for short waits, and rechecks authority on admission.
 pub(crate) fn classify(e: ProviderError, retries: u32) -> Failure {
     let class = e.failure_class();
-    let policy = RetryPolicy::new(3);
+    let policy = RetryPolicy::new(QUICK_RETRIES);
     let delay = policy.allows(class).then(|| {
         let (policy, index) = if retries < policy.retries {
             (policy, retries)

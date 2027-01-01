@@ -98,7 +98,18 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn send(
+pub(in crate::tree) fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| unavailable())
+}
+
+pub(in crate::tree) async fn send(
+    client: &reqwest::Client,
     route: &models::Route,
     req: &Value,
     retries: u32,
@@ -118,13 +129,6 @@ pub(super) async fn send(
             q["type"] = json!("noul");
         }
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| unavailable())?;
     let mut post = client
         .post(format!("{}/{path}", route.base_url))
         .json(&json!({"model":route.model,"questions":questions,"state":req["state"]}));
@@ -148,6 +152,19 @@ pub(super) async fn send(
             return Err(invalid("Decision response exceeds 2 MiB").into());
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        // Identify LunaRoute's input limit without echoing provider data or prompts.
+        if let Ok(raw) = serde_json::from_slice::<Value>(&bytes)
+            && raw["error"]["code"] == "systemone_invalid_request"
+            && raw["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("max_input_tokens"))
+        {
+            return Err(invalid(
+                "Decision model input token limit exceeded. Select a shorter excerpt or use a role with a larger context.",
+            ).into());
+        }
     }
     if !status.is_success() {
         let failure = rig_core::ProviderResponseError::new(status, String::from_utf8_lossy(&bytes))

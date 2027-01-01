@@ -14,6 +14,8 @@ installers=[]
 [dependencies]
 curve25519-dalek="5.1"
 ting-proof={path="../proof"}
+decide={path="../decide"}
+futures-util={version="0.3",default-features=false,features=["std"]}
 ting-skills.workspace=true
 anyhow.workspace=true
 clap.workspace=true

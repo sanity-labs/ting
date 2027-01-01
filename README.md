@@ -39,6 +39,8 @@ Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exe
 
 Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
+Use [`decide`](design/file-scoring.md) inside the virtual shell to rank evidence with `-q` and estimate statements with repeated `-s`. For example, `ting exec 'ting search -l review /design | decide --paths -q "What is blocking release?"'` sends the matching file bodies and question to the configured binary model role. Run `ting skill search` for examples and `ting exec 'decide --help'` for all options.
+
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
 
 `ting cp` [streams files](design/large-files.md) between hosts and tings. Use `ting cp - :/clip.mp4 < clip.mp4` for stdin or `ting cp --at 42 :/clip.mp4 - > prior.mp4` for a historical download. A recursive upload publishes atomically. Local downloads install each verified file separately. `--parents` (`-p`) creates missing parent folders of an upload, as `mkdir -p` does, and structure rules still apply. Upload limits are 1 TiB, 8,192 entries and 8 MiB of inline text.
@@ -393,7 +395,7 @@ version = 1
 description = "Review knowledge articles"
 routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
 
-[roles.judgement]
+[roles.decision]
 description = "Classify notices"
 routes = [{ provider = "gateway", model = "djev" }]
 
@@ -408,8 +410,10 @@ Create or update `/.config/models.toml` in the ting. Merge with any existing rol
 ting cp -p roles.toml :/.config/models.toml
 ting models roles
 ting models explain review --supports tools
-ting models explain judgement --supports binary
+ting models explain decision --supports binary
 ```
+
+Shell `decide` and Monty `decision()` default to the `decision` role. Use `--role NAME` or `role="NAME"` to select another configured role. Existing custom roles keep working with explicit selection.
 
 ### Try the library automation
 
@@ -432,7 +436,7 @@ ting automation runs library
 
 Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Malformed calls and failed commands return errors to the same custodian. It decides whether to try again. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
 
-Decisions, custodian turns and summaries retry transient failures on the same provider and model. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
+Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait. The shell’s `decide` command retries individual scores within its five-second deadline. A failed pipeline returns an error to the custodian.
 
 ## Browse and build live views
 

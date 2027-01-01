@@ -1,6 +1,28 @@
 # Ask typed questions about shared evidence
 
-In a Monty automation, call `decision` with a literal role from `ting skill models`. Only the supplied questions and state go to the selected model.
+## Score evidence in the virtual shell
+
+The standard shell includes `decide` for agents and custodians. **It sends the selected text and questions to the ting’s configured Decision model.** Run `ting exec 'decide --help'` even without a model. See `ting skill search` for candidate selection. Use one `decide` per execution and run edits separately.
+
+```sh
+ting exec 'ting search -l Acorn /docs | decide --paths -q "How do I sign in to Acorn?"'
+ting exec 'decide -g "/docs/*.md" -g "/guides/**/*.md" -s "This page needs a rename." -s "This page contains historical quotes." --json'
+ting exec 'cat /notice | decide -s "This notice lists exceptions."'
+```
+
+Repeat `-s` to estimate each statement independently. Add `-q` to sort by usefulness for answering a question. The legend maps each probability column to its statement. Plain stdin scores one document. Use `--paths` for filenames from `rg -l`, `grep -rl` or `ting search -l`.
+
+`--tsv` emits headerless rows with relevance if requested, probabilities in statement order and the path if present. `--json` includes the question, statements, scores and available source revisions. Both preserve full precision. Read the evidence before acting.
+
+Each score retries transient API failures within the shell deadline. Use Monty for durable waits. Stay within five seconds, 32 files, 64 KiB per document, eight scores per file and 64 total. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
+
+## Choose a role
+
+Both `decide` and Monty’s `decision()` use `[roles.decision]` in `/.config/models.toml` by default. Override with `decide --role fast` or `decision(role="fast", ...)` when that role is configured. See `ting skill models`. The shell requires binary support. Monty requires all requested question types on one route.
+
+## Ask typed questions in Monty
+
+Only the supplied questions and state go to the selected model. Automation review includes the default role when omitted. Specify overrides as literals or a choice of literals.
 
 ```python
 from ting import decision, subscribe
@@ -8,7 +30,7 @@ from ting import decision, subscribe
 @subscribe("/changes/*.md", events="message")
 def triage(event):
     result = decision(
-        role="judgement", state={"title": event.tldr, "text": event.body},
+        state={"title": event.tldr, "text": event.body},
         questions={"relevant": {"type": "binary",
                    "instructions": "Does this change the glossary?"}})
     print(result.answers["relevant"].probability)

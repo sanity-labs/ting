@@ -1,5 +1,6 @@
 """Exercise the complete script -> model -> Bashkit -> report path locally."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
@@ -12,6 +13,9 @@ import unittest
 DIR = "/.config/scripts/automations"
 
 ROLES = """version = 1
+[roles.decision]
+description = "Default decision model"
+routes = [{provider="fixture", model="check"}]
 [roles.judge]
 description = "Triage"
 routes = [{provider="fixture", model="check"}]
@@ -76,7 +80,29 @@ class AutomationModels:
                     self.end_headers()
                     self.wfile.write(b'{"error":{"message":"private response"}}')
                     return
-                if self.path == "/systemone":
+                if self.path == "/systemone" and "q1" in data["questions"]:
+                    instruction = data["questions"]["q1"]["instructions"]
+                    if instruction == "wait":
+                        ready.set()
+                        resume.wait(timeout=6)
+                    if instruction == "too many tokens":
+                        self.send_response(400)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"error": {
+                            "code": "systemone_invalid_request",
+                            "message": "request exceeds max_input_tokens of 32768 (private detail)",
+                        }}).encode())
+                        return
+                    if instruction == "malformed":
+                        response = {"answers": {}}
+                    else:
+                        p = 0.8 if "useful evidence" in instruction and "current" in data["state"] else 0.2
+                        if instruction == "This is current.":
+                            p = 0.9 if "current" in data["state"] else 0.1
+                        if instruction == "This is historical.":
+                            p = 0.9 if "old" in data["state"] else 0.1
+                        response = {"model": "check", "answers": {"q1": {"type": "noul", "noul": p}}}
+                elif self.path == "/systemone":
                     response = {
                         "model": "check",
                         "answers": {"exception": {"type": "noul", "noul": 0.875}},
@@ -204,6 +230,226 @@ END""")
                 return self.automation("show", name=runs[0]["id"])
             time.sleep(0.05)
         self.fail(str(runs)[:1000])
+
+    def test_decide_unconfigured(self):
+        self.automation_setup()
+        help_result = self.shell("decide --help")
+        self.assertEqual(help_result["exit_code"], 0)
+        for hint in ["--paths", "--glob", "--tsv", "--json", "default: decision", "rg -l", "ting search -l"]:
+            self.assertIn(hint, help_result["stdout"])
+        invalid = self.shell("decide --statment test")
+        self.assertEqual(invalid["exit_code"], 2)
+        self.assertIn("--statement", invalid["stderr"])
+        result = self.shell("echo current | decide -s test")
+        self.assertEqual(result["exit_code"], 1, result)
+        self.assertEqual(result["stdout"], "")
+        self.assertIn("No decision model is currently configured for this ting", result["stderr"])
+
+    def test_decide_default_role(self):
+        requests, _, _ = self.model_fixture()
+        # A custom binary role never silently becomes the default.
+        config = ROLES.replace("[roles.decision]", "[roles.other]")
+        self.shell(f"cat > /.config/models.toml <<'END'\n{config}END")
+        result = self.shell("echo current | decide -q test")
+        self.assertIn("No decision model", result["stderr"])
+        self.assertEqual(requests, [])
+        result = self.shell("echo current | decide --role judge -q test")
+        self.assertEqual(result["stdout"], "0.800   Relevance: test\n", result)
+        result = self.shell("echo current | decide --role review -q test")
+        self.assertIn("No eligible route", result["stderr"])
+        self.assertEqual(len(requests), 1)
+
+    def test_decide_search_skill(self):
+        import re
+
+        self.model_fixture()
+        self.shell("mkdir /docs /guides; echo 'Acorn login sign in' >/docs/login.md; echo current >/notice")
+        guide = self.shell("ting skill search")["stdout"]
+        blocks = re.findall(r"```sh\n(.*?)```", guide, re.S)
+        self.assertEqual(len(blocks), 4)
+        for block in blocks[:-1]:
+            for script in block.replace("\\\n", "").splitlines():
+                result = self.shell(script)
+                self.assertEqual(result["exit_code"], 0, (script, result))
+                self.assertIn("0.200" if script.startswith("cat") else "/docs/login.md", result["stdout"])
+        self.assertEqual(
+            self.text("exec", 'ting search -l Acorn /docs | decide -p -q "How do I sign in?" --tsv | head -n 3', actor="a").stdout,
+            "0.2\t/docs/login.md\n",
+        )
+
+    def test_decide_shell(self):
+        requests, _, _ = self.model_fixture()
+        self.shell("mkdir /docs; echo old Acorn >'/docs/a file.md'; echo current Acorn >/docs/b.md")
+
+        def decide(script):
+            return self.call("exec", script, actor="a")["stdout"]
+
+        self.assertEqual(decide("echo /docs/b.md | decide -s test"), "0.200   test\n")
+        self.assertEqual(requests[0][1]["state"], "/docs/b.md\n")
+        self.assertEqual(decide("cat /docs/b.md | decide -q test"), "0.800   Relevance: test\n")
+        result = json.loads(
+            decide(
+                "cd /docs; decide -g '*.md' -g 'b.*' -s first -q 'Where is Acorn?' -s second --json"
+            )
+        )
+        self.assertEqual(result["statements"], ["first", "second"])
+        self.assertEqual(
+            [row["path"] for row in result["items"]], ["/docs/b.md", "/docs/a file.md"]
+        )
+        self.assertEqual([row["relevance"] for row in result["items"]], [0.8, 0.2])
+        self.assertEqual(result["items"][0]["probabilities"], [0.2, 0.2])
+        self.assertIn("content_revision", result["items"][0]["source"])
+        self.assertEqual(len(requests), 8)
+        for source in ["ting search -l Acorn /docs", "rg -l Acorn /docs", "grep -rl Acorn /docs"]:
+            self.assertEqual(
+                decide(f"set -o pipefail; {source} | decide --paths -q test --tsv | head -n 1"),
+                "0.8\t/docs/b.md\n",
+            )
+        self.assertEqual(
+            set(self.text("search", "-l", "Acorn", "/docs", actor="a").stdout.splitlines()),
+            {"/docs/a file.md", "/docs/b.md"},
+        )
+        self.assertEqual(
+            decide("cd /docs; printf 'b.md\\nb.md\\n' | decide -p -s test --tsv"),
+            "0.2\t/docs/b.md\n",
+        )
+        self.assertEqual(len(requests), 15)
+        self.assertEqual(decide("printf '' | decide --paths -s test"), "")
+        self.assertEqual(decide("decide -g '/docs/*.missing' -s test"), "")
+        self.shell("decide -s test /docs/b.md /missing", code=422)
+        self.assertEqual(len(requests), 15)
+        self.shell("decide -s malformed /docs/b.md", code=422)
+        self.assertEqual(len(requests), 16)
+        self.assertIn("--paths", self.shell("decide --help")["stdout"])
+        self.shell("echo /docs/b.md >/list")
+        self.assertEqual(decide("decide --paths -s test --tsv </list"), "0.2\t/docs/b.md\n")
+        restricted = self.restrict(
+            identity="codex:a", tings=[self.ting_id], actions=["resource.read"]
+        )
+        result = self.http(
+            "POST",
+            f"tings/{self.ting_id}/exec",
+            {"read_only": True, "script": "decide -s test --tsv /docs/b.md"},
+            token=restricted,
+        )
+        self.assertEqual(result["stdout"], "0.2\t/docs/b.md\n")
+        self.assertEqual(len(requests), 18)
+        script = (
+            "decide -g '/docs/*.md' -q 'Where is Acorn?' "
+            "-s 'This is current.' -s 'This is historical.'"
+        )
+        self.assertEqual(
+            self.call("exec", "--read-only", script, actor="a")["stdout"],
+            "Relevance: Where is Acorn?\nS1: This is current.\nS2: This is historical.\n\n"
+            "Relevance   P(S1)   P(S2)   Path\n"
+            "    0.800   0.900   0.100   /docs/b.md\n"
+            "    0.200   0.100   0.900   /docs/a file.md\n",
+        )
+
+    def test_decide_index_size_limit(self):
+        requests, _, _ = self.model_fixture()
+        # The last word must be indexed and reach the provider, even with multibyte text.
+        tail = " current"
+        body = "ø" + "x" * (65536 - len(tail) - 2) + tail
+        self.assertEqual(len(body.encode()), 65536)
+        self.call("cp", "-", ":/exact", actor="a", data=body)
+        self.call("cp", "-", ":/over", actor="a", data=body + "!")
+        for source in ["ting search -l current /exact | decide -p", "cat /exact | decide"]:
+            result = self.shell(f"{source} -q test --tsv")
+            self.assertTrue(result["stdout"].startswith("0.8"), result)
+            self.assertEqual(requests[-1][1]["state"], body)
+        for script in ["decide -s test /exact /over", "cat /over | decide -s test"]:
+            self.shell(script, code=422)
+        self.assertEqual(len(requests), 2)
+        failure = self.shell("decide -s 'too many tokens' /exact", code=422)
+        self.assertIn("input token limit exceeded", failure["message"])
+        self.assertNotIn("private detail", str(failure))
+        self.assertEqual(len(requests), 3)
+
+    def test_decide_concurrent_edit(self):
+        requests, ready, resume = self.model_fixture()
+        self.shell("echo old >/article")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(
+                self.call,
+                "exec",
+                "decide -s wait /article",
+                actor="a",
+                error="Tree changed",
+            )
+            try:
+                self.assertTrue(ready.wait(timeout=3))
+                self.assertEqual(self.shell("echo changed >/article")["exit_code"], 0)
+            finally:
+                resume.set()
+            result.result(timeout=6)
+        self.assertEqual(len(requests), 1)
+
+    def test_decide_custodian(self):
+        requests, _, resume = self.model_fixture(scripts=["echo current | decide -q test"])
+        resume.set()
+        self.install("""from ting import subscribe, custodian
+
+@subscribe("/notice", events="resource")
+def review(event):
+    custodian(prompt="prompts/editor.md", role="review", mission="Find evidence")
+""", name="edit")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run)[:2000])
+        self.assertEqual(
+            [p for p, _ in requests],
+            ["/chat/completions", "/systemone", "/chat/completions"],
+        )
+        self.assertIn("0.800   Relevance: test", str(requests[-1][1]["messages"][-1]))
+        self.assertEqual(requests[1][1]["state"], "current\n")
+
+    def test_decide_custodian_retries_only_the_score(self):
+        requests, _, resume = self.model_fixture(
+            scripts=["echo current | decide -q test"], faults={3: (503, 0)})
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(requests[2], requests[3])
+        self.assertIn("0.800", str(requests[-1][1]["messages"][-1]))
+        self.assertEqual(run["operations"]["items"][-1]["detail"]["tools"], 1)
+
+    def test_decide_custodian_interrupted_pipeline(self):
+        requests, ready, resume = self.model_fixture(scripts=["echo current | decide -s wait"])
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        self.assertTrue(ready.wait(timeout=8))
+        self.restart_automation(crash=True)
+        resume.set()
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(len(requests), 4)
+        self.assertIn("Decision interrupted", str(requests[-1][1]["messages"][-1]))
+        tools = [i for i in run["operations"]["items"] if i["kind"] == "tool"]
+        self.assertEqual(len(tools), 1)
+        self.assertTrue(tools[0]["detail"]["output"]["is_error"])
+
+    def test_decide_custodian_separates_writes(self):
+        scripts = [
+            "echo secret >/unpublished; decide -s test /unpublished",
+            "echo current | decide -q test; echo forbidden >/forbidden",
+            "echo done >/done",
+        ]
+        requests, _, resume = self.model_fixture(batches=len(scripts), scripts=scripts)
+        resume.set()
+        self.install(SCRIPT, name="edit", allow=["resource.write"])
+        self.shell("echo notice >/notice")
+        self.assertEqual(self.terminal()["status"], "succeeded")
+        self.assertEqual(
+            [data["state"] for path, data in requests if path == "/systemone"],
+            [{"notice": "Preserve historic uses"}, "current\n"],
+        )
+        self.assertNotEqual(self.shell("cat /unpublished")["exit_code"], 0)
+        self.assertNotEqual(self.shell("cat /forbidden")["exit_code"], 0)
+        self.assertEqual(self.shell("cat /done")["stdout"], "done\n")
 
     def test_durable_mission(self):
         requests, ready, resume = self.model_fixture()
@@ -639,7 +885,7 @@ END""")
         source = (example / "library.py").read_text()
         prompt = (example / "prompts/librarian.md").read_text()
         roles = (
-            ROLES.replace("roles.judge]", "roles.judgement]")
+            ROLES
             + """
 [roles.flash]
 description="Small edit"
@@ -666,6 +912,7 @@ END""")
         run = self.terminal()
         self.assertEqual(run["status"], "succeeded", str(run)[:1900])
         self.assertEqual(run["operations"]["items"][-1]["detail"]["role"], "review")
+        self.assertEqual(run["operations"]["items"][1]["detail"]["role"], "decision")
         self.assertIn("Acorn is now Oak", requests[1][1]["messages"][-1]["content"])
         self.assertIn("Completed article", self.shell("cat /reviews/*.md")["stdout"])
         self.assertEqual(

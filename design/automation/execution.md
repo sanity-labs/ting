@@ -15,7 +15,6 @@ from ting import decision
 notice = Path("/notice.md").read_text()
 Path("/review/input").write_text("ready")
 answer = decision(
-    role="judgement",
     questions={"clear": {"type": "binary", "instructions": "Is the notice unambiguous?"}},
     state=notice,
 )

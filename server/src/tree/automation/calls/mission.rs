@@ -298,6 +298,13 @@ fn tool(
     script: std::result::Result<&str, String>,
 ) -> Result<()> {
     state.context.tools += 1;
+    // A read-only decide pipeline may have been interrupted inside exec.
+    // The command belongs to Rig. Return control instead of rerunning it.
+    let script = if state.inflight {
+        Err("Decision interrupted before its reply was saved. No edits committed. Inspect the current evidence before deciding whether to retry.".to_owned())
+    } else {
+        script
+    };
     let script = match script {
         Err(why) => {
             return reject(
@@ -318,15 +325,30 @@ fn tool(
     let tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let response = shell::execute(&fs, script);
+    let response = shell::execute(&fs, script, |t, first| {
+        job.check(&t.db)?;
+        job.authorize(&*app.db()?, ting)?;
+        if first {
+            mark_inflight(app, ting, job, &state.call, state.turn)?;
+        }
+        Ok(())
+    });
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
+    // After decide, only the tool receipt can commit. Check for any persistent
+    // effect even if the shell masked a failed write.
+    if t.readonly {
+        policy::require(t.actions.is_empty() && t.staged.keys().all(|p| virtual_path(p)))?;
+        t.readonly = false;
+    }
     let mut ok = false;
     let mut result = match response {
         Ok(r) => {
             ok = r["exit_code"] == 0 && t.failed.is_none();
             r
         }
-        Err(e) if e.1 == "invalid_input" => json!({"error":e.2}),
+        Err(e) if (400..500).contains(&e.0) && e.1 != "stale_run" => {
+            json!({"error":e.2,"rolled_back":true})
+        }
         Err(e) => return Err(e),
     };
     let stale = t.staged.keys().find(|&p| {

@@ -371,13 +371,21 @@ pub(super) fn destinations<'a>(db: &Connection, names: impl Iterator<Item = &'a 
     let mut out = json!({});
     let (_, roles) = roles(db)?;
     for name in names {
-        out[name] = json!(
-            roles
-                .get(name)
-                .ok_or_else(|| invalid("Unknown model role"))?
-        );
+        out[name] = json!(roles.get(name).ok_or_else(|| unknown_role(name))?);
     }
     Ok(out)
+}
+
+fn unknown_role(role: &str) -> Error {
+    if role == decide::DEFAULT_ROLE {
+        invalid(
+            "No decision model is currently configured for this ting. Configure [roles.decision] in /.config/models.toml. See ting skill models.",
+        )
+    } else {
+        invalid(format!(
+            "Unknown model role {role:?}. See ting models roles."
+        ))
+    }
 }
 
 pub(crate) fn resolve(
@@ -388,11 +396,9 @@ pub(crate) fn resolve(
     requires: &[&str],
 ) -> Result<Vec<Route>> {
     let (_, roles) = roles(db)?;
-    let role = roles
-        .get(role)
-        .ok_or_else(|| invalid("Unknown model role"))?;
+    let config = roles.get(role).ok_or_else(|| unknown_role(role))?;
     let mut routes = vec![];
-    for c in &role.routes {
+    for c in &config.routes {
         if let Ok((p, m)) = c.eligible(&app.models, ting, requires) {
             routes.push(Route {
                 provider: c.provider.clone(),
@@ -408,7 +414,14 @@ pub(crate) fn resolve(
         }
     }
     if routes.is_empty() {
-        return Err(invalid("No eligible route. See ting models explain."));
+        if role == decide::DEFAULT_ROLE && requires == ["binary"] {
+            return Err(invalid(
+                "No eligible binary decision model is currently configured for this ting. See ting models explain decision --supports binary.",
+            ));
+        }
+        return Err(invalid(format!(
+            "No eligible route. See ting models explain {role}."
+        )));
     }
     Ok(routes)
 }

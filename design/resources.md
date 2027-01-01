@@ -117,6 +117,8 @@ The profile and the address refer to the same actor. A message addressed only to
 
 ## Indexed search
 
+Use `ting search -l` for one file path per line. Pipe it or `rg -l` to [`decide --paths`](file-scoring.md) in the virtual shell to score statements or rank evidence for a question.
+
 Use `rg` for matching lines and `ting search` for ranked resources, excerpts and metadata filters. Run either in the ting shell. The host CLI can also issue a search directly.
 
 ```sh
