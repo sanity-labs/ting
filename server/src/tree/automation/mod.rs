@@ -8,6 +8,7 @@ fn summary(doc: &str) -> &str {
 }
 mod control;
 mod inspect;
+mod reminders;
 mod runtime;
 mod worker;
 pub(crate) use control::{release, request};

@@ -5,7 +5,7 @@ use commit::Effect;
 use ting_skills::workflow::{StartOptions, Workflow};
 use vfs::Fs;
 
-fn object(v: &Value) -> Obj {
+pub(super) fn object(v: &Value) -> Obj {
     match v {
         Value::Null => Obj::none(),
         Value::Bool(b) => Obj::bool(*b),
@@ -22,10 +22,22 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
             .and_then(|s| s.as_ref().as_str())
             .ok_or_else(|| invalid("Expected a string"))
     };
+    let optional = |i: usize| {
+        if args.get(i).is_some_and(|obj| obj.type_name() == "NoneType") {
+            Ok(None)
+        } else {
+            string(i).map(Some)
+        }
+    };
     if tree.actions.len() >= ITEMS {
         return tree.fail("Too many actions");
     }
     match func {
+        "_ting_actor" => reminders::actor(tree, string(0)?),
+        "_ting_workflows" => reminders::workflows(tree, string(0)?, optional(1)?, optional(2)?),
+        "_ting_message" => {
+            reminders::message(tree, string(0)?, string(1)?, string(2)?, optional(3)?)
+        }
         "_ting_resource" => {
             let path = tree.resolve(string(0)?)?;
             let Some(n) = tree.get(&path)? else {
@@ -50,31 +62,7 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 "fields": n.meta["fields"]
             })))
         }
-        "_ting_workflow" => {
-            let id = string(0)?;
-            let row: Option<(Value, String)> = tree
-                .db
-                .prepare_cached(
-                    "SELECT id,state,assignee,description,resource FROM workflow_versions
-                     WHERE id=? AND next_seq IS NULL",
-                )?
-                .query_row([id], |r| {
-                    Ok((
-                        json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,
-                            "assignee":r.get::<_,Option<String>>(2)?,
-                            "description":r.get::<_,Option<String>>(3)?}),
-                        r.get::<_, String>(4)?,
-                    ))
-                })
-                .optional()?;
-            Ok(match row {
-                None => Obj::none(),
-                Some((mut v, resource)) => {
-                    v["path"] = json!(Tree::live(&tree.db, &resource).ok());
-                    object(&v)
-                }
-            })
-        }
+        "_ting_workflow" => reminders::workflow(tree, string(0)?),
         "_ting_send" => {
             let body = string(2)?;
             let v = tree.post(
@@ -309,6 +297,9 @@ pub(super) fn handler(
                 [
                     "_ting_event",
                     "_ting_resource",
+                    "_ting_actor",
+                    "_ting_workflows",
+                    "_ting_message",
                     "_ting_send",
                     "_ting_task",
                     "_ting_signal",
