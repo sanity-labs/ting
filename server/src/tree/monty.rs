@@ -23,6 +23,7 @@ const BINDINGS: &[&str] = &[
     "_ting_event",
     "_ting_resource",
     "_ting_send",
+    "_ting_reply",
     "_ting_task",
     "_ting_signal",
     "_ting_workflow",
@@ -184,7 +185,7 @@ impl Driver {
             // Admission applies to direct calls too, including manually
             // constructed Python names. Workflow gates require a real run.
             match func {
-                "_ting_send" | "_ting_message" | "_ting_actor" | "_ting_workflows" => (),
+                "_ting_send" | "_ting_reply" | "_ting_message" | "_ting_actor" | "_ting_workflows" => (),
                 "_ting_resource" | "_ting_workflow" => {
                     policy::require(
                         tree.policy.users == policy::Selector::All

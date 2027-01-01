@@ -839,7 +839,7 @@ pub(super) fn test_at(
     let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut 0);
     let mut v = json!({"name":name,"revision":revision,"handler":s.handler,
         "at":utc,"local":local,"cron":s.cron,"tz":s.tz,"matches":matched,
-        "committed":false,"stdout":data["stdout"],"stderr":data["stderr"],"effects":data["effects"],"warnings":data["warnings"]});
+        "committed":false,"operation":data["operation"],"stdout":data["stdout"],"stderr":data["stderr"],"effects":data["effects"],"warnings":data["warnings"]});
     if let Err(e) = outcome {
         v["error"] = json!(e.2)
     }
