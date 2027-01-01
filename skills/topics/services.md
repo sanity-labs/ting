@@ -31,15 +31,15 @@ ting run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova","brief":
 ting run t-12345/iam-k2p9x/status@Vx3q9k7DfPz2Lm8RtY4wAb '{"name":"nova"}'
 ```
 
-Before sending, `ting run` prints a shell-safe `lookup:` command to stderr with
-the server URL, identity, ting, service IAM, generated 22-character key and
-caller IAM.
+Before sending, `ting run` prints `Lookup (caller <IAM>):` followed by a
+standalone, shell-safe `ting lookup` command on its own stderr line (with server
+URL, identity, ting, service IAM and generated 22-character key, and no token).
 
 ## Check status and recover from unknown outcomes
 
 When a call returns `accepted` or `started`, or when an error reports an unknown
 outcome (`504 outcome_unknown`, a dropped connection, a malformed reply, or a
-proxy `429`/`502`), never start a new call with a fresh key. Run the `lookup:`
+proxy error), never start a new call with a fresh key. Run the `ting lookup`
 command printed to stderr:
 
 ```sh

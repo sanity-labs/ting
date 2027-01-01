@@ -77,7 +77,7 @@ for handoffs, cancellation and history.
 Connected programs in a ting can offer live commands to callers using a general
 `TING_TOKEN`. Discover commands and allowed parameter values with `ting commands`,
 call a pinned reference with `ting run`, and check uncertain or in-progress calls
-with `ting lookup` (using the `lookup:` line printed to stderr before sending).
+with `ting lookup` (using the pasteable command printed to stderr before sending).
 
 ```sh
 ting commands --in review

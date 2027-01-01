@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use ting_services::{
     CallResult, CommandRef, ErrorEnvelope, HelpCommandResponse, InvokeHttpRequest, JsonParseError,
-    ListCommandItem, ListCommandsResponse, LookupResult, ParamSpec, ParamType,
-    ServiceErrorEnvelope, is_valid_iam_id, is_valid_key, is_valid_name, parse_no_duplicate_keys,
+    ListCommandItem, ListCommandsResponse, LookupResult, ParamSpec, ParamType, RpcError,
+    ServiceErrorEnvelope, is_valid_error_name, is_valid_iam_id, is_valid_key, is_valid_name,
+    parse_no_duplicate_keys,
 };
 
 /// Upper bound on pages walked by `ting commands` to guard against a misbehaving server.
@@ -116,22 +117,60 @@ pub(crate) fn format_lookup_command(
     parts.join(" ")
 }
 
-fn format_lookup_line(
-    client: &Client,
-    ting: &str,
-    service: &str,
-    key: &str,
-    caller: &str,
-) -> String {
-    let cmd = format_lookup_command(
-        client.base(),
-        &client.identity,
-        &client.session,
-        ting,
-        service,
-        key,
-    );
-    format!("lookup: {cmd} (caller {caller})")
+fn write_lookup_lines(out: &mut dyn Write, lookup_cmd: &str, caller: &str) -> io::Result<()> {
+    writeln!(out, "Lookup (caller {caller}):")?;
+    writeln!(out, "{lookup_cmd}")?;
+    out.flush()
+}
+
+/// Serialize JSON while escaping DEL, C1 controls, line/paragraph separators, and
+/// Unicode bidi overrides as `\uXXXX` so `--json` output never emits raw terminal
+/// or directional controls while preserving exact RFC 8259 round-trip equality.
+fn to_safe_json_string<T: serde::Serialize>(value: &T) -> Result<String> {
+    let raw = serde_json::to_string(value)?;
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(
+            c,
+            '\u{007f}'..='\u{009f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        ) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn format_rpc_error_label(err: &RpcError) -> String {
+    let code = err.code;
+    if code < 0 {
+        return format!("error {code}");
+    }
+    let name = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("name"))
+        .and_then(Value::as_str)
+        .filter(|n| is_valid_error_name(n));
+    match name {
+        Some(n) => format!("error {code} ({n})"),
+        None => format!("error {code}"),
+    }
+}
+
+fn format_service_error_block(svc: &str, msg: &str) -> String {
+    let mut block = format!("Message from service {svc}:");
+    for line in msg.split('\n') {
+        if line.is_empty() {
+            block.push('\n');
+        } else {
+            block.push_str("\n  ");
+            block.push_str(&ting_skills::escape(line));
+        }
+    }
+    block
 }
 
 fn write_service_block(out: &mut dyn Write, text: &str) -> io::Result<()> {
@@ -198,11 +237,20 @@ fn format_example_args(params: &[ParamSpec]) -> String {
     format!("{{{}}}", fields.join(","))
 }
 
-fn parse_ting_busy(h: &http::HttpError) -> Option<ErrorEnvelope> {
-    if h.code != 429 || !h.recognized || h.kind != "busy" {
+/// Parse a strict Ting `{"error", "message"}` HTTP error envelope.
+fn parse_ting_error(h: &http::HttpError) -> Option<ErrorEnvelope> {
+    if !h.recognized {
         return None;
     }
     let env: ErrorEnvelope = serde_json::from_value(h.details.clone()).ok()?;
+    (!env.error.trim().is_empty() && !env.message.trim().is_empty()).then_some(env)
+}
+
+fn parse_ting_busy(h: &http::HttpError) -> Option<ErrorEnvelope> {
+    if h.code != 429 {
+        return None;
+    }
+    let env = parse_ting_error(h)?;
     (env.error == "busy").then_some(env)
 }
 
@@ -470,7 +518,7 @@ fn commands_with_io(
                     commands: items,
                     next: None,
                 };
-                writeln!(stdout, "{}", serde_json::to_string(&payload)?)?;
+                writeln!(stdout, "{}", to_safe_json_string(&payload)?)?;
                 return Ok(());
             }
             if items.is_empty() {
@@ -488,13 +536,18 @@ fn commands_with_io(
                 }
                 let help = if fetch_inline {
                     match fetch_help(client, &ting_id, &item.service, &item.name, &item.name) {
-                        Ok(h) => Some(h),
-                        Err(fail) if matches!(&fail.error, retry::ExchangeError::Http(h) if h.code == 404 && h.recognized) => {
+                        // Only attach inline params when the help response matches the
+                        // exact revision listed; otherwise keep the original ref+summary
+                        // unchanged so a redeclaration cannot pair an old summary with a
+                        // new runnable reference.
+                        Ok(h) if h.reference == item.reference => Some(h),
+                        Ok(_) => None,
+                        Err(fail) if matches!(&fail.error, retry::ExchangeError::Http(h) if h.code == 404 && parse_ting_error(h).is_some()) => {
                             None
                         }
                         Err(fail)
                             if fail.error.is_fatal_auth()
-                                || matches!(&fail.error, retry::ExchangeError::Http(h) if h.code == 403 && h.recognized) =>
+                                || matches!(&fail.error, retry::ExchangeError::Http(h) if h.code == 403 && parse_ting_error(h).is_some()) =>
                         {
                             return Err(format_discovery_error(fail, &ting_id, Some(&item.name)));
                         }
@@ -504,11 +557,7 @@ fn commands_with_io(
                     None
                 };
 
-                let shown_ref = help
-                    .as_ref()
-                    .map(|h| &h.reference)
-                    .unwrap_or(&item.reference);
-                writeln!(stdout, "{shown_ref}")?;
+                writeln!(stdout, "{}", item.reference)?;
                 writeln!(stdout, "  Service  {}", item.service)?;
                 writeln!(stdout, "  Command  {}", item.name)?;
                 writeln!(stdout, "  Summary  {}", ting_skills::escape(&item.summary))?;
@@ -592,7 +641,7 @@ fn commands_with_io(
             let help = fetch_help(client, &ting_id, &service, &cmd_name, selector)
                 .map_err(|fail| format_discovery_error(fail, &ting_id, Some(selector)))?;
             if json {
-                writeln!(stdout, "{}", serde_json::to_string(&help)?)?;
+                writeln!(stdout, "{}", to_safe_json_string(&help)?)?;
                 return Ok(());
             }
 
@@ -753,18 +802,7 @@ fn run_with_io(
         &cmd_ref.service,
         &call_key,
     );
-    writeln!(
-        stderr,
-        "{}",
-        format_lookup_line(
-            client,
-            &cmd_ref.ting,
-            &cmd_ref.service,
-            &call_key,
-            caller_iam
-        )
-    )?;
-    stderr.flush()?;
+    write_lookup_lines(stderr, &lookup_cmd, caller_iam)?;
 
     let path = format!("tings/{}/commands", cmd_ref.ting);
     let validate = |v: &Value| validate_call_result_for(&cmd_ref.command, v);
@@ -784,7 +822,7 @@ fn run_with_io(
         serde_json::from_value(value).context("Failed to decode validated call result")?;
 
     if json {
-        writeln!(stdout, "{}", serde_json::to_string(&result)?)?;
+        writeln!(stdout, "{}", to_safe_json_string(&result)?)?;
         return Ok(());
     }
 
@@ -840,7 +878,7 @@ fn run_with_io(
             }
             writeln!(
                 stderr,
-                "Call failed at step '{step_clean}' (recorded by service {}). Inspect the output above before starting a new call.",
+                "Call failed (recorded by service {}). Inspect the step and output above before starting a new call.",
                 cmd_ref.service
             )?;
         }
@@ -866,67 +904,6 @@ fn format_run_error(
     lookup_cmd: &str,
 ) -> anyhow::Error {
     if let retry::ExchangeError::Http(h) = fail.error {
-        if h.kind == "no_identity" {
-            return (*h).into();
-        }
-        if h.code == 403 && h.recognized && h.kind == "forbidden" {
-            return anyhow::anyhow!(
-                "Forbidden (HTTP 403): calling service commands requires a general token (restricted tokens cannot use services in v1). Nothing was sent. Retry with a general TING_TOKEN or see `ting skill services`."
-            );
-        }
-        if h.code == 404 && h.recognized && h.kind == "not_found" {
-            return anyhow::anyhow!(
-                "Not found (HTTP 404): ting '{}', service '{}', or command '{}' is unavailable, you lack access, or this server does not support services. Nothing was sent. Run `ting commands --in {}` to check available commands (or `ting status`).",
-                cmd_ref.ting,
-                cmd_ref.service,
-                cmd_ref.command,
-                cmd_ref.ting
-            );
-        }
-        if h.code == 404 && !h.recognized {
-            return anyhow::anyhow!(
-                "Unexpected HTTP 404 from server or proxy (unrecognized error body). The call may have been sent, or TING_URL may not point to a services-capable Ting server. Check with `{lookup_cmd}` or `ting status`."
-            );
-        }
-        if h.code == 409 && h.recognized && h.kind == "declaration_changed" {
-            return anyhow::anyhow!(
-                "Declaration changed (HTTP 409): command '{}/{}' changed since you listed it. Nothing was sent. Run `ting commands {}/{} --in {}` to get the new reference.",
-                cmd_ref.service,
-                cmd_ref.command,
-                cmd_ref.service,
-                cmd_ref.command,
-                cmd_ref.ting
-            );
-        }
-        if h.code == 413 {
-            let detail_msg = h
-                .details
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ting_skills::escape)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Arguments exceed the 128 KiB limit".to_owned());
-            return anyhow::anyhow!(
-                "Request too large (HTTP 413): {detail_msg}. Nothing was sent. Reduce argument size and run `ting run {cmd_ref} '<SMALLER_ARGS>'`."
-            );
-        }
-        if h.code == 422 && h.recognized && h.kind == "invalid_args" {
-            return anyhow::anyhow!(
-                "Invalid arguments (HTTP 422 invalid_args): {}. Nothing was sent. Run `ting commands {}/{} --in {}` to check required parameters and allowed values.",
-                ting_skills::escape(&h.msg),
-                cmd_ref.service,
-                cmd_ref.command,
-                cmd_ref.ting
-            );
-        }
-        if h.code == 422 && h.recognized {
-            return anyhow::anyhow!(
-                "Invalid request (HTTP 422 {}): {}. Nothing was sent. Check the reference, arguments and --request-id, or run `ting commands --in {}`.",
-                ting_skills::escape(&h.kind),
-                ting_skills::escape(&h.msg),
-                cmd_ref.ting
-            );
-        }
         if h.code == 429 {
             if let Some(env) = parse_ting_busy(&h) {
                 return anyhow::anyhow!(
@@ -947,33 +924,88 @@ fn format_run_error(
                 "HTTP 502 Bad Gateway (unrecognized or malformed error body, not a structured Ting service_error). Outcome is unknown because the call may have been sent. Do not start a new call with a fresh key; check first with `{lookup_cmd}`."
             );
         }
-        if h.code == 504 && h.recognized && h.kind == "outcome_unknown" {
-            return anyhow::anyhow!(
-                "Outcome unknown (HTTP 504 outcome_unknown): the call may have been sent to service {} without a releasable reply. Do not start a new call with a fresh key; run `{lookup_cmd}`.",
-                cmd_ref.service
-            );
+
+        if let Some(env) = parse_ting_error(&h) {
+            match (h.code, env.error.as_str()) {
+                (404, "no_identity") if !fail.may_have_committed => {
+                    return (*h).into();
+                }
+                (401, "unauthorized") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Authentication error (HTTP 401 unauthorized): {}. Nothing was sent. Run `ting status` to check your token and identity.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (403, "forbidden") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Forbidden (HTTP 403): calling service commands requires a general token (restricted tokens cannot use services in v1). Nothing was sent. Retry with a general TING_TOKEN or see `ting skill services`."
+                    );
+                }
+                (403, "identity_proof") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Identity proof error (HTTP 403 identity_proof): {}. Nothing was sent. Run `ting status` to check your identity keys.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (404, "not_found") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Not found (HTTP 404): ting '{}', service '{}', or command '{}' is unavailable, you lack access, or this server does not support services. Nothing was sent. Run `ting commands --in {}` to check available commands (or `ting status`).",
+                        cmd_ref.ting,
+                        cmd_ref.service,
+                        cmd_ref.command,
+                        cmd_ref.ting
+                    );
+                }
+                (409, "declaration_changed") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Declaration changed (HTTP 409): command '{}/{}' changed since you listed it. Nothing was sent. Run `ting commands {}/{} --in {}` to get the new reference.",
+                        cmd_ref.service,
+                        cmd_ref.command,
+                        cmd_ref.service,
+                        cmd_ref.command,
+                        cmd_ref.ting
+                    );
+                }
+                (410, "identity_closed") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Identity closed (HTTP 410 identity_closed): {}. Nothing was sent. Run `ting status` to check your identity.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (413, "too_large") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Request too large (HTTP 413 too_large): {}. Nothing was sent. Reduce argument size and run `ting run {cmd_ref} '<SMALLER_ARGS>'`.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (422, "invalid_args") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Invalid arguments (HTTP 422 invalid_args): {}. Nothing was sent. Run `ting commands {}/{} --in {}` to check required parameters and allowed values.",
+                        ting_skills::escape(&env.message),
+                        cmd_ref.service,
+                        cmd_ref.command,
+                        cmd_ref.ting
+                    );
+                }
+                (422, "invalid_input") if !fail.may_have_committed => {
+                    return anyhow::anyhow!(
+                        "Invalid request (HTTP 422 invalid_input): {}. Nothing was sent. Check the reference, arguments and --request-id, or run `ting commands --in {}`.",
+                        ting_skills::escape(&env.message),
+                        cmd_ref.ting
+                    );
+                }
+                (504, "outcome_unknown") => {
+                    return anyhow::anyhow!(
+                        "Outcome unknown (HTTP 504 outcome_unknown): the call may have been sent to service {} without a releasable reply. Do not start a new call with a fresh key; run `{lookup_cmd}`.",
+                        cmd_ref.service
+                    );
+                }
+                _ => {}
+            }
         }
-        if h.code == 401
-            || h.code == 410
-            || (h.recognized
-                && matches!(
-                    h.kind.as_str(),
-                    "unauthorized" | "identity_closed" | "identity_proof"
-                ))
-        {
-            return anyhow::anyhow!(
-                "Authentication or identity error (HTTP {} {}): {}. Nothing was sent. Run `ting status` to check your token and identity.",
-                h.code,
-                ting_skills::escape(&h.kind),
-                ting_skills::escape(&h.msg)
-            );
-        }
-        if !fail.may_have_committed {
-            return anyhow::anyhow!(
-                "Call refused ({h}). Nothing was sent. Check `ting commands --in {}` or `ting status`.",
-                cmd_ref.ting
-            );
-        }
+
+        // Any unmatched, malformed, or gateway HTTP response is treated conservatively
+        // as unknown so we never falsely claim "Nothing was sent".
         return anyhow::anyhow!(
             "Outcome unknown ({h}). The call may have been sent to service {}. Do not start a new call with a fresh key; run `{lookup_cmd}`.",
             cmd_ref.service
@@ -1020,38 +1052,28 @@ fn format_structured_service_error_run(
 ) -> anyhow::Error {
     let svc = &cmd_ref.service;
     let code = env.service.code;
-    let name = env
-        .service
-        .data
-        .as_ref()
-        .and_then(|d| d.get("name"))
-        .and_then(Value::as_str);
-    let label = match name {
-        Some(n) => format!("error {code} ({n})"),
-        None => format!("error {code}"),
+    let label = format_rpc_error_label(&env.service);
+    let block = format_service_error_block(svc, &env.service.message);
+    let head = match code {
+        1001 => format!(
+            "Service {svc} refused the call ({label}): claim store unavailable. The call reached {svc} and was refused. Wait for {svc} to recover, then check `{lookup_cmd}` or retry manually."
+        ),
+        1002 => format!(
+            "Service {svc} refused the call ({label}): key '{call_key}' was already used with a different command or arguments. No new work was started. Run `{lookup_cmd}` to inspect the existing claim, or omit `--request-id` for a fresh key."
+        ),
+        1003 => format!(
+            "Service {svc} refused the call ({label}): claim store is full. No new work was started. Existing calls can still be checked with `ting lookup`."
+        ),
+        -32602 => format!(
+            "Service {svc} refused the call ({label}): invalid params or unavailable revision. The service refused without acting. Run `ting commands {svc}/{} --in {}` to inspect the current declaration.",
+            cmd_ref.command, cmd_ref.ting
+        ),
+        _ => format!(
+            "Service {svc} refused the call ({label}). The call was sent to service {svc} and refused. Run `ting commands {svc}/{} --in {}` or `{lookup_cmd}`.",
+            cmd_ref.command, cmd_ref.ting
+        ),
     };
-    let svc_msg = ting_skills::escape(&env.service.message);
-    match code {
-        1001 => anyhow::anyhow!(
-            "Service {svc} refused the call ({label}): claim store unavailable. Message from service {svc}: {svc_msg}. The call reached {svc} and was refused. Wait for {svc} to recover, then check `{lookup_cmd}` or retry manually."
-        ),
-        1002 => anyhow::anyhow!(
-            "Service {svc} refused the call ({label}): key '{call_key}' was already used with a different command or arguments. Message from service {svc}: {svc_msg}. No new work was started. Run `{lookup_cmd}` to inspect the existing claim, or omit `--request-id` for a fresh key."
-        ),
-        1003 => anyhow::anyhow!(
-            "Service {svc} refused the call ({label}): claim store is full. Message from service {svc}: {svc_msg}. No new work was started. Existing calls can still be checked with `ting lookup`."
-        ),
-        -32602 => anyhow::anyhow!(
-            "Service {svc} refused the call ({label}): invalid params or unavailable revision. Message from service {svc}: {svc_msg}. The service refused without acting. Run `ting commands {svc}/{} --in {}` to inspect the current declaration.",
-            cmd_ref.command,
-            cmd_ref.ting
-        ),
-        _ => anyhow::anyhow!(
-            "Service {svc} refused the call ({label}). Message from service {svc}: {svc_msg}. The call was sent to service {svc} and refused. Run `ting commands {svc}/{} --in {}` or `{lookup_cmd}`.",
-            cmd_ref.command,
-            cmd_ref.ting
-        ),
-    }
+    anyhow::anyhow!("{head}\n{block}")
 }
 
 fn lookup_with_io(
@@ -1066,37 +1088,37 @@ fn lookup_with_io(
     if checked_ting(ting).is_err() {
         let clean = ting_skills::escape(ting);
         bail!(
-            "Invalid ting '{clean}': expected a ting slug or ID (t-12345). Nothing was sent; no work was started. Run `ting list` to find your ting ID."
+            "Invalid ting '{clean}': expected a ting slug or ID (t-12345). Nothing was sent; lookup never starts work. Run `ting list` to find your ting ID."
         );
     }
     if !is_valid_iam_id(service) {
         let clean = ting_skills::escape(service);
         bail!(
-            "Invalid service IAM '{clean}': expected an IAM ID like iam-k2p9x. Nothing was sent; no work was started. Run `ting commands --in {}` to list service IAMs.",
+            "Invalid service IAM '{clean}': expected an IAM ID like iam-k2p9x. Nothing was sent; lookup never starts work. Run `ting commands --in {}` to list service IAMs.",
             ting_skills::escape(ting)
         );
     }
     if !is_valid_key(key) {
         let clean = ting_skills::escape(key);
         bail!(
-            "Invalid call key '{clean}': expected exactly 22 characters from [A-Za-z0-9_-]. Nothing was sent; no work was started. Pass the exact key printed to stderr by `ting run`."
+            "Invalid call key '{clean}': expected exactly 22 characters from [A-Za-z0-9_-]. Nothing was sent; lookup never starts work. Pass the exact key printed to stderr by `ting run`."
         );
     }
 
     let ting_id = resources::canonical(client, ting).map_err(|e| {
         if let Some(h) = e.downcast_ref::<http::HttpError>() {
-            if h.kind == "no_identity" {
+            if h.code == 404 && parse_ting_error(h).is_some_and(|env| env.error == "no_identity") {
                 return e;
             }
-            if h.code == 403 && h.recognized && h.kind == "forbidden" {
+            if h.code == 403 && parse_ting_error(h).is_some_and(|env| env.error == "forbidden") {
                 return anyhow::anyhow!(
-                    "Forbidden (HTTP 403): service lookup requires a general token (restricted tokens cannot use services in v1). Nothing was sent; no work was started. Retry with a general TING_TOKEN or see `ting skill services`."
+                    "Forbidden (HTTP 403): service lookup requires a general token (restricted tokens cannot use services in v1). Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Retry with a general TING_TOKEN or see `ting skill services`."
                 );
             }
         }
         let clean = ting_skills::escape(ting);
         anyhow::anyhow!(
-            "Could not resolve ting '{clean}' ({e:#}). Nothing was sent; no work was started. Run `ting list` or `ting status` to check your tings."
+            "Could not resolve ting '{clean}' ({e:#}). Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Run `ting list` or `ting status` to check your tings."
         )
     })?;
 
@@ -1126,7 +1148,7 @@ fn lookup_with_io(
         serde_json::from_value(value).context("Failed to decode validated lookup result")?;
 
     if json {
-        writeln!(stdout, "{}", serde_json::to_string(&result)?)?;
+        writeln!(stdout, "{}", to_safe_json_string(&result)?)?;
         return Ok(());
     }
 
@@ -1170,7 +1192,7 @@ fn lookup_with_io(
             }
             writeln!(
                 stderr,
-                "Call failed at step '{step_clean}' (recorded by service {service}). Inspect the output above before starting a new call."
+                "Call failed (recorded by service {service}). Inspect the step and output above before starting a new call."
             )?;
         }
         LookupResult::Stranded { command } => {
@@ -1203,91 +1225,81 @@ fn format_lookup_error(
     lookup_cmd: &str,
 ) -> anyhow::Error {
     if let retry::ExchangeError::Http(h) = fail.error {
-        if h.kind == "no_identity" {
-            return (*h).into();
-        }
-        if h.code == 403 && h.recognized && h.kind == "forbidden" {
-            return anyhow::anyhow!(
-                "Forbidden (HTTP 403): service lookup requires a general token (restricted tokens cannot use services in v1). Nothing was sent; no work was started. Retry with a general TING_TOKEN or see `ting skill services`."
-            );
-        }
-        if h.code == 404 && h.recognized && h.kind == "not_found" {
-            return anyhow::anyhow!(
-                "Not found (HTTP 404): ting '{ting_id}' or service '{service}' is unavailable, you lack access, or this server does not support services. Nothing was sent; no work was started. Check `ting status` and `ting commands --in {ting_id}`, then retry `{lookup_cmd}`."
-            );
-        }
-        if h.code == 404 && !h.recognized {
-            return anyhow::anyhow!(
-                "Unexpected HTTP 404 from server or proxy (unrecognized error body). No work was started. Check TING_URL with `ting status`, then retry `{lookup_cmd}`."
-            );
-        }
-        if h.code == 422 && h.recognized {
-            return anyhow::anyhow!(
-                "Invalid lookup request (HTTP 422 {}): {}. Nothing was sent; no work was started. Check ting, service IAM and 22-character key, then retry `{lookup_cmd}`.",
-                ting_skills::escape(&h.kind),
-                ting_skills::escape(&h.msg)
-            );
-        }
         if h.code == 429 {
             if let Some(env) = parse_ting_busy(&h) {
                 return anyhow::anyhow!(
-                    "Ting is busy (HTTP 429 busy): {}. Nothing was sent to service {service}; no work was started. Wait briefly and retry `{lookup_cmd}`.",
+                    "Ting is busy (HTTP 429 busy): {}. Nothing was sent to service {service}; lookup never starts work, and the original call's outcome is still unknown. Wait briefly and retry `{lookup_cmd}`.",
                     ting_skills::escape(&env.message)
                 );
             }
             return anyhow::anyhow!(
-                "HTTP 429 from proxy or gateway (not a Ting busy refusal). No work was started. Wait briefly and retry `{lookup_cmd}`."
+                "HTTP 429 from proxy or gateway (not a Ting busy refusal). Lookup never starts work; the original call's outcome is still unknown. Wait briefly and retry `{lookup_cmd}`."
             );
         }
         if h.code == 502 {
             if let Some(env) = parse_service_error(&h) {
-                let code = env.service.code;
-                let name = env
-                    .service
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("name"))
-                    .and_then(Value::as_str);
-                let label = match name {
-                    Some(n) => format!("error {code} ({n})"),
-                    None => format!("error {code}"),
-                };
-                let svc_msg = ting_skills::escape(&env.service.message);
+                let label = format_rpc_error_label(&env.service);
+                let block = format_service_error_block(service, &env.service.message);
                 return anyhow::anyhow!(
-                    "Service {service} refused lookup ({label}). Message from service {service}: {svc_msg}. No work was started. Retry `{lookup_cmd}` once the service recovers."
+                    "Service {service} refused lookup ({label}). Lookup never starts work; the original call's outcome is still unknown. Retry `{lookup_cmd}` once the service recovers.\n{block}"
                 );
             }
             return anyhow::anyhow!(
-                "HTTP 502 Bad Gateway (unrecognized or malformed error body, not a structured Ting service_error). No work was started. Retry `{lookup_cmd}`."
+                "HTTP 502 Bad Gateway (unrecognized or malformed error body, not a structured Ting service_error). Lookup never starts work; the original call's outcome is still unknown. Retry `{lookup_cmd}`."
             );
         }
-        if h.code == 504 && h.recognized && h.kind == "outcome_unknown" {
-            return anyhow::anyhow!(
-                "Lookup outcome unknown (HTTP 504 outcome_unknown): no releasable reply arrived from service {service}. No work was started. Retry `{lookup_cmd}`."
-            );
-        }
-        if h.code == 401
-            || h.code == 410
-            || (h.recognized
-                && matches!(
-                    h.kind.as_str(),
-                    "unauthorized" | "identity_closed" | "identity_proof"
-                ))
-        {
-            return anyhow::anyhow!(
-                "Authentication or identity error (HTTP {} {}): {}. Nothing was sent; no work was started. Run `ting status` to check your token and identity, then retry `{lookup_cmd}`.",
-                h.code,
-                ting_skills::escape(&h.kind),
-                ting_skills::escape(&h.msg)
-            );
+        if let Some(env) = parse_ting_error(&h) {
+            match (h.code, env.error.as_str()) {
+                (404, "no_identity") => return (*h).into(),
+                (403, "forbidden") => {
+                    return anyhow::anyhow!(
+                        "Forbidden (HTTP 403): service lookup requires a general token (restricted tokens cannot use services in v1). Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Retry with a general TING_TOKEN or see `ting skill services`."
+                    );
+                }
+                (404, "not_found") => {
+                    return anyhow::anyhow!(
+                        "Not found (HTTP 404): ting '{ting_id}' or service '{service}' is unavailable, you lack access, or this server does not support services. Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Check `ting status` and `ting commands --in {ting_id}`, then retry `{lookup_cmd}`."
+                    );
+                }
+                (422, "invalid_input") => {
+                    return anyhow::anyhow!(
+                        "Invalid lookup request (HTTP 422 invalid_input): {}. Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Check ting, service IAM and 22-character key, then retry `{lookup_cmd}`.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (504, "outcome_unknown") => {
+                    return anyhow::anyhow!(
+                        "Lookup outcome unknown (HTTP 504 outcome_unknown): no releasable reply arrived from service {service}. Lookup never starts work; the original call's outcome is still unknown. Retry `{lookup_cmd}`."
+                    );
+                }
+                (401, "unauthorized") => {
+                    return anyhow::anyhow!(
+                        "Authentication error (HTTP 401 unauthorized): {}. Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Run `ting status` to check your token and identity, then retry `{lookup_cmd}`.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (403, "identity_proof") => {
+                    return anyhow::anyhow!(
+                        "Identity proof error (HTTP 403 identity_proof): {}. Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Run `ting status` to check your identity keys, then retry `{lookup_cmd}`.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                (410, "identity_closed") => {
+                    return anyhow::anyhow!(
+                        "Identity closed (HTTP 410 identity_closed): {}. Nothing was sent; lookup never starts work, and the original call's outcome is still unknown. Run `ting status` to check your identity, then retry `{lookup_cmd}`.",
+                        ting_skills::escape(&env.message)
+                    );
+                }
+                _ => {}
+            }
         }
         return anyhow::anyhow!(
-            "Lookup failed ({h}). No work was started. Retry `{lookup_cmd}` or check `ting status`."
+            "Lookup failed ({h}). Lookup never starts work; the original call's outcome is still unknown. Retry `{lookup_cmd}` or check `ting status`."
         );
     }
 
     anyhow::anyhow!(
-        "Lookup failed ({}). No work was started. Retry `{lookup_cmd}` or check `ting status`.",
+        "Lookup failed ({}). Lookup never starts work; the original call's outcome is still unknown. Retry `{lookup_cmd}` or check `ting status`.",
         ting_skills::escape(&fail.error.to_string())
     )
 }
@@ -1295,6 +1307,7 @@ fn format_lookup_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use std::io::Read as _;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1459,7 +1472,8 @@ mod tests {
             Ok(data.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            if String::from_utf8_lossy(&self.buf).contains("lookup: ") {
+            let s = String::from_utf8_lossy(&self.buf);
+            if s.contains("Lookup (caller ") && s.contains(" lookup ") {
                 self.flushed.store(true, Ordering::SeqCst);
             }
             Ok(())
@@ -1615,10 +1629,18 @@ mod tests {
         let err_s = String::from_utf8(err.buf).unwrap();
         assert!(
             err_s.starts_with(&format!(
-                "lookup: TING_URL={base} ting --identity claude:abc lookup {TING} {SVC} {KEY} (caller {CALLER})\n"
+                "Lookup (caller {CALLER}):\nTING_URL={base} ting --identity claude:abc lookup {TING} {SVC} {KEY}\n"
             )),
             "stderr: {err_s}"
         );
+        // Second stderr line must be a standalone pasteable command without trailing metadata or tokens.
+        let cmd_line = err_s.lines().nth(1).unwrap();
+        assert_eq!(
+            cmd_line,
+            format!("TING_URL={base} ting --identity claude:abc lookup {TING} {SVC} {KEY}")
+        );
+        assert!(!cmd_line.contains("caller"));
+        assert!(!cmd_line.contains("test-secret-token"));
         let out_s = String::from_utf8(out).unwrap();
         assert!(out_s.contains("State    accepted"), "{out_s}");
         assert!(
@@ -2089,7 +2111,11 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let e = lookup_with_io(&c, TING, SVC, KEY, false, &mut out, &mut err).unwrap_err();
-        assert!(e.to_string().contains("No work was started"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("Lookup never starts work; the original call's outcome is still unknown"),
+            "{e}"
+        );
 
         // 2. Lookup returning `none` succeeds, explains snapshot-only, never invokes.
         out.clear();
@@ -2101,5 +2127,324 @@ mod tests {
         let err_s = String::from_utf8(err).unwrap();
         assert!(out_s.contains("State    none"), "{out_s}");
         assert!(err_s.contains("snapshot only"), "{err_s}");
+    }
+
+    #[test]
+    fn leading_hyphen_key_round_trips_through_recovery_command_and_cli_parser() {
+        let hyphen_key = "-m3vT8kLp2XcR7nW4yZa9B";
+        assert!(is_valid_key(hyphen_key));
+        let cmd = format_lookup_command(
+            "http://127.0.0.1:7744",
+            "claude:abc",
+            "",
+            TING,
+            SVC,
+            hyphen_key,
+        );
+        assert_eq!(
+            cmd,
+            format!(
+                "TING_URL=http://127.0.0.1:7744 ting --identity claude:abc lookup {TING} {SVC} '{hyphen_key}'"
+            )
+        );
+        // Simulate POSIX shell unquoting of the command tokens after TING_URL=...
+        let argv = vec![
+            "ting",
+            "--identity",
+            "claude:abc",
+            "lookup",
+            TING,
+            SVC,
+            hyphen_key,
+        ];
+        let parsed = Cli::try_parse_from(argv).expect("leading-hyphen lookup key must parse");
+        match parsed.cmd {
+            Some(Cmd::Lookup { ting, service, key }) => {
+                assert_eq!(ting, TING);
+                assert_eq!(service, SVC);
+                assert_eq!(key, hyphen_key);
+            }
+            _ => panic!("expected Cmd::Lookup"),
+        }
+    }
+
+    #[test]
+    fn standard_rpc_502_omits_untrusted_data_name_and_separates_service_message() {
+        let full = format!("{TING}/{SVC}/spawn@{REV}");
+        let body = r#"{"error":"service_error","message":"The service refused the call","service":{"code":-32602,"message":"Bad \u001b[31mrev\u001b[0m\r\nnext","data":{"name":"\u001b[31mINJECT\r\nFAKE"}}}"#;
+
+        let (base, _cap, handle) = spawn_scripted_stub(3, move |idx, _| match idx {
+            0 => StubReply::Raw(status_ok()),
+            1 | 2 => StubReply::Raw(http_json("502 Bad Gateway", body)),
+            _ => unreachable!(),
+        });
+        let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let e_run = run_with_io(&c, &full, "{}", Some(KEY), false, &mut out, &mut err).unwrap_err();
+        let m_run = e_run.to_string();
+        assert!(m_run.contains("(error -32602):"), "{m_run}");
+        assert!(
+            !m_run.contains("INJECT"),
+            "must omit untrusted data.name: {m_run}"
+        );
+        assert!(
+            !m_run.contains("FAKE"),
+            "must omit untrusted data.name: {m_run}"
+        );
+        assert!(!m_run.contains('\x1b'), "no raw ESC: {m_run:?}");
+        assert!(!m_run.contains('\r'), "no raw CR: {m_run:?}");
+        // Service message appears in its own trailing attributed block after Ting's instruction.
+        let (head, tail) = m_run
+            .split_once(&format!("\nMessage from service {SVC}:\n"))
+            .expect("expected separate attributed message block");
+        assert!(head.contains("ting commands"), "{head}");
+        assert!(
+            tail.contains("  Bad \\u{1b}[31mrev\\u{1b}[0m\\r\n  next"),
+            "{tail:?}"
+        );
+
+        let e_lookup = lookup_with_io(&c, TING, SVC, KEY, false, &mut out, &mut err).unwrap_err();
+        handle.join().unwrap();
+        let m_lookup = e_lookup.to_string();
+        assert!(m_lookup.contains("(error -32602)."), "{m_lookup}");
+        assert!(!m_lookup.contains("INJECT"), "{m_lookup}");
+        assert!(!m_lookup.contains('\x1b'), "{m_lookup:?}");
+        assert!(!m_lookup.contains('\r'), "{m_lookup:?}");
+        assert!(
+            m_lookup
+                .contains("Lookup never starts work; the original call's outcome is still unknown"),
+            "{m_lookup}"
+        );
+        assert!(
+            m_lookup.contains(&format!("\nMessage from service {SVC}:\n  Bad ")),
+            "{m_lookup}"
+        );
+    }
+
+    #[test]
+    fn json_mode_escapes_del_c1_bidi_and_line_separators_with_exact_round_trip() {
+        let full = format!("{TING}/{SVC}/spawn@{REV}");
+        let nasty = "hi\u{007f}\u{0085}\u{009b}\u{2028}\u{2029}\u{202e}\u{2066}end";
+        let list_body = json!({
+            "commands": [{
+                "ref": full,
+                "service": SVC,
+                "name": "spawn",
+                "summary": nasty
+            }],
+            "next": null
+        })
+        .to_string();
+        let help_body = json!({
+            "ref": full,
+            "service": SVC,
+            "name": "spawn",
+            "doc": nasty,
+            "params": [{"name": "x", "type": "text", "doc": nasty}]
+        })
+        .to_string();
+        let run_body = json!({"state": "done", "command": "spawn", "text": nasty}).to_string();
+        let lookup_body =
+            json!({"state": "failed", "command": "spawn", "step": nasty, "text": nasty})
+                .to_string();
+
+        let (base, _cap, handle) = spawn_scripted_stub(5, move |idx, _| match idx {
+            0 => StubReply::Raw(http_json("200 OK", &list_body)),
+            1 => StubReply::Raw(http_json("200 OK", &help_body)),
+            2 => StubReply::Raw(status_ok()),
+            3 => StubReply::Raw(http_json("200 OK", &run_body)),
+            4 => StubReply::Raw(http_json("200 OK", &lookup_body)),
+            _ => unreachable!(),
+        });
+        let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+
+        let assert_safe_json = |raw: &str| {
+            for ch in raw.chars() {
+                assert!(
+                    !matches!(
+                        ch,
+                        '\u{007f}'..='\u{009f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    ),
+                    "raw unsafe char {ch:?} leaked into --json output: {raw}"
+                );
+            }
+            assert!(raw.contains("\\u007f"), "{raw}");
+            assert!(raw.contains("\\u0085"), "{raw}");
+            assert!(raw.contains("\\u009b"), "{raw}");
+            assert!(raw.contains("\\u2028"), "{raw}");
+            assert!(raw.contains("\\u2029"), "{raw}");
+            assert!(raw.contains("\\u202e"), "{raw}");
+            assert!(raw.contains("\\u2066"), "{raw}");
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        commands_with_io(&c, None, Some(TING), true, &mut out, &mut err).unwrap();
+        let s = String::from_utf8(out.clone()).unwrap();
+        assert_safe_json(&s);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["commands"][0]["summary"], nasty);
+
+        out.clear();
+        commands_with_io(&c, Some(&full), Some(TING), true, &mut out, &mut err).unwrap();
+        let s = String::from_utf8(out.clone()).unwrap();
+        assert_safe_json(&s);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["doc"], nasty);
+        assert_eq!(v["params"][0]["doc"], nasty);
+
+        out.clear();
+        run_with_io(&c, &full, "{}", Some(KEY), true, &mut out, &mut err).unwrap();
+        let s = String::from_utf8(out.clone()).unwrap();
+        assert_safe_json(&s);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["text"], nasty);
+
+        out.clear();
+        lookup_with_io(&c, TING, SVC, KEY, true, &mut out, &mut err).unwrap();
+        handle.join().unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert_safe_json(&s);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["step"], nasty);
+        assert_eq!(v["text"], nasty);
+    }
+
+    #[test]
+    fn commands_listing_never_mixes_old_summary_with_new_revision_from_inline_help() {
+        let rev_b = "Zy9xW8vU7tS6rQ5pO4nM3L";
+        let list_body = json!({
+            "commands": [{
+                "ref": format!("{TING}/{SVC}/spawn@{REV}"),
+                "service": SVC,
+                "name": "spawn",
+                "summary": "Old summary from rev A."
+            }],
+            "next": null
+        })
+        .to_string();
+        let help_body = json!({
+            "ref": format!("{TING}/{SVC}/spawn@{rev_b}"),
+            "service": SVC,
+            "name": "spawn",
+            "doc": "New destructive command from rev B.",
+            "params": [{"name": "force", "type": "flag", "required": true}]
+        })
+        .to_string();
+
+        let (base, _cap, handle) = spawn_scripted_stub(2, move |idx, _| match idx {
+            0 => StubReply::Raw(http_json("200 OK", &list_body)),
+            1 => StubReply::Raw(http_json("200 OK", &help_body)),
+            _ => unreachable!(),
+        });
+        let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        commands_with_io(&c, None, Some(TING), false, &mut out, &mut err).unwrap();
+        handle.join().unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(
+            out_s.contains(&format!("{TING}/{SVC}/spawn@{REV}")),
+            "{out_s}"
+        );
+        assert!(out_s.contains("Old summary from rev A."), "{out_s}");
+        assert!(
+            !out_s.contains(rev_b),
+            "must not pair rev B with rev A summary: {out_s}"
+        );
+        assert!(
+            !out_s.contains("force"),
+            "must not attach rev B params to rev A: {out_s}"
+        );
+    }
+
+    #[test]
+    fn run_treats_unstructured_401_410_and_mismatched_503_as_outcome_unknown_single_post() {
+        let full = format!("{TING}/{SVC}/spawn@{REV}");
+        let ambiguous_cases = [
+            http_text("401 Unauthorized", "<html>gateway auth</html>"),
+            http_text("410 Gone", "proxy gone"),
+            http_json(
+                "503 Service Unavailable",
+                r#"{"error":"unauthorized","message":"gateway upstream"}"#,
+            ),
+            http_json(
+                "503 Service Unavailable",
+                r#"{"error":"no_identity","message":"gateway upstream"}"#,
+            ),
+            http_json(
+                "401 Unauthorized",
+                r#"{"error":"unauthorized","extra":"not-ting"}"#,
+            ),
+            http_text("413 Payload Too Large", "nginx 413"),
+        ];
+
+        for reply in ambiguous_cases {
+            let r = reply.clone();
+            let (base, captured, handle) = spawn_scripted_stub(2, move |idx, _| {
+                if idx == 0 {
+                    StubReply::Raw(status_ok())
+                } else {
+                    StubReply::Raw(r.clone())
+                }
+            });
+            let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let e = run_with_io(&c, &full, "{}", Some(KEY), false, &mut out, &mut err).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(
+                captured.lock().unwrap().len(),
+                2,
+                "must send exactly one POST"
+            );
+            let msg = e.to_string();
+            assert!(
+                msg.contains("Outcome unknown"),
+                "expected unknown for {reply:?}: {msg}"
+            );
+            assert!(
+                !msg.contains("Nothing was sent"),
+                "must not claim unsent for {reply:?}: {msg}"
+            );
+            assert!(msg.contains(&format!("lookup {TING} {SVC} {KEY}")), "{msg}");
+        }
+
+        // Strict Ting pre-send refusals (exact status + kind + ErrorEnvelope) still say Nothing was sent.
+        let strict_cases = [
+            http_json(
+                "401 Unauthorized",
+                r#"{"error":"unauthorized","message":"Invalid token"}"#,
+            ),
+            http_json(
+                "403 Forbidden",
+                r#"{"error":"identity_proof","message":"Bad signature"}"#,
+            ),
+            http_json(
+                "410 Gone",
+                r#"{"error":"identity_closed","message":"IAM closed"}"#,
+            ),
+        ];
+        for reply in strict_cases {
+            let r = reply.clone();
+            let (base, captured, handle) = spawn_scripted_stub(2, move |idx, _| {
+                if idx == 0 {
+                    StubReply::Raw(status_ok())
+                } else {
+                    StubReply::Raw(r.clone())
+                }
+            });
+            let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let e = run_with_io(&c, &full, "{}", Some(KEY), false, &mut out, &mut err).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(captured.lock().unwrap().len(), 2);
+            let msg = e.to_string();
+            assert!(msg.contains("Nothing was sent"), "{msg}");
+        }
     }
 }

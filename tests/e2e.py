@@ -5830,7 +5830,7 @@ echo text >'/docs/[draft].md'
             short = cli_run("run", "spawn", '{"name":"nova"}')
             self.assertNotEqual(short.returncode, 0)
             self.assertIn("Nothing was sent", short.stderr)
-            self.assertNotIn("lookup:", short.stderr)
+            self.assertNotIn("Lookup (caller ", short.stderr)
             ws1.assert_no_frame(0.1)
 
             dup = cli_run("run", ref1, '{"name":"a","name":"b"}')
@@ -5862,8 +5862,9 @@ echo text >'/docs/[draft].md'
             self.assertIn("Nothing was sent", bad_enum.stderr)
             ws1.assert_no_frame(0.1)
 
-            # 8. Real `ting run` via stdin (`-`) prints lookup line to stderr and renders attributed, escaped output.
-            key1 = "Qm3vT8kLp2XcR7nW4yZa9B"
+            # 8. Real `ting run` via stdin (`-`) with a leading-hyphen key prints a standalone pasteable
+            # lookup command to stderr and renders attributed, escaped output.
+            key1 = "-m3vT8kLp2XcR7nW4yZa9B"
             box = {}
 
             def bg_cli(args, stdin_data=""):
@@ -5892,7 +5893,10 @@ echo text >'/docs/[draft].md'
             th.join(timeout=10)
             p = box["proc"]
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn(f"lookup: TING_URL={self.env['TING_URL']} ting --identity {caller_id} lookup {u} {svc1_iam} {key1} (caller {caller_iam})", p.stderr)
+            self.assertIn(
+                f"Lookup (caller {caller_iam}):\nTING_URL={self.env['TING_URL']} ting --identity {caller_id} lookup {u} {svc1_iam} '{key1}'\n",
+                p.stderr,
+            )
             self.assertIn("State    accepted", p.stdout)
             self.assertIn(f"Output from service {svc1_iam}:", p.stdout)
             self.assertIn("\\u{1b}[32mnova\\u{1b}[0m", p.stdout)
@@ -5927,7 +5931,7 @@ echo text >'/docs/[draft].md'
             # 10. `ting lookup` shows done, failed, stranded, none (snapshot only) and --json.
             for lookup_key, reply, expect_out, expect_err in [
                 (key1, {"state": "done", "command": "spawn", "text": "nova is running."}, "State    done", ""),
-                (key1, {"state": "failed", "command": "spawn", "step": "submit", "text": "brief not delivered"}, "Step     submit", "failed at step 'submit'"),
+                (key1, {"state": "failed", "command": "spawn", "step": "submit", "text": "brief not delivered"}, "Step     submit", "Call failed (recorded by service"),
                 (key1, {"state": "stranded", "command": "spawn"}, "State    stranded", "do not re-run automatically"),
                 ("Hn7pW2mKv5YdQ8xB3cJf4E", {"state": "none"}, "State    none", "snapshot only"),
             ]:
