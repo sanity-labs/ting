@@ -42,6 +42,10 @@ export interface JoinedTing {
   last_connected_ms: number | null;
   last_activity_ms: number | null;
   tasks?: AssignedTaskSummary[] | null;
+  commands?: {
+    count: number;
+    services: number;
+  };
 }
 
 export interface MeStatus {

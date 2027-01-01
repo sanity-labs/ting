@@ -1,4 +1,4 @@
-# Delegate a narrow role to a worker
+# Issue a token with limited Ting permissions
 
 Use a regular token. Start with a fresh identity if the worker must have no
 history. A worker with the grant and keys inherits the existing feed and bodies.

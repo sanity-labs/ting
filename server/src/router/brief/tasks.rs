@@ -69,7 +69,30 @@ pub(crate) fn status(app: &App, req: &Call, a: &str, v: &mut Value) -> Result<()
         let ting_id = ting["id"].as_str().ok_or_else(unavailable)?;
         ting["tasks"] = json!(tasks(app, req, a, ting_id, "[]", true, false).ok());
     }
-    auth::user(&*app.db()?, req)?;
+    let db = app.db()?;
+    auth::user(&db, req)?;
+    let ids: Vec<String> = v["joined"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let counts = services::discovery::counts_for_tings(app, &db, req, &id_refs);
+    drop(db);
+    if !counts.is_empty()
+        && let Some(joined) = v["joined"].as_array_mut()
+    {
+        for ting in joined {
+            if let Some(id) = ting["id"].as_str()
+                && let Some(&(count, svcs)) = counts.get(id)
+                && count > 0
+                && svcs > 0
+            {
+                ting["commands"] = json!({"count": count, "services": svcs});
+            }
+        }
+    }
     Ok(())
 }
 
@@ -122,9 +145,20 @@ pub(super) fn orientation(
     new: &[String],
     budget: usize,
 ) -> Result<String> {
-    let v = {
+    let (v, cmd_counts) = {
         let reg = w.app.db()?;
-        sessions::snapshot(&reg, w.actor, w.req.access(&reg, Some(w.actor))?.as_ref())?
+        let v = sessions::snapshot(&reg, w.actor, w.req.access(&reg, Some(w.actor))?.as_ref())?;
+        let ids: Vec<String> = v["joined"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["id"].as_str())
+            .filter(|id| w.joined.contains_key(*id))
+            .map(str::to_owned)
+            .collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let counts = services::discovery::counts_for_tings(w.app, &reg, w.req, &id_refs);
+        (v, counts)
     };
     let mut out = String::new();
     if first {
@@ -169,6 +203,17 @@ pub(super) fn orientation(
             section.push_str(&format!(
                 "\nWelcome  {}",
                 escape(&ting["welcome"].to_string())
+            ));
+        }
+        if full
+            && let Some(&(count, svcs)) = cmd_counts.get(ting_id)
+            && count > 0
+            && svcs > 0
+        {
+            let slug = ting["slug"].as_str().unwrap_or(ting_id);
+            section.push_str(&format!(
+                "\nCommands  {count} from {svcs} service{} · ting commands --in {slug}",
+                if svcs == 1 { "" } else { "s" }
             ));
         }
         let available = budget.saturating_sub(out.len() + section.len() + 90);

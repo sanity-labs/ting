@@ -216,6 +216,20 @@ fn status_parts(v: &Value) -> (String, String) {
                     ting_skills::escape(&item["welcome"].to_string())
                 )
             }
+            if let Some(cmds) = item.get("commands").and_then(Value::as_object)
+                && let (Some(count), Some(services)) = (
+                    cmds.get("count").and_then(Value::as_u64).filter(|&n| n > 0),
+                    cmds.get("services")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0),
+                )
+            {
+                let s = if services == 1 { "" } else { "s" };
+                t += &format!(
+                    "\nCommands     {count} from {services} service{s} · ting commands --in {}",
+                    ting_skills::escape(handle(item))
+                );
+            }
             if let Some(value) = item.get("tasks") {
                 match value.as_array() {
                     None => t += "\nTasks unavailable",
@@ -1362,3 +1376,55 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
 #[cfg(test)]
 #[path = "../../tests/cli.rs"]
 mod cli_tests;
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_report_shows_commands_only_when_present_and_nonzero() {
+        let base = json!({
+            "actor_id": "iam-abcde",
+            "name": "Ada",
+            "description": "",
+            "connected": false,
+            "joined": [
+                {
+                    "id": "t-12345",
+                    "slug": "review",
+                    "title": "Release review",
+                    "welcome": "",
+                    "tasks": []
+                }
+            ]
+        });
+
+        // Older server / no services: omits Commands line.
+        let plain = status_report(&base);
+        assert!(!plain.contains("Commands"), "{plain}");
+
+        // Zero counts also omit Commands line.
+        let mut zero = base.clone();
+        zero["joined"][0]["commands"] = json!({"count": 0, "services": 0});
+        assert!(!status_report(&zero).contains("Commands"));
+
+        // Singular service.
+        let mut one = base.clone();
+        one["joined"][0]["commands"] = json!({"count": 2, "services": 1});
+        let report_one = status_report(&one);
+        assert!(
+            report_one.contains("Commands     2 from 1 service · ting commands --in review"),
+            "{report_one}"
+        );
+
+        // Plural services and fallback to ting ID when no slug.
+        let mut two = base;
+        two["joined"][0]["slug"] = Value::Null;
+        two["joined"][0]["commands"] = json!({"count": 3, "services": 2});
+        let report_two = status_report(&two);
+        assert!(
+            report_two.contains("Commands     3 from 2 services · ting commands --in t-12345"),
+            "{report_two}"
+        );
+    }
+}

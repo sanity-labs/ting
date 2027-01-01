@@ -39,6 +39,11 @@ text on stderr.
 
 ## Check status and recover from unknown outcomes
 
+`accepted` and `started` mean the work is still running, not finished — the
+outcome is not known yet (it may still fail). Never report a result after
+`accepted` or `started`; check it with the `ting lookup` command printed to
+stderr until it reaches a terminal state (`done` or `failed`, or `stranded`).
+
 When a call returns `accepted` or `started`, or when an error reports an unknown
 outcome (`504 outcome_unknown`, a dropped connection, a malformed reply, or a
 proxy error), never start a new call with a fresh key. After a refusal before
@@ -52,8 +57,8 @@ ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B
 
 `ting lookup` never starts work. Possible states:
 
-- `accepted`: a newly saved job is running (initial `ting run` reply only).
-- `started`: a job from an earlier claim is still running.
+- `accepted`: a newly saved job is running, not finished — outcome is not known yet; check with `ting lookup` before reporting a result (initial `ting run` reply only).
+- `started`: a job from an earlier claim is still running, not finished — outcome is not known yet; check with `ting lookup` before reporting a result.
 - `done`: the recorded outcome succeeded.
 - `failed`: the recorded outcome failed at the reported `step`.
 - `stranded`: claimed with no job and no outcome; outcome is unknown. Never treat `stranded` as permission to act again.
