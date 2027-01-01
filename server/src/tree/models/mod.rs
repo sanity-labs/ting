@@ -3,6 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod chat;
 mod discovery;
 mod inspect;
 use discovery::Discovery;

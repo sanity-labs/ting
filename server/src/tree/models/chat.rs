@@ -1,0 +1,383 @@
+//! One model turn. The caller owns the mission, replay and every tool effect.
+//! Never pass provider HTTP errors or response bodies through to a script.
+use super::*;
+use rig_core::{
+    completion::{
+        AssistantContent, AssistantMessage, CompletionRequest, CompletionResponse, FinishReason,
+        Message, ToolDefinition,
+    },
+    driver::Limits,
+    message::{ToolCall, ToolName, ToolResultContent},
+    providers::{anthropic, openai},
+};
+use rig_reqwest::ReqwestClient;
+
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+
+fn provider_error(message: &str) -> Error {
+    Error(502, "model_error", message.to_owned())
+}
+
+fn http() -> Result<ReqwestClient> {
+    static CLIENT: std::sync::OnceLock<ReqwestClient> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|_| provider_error("Cannot initialize provider transport"))?;
+    Ok(CLIENT.get_or_init(|| client.into()).clone())
+}
+
+fn tool_name() -> ToolName {
+    ToolName::new("exec").expect("nonempty tool name")
+}
+
+// A typed reply from Rig retains the provider's original message order and
+// opaque items (e.g. signed tool history). It is a private checkpoint. Plain
+// text / tool messages are also accepted for compacted conversation history.
+fn assistant(row: &Value) -> Result<AssistantMessage> {
+    if let Some(saved) = row.get("_rig") {
+        return serde_json::from_value(saved.clone())
+            .map_err(|_| invalid("Invalid saved model turn"));
+    }
+    let mut items = vec![];
+    if let Some(text) = row["content"].as_str().filter(|s| !s.is_empty()) {
+        items.push(AssistantContent::text(text));
+    }
+    for call in row["tool_calls"].as_array().into_iter().flatten() {
+        let id = call["id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("Missing tool call ID"))?;
+        if call["function"]["name"] != "exec" {
+            return Err(invalid("Unknown custodian tool"));
+        }
+        items.push(AssistantContent::tool_call(
+            id,
+            tool_name(),
+            call["function"]["arguments"].clone(),
+        ));
+    }
+    if items.is_empty() {
+        return Err(invalid("Empty assistant history"));
+    }
+    Ok(AssistantMessage::new(items))
+}
+
+fn request(history: &[Value], max_tokens: Option<u64>) -> Result<CompletionRequest> {
+    let mut messages = Vec::new();
+    let mut pending = Map::<String, ToolCall>::new();
+    let mut results = vec![];
+    for row in history {
+        let text = || {
+            row["content"]
+                .as_str()
+                .ok_or_else(|| invalid("Expected text in model history"))
+        };
+        let role = row["role"].as_str().unwrap_or_default();
+        if !pending.is_empty() && role != "tool" {
+            return Err(invalid("Missing custodian tool result"));
+        }
+        match role {
+            "system" => messages.push(Message::system(text()?)),
+            "user" => messages.push(Message::user(text()?)),
+            "assistant" => {
+                let turn = assistant(row)?;
+                for call in turn.tool_calls() {
+                    if pending.insert(call.id.to_string(), call.clone()).is_some() {
+                        return Err(invalid("Repeated tool call ID"));
+                    }
+                }
+                messages.push(Message::Assistant(turn));
+            }
+            "tool" => {
+                let id = row["tool_call_id"].as_str().unwrap_or_default();
+                let call = pending
+                    .remove(id)
+                    .ok_or_else(|| invalid("Mismatched tool result"))?;
+                let mut result = call.result(vec![ToolResultContent::text(text()?)]);
+                result.is_error = row["is_error"] == true;
+                results.push(result);
+                if pending.is_empty() {
+                    messages.push(Message::tool_results(std::mem::take(&mut results)));
+                }
+            }
+            _ => return Err(invalid("Unknown role in model history")),
+        }
+    }
+    if !pending.is_empty() {
+        return Err(invalid("Missing custodian tool result"));
+    }
+    let prompt = messages
+        .pop()
+        .ok_or_else(|| invalid("Empty model history"))?;
+    let tool = ToolDefinition::new(
+        tool_name(),
+        "Run a script in Ting's virtual Bashkit shell. Each call gets a fresh view. Persistent effects of a successful command commit together. No host files or network. Run ting --help for available commands.",
+        json!({"type":"object","properties":{"script":{"type":"string"}},"additionalProperties":false,"required":["script"]}),
+    );
+    Ok(CompletionRequest::new(prompt)
+        .messages(messages)
+        .tool(tool)
+        .max_tokens(max_tokens))
+}
+
+fn normalize(response: CompletionResponse) -> Result {
+    if response.error.is_some()
+        || response.aborted.is_some()
+        || response.cut_off_calls().next().is_some()
+        || response
+            .finish_reason()
+            .is_some_and(|s| !matches!(s, FinishReason::Stop | FinishReason::ToolCalls))
+    {
+        return Err(provider_error("Incomplete or refused custodian turn"));
+    }
+    let mut calls = vec![];
+    let mut ids = Set::new();
+    for call in response.tool_calls() {
+        let id = call.id.to_string();
+        let function = &call.function;
+        let valid = ids.insert(id.clone())
+            && function.name.as_str() == "exec"
+            && function.invalid_arguments.is_none()
+            && function.arguments.len() == 1
+            && function
+                .arguments
+                .get("script")
+                .is_some_and(Value::is_string);
+        if !valid {
+            return Err(provider_error("Invalid custodian tool request"));
+        }
+        calls.push(json!({"type":"function","id":id,"function":{"name":"exec","arguments":json!(function.arguments).to_string()}}));
+    }
+    let text = response.text();
+    let mut message = json!({"role":"assistant","content":text});
+    if !calls.is_empty() {
+        message["tool_calls"] = json!(calls);
+        message["_rig"] = json!(response.head().with_content(response.choice));
+    } else if text.trim().is_empty() || response.finish_reason() == Some(FinishReason::ToolCalls) {
+        return Err(provider_error("Missing custodian answer"));
+    }
+    Ok(json!({"message":message,"usage":response.usage}))
+}
+
+pub(crate) async fn turn(route: &Route, history: &[Value]) -> Result {
+    let req = request(history, route.max_output_tokens)?;
+    let key = route.key.clone().unwrap_or_default();
+    let http = http()?;
+    let limit = Limits::max_response_bytes(MAX_RESPONSE);
+    let model = match route.protocol.as_str() {
+        "anthropic" => {
+            let mut cfg = anthropic::AnthropicConfig::new(key).with_base_url(&route.base_url);
+            if route.key.is_none() {
+                cfg.dialect.quirks.auth = anthropic::wire::Auth::OptionalBearer;
+            }
+            cfg.connect(http).completion(&route.model).layer(limit)
+        }
+        "openai-chat" | "openai-responses" => {
+            let dialect = if route.family == "openrouter" {
+                &openai::wire::OPENROUTER
+            } else {
+                &openai::wire::OPENAI
+            };
+            let cfg = openai::OpenAIConfig::with_key(dialect, key)
+                .with_base_url(&route.base_url)
+                .with_auth(openai::wire::Auth::OptionalBearer);
+            let client = cfg.connect(http);
+            if route.protocol == "openai-chat" {
+                client.chat(&route.model).layer(limit)
+            } else {
+                client.responses(&route.model).layer(limit)
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "The model protocol does not support custodian tools",
+            ));
+        }
+    };
+    let response = model.call(req).await.map_err(|e| {
+        match e.provider_response_status().map(|s| s.as_u16()) {
+            Some(429) => Error(
+                429,
+                "model_rate",
+                "Provider rate limited the model request".into(),
+            ),
+            Some(401 | 403) => provider_error("Provider denied the model request"),
+            Some(_) => provider_error("Provider rejected the model request"),
+            None => provider_error("Model request failed or returned an invalid response"),
+        }
+    })?;
+    normalize(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, Uri};
+
+    fn route(family: &str, protocol: &str, base_url: &str) -> Route {
+        Route {
+            provider: "fixture".into(),
+            family: family.into(),
+            model: "fixture-model".into(),
+            protocol: protocol.into(),
+            base_url: base_url.into(),
+            key: Some("test-server-secret".into()),
+            context_length: Some(32000),
+            max_output_tokens: Some(2000),
+            fingerprint: String::new(),
+        }
+    }
+
+    fn reply(path: &str, complete: bool) -> Value {
+        let args = json!({"script":"cat /note"});
+        let call = "call_123";
+        match path {
+            "/v1/messages" => {
+                let content = if complete {
+                    json!([{"type":"text","text":"ok"}])
+                } else {
+                    json!([{"type":"tool_use","id":call,"name":"exec","input":args}])
+                };
+                json!({
+                    "id":"msg_123","type":"message","role":"assistant","model":"fixture-model",
+                    "stop_reason":if complete {"end_turn"} else {"tool_use"},
+                    "content":content,"usage":{"input_tokens":30,"output_tokens":25}
+                })
+            }
+            "/v1/responses" => {
+                let output = if complete {
+                    json!([{"type":"message","role":"assistant","id":"msg_1","status":"completed",
+                        "content":[{"type":"output_text","text":"ok","annotations":[]}]}])
+                } else {
+                    json!([{"type":"function_call","name":"exec","call_id":call,"id":"fc_1",
+                        "status":"completed","arguments":args.to_string()}])
+                };
+                json!({
+                    "id":"resp_1","object":"response","created_at":100,"status":"completed",
+                    "model":"fixture-model","output":output,
+                    "usage":{"input_tokens":30,"output_tokens":25,"total_tokens":55}
+                })
+            }
+            "/v1/chat/completions" => {
+                let message = if complete {
+                    json!({"role":"assistant","content":"ok"})
+                } else {
+                    json!({"role":"assistant","content":null,"tool_calls":[{"id":call,
+                        "type":"function","function":{"name":"exec","arguments":args.to_string()}}]})
+                };
+                json!({
+                    "id":"chatcmpl_1","object":"chat.completion","created":100,"model":"fixture-model",
+                    "choices":[{"index":0,"finish_reason":if complete {"stop"} else {"tool_calls"},
+                        "message":message}],
+                    "usage":{"prompt_tokens":30,"completion_tokens":25,"total_tokens":55}
+                })
+            }
+            _ => panic!("Unexpected model endpoint"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_round_trips() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(
+            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let complete = body.to_string().contains("article from tool");
+                let output = reply(uri.path(), complete);
+                tx.send((uri, headers, body)).unwrap();
+                async move { Json(output) }
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (family, protocol, path) in [
+            ("anthropic", "anthropic", "/v1/messages"),
+            ("openai", "openai-responses", "/v1/responses"),
+            ("openai-compatible", "openai-chat", "/v1/chat/completions"),
+            ("openrouter", "openai-chat", "/v1/chat/completions"),
+        ] {
+            let route = route(family, protocol, &base);
+            let mut history = vec![
+                json!({"role":"system","content":"Inspect the file."}),
+                json!({"role":"user","content":"Check /note."}),
+            ];
+            let first = turn(&route, &history)
+                .await
+                .unwrap_or_else(|e| panic!("{family} first turn {e:?}"));
+            let msg = &first["message"];
+            let call = &msg["tool_calls"][0];
+            assert_eq!(call["id"], "call_123");
+            assert_eq!(call["function"]["arguments"], r#"{"script":"cat /note"}"#);
+            assert!(!first.to_string().contains("test-server-secret"));
+            let (uri, headers, body) = rx.try_recv().unwrap();
+            assert_eq!(uri.path(), path);
+            if family == "anthropic" {
+                assert_eq!(headers["x-api-key"], "test-server-secret")
+            } else {
+                assert_eq!(headers["authorization"], "Bearer test-server-secret")
+            }
+            assert!(body["tools"].to_string().contains("exec"));
+            history.push(msg.clone());
+            history.push(
+                json!({"role":"tool","tool_call_id":"call_123","content":"article from tool"}),
+            );
+            let second = turn(&route, &history)
+                .await
+                .unwrap_or_else(|e| panic!("{family} reply {e:?}"));
+            assert_eq!(second["message"]["content"], "ok");
+            assert_eq!(second["usage"]["input_tokens"], 30);
+            let (uri, _, body) = rx.try_recv().unwrap();
+            assert_eq!(uri.path(), path);
+            assert!(body.to_string().matches("call_123").count() >= 2, "{body}");
+            assert!(body.to_string().contains("cat /note"));
+            assert!(!body.to_string().contains("_rig"));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refuse_invalid_history_and_do_not_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = route(
+            "openai",
+            "openai-chat",
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move || {
+            tx.send(()).unwrap();
+            async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":{"message":"test-server-secret"}})),
+                )
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(
+            turn(
+                &route,
+                &[json!({"role":"tool","tool_call_id":"unknown","content":"no"})]
+            )
+            .await
+            .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let e = turn(&route, &[json!({"role":"user","content":"test"})])
+            .await
+            .unwrap_err();
+        assert!(!e.2.contains("test-server-secret"));
+        assert_eq!(e.0, 429);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
+}
