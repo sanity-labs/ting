@@ -196,15 +196,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, JsonParseError> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return self.syntax("incomplete \\u escape");
+        };
+        let mut val: u16 = 0;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return self.syntax("invalid hex digit in \\u escape"),
+            };
+            val = (val << 4) | digit;
         }
-        let hex = &self.input[self.pos..self.pos + 4];
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return self.syntax("invalid hex digit in \\u escape");
-        }
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| JsonParseError::Syntax("invalid \\u escape".into()))?;
         self.pos += 4;
         Ok(val)
     }
@@ -731,5 +735,33 @@ mod tests {
         assert!(parse_no_duplicate_keys(r#"{"bad":"\uD800"}"#).is_err());
         assert!(parse_no_duplicate_keys(r#"{"bad":"\uDC00"}"#).is_err());
         assert!(parse_no_duplicate_keys("{\"bad\":\"\x01\"}").is_err());
+    }
+
+    #[test]
+    fn malformed_unicode_escapes_crossing_multibyte_utf8_boundaries_return_syntax_error() {
+        // Every case places a multibyte UTF-8 character across the 4-byte \uXXXX window
+        // (both primary escape and low-surrogate escape, in values and object keys)
+        // and must return JsonParseError::Syntax without panicking.
+        for bad in [
+            r#"{"a":"\u123é"}"#,
+            r#"{"a":"\u12é"}"#,
+            r#"{"a":"\u123😀"}"#,
+            r#"{"a":"\u1😀"}"#,
+            r#"{"a":"\u😀"}"#,
+            r#"{"a":"\uD83D\u123é"}"#,
+            r#"{"a":"\uD83D\u12é"}"#,
+            r#"{"a":"\uD83D\u123😀"}"#,
+            r#"{"a":"\uD83D\u😀"}"#,
+            r#"{"\u123é":1}"#,
+            r#"{"\uD83D\u123é":1}"#,
+            r#"{"a":"\u12"#,
+            r#"{"a":"\uD83D\u12"#,
+        ] {
+            let err = parse_no_duplicate_keys(bad).unwrap_err();
+            assert!(
+                matches!(err, JsonParseError::Syntax(_)),
+                "expected Syntax error for {bad:?}, got {err:?}"
+            );
+        }
     }
 }
