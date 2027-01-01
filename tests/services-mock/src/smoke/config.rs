@@ -4,6 +4,7 @@
 //! |---|---|
 //! | `SMOKE_HARNESSES` | comma-separated harness names, for example `a,b` |
 //! | `SMOKE_HARNESS_<NAME>_CMD` | shell command template for a harness; `{prompt}` and `{workdir}` are substituted, shell-quoted |
+//! | `SMOKE_HARNESS_<NAME>_IDENTITY` | the identity the ting CLI uses inside the agent, with `{session}` (for example `claude:{session}`); `{session}` in the command is the same id |
 //! | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` (default) or `stream-json` |
 //! | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | per-trial bounds; default 600 and 40 |
 //! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default: built in) |
@@ -18,6 +19,9 @@ pub struct Harness {
     pub name: String,
     pub cmd: String,
     pub format: Format,
+    /// The identity the CLI derives inside the agent, with `{session}` for the id the
+    /// harness gives the agent, e.g. `claude:{session}`. The trial joins it before the start.
+    pub identity: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,7 @@ impl Config {
                 name: name.to_string(),
                 cmd,
                 format,
+                identity: get(&harness_var(name, "IDENTITY")).filter(|v| !v.is_empty()),
             });
         }
         if harnesses.is_empty() {

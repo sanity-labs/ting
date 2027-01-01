@@ -161,7 +161,12 @@ impl Sandbox {
 
     /// Prepares one trial's container. `cmdline` runs after the preflight;
     /// with `preflight_only` the container exits after it.
-    pub fn prepare(&self, cmdline: &str, preflight_only: bool) -> anyhow::Result<Prepared> {
+    pub fn prepare(
+        &self,
+        cmdline: &str,
+        preflight_only: bool,
+        identity: Option<&str>,
+    ) -> anyhow::Result<Prepared> {
         let port: u16 = self
             .ting_url
             .rsplit(':')
@@ -207,7 +212,7 @@ impl Sandbox {
             std::fs::copy(src, &to).with_context(|| format!("copying {}", src.display()))?;
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
         }
-        let identity = format!("agent:trial-{nanos}");
+        let identity = identity.map_or_else(|| format!("agent:trial-{nanos}"), str::to_owned);
         let cli_env = |c: &mut Command| {
             c.env_clear().envs([
                 ("HOME", root.join("home").to_string_lossy().into_owned()),
@@ -298,8 +303,9 @@ impl Sandbox {
             ("NO_PROXY", "127.0.0.1,localhost".into()),
         ];
         let expect = format!(
-            "EXPECT_URL='{}'\nALLOW_HOSTS='{}'\n",
+            "EXPECT_URL='{}'\nEXPECT_TING='{}'\nALLOW_HOSTS='{}'\n",
             self.ting_url,
+            self.ting,
             self.allow.join(","),
         );
         std::fs::write(root.join("opt/expect"), expect)?;
@@ -370,7 +376,7 @@ impl Sandbox {
     /// Runs the preflight alone with a no-op agent. Returns the container's
     /// exit code, stdout and stderr.
     pub fn run_preflight(&self) -> anyhow::Result<(i32, String, String)> {
-        let mut p = self.prepare("true", true)?;
+        let mut p = self.prepare("true", true, None)?;
         let out = p.cmd.output()?;
         Ok((
             out.status.code().unwrap_or(-1),

@@ -123,6 +123,15 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+fn sha256_file(path: &str) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 fn new_stack() -> anyhow::Result<Stack> {
     let tingd = std::env::var("TINGD_BIN").context("TINGD_BIN is not set")?;
     let mock = match std::env::var("MOCK_BIN") {
@@ -241,6 +250,11 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "max_seconds": cfg.max_seconds,
             "max_calls": cfg.max_calls,
             "judge": judge.describe(),
+            // What the agents actually had: the ting CLI and root skill, and the commit they came from.
+            "ting_sha256": sha256_file(&std::env::var("SMOKE_TING_BIN")?)?,
+            "ting_commit": std::env::var("SMOKE_TING_COMMIT")
+                .context("SMOKE_TING_COMMIT (the commit SMOKE_TING_BIN was built from) is not set")?,
+            "root_skill_sha256": std::env::var("SMOKE_ROOT_SKILL").ok().map(|p| sha256_file(&p)).transpose()?,
         }))?,
     )?;
     let selected: Vec<_> = cfg

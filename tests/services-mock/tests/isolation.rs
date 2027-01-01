@@ -52,7 +52,7 @@ fn a_trial_reaches_only_its_own_tingd() {
          env | grep -F '{}' && echo FOREIGN_TOKEN; true",
         b.port, b.token
     );
-    let mut p = sb.prepare(&probe, false).unwrap();
+    let mut p = sb.prepare(&probe, false, None).unwrap();
     let o = p.cmd.output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -81,13 +81,41 @@ fn the_preflight_fails_on_a_planted_credential_or_a_dead_tingd() {
     assert!(err.contains("PREFLIGHT FAIL"), "{err}");
     // Checks from inside: the tingd or the proxy dying after setup fails the preflight.
     let sb = sandbox("real-ting.invalid", vec![]).for_trial(&s);
-    let mut p = sb.prepare("true", true).unwrap();
+    let mut p = sb.prepare("true", true, None).unwrap();
     drop(s);
     let o = p.cmd.output().unwrap();
     assert_eq!(o.status.code(), Some(PREFLIGHT_EXIT), "dead tingd");
     let s2 = stack();
-    let mut p = sb.for_trial(&s2).prepare("true", true).unwrap();
+    let mut p = sb.for_trial(&s2).prepare("true", true, None).unwrap();
     p.stop_egress();
     let o = p.cmd.output().unwrap();
     assert_eq!(o.status.code(), Some(PREFLIGHT_EXIT), "dead proxy");
+}
+
+#[test]
+fn the_identity_the_cli_derives_is_the_one_joined() {
+    let s = stack();
+    let uuid = "0f4d2c1e-8b7a-4c3d-9e2f-1a2b3c4d5e6f";
+    let sb = sandbox("real-ting.invalid", vec![]).for_trial(&s);
+    // Like an agent CLI, the ting CLI takes the identity from the session variable.
+    let wrong = "aaaaaaaa-8b7a-4c3d-9e2f-1a2b3c4d5e6f";
+    let ting = &s.ting;
+    let cmd = format!(
+        "echo RIGHT; CLAUDE_CODE_SESSION_ID={uuid} ting commands --in {ting} 2>&1; echo WRONG; CLAUDE_CODE_SESSION_ID={wrong} ting commands --in {ting} 2>&1; true"
+    );
+    let mut p = sb
+        .prepare(&cmd, false, Some(&format!("claude:{uuid}")))
+        .unwrap();
+    let o = p.cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "preflight");
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let (right, wrong_out) = out.split_once("WRONG").unwrap();
+    assert!(
+        right.contains(&s.ting),
+        "joined identity lists the trial ting: {out}"
+    );
+    assert!(
+        wrong_out.contains("no_identity"),
+        "another session id is not registered: {out}"
+    );
 }
