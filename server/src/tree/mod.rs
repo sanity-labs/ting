@@ -91,17 +91,19 @@ fn clean(path: &str) -> Result<String> {
 struct Node {
     id: String,
     rev: i64,
+    created: i64,
     updated: i64,
     meta: Value,
     file: Option<FileData>,
     content_rev: Option<i64>,
 }
 impl Node {
-    fn new(actor: &str, dir: bool) -> Self {
+    fn new(actor: &str, dir: bool, at: i64) -> Self {
         Self {
             id: id("res-", 8),
             rev: 0,
-            updated: now(),
+            created: at,
+            updated: at,
             meta: json!({"owner":actor,"creator":actor,"fields":{}}),
             file: (!dir).then(|| FileData::new(&[])),
             content_rev: None,
@@ -114,6 +116,7 @@ impl Node {
         Ok(Self {
             id: r.get(0)?,
             rev: r.get(1)?,
+            created: r.get("created")?,
             updated: r.get(2)?,
             meta: serde_json::from_str(&r.get::<_, String>(3)?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -299,9 +302,8 @@ impl Tree {
         actor == self.actor || self.policy.users.allows(actor)
     }
     fn profile(&self, p: &str) -> Result<Option<Node>> {
-        let mut n = Node::new(&self.actor, true);
+        let mut n = Node::new(&self.actor, true, self.at);
         n.id = p.into();
-        n.updated = self.at;
         if let Some(a) = p.strip_prefix("/.actors/") {
             if !valid(a, "iam-", 5) || !self.visible(a) {
                 return Ok(None);
@@ -334,7 +336,7 @@ impl Tree {
         Self::lookup(&self.db, p)
     }
     fn lookup(db: &Connection, p: &str) -> Result<Option<Node>> {
-        Ok(db.prepare_cached("SELECT r.id,r.revision,updated,meta,content_rev,v.size,v.digest,v.binary
+        Ok(db.prepare_cached("SELECT r.id,r.revision,updated,meta,content_rev,v.size,v.digest,v.binary,r.created
         FROM resources r LEFT JOIN versions v ON v.id=r.id AND v.revision=r.content_rev WHERE path=?")?.query_row([p],Node::row).optional()?)
     }
     fn get(&mut self, p: &str) -> Result<Option<Node>> {
@@ -481,12 +483,16 @@ impl Tree {
         }
         Ok(())
     }
-    fn stage(&mut self, p: &str, n: Option<Node>) -> Result<()> {
+    fn stage(&mut self, p: &str, mut n: Option<Node>) -> Result<()> {
         self.writable(p)?;
         if self.staged.len() >= ITEMS {
             return self.fail("More than 8192 staged paths. Split the operation.");
         }
         self.paths.insert(p.into());
+        // Scripts see the transaction time until publication assigns the commit time.
+        if let Some(node) = &mut n {
+            node.updated = self.at;
+        }
         self.staged.insert(p.into(), n);
         Ok(())
     }
@@ -506,7 +512,7 @@ impl Tree {
         if !folder.dir() {
             return Err(invalid("Parent is not a directory"));
         }
-        Ok(Node::new(&self.actor, dir))
+        Ok(Node::new(&self.actor, dir, self.at))
     }
     fn check_staging(&mut self, p: &str, size: u64) -> Result<()> {
         if size > BUDGET.saturating_sub(self.bytes) as u64 {
@@ -864,10 +870,10 @@ pub fn register(db: &Connection) -> Result<()> {
 
 pub fn initialize(db: &Connection, creator: Option<&str>) -> Result<()> {
     let owner = creator.unwrap_or("system");
-    let root = Node::new(owner, true);
+    let root = Node::new(owner, true, now());
     db.execute(
         "INSERT INTO resources VALUES(?, '/', '',0,?,?,?,NULL)",
-        params![root.id, now(), owner, root.meta.to_string()],
+        params![root.id, root.created, owner, root.meta.to_string()],
     )?;
     Ok(())
 }

@@ -4681,6 +4681,7 @@ dependencies = [
 name = "ting-skills"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "clap",
  "serde",
  "serde_json",

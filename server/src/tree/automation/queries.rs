@@ -18,10 +18,7 @@ enum Query {
         target: String,
         revision: Option<i64>,
     },
-    Search {
-        text: String,
-        scope: Option<String>,
-    },
+    Search(Box<Search>),
     Resources {
         pattern: String,
     },
@@ -88,12 +85,7 @@ pub(super) fn run(tree: &mut Tree, input: &str) -> Result<Obj> {
                 .sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
             rows
         }
-        Query::Search { text, scope } => tree.action(Action::Search(Box::new(Search {
-            text: Some(text),
-            scope,
-            ..Default::default()
-        })))?["items"]
-            .take(),
+        Query::Search(query) => tree.action(Action::Search(query))?["items"].take(),
         Query::Message { target } => message(tree, &target)?.unwrap_or(Value::Null),
         Query::Stream {
             messages,
@@ -369,6 +361,9 @@ assert old.complete
 assert resource.read("/note", revision=old.items[0].revision) == "first"
 assert resource.list("/n*").items[0].id == r.id
 assert search("second", scope="/note").items[0].id == r.id
+hit = search(scope="/note", sort="created", created_since="1d").items[0]
+assert hit.created_ms == r.created_ms == old.items[0].created_ms
+assert hit.updated_ms == r.updated_ms == versions.items[0].created_ms
 root = message.get("{}")
 assert root.tldr == "one"
 assert root.body == "body"

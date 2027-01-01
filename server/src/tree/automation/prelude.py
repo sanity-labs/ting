@@ -30,8 +30,10 @@ class Resources:
 
 resource = Resources()
 
-def search(text, scope=None, *, limit=128):
-    rows = _query({"op": "search", "text": text, "scope": scope})
+def search(text=None, scope=None, *, sort=None, reverse=False, created_since=None,
+           updated_since=None, limit=128):
+    rows = _query({"op": "search", "text": text, "scope": scope, "sort": sort,
+                   "reverse": reverse, "created_since": created_since, "updated_since": updated_since})
     return _RecordPage(rows, limit=limit)
 
 class _EventPage:

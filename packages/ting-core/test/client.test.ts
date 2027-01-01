@@ -182,6 +182,9 @@ describe("ting-core client against real tingd", () => {
     assert.equal(meta2.fields.title, "User Guide");
     assert.equal(meta2.fields.status, "draft");
     assert.equal(meta2.owner, bobActorId);
+    assert.ok(meta1.created_ms > 0);
+    assert.equal(meta2.created_ms, meta1.created_ms);
+    assert.ok(meta2.updated_ms >= meta1.updated_ms);
 
     // resources.search
     const searchRes = await t.resources.search({
@@ -190,8 +193,13 @@ describe("ting-core client against real tingd", () => {
       ext: ["md"],
       kind: ["file"],
       owner: [bobActorId],
+      sort: "created",
+      reverse: true,
+      created_since: "7d",
     });
     assert.equal(searchRes.items.length, 1);
+    assert.equal(searchRes.items[0]?.created_ms, meta2.created_ms);
+    assert.equal(searchRes.items[0]?.updated_ms, meta2.updated_ms);
     assert.equal(searchRes.items[0]?.path, "/docs/guide.md");
 
     // resources.copy

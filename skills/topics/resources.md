@@ -20,7 +20,9 @@ ting workflow start /docs/a.md --claim
 ting workflow list --assigned-to me
 ```
 
-Use `ting search -l` for matching file paths only. See `ting skill search` for `rg`, full-text search and `decide` pipelines.
+Use `ting search -l --sort created /docs` for the newest files and
+`ting exec 'ls -lt /docs'` for recent changes. See `ting skill search` for
+date filters, recursive listings, full-text search and `decide` pipelines.
 
 A path tracks a location, even before a file exists. A `res-…` ID from
 `ting meta` follows an object through moves. Cancel with the subscription ID.
@@ -88,7 +90,7 @@ cannot claim another actor. `ting meta` shows the uploader's name. Copies betwee
 nothing. `ting meta /file` shows it, and `--json` adds a `provenance` object
 (`host`, `git`, `by` (actor ID, omitted when you cannot see it), `by_name`, `digest`, `changed_since`).
 Upgrade the daemon before the CLI: an older daemon rejects the new upload manifest. A ting migrated by
-this version (schema 15) cannot be reopened by an older daemon.
+this version (schema 16) cannot be reopened by an older daemon.
 
 
 ```

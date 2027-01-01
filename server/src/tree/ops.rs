@@ -1,6 +1,7 @@
 use super::*;
 use commit::Effect;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ting_skills::resources::SearchSort;
 
 // Only path arguments are patterns. A stable ID may resolve to a path
 // containing metacharacters, which must still be treated literally.
@@ -200,6 +201,7 @@ impl Tree {
             f.describe(&mut v);
             v["content_revision"] = json!(n.content_rev);
         }
+        v["created_ms"] = json!(n.created);
         v["updated_ms"] = json!(n.updated);
         Ok(v)
     }
@@ -252,7 +254,7 @@ impl Tree {
             Err(e) if e.0 == 404 => {
                 let rid = self.local(target)?;
                 let (p, n) = self.db.query_row(
-                    "SELECT id,revision,deleted,meta,NULL,path FROM deleted WHERE id=?",
+                    "SELECT id,revision,deleted,meta,NULL,path,created FROM deleted WHERE id=?",
                     [rid],
                     |r| Ok((r.get::<_, String>(5)?, Node::row(r)?)),
                 )?;
@@ -402,7 +404,8 @@ impl Tree {
             _ => unreachable!(),
         }
         if n.meta != prev {
-            self.stage(&p, Some(n.clone()))?;
+            self.stage(&p, Some(n))?;
+            n = self.node(&p)?;
         }
         self.metadata(&p, &n)
     }
@@ -420,11 +423,17 @@ impl Tree {
                 return Err(invalid("Expected [TEXT] [SCOPE]"));
             }
         }
-        let cutoff = q
-            .updated_since
-            .map(|s| router::duration(&s))
-            .transpose()?
-            .map(|age| self.at.saturating_sub(age));
+        let cutoff = |age: Option<String>| {
+            age.as_deref()
+                .map(router::duration)
+                .transpose()
+                .map(|age| age.map(|ms| self.at.saturating_sub(ms)))
+        };
+        let created_since = cutoff(q.created_since)?;
+        let updated_since = cutoff(q.updated_since)?;
+        let sort = q
+            .sort
+            .or_else(|| q.text.is_none().then_some(SearchSort::Updated));
         let scope = self.resolve(key)?;
         let first = if self.local(key)?.starts_with('/') {
             scope.find(META)
@@ -491,8 +500,15 @@ impl Tree {
                 }
             }
         } else {
-            for p in strings(&self.db,"SELECT path FROM resources WHERE path=?1 OR substr(path,1,length(?2))=?2 LIMIT 8193",params![root,child(root,"")])?.into_iter().chain(self.staged.keys().cloned()).collect::<Vec<_>>(){
-                if let Some(n)=self.get(&p)?{scores.insert(p,(-(n.updated as f64),String::new()));}
+            let paths = strings(
+                &self.db,
+                "SELECT path FROM resources WHERE path=?1 OR substr(path,1,length(?2))=?2 LIMIT 8193",
+                params![root, child(root, "")],
+            )?;
+            for p in paths.into_iter().chain(self.staged.keys().cloned()) {
+                if below(&p, root) && !matches!(self.staged.get(&p), Some(None)) {
+                    scores.insert(p, (0.0, String::new()));
+                }
             }
         }
         if scores.len() > ITEMS {
@@ -509,7 +525,8 @@ impl Tree {
             }
             let n = self.node(&p)?;
             let kind = if n.dir() { "folder" } else { "file" };
-            if cutoff.is_some_and(|ms| n.updated < ms)
+            if created_since.is_some_and(|ms| n.created < ms)
+                || updated_since.is_some_and(|ms| n.updated < ms)
                 || !matches(&q.kind, Some(kind), "")
                 || !matches(
                     &q.ext,
@@ -542,10 +559,28 @@ impl Tree {
             {
                 continue;
             }
-            let v = json!({"path":p,"id":n.id,"reference":format!("{}:{p}",self.ting),"kind":kind,"revision":(!self.staged.contains_key(&p)).then_some(n.rev),"excerpt":excerpt});
-            items.push((score, p, v));
+            let v = json!({
+                "path":p, "id":n.id, "reference":format!("{}:{p}",self.ting), "kind":kind,
+                "revision":(!self.staged.contains_key(&p)).then_some(n.rev),
+                "created_ms":n.created, "updated_ms":n.updated, "excerpt":excerpt
+            });
+            let date = match sort {
+                Some(SearchSort::Created) => Some(n.created),
+                Some(SearchSort::Updated) => Some(n.updated),
+                None => None,
+            };
+            items.push((date, score, p, v));
         }
-        items.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        Ok(json!({"items":items.into_iter().map(|x|x.2).collect::<Vec<_>>()}))
+        items.sort_by(|a, b| {
+            let order = match (a.0, b.0) {
+                (Some(a), Some(b)) => b.cmp(&a),
+                _ => a.1.total_cmp(&b.1),
+            };
+            order.then_with(|| a.2.cmp(&b.2))
+        });
+        if q.reverse {
+            items.reverse();
+        }
+        Ok(json!({"items":items.into_iter().map(|x|x.3).collect::<Vec<_>>()}))
     }
 }

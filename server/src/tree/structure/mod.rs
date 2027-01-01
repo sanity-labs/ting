@@ -84,7 +84,7 @@ impl View<'_> {
     fn files(&self, dir: &str, definitions: bool) -> Result<Map<String, Node>> {
         let mut files = Map::new();
         let mut q=self.db.prepare_cached(
-            "SELECT r.id,r.revision,updated,meta,content_rev,v.size,v.digest,v.binary,path
+            "SELECT r.id,r.revision,updated,meta,content_rev,v.size,v.digest,v.binary,path,r.created
              FROM resources r LEFT JOIN versions v ON v.id=r.id AND v.revision=r.content_rev
              WHERE path >= ?1 AND path < ?2 AND (NOT ?3 OR path NOT GLOB '/.config/structure/templates/*') LIMIT 8193")?;
         let mut rows = q.query(params![format!("{dir}/"), format!("{dir}0"), definitions])?;
