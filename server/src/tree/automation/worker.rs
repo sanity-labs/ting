@@ -657,6 +657,9 @@ pub(super) fn test(
         }
         .optional()?;
         let seq = seq.ok_or_else(|| invalid("Unknown event. Pass a ledger sequence or an event ID"))?;
+        if db.prepare_cached("SELECT 1 FROM occurrences WHERE source=?")?.exists([seq])? {
+            return Err(invalid("Scheduled occurrences are internal. Use --at to preview a schedule"));
+        }
         let (epoch, running) = engine(db)?;
         if apply && !running {
             return Err(conflict("Start the engine before applying a test"));
@@ -679,6 +682,9 @@ pub(super) fn test(
             "SELECT DISTINCT handler FROM hooks WHERE definition=? ORDER BY handler",
             [definition],
         )?;
+        if handlers.is_empty() {
+            return Err(invalid(format!("{name} has no event subscriptions. Use --at to preview a schedule")));
+        }
         let handler = match handler {
             Some(h) if handlers.iter().any(|x| x == h) => h.to_owned(),
             Some(h) => {
@@ -770,8 +776,9 @@ pub(super) fn test(
     Ok(v)
 }
 
-// A preview uses the caller's current authority. It can therefore test
-// disabled code, without minting an identity or a scheduler receipt.
+// An enabled preview uses the existing approval and IAM. For disabled
+// code, simulate effects under the caller's authority without minting a
+// new identity or a scheduler receipt. Keep any IAM bound to the file.
 pub(super) fn test_at(
     app: &App,
     req: &Call,
@@ -781,28 +788,38 @@ pub(super) fn test_at(
     at: &str,
     handler: Option<&str>,
 ) -> Result {
-    let at = chrono::DateTime::parse_from_rfc3339(at)
-        .map_err(|_| invalid("Expected RFC3339 --at with time zone"))?
-        .timestamp_millis();
-    if at.rem_euclid(60_000) != 0 {
+    let instant = chrono::DateTime::parse_from_rfc3339(at)
+        .map_err(|_| invalid("Expected RFC3339 --at with time zone"))?;
+    if instant.timestamp().rem_euclid(60) != 0 || instant.timestamp_subsec_nanos() != 0 {
         return Err(invalid("Use an exact minute for --at"));
     }
-    let grants = {
-        let reg = app.db()?;
-        let token = auth::user(&reg, req)?;
-        let membership: String = reg.query_row(
-            "SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?",
-            params![actor, ting],
-            |r| r.get(0),
-        )?;
-        json!({"token":token,"membership":membership,"actions":["resource.read","resource.write","message.send"]})
-    };
+    let at = instant.timestamp_millis();
     let (job, s, revision) = app.workers.run(ting, |db| {
-        let (definition, resource, revision): (i64, String, i64) = db.query_row(
-            "SELECT seq,resource,revision FROM definitions WHERE end_seq IS NULL AND name=?",
+        let (definition, resource, revision, enabled): (i64, String, i64, bool) = db.query_row(
+            "SELECT seq,resource,revision,enabled FROM definitions WHERE end_seq IS NULL AND name=?",
             [name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?.ok_or_else(|| invalid(format!("No automation named {name}")))?;
+        let (actor, grants) = if enabled {
+            let (by, raw): (String, String) = db.query_row(
+                "SELECT actor,grants FROM definitions WHERE seq=?",
+                [definition], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            (by, serde_json::from_str(&raw).map_err(|_| unavailable())?)
+        } else {
+            let iam: Option<String> = db.query_row(
+                "SELECT agent_id FROM automation_actors WHERE resource=?",
+                [&resource], |r| r.get(0),
+            ).optional()?;
+            let reg = app.db()?;
+            let token = auth::user(&reg, req)?;
+            let membership: String = reg.query_row(
+                "SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?",
+                params![actor, ting], |r| r.get(0),
+            )?;
+            (actor.to_owned(), json!({"iam":iam,"token":token,"membership":membership,
+                "actions":["resource.read","resource.write","message.send"]}))
+        };
         let mut schedules = timers::Schedule::list(db, definition)?
             .into_iter()
             .filter(|s| handler.is_none_or(|h| h == s.handler));
@@ -820,7 +837,7 @@ pub(super) fn test_at(
             handler: s.handler.clone(),
             resource,
             grants,
-            actor: actor.into(),
+            actor,
             attempt: 1,
             epoch: engine(db)?.0,
             root: 0,
@@ -840,11 +857,18 @@ pub(super) fn test_at(
         "scheduled_at":utc,"scheduled_local":local,"scheduled_ms":at,"previous_at":null,"started_at":utc,
         "first_at":utc,"missed_count":0,"cron":s.cron,"tz":s.tz,"missed":s.missed
     }});
+    let mut warnings = vec![];
     if !matched {
-        data["warnings"] = json!(["This time does not match the declared schedule."]);
+        warnings.push("This time does not match the declared schedule.");
+    }
+    if job.grants["iam"].is_null() {
+        warnings.push("No automation IAM yet. actor.get() returns None before first enable.");
+    }
+    if !warnings.is_empty() {
+        data["warnings"] = json!(warnings);
     }
     let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut 0);
-    let mut v = json!({"name":name,"revision":revision,"handler":s.handler,
+    let mut v = json!({"name":name,"revision":revision,"handler":s.handler,"identity":job.grants["iam"],
         "at":utc,"local":local,"cron":s.cron,"tz":s.tz,"matches":matched,
         "committed":false,"operation":data["operation"],"stdout":data["stdout"],"stderr":data["stderr"],"effects":data["effects"],"warnings":data["warnings"]});
     if let Err(e) = outcome {

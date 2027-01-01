@@ -488,3 +488,66 @@ def assign(event):
     assert!(reminders::update(&mut restricted, &id, Some("completed"), None, None).is_err());
     assert!(restricted.actions.is_empty());
 }
+
+#[test]
+fn schedule_preview_uses_bound_actor_and_message_history() {
+    let (_root, app, mut req) = setup();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir(DIR, true).unwrap();
+    t.put(
+        &child(DIR, "agent.py"),
+        br#"from ting import schedule, actor, message
+
+@schedule("0 9 * * *")
+def notify(event):
+    me = actor.get()
+    print(me.id if me else "unbound")
+    message.send("iam-abcde", "Report ready", once="a")
+"#,
+    )
+    .unwrap();
+    commit(&mut t, &req).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entry = rt.enter();
+    let preview = json!({"op":"test","name":"agent","at":"2027-01-04T09:00:00Z"});
+    req.body = preview.clone();
+    let v = request(&app, &req, TING_ID, A).unwrap();
+    assert_eq!(v["stdout"], "unbound\n", "{v}");
+    assert!(v["identity"].is_null());
+    assert_eq!(v["effects"][0]["kind"], "send");
+    req.body["at"] = json!("2027-01-04T09:00:00.000001Z");
+    assert!(request(&app, &req, TING_ID, A).is_err());
+
+    req.body = json!({"op":"enable","name":"agent","allow":["message.send"]});
+    request(&app, &req, TING_ID, A).unwrap();
+    let iam: String = app
+        .workers
+        .run(TING_ID, |db| {
+            let iam: String =
+                db.query_row("SELECT agent_id FROM automation_actors", [], |r| r.get(0))?;
+            db.execute(
+                "INSERT INTO sent_once VALUES(?,'a','msg-placeholder')",
+                [&iam],
+            )?;
+            Ok(iam)
+        })
+        .unwrap();
+    req.body = json!({"op":"test","name":"agent","event":"1"});
+    assert!(
+        request(&app, &req, TING_ID, A)
+            .unwrap_err()
+            .2
+            .contains("--at")
+    );
+    for enabled in [true, false] {
+        if !enabled {
+            req.body = json!({"op":"disable","name":"agent"});
+            request(&app, &req, TING_ID, A).unwrap();
+        }
+        req.body = preview.clone();
+        let v = request(&app, &req, TING_ID, A).unwrap();
+        assert_eq!(v["identity"], iam, "{v}");
+        assert_eq!(v["stdout"], format!("{iam}\n"), "{v}");
+        assert_eq!(v["effects"], json!([]));
+    }
+}

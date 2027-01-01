@@ -113,7 +113,10 @@ and a repeated minute runs at the first occurrence only.
 minute, even before enabling, with
 `ting automation test hourly --at 2027-01-04T07:00:00Z`. This preview uses
 current content and discards effects. It warns if the instant is off schedule.
-`--at` cannot be combined with `--event` or `--apply`.
+`--at` cannot be combined with `--event` or `--apply`. The preview uses
+the approved permissions when enabled. It keeps the file's IAM and message
+keys even when disabled. Before first enable there is no IAM, so
+`actor.get()` returns `None` in a schedule preview.
 
 After downtime, `latest` runs once for the latest due instant and reports
 the earlier count. `each` drains every due instant in order. `skip` records
