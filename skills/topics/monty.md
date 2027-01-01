@@ -2,6 +2,8 @@
 
 Use `monty` inside `ting exec`. Each invocation gets a fresh Python subset with the shell's current directory and staged files.
 
+These examples run from the host. Inside the shell run the inner script directly. See `ting skill shell`.
+
 ```sh
 ting exec 'monty -c "print(sum(range(10)))"'
 ting exec --read-only 'monty /scripts/check.py'

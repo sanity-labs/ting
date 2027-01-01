@@ -425,7 +425,37 @@ fn tool(
             state.context.reads.remove(p);
         }
     }
-    let msg = output(id.clone(), observation(result.clone(), ok), ok);
+    // Only the successful atomic boundary can publish this observation.
+    // Keep the original result for the rollback path below.
+    let mut observed = result.clone();
+    if ok {
+        let paths = t.staged.iter().filter(|(p, _)| !virtual_path(p));
+        let count = paths.clone().count();
+        if count > 0 || !t.actions.is_empty() {
+            let mut effects = json!({"paths":count,"actions":t.actions.len()});
+            if observed["stderr"].as_str().is_some_and(|s| !s.is_empty()) {
+                effects["warning"] =
+                    json!("Committed with diagnostics. Inspect stderr and verify saved content.");
+            }
+            for (path, node) in paths {
+                if node
+                    .as_ref()
+                    .and_then(|n| n.file.as_ref())
+                    .is_some_and(|f| f.size == 0)
+                    && t.original(path)?
+                        .and_then(|n| n.file)
+                        .is_some_and(|f| f.size > 0)
+                {
+                    effects["warning"] = json!(format!(
+                        "Previously nonempty file is now empty at {path}. Check stderr and verify immediately."
+                    ));
+                    break;
+                }
+            }
+            observed["committed"] = effects;
+        }
+    }
+    let msg = output(id.clone(), observation(observed, ok), ok);
     let boundary = Boundary::Tool {
         call: state.call,
         turn: state.turn,

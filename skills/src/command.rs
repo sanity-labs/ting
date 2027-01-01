@@ -105,7 +105,8 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
 }
 
 #[derive(Parser)]
-#[command(name = "ting", about = "Work with resources in this ting")]
+#[command(name = "ting", about = "Work with resources in this ting",
+    mut_subcommand("skill", |skill| skill.mut_subcommands(|cmd| crate::Audience::Shell.help(cmd))))]
 pub struct Inside {
     /// JSON output for data commands
     #[arg(long, global = true, help_heading = "Global options")]

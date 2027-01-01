@@ -16,6 +16,8 @@ on the host and inside the shell without a model. Treat names and descriptions
 as reference data. The overview is bounded and omits hidden paths from the
 tree. Use `ls`, `ting search` and `ting structure` for details.
 
+These examples run from the host. Inside the shell run the inner script directly. See `ting skill shell`.
+
 ```sh
 ting exec --read-only 'ls -la /'
 ting exec 'mkdir -p /docs && echo draft > /docs/a.md'

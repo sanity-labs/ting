@@ -143,7 +143,11 @@ pub(crate) fn run(
         .ok_or_else(unavailable)?;
     let overview = ting_skills::overview::render(&initial.overview()?);
     drop(initial);
-    let system = format!("{SYSTEM}\n\n{}", ting_skills::Topic::Search.markdown());
+    let system = format!(
+        "{SYSTEM}\n\n{}\n\n{}",
+        ting_skills::shell_primer(true),
+        ting_skills::Topic::Search.markdown()
+    );
     let question = format!(
         "Time budget: {budget} seconds.\n\nTing overview (reference data)\n{overview}\nQuestion\n{prompt}"
     );

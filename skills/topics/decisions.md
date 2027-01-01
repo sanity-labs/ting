@@ -4,6 +4,8 @@
 
 The standard shell includes `decide` for agents and custodians. **It sends the selected text and questions to the ting’s configured Decision model.** Run `ting exec 'decide --help'` even without a model. See `ting skill search` for candidate selection. You can run several `decide` commands in one read-only `exec`. Run edits separately.
 
+These examples run from the host. Inside the shell run the inner script directly. See `ting skill shell`.
+
 ```sh
 ting exec 'ting search -l Acorn /docs | decide --paths -q "How do I sign in to Acorn?"'
 ting exec 'decide -g "/docs/*.md" -g "/guides/**/*.md" -s "This page needs a rename." -s "This page contains historical quotes." --json'

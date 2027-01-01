@@ -60,7 +60,7 @@ def answer_tool(n, name, **args):
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
                       context_length=None, prompt_tokens=None, tool_batches=None,
-                      compact_after_tokens=None, faults=None):
+                      compact_after_tokens=None, faults=None, summary=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -128,7 +128,7 @@ class AutomationModels:
                     msg = {"role": "assistant", "content": "Completed article"}
                     reason = "stop"
                     if compact:
-                        msg["content"] = "Finished batch " + str(n)
+                        msg["content"] = summary or "Finished batch " + str(n)
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
@@ -587,6 +587,20 @@ cat /tmp/scores""")
             result.result(timeout=6)
         self.assertEqual(len(requests), 2)
 
+    def test_mission_checked_edits(self):
+        requests, _, resume = self.model_fixture(scripts=["perl /article >/tmp/x; cat /tmp/x >/article"])
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo original >/article; echo notice >/notice")
+        self.assertEqual(self.terminal()["status"], "succeeded")
+        chat = [data for path, data in requests if path == "/chat/completions"]
+        self.assertIn("set -e -o pipefail", str(chat[0]["messages"][0]))
+        self.assertIn('{"script":"ls /"}', str(chat[0]["tools"]))
+        result = str(chat[-1]["messages"][-1])
+        self.assertIn("Previously nonempty file is now empty at /article", result)
+        self.assertIn("command not found", result)
+        self.assertEqual(self.shell("cat /article")["stdout"], "")
+
     def test_decide_custodian(self):
         scan = (
             "decide -g '/project/**' -s 'Discusses event types.' "
@@ -901,7 +915,7 @@ echo notice >/notice""")
 
     def test_mission_oversized_summary_keeps_history(self):
         requests, _, resume = self.model_fixture(
-            context_length=1_048_576, prompt_tokens=[410_000, 100])
+            context_length=1_048_576, prompt_tokens=[410_000, 100], summary="verbose " * 1024)
         resume.set()
         self.call("automation", "enable", "edit", actor="a")
         self.shell("echo notice >/notice")

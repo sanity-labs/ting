@@ -1651,11 +1651,43 @@ ting --json workflow list --assigned-to me | jq -r '.items[].state'
         self.assertIn("for the owner", text)
         self.assertNotIn("Addressed to you", text)
 
+    def test_shell_discovery_and_utilities(self):
+        self.automation_setup()
+        index = json.loads(self.shell("ting skill --json")["stdout"])
+        self.assertEqual(index["items"][0]["topic"], "shell")
+        self.assertIn(index["intro"], self.shell("ting skill shell")["stdout"])
+        self.assertIn(index["intro"], self.shell("ting skill")["stdout"])
+        self.assertNotIn("ting connect", index["intro"])
+        self.assertIn(index["items"][0]["title"], self.shell("ting skill --help")["stdout"])
+        tools = self.shell("help -s --list")["stdout"].splitlines()
+        self.assertEqual(tools, [t["name"] for t in json.loads(self.shell("help --json")["stdout"])])
+        self.assertEqual(self.shell('help -s --list | while read cmd; do command -v "$cmd" >/dev/null || echo "$cmd"; done')["stdout"], "")
+        self.assertFalse(set(tools).intersection("python python3 perl sh bash exec source . chmod sleep".split()))
+        self.assertTrue(set("awk seq expr date fold rev nl od base64 tac paste join column comm cmp which xargs sed ting decide monty rg".split()).issubset(tools))
+        self.assertIn("awk", self.shell("help --search records")["stdout"])
+        self.assertEqual(self.shell("help chmod")["exit_code"], 1)
+        self.assertEqual(json.loads(self.shell("help --json decide")["stdout"])["name"], "decide")
+
+        self.shell("printf 'Status: draft\\nBody\\n' >/note.md")
+        guide = self.shell("ting skill shell")["stdout"]
+        edit = guide.split('```sh\n')[-1].split('```')[0]
+        self.assertEqual(self.shell(edit)["exit_code"], 0)
+        self.assertEqual(self.shell("awk 'NR == 2 { print $1 }' /note.md")["stdout"], "Body\n")
+        failed = self.shell("set -e -o pipefail; perl /note.md | cat >/tmp/new; cat /tmp/new >/note.md")
+        self.assertNotEqual(failed["exit_code"], 0)
+        self.assertEqual(self.shell("cat /note.md")["stdout"], "Status: ready\nBody\n")
+        for script in ['echo /denied | xargs -n 1 -P 2 touch', """awk 'BEGIN {print "x" > "/denied"}'"""]:
+            self.assertIn("Read-only", self.shell(script, read_only=True)["stderr"])
+        self.assertNotEqual(self.shell("cat /denied")["exit_code"], 0)
+        for script in ["echo test | xargs sh", """awk 'BEGIN {print system("echo x")}'"""]:
+            self.assertIn("cancelled", self.shell(script)["stderr"])
+        self.assertEqual(self.shell("printf 'a b\\0c\\0' | xargs -0 -n 1 echo")["stdout"], "a b\nc\n")
+
     def test_shared_ting_commands(self):
         self.call("join", self.ting_id, actor="a")
         self.call("exec", "echo draft > /note", actor="a")
         for args in [
-            ("skill",), ("skill", "--json"), ("skill", "send"),
+            ("skill", "shell"), ("skill", "shell", "--json"), ("skill", "send"),
             ("scripts",), ("workflow", "list"), ("search", "-l", "draft"),
             ("history", "current"), ("flag", "/note"),
         ]:

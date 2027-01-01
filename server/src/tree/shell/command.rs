@@ -30,7 +30,7 @@ impl Tree {
         let mut value = match args.command {
             Command::Shared(Shared::Skill { topic }) => {
                 return Ok((
-                    ting_skills::Audience::Client.render(topic, json),
+                    ting_skills::Audience::Shell.render(topic, json),
                     String::new(),
                 ));
             }

@@ -5,6 +5,7 @@ use bashkit::{
     LimitExceeded, ShellFeatures,
 };
 mod command;
+mod help;
 mod host;
 pub(super) use host::AsyncShell;
 use ting_skills::command::{Builtin as Command, Inside, Shared};
@@ -68,6 +69,10 @@ impl Builtin for PythonHint {
     }
 }
 
+fn blocked(name: &str) -> bool {
+    matches!(name, "bash" | "sh" | "exec" | "source" | ".")
+}
+
 fn allowed(name: &str) -> bool {
     matches!(
         name,
@@ -81,6 +86,23 @@ fn allowed(name: &str) -> bool {
             | "rg"
             | "grep"
             | "sed"
+            | "awk"
+            | "seq"
+            | "expr"
+            | "date"
+            | "fold"
+            | "rev"
+            | "nl"
+            | "od"
+            | "base64"
+            | "tac"
+            | "paste"
+            | "join"
+            | "column"
+            | "comm"
+            | "cmp"
+            | "which"
+            | "xargs"
             | "jq"
             | "sort"
             | "uniq"
@@ -139,7 +161,8 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         .max_live_intermediate_bytes(memory as u64)
         .max_stdout_bytes(1024 * 1024)
         .max_stderr_bytes(128 * 1024);
-    Bash::builder()
+    let help = help::Help::default();
+    let bash = Bash::builder()
         .fs(Arc::new(fs.clone()))
         .cwd("/")
         .rootfs(false)
@@ -154,18 +177,20 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         // Bashkit couples PATH lookup to these interpreter-only commands.
         // They bypass builtin_filter, so keep the previous restrictions here.
         .before_tool(Box::new(|event| match event.name.as_str() {
-            "bash" | "sh" | "exec" | "source" | "." => HookAction::Cancel(event.name),
+            name if blocked(name) => HookAction::Cancel(event.name),
             _ => HookAction::Continue(event),
         }))
         .builtin_filter(allowed)
         // Opt in at build time without registering Bashkit's python aliases.
         .env("BASHKIT_ALLOW_INPROCESS_PYTHON", "1")
+        .builtin("help", Box::new(help.clone()))
         .builtin("monty", command)
         .builtin("python", Box::new(PythonHint))
         .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))
         .host_call_builtin("decide")
-        .build()
+        .build();
+    help.install(bash)
 }
 
 pub(super) fn execution_error(e: bashkit::Error) -> Error {

@@ -127,7 +127,7 @@ pub(crate) fn legacy_history(history: &[Value]) -> Result<Vec<Message>> {
 pub(crate) fn exec() -> ToolDefinition {
     ToolDefinition::new(
         tool_name(),
-        "Run a script in Ting's virtual Bashkit shell. Each call gets a fresh view. Persistent effects of a successful command commit together. No host files or network. Run ting --help for available commands.",
+        r#"Run a script in Ting's virtual Bashkit shell. Supply exactly one field, e.g. {"script":"ls /"}. Successful effects commit together. No host files or direct network access."#,
         json!({"type":"object","properties":{"script":{"type":"string"}},"additionalProperties":false,"required":["script"]}),
     )
 }
