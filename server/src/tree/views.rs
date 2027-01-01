@@ -12,9 +12,7 @@ pub(crate) fn read(
 ) -> Result<Vec<Result<Page>>> {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
     let mut tree = Tree::open(app, req, ting, a, true)?;
-    let head = tree
-        .db
-        .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+    let head = Tree::event_head(&tree.db)?;
     let mut bytes = 0;
     let pages = queries
         .iter()
@@ -57,7 +55,27 @@ fn time(s: &str, now: i64) -> Result<i64> {
 }
 
 impl Tree {
-    fn view(&mut self, q: &Query, after: Option<i64>, head: i64) -> Result<Page> {
+    pub(super) fn event_head(db: &Connection) -> Result<i64> {
+        Ok(db
+            .prepare_cached("SELECT coalesce(max(seq),0) FROM events")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    pub(super) fn view(&mut self, q: &Query, after: Option<i64>, head: i64) -> Result<Page> {
+        // These windows exclude pending effects. A script acting on a
+        // missing reply or a count must still validate its observation.
+        match q {
+            Query::Messages(_) | Query::Events(_) => self.event_snapshot = Some(head),
+            Query::Resource { include, .. } | Query::Resources { include, .. }
+                if include.contains(&Include::Messages) =>
+            {
+                self.event_snapshot = Some(head)
+            }
+            Query::History(_) => {
+                self.scopes.insert("/".into());
+            }
+            _ => {}
+        }
         let limit = q.limit();
         let mut results = match q {
             Query::Messages(s) | Query::Events(s) => {
@@ -87,7 +105,7 @@ impl Tree {
                 ..
             } => {
                 let pattern = clean(self.local(path)?)?;
-                ops::pattern(&pattern)?;
+                let matcher = ops::pattern(&pattern)?;
                 let first = pattern.find(ops::META).unwrap_or(pattern.len());
                 let prefix = &pattern[..first];
                 let start = start.as_deref().unwrap_or("");
@@ -108,7 +126,27 @@ impl Tree {
                 } else {
                     "r.path>=?1 AND substr(r.path,1,length(?1))=?1 AND ting_match(?2,r.path)"
                 };
-                let paths=strings(&self.db,&format!(
+                let owner = actor(owner)?;
+                let assigned = actor(assigned_to)?;
+                let filter_work = assigned.is_some() || state.is_some();
+                // Keep the indexed scan. Fetch one replacement for each path
+                // that can disappear, then merge changes before paging.
+                let mut changed: Set<_> = self
+                    .staged
+                    .keys()
+                    .filter(|p| !virtual_path(p))
+                    .cloned()
+                    .collect();
+                if filter_work {
+                    self.workflow_reads.observe(&self.db, None)?;
+                    changed.extend(self.pending_work_paths()?);
+                }
+                if direct {
+                    self.dirs.insert(parent(&pattern).to_owned());
+                } else {
+                    self.scopes.insert(parent(prefix).to_owned());
+                }
+                let mut paths=strings(&self.db,&format!(
                     "SELECT r.path FROM resources r WHERE {predicate} AND r.path>?3
                     AND (?4 IS NULL OR r.meta->>'owner'=?4)
                     AND (?5 IS NULL OR (r.content_rev IS NULL)=(?5='folder'))
@@ -116,7 +154,38 @@ impl Tree {
                         SELECT 1 FROM workflow_versions w WHERE w.resource=r.id AND w.next_seq IS NULL AND NOT w.terminal
                         AND (?6 IS NULL OR w.assignee=?6) AND (?7 IS NULL OR w.state=?7)))
                     ORDER BY r.path LIMIT ?8"),
-                    params![if direct{parent(&pattern)}else{prefix},pattern,start,actor(owner)?,kind,actor(assigned_to)?,state,limit+1])?;
+                    params![if direct{parent(&pattern)}else{prefix},pattern,start,owner,kind,assigned,state,limit+1+changed.len()])?;
+                if !changed.is_empty() {
+                    paths.retain(|p| !changed.contains(p));
+                    for p in changed {
+                        let matches = if direct {
+                            p != "/" && parent(&p) == parent(&pattern)
+                        } else {
+                            matcher.is_match(&p)
+                        };
+                        if p.as_str() <= start || !matches {
+                            continue;
+                        }
+                        let Some(n) = self.get(&p)? else { continue };
+                        if owner.as_ref().is_some_and(|a| n.meta["owner"] != *a)
+                            || kind.as_ref().is_some_and(|k| n.dir() != (k == "folder"))
+                        {
+                            continue;
+                        }
+                        if filter_work {
+                            let Some(w) = self.active_work(&n.id)? else {
+                                continue;
+                            };
+                            if (assigned.is_some() && w.assignee != assigned)
+                                || state.as_ref().is_some_and(|s| w.state != *s)
+                            {
+                                continue;
+                            }
+                        }
+                        paths.push(p);
+                    }
+                    paths.sort();
+                }
                 let mut items = vec![];
                 let mut bytes = 0;
                 for p in paths.iter().take(limit) {
@@ -186,14 +255,20 @@ impl Tree {
         )?;
         if include.contains(&Include::Content) && n.file.as_ref().is_some_and(|f| !f.blob()) {
             row["content"] =
-                json!(String::from_utf8(self.content(&n)?).map_err(|_| unavailable())?);
+                json!(String::from_utf8(self.read_file(&n, p)?).map_err(|_| unavailable())?);
         }
         if include.contains(&Include::Children) && n.dir() {
-            row["children"] = json!(
-                self.db
-                    .prepare_cached("SELECT count(*) FROM resources WHERE parent=?")?
-                    .query_row([p], |r| r.get::<_, i64>(0))?
-            );
+            self.dirs.insert(p.to_owned());
+            let mut count: i64 = self
+                .db
+                .prepare_cached("SELECT count(*) FROM resources WHERE parent=?")?
+                .query_row([p], |r| r.get(0))?;
+            for (path, node) in &self.staged {
+                if parent(path) == p && !virtual_path(path) {
+                    count += i64::from(node.is_some()) - i64::from(self.original(path)?.is_some());
+                }
+            }
+            row["children"] = json!(count);
         }
         if include.contains(&Include::Messages) {
             let mut messages = self.db.prepare_cached("SELECT count(*),max(e.created_ms),max(e.seq) FROM event_targets t JOIN events e USING(seq)

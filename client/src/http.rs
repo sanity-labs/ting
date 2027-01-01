@@ -235,15 +235,15 @@ impl Client {
         let mut page = vec![];
         if let Some(
             Cmd::List { page: options, .. }
-            | Cmd::Feed {
+            | Cmd::Feed(Feed {
                 action: None,
                 page: options,
                 ..
-            }
-            | Cmd::Feed {
+            })
+            | Cmd::Feed(Feed {
                 action: Some(FeedAction::Subscriptions { page: options, .. }),
                 ..
-            }
+            })
             | Cmd::Token(Token::List(options)),
         ) = &cli.cmd
         {
@@ -278,11 +278,13 @@ impl Client {
                 && matches!(
                     cli.cmd,
                     Some(
-                        Cmd::Feed { .. }
-                            | Cmd::Read { .. }
-                            | Cmd::Messages { .. }
-                            | Cmd::Resource(_)
-                            | Cmd::Send { .. }
+                        Cmd::Feed(_)
+                            | Cmd::Shared(
+                                Shared::Read { .. }
+                                    | Shared::Messages { .. }
+                                    | Shared::Resource(_)
+                                    | Shared::Send { .. }
+                            )
                             | Cmd::Cp { .. }
                     )
                 ),

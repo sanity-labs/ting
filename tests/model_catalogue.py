@@ -125,7 +125,13 @@ routes = [
  { provider = "openai-compatible", model = "basic" },
 ]"""
         save = "mkdir -p /.config; cat >/.config/models.toml <<'END'\n{}\nEND"
-        self.shell(save.format(roles))
+        staged = self.shell(save.format(roles) + "\nting --json models explain review --supports tools")
+        self.assertEqual(json.loads(staged["stdout"])["routes"][1]["status"], "selected")
+        self.assertIsNone(json.loads(staged["stdout"])["revision"])
+        for args in [("providers",), ("--supports", "tools"), ("show", "openai", "chat"),
+                     ("roles",), ("explain", "review", "--supports", "tools")]:
+            shell = self.shell("ting --json models " + " ".join(args), read_only=True)
+            self.assertEqual(json.loads(shell["stdout"]), models(*args))
         preview = models("explain", "review", "--supports", "tools")
         self.assertEqual([r["status"] for r in preview["routes"]],
                          ["unavailable", "selected", "fallback"])

@@ -121,6 +121,21 @@ fn revoked_while_staged() {
     assert!(t.original("/secret").unwrap().is_none());
 }
 
+#[tokio::test]
+async fn failed_shell_rechecks_access_before_returning_output() {
+    let (_dir, app, mut req) = setup();
+    let tree = Tree::open(&app, &req, TING_ID, A, true).unwrap();
+    req.body = json!({"script":"ting --json messages; exit 1"});
+    app.db()
+        .unwrap()
+        .execute("UPDATE tokens SET revoked_ms=1", [])
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || shell::run(tree, &req))
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().0, 401);
+}
+
 #[test]
 fn expired_history_never_reuses_identity() {
     let (_dir, mut app, r) = setup();

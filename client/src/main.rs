@@ -62,47 +62,6 @@ impl Visibility {
         }
     }
 }
-impl List {
-    fn path(self) -> Result<String> {
-        Ok(match self {
-            Self::Actors {
-                ting,
-                connected,
-                inactive,
-                all,
-            } => {
-                let filter = if connected {
-                    "connected"
-                } else if inactive {
-                    "inactive"
-                } else if all {
-                    "all"
-                } else {
-                    "active"
-                };
-                let mut path = format!("actors?filter={filter}");
-                if let Some(id) = ting {
-                    path += &format!("&ting={}", checked_ting(&id)?)
-                }
-                path
-            }
-        })
-    }
-}
-
-/// Relative time for human output.
-fn ago(ms: i64, now: i64) -> String {
-    let secs = (now - ms).max(0) / 1000;
-    match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", secs / 60),
-        3600..86400 => format!("{} h ago", secs / 3600),
-        _ => format!("{} d ago", secs / 86400),
-    }
-}
-fn ago_value(v: &Value, now: i64) -> String {
-    v.as_i64().map_or_else(|| "never".into(), |ms| ago(ms, now))
-}
 fn key() -> String {
     format!("{:032x}", OsRng.r#gen::<u128>())
 }
@@ -272,61 +231,8 @@ fn display(v: &Value) {
         if !events.is_empty() {
             println!("{}", delivery::render(v))
         }
-    } else if v["id"] == "system" && (v["workflows"].is_array() || v["rule"].is_string()) {
-        println!("system  {}", safe(&v["because"]));
-    } else if v["target"].is_string() && v["id"].as_str().is_some_and(|id| id.starts_with("sub-")) {
-        let mut line = format!("{}  {}", safe(&v["reference"]), safe(&v["target"]));
-        if let Some(filters) = v["events"].as_array().filter(|v| !v.is_empty()) {
-            line += &format!(
-                "  --events {}",
-                filters.iter().map(safe).collect::<Vec<_>>().join(",")
-            );
-        }
-        if v["path"].is_string() {
-            line += &format!("  → {}", safe(&v["path"]));
-        }
-        if v["because"].is_string() {
-            line += &format!("  because {}", safe(&v["because"]));
-        }
-        if v["unsubscribed"] == true {
-            line += "  (unsubscribed)";
-        }
-        println!("{line}");
-    } else if v["tldr"].is_string() || v["subscriptions"].is_array() {
-        if v["tldr"].is_string() {
-            if v["seq"].is_number() && !v["ordinal"].is_number() {
-                println!(
-                    "#{}  {}",
-                    v["seq"],
-                    ago_value(&v["created_ms"], keys::now_ms())
-                );
-            }
-            println!("{}", delivery::summary(v));
-        }
-        if let Some(subscriptions) = v["subscriptions"].as_array() {
-            if v["ordinal"].is_number() {
-                println!(
-                    "{}  created {} ms  routed {} ms",
-                    safe(&v["type"]),
-                    v["created_ms"],
-                    v["routed_ms"]
-                );
-            }
-            if v["direct"] == true {
-                println!("Direct delivery");
-            }
-            for sub in subscriptions {
-                display(sub);
-            }
-        }
-        if let Some(body) = v["body"].as_str() {
-            println!("\n{body}")
-        }
-    } else if v["type"].is_string() && v["reference"].is_string() {
-        println!("{}  {}", safe(&v["reference"]), safe(&v["type"]));
-        if let Some(body) = v["body"].as_str() {
-            println!("\n{body}")
-        }
+    } else if let Some(line) = ting_skills::display::row(v, keys::now_ms()) {
+        print!("{line}");
     } else if v["reference"].is_string() {
         println!("{}", text(&v["reference"]));
         // A send receipt says who will be notified. stderr keeps stdout scriptable.
@@ -346,52 +252,8 @@ fn display(v: &Value) {
         }
     } else if let Some(destination) = v["destination"].as_str() {
         println!("Saved to {}", ting_skills::escape(destination))
-    } else if v["title"].is_string() {
-        println!(
-            "{}{}{}  {}  {}  {}",
-            handle(v),
-            v["id"]
-                .as_str()
-                .filter(|id| v["slug"].is_string() && id.starts_with("t-"))
-                .map(|id| format!("  {id}"))
-                .unwrap_or_default(),
-            v["ting"]
-                .as_str()
-                .map(|s| format!("  {s}"))
-                .unwrap_or_default(),
-            safe(&v["title"]),
-            text(&v["state"]),
-            safe(&v["description"])
-        );
-        if v["welcome"].as_str().is_some_and(|s| !s.is_empty()) {
-            println!(
-                "Welcome  {}",
-                ting_skills::escape(&v["welcome"].to_string())
-            )
-        }
     } else if v["state"] == "archived" && v["slug"].is_string() {
         println!("{}  archived", handle(v));
-    } else if v["actor_id"].is_string() {
-        let state = if v["closed_ms"].is_number() {
-            "closed"
-        } else if v["connected"] == true {
-            "connected"
-        } else if v["active"] == true {
-            "offline"
-        } else {
-            "inactive"
-        };
-        println!(
-            "{}  {}  {state}  {}  last active {}  last connected {}",
-            attribution(v),
-            text(&v["kind"]),
-            safe(&v["description"]),
-            ago_value(&v["last_activity_ms"], keys::now_ms()),
-            ago_value(&v["last_connected_ms"], keys::now_ms())
-        );
-        if v["close_reason"].is_string() {
-            println!("  {}", safe(&v["close_reason"]));
-        }
     } else {
         println!("{v}")
     }
@@ -472,19 +334,19 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         std::process::exit(2);
     };
     match cmd_ref {
-        Cmd::Skill { topic } => return Ok(Audience::Client.show(*topic, cli.json)?),
+        Cmd::Shared(Shared::Skill { topic }) => return Ok(Audience::Client.show(*topic, cli.json)?),
         Cmd::Mcp { queries } => return channel::serve(&cli, *queries),
         Cmd::SelfUpdate { check } => return self_update::run(*check),
         _ => {}
     }
     let admin = matches!(cmd_ref, Cmd::Token(_));
     let needs_identity = match cmd_ref {
-        Cmd::Resource(Action::Archive { target }) => {
+        Cmd::Shared(Shared::Resource(Action::Archive { target })) => {
             target.contains(':')
                 || target.starts_with('/')
                 || (target.starts_with("res-") && !ting_skills::resources::is_slug(target))
         }
-        Cmd::Read { reference } => reference.contains('.'),
+        Cmd::Shared(Shared::Read { reference }) => reference.contains('.'),
         Cmd::Token(_)
         | Cmd::Restricted(_)
         | Cmd::Create(_)
@@ -495,7 +357,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let mut client = match Client::new(&cli, admin, needs_identity) {
         Ok(c) => c,
         // Selecting an identity failed, but the server and token can still be reported.
-        Err(e) if matches!(cli.cmd, Some(Cmd::Status)) => {
+        Err(e) if matches!(cli.cmd, Some(Cmd::Shared(Shared::Status))) => {
             return status_without_actor(&cli, detection, e);
         }
         Err(e) => return Err(e),
@@ -506,7 +368,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             | Cmd::Tui { .. }
             | Cmd::Mcp { .. }
             | Cmd::SelfUpdate { .. }
-            | Cmd::Skill { .. }
+            | Cmd::Shared(Shared::Skill { .. })
             | Cmd::Automation {
                 action: ting_skills::automation::Automation::Logs { follow: true, .. },
                 ..
@@ -545,7 +407,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let cmd = cli.cmd.expect("subcommand checked above");
     let identity = matches!(cmd, Cmd::Iam { action: None, .. });
     // Stderr hints for text mode: shown when the result is empty, and always.
-    let is_status = matches!(cmd, Cmd::Status);
+    let is_status = matches!(cmd, Cmd::Shared(Shared::Status));
     let mut empty_hint = "";
     let mut footer = "";
     let mut renamed_from: Option<String> = None;
@@ -582,7 +444,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
             return Ok(());
         }
-        Cmd::Models(options) => return models::run(&client, options, cli.json),
+        Cmd::Shared(Shared::Models(options)) => return models::run(&client, options, cli.json),
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);
         }
@@ -620,7 +482,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             }
             Ok(result)
         }
-        Cmd::Resource(Action::Archive { target }) if !needs_identity => {
+        Cmd::Shared(Shared::Resource(Action::Archive { target })) if !needs_identity => {
             ensure!(
                 host_ting.is_none(),
                 "Use --in only when archiving a resource"
@@ -636,7 +498,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 retry::ResponseValidation::always(&retry::require_archive_ting_receipt),
             )
         }
-        Cmd::Resource(action) => {
+        Cmd::Shared(Shared::Resource(action)) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
         }
         Cmd::Commands { name, ting } => {
@@ -652,9 +514,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Lookup { ting, service, key } => {
             return services::lookup(&client, &ting, &service, &key, cli.json);
         }
-        Cmd::Skill { .. } => unreachable!(),
+        Cmd::Shared(Shared::Skill { .. }) => unreachable!(),
         Cmd::Mcp { .. } | Cmd::SelfUpdate { .. } => unreachable!(),
-        Cmd::Query { query } => {
+        Cmd::Shared(Shared::Query { query }) => {
             let body = if query == "-" {
                 serde_json::from_reader(io::stdin().lock())?
             } else {
@@ -737,18 +599,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         } => match kind {
             Some(kind) => {
                 empty_hint = "No actors match. --all includes inactive ones.";
-                if matches!(
-                    kind,
-                    List::Actors {
-                        connected: false,
-                        inactive: false,
-                        all: false,
-                        ..
-                    }
-                ) {
+                let filter = kind.actor_filter();
+                if filter == "active" {
                     footer = "Showing active actors. --all shows the rest."
                 }
-                get(&kind.path()?)
+                let List::Actors { scope, .. } = kind;
+                let mut path = format!("actors?filter={filter}");
+                if let Some(id) = scope.ting {
+                    path += &format!("&ting={}", checked_ting(&id)?)
+                }
+                get(&path)
             }
             None => {
                 empty_hint = "No tings. Create one with ting create --title TITLE.";
@@ -825,7 +685,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             "Check with ting status.",
             retry::ResponseValidation::always(&retry::require_actor_snapshot),
         ),
-        Cmd::Status => {
+        Cmd::Shared(Shared::Status) => {
             // (a) the server and (b) the token first, independent of any actor.
             if let Err(e) = client.probe() {
                 let rejected = e
@@ -968,14 +828,13 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 retry::ResponseValidation::always(&retry::require_actor_snapshot),
             )
         }
-        Cmd::Send {
-            ting,
+        Cmd::Shared(Shared::Send {
+            options: HostSend { ting, request_id },
             to,
             reply,
             tldr,
             body,
-            request_id,
-        } => {
+        }) => {
             let len = tldr.chars().count();
             ensure!(
                 !tldr.trim().is_empty() && len <= 1024,
@@ -1153,9 +1012,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 }
             })
         }
-        Cmd::Messages {
+        Cmd::Shared(Shared::Messages {
             reference,
-            ting,
+            scope: Scope { ting },
             from,
             to,
             thread,
@@ -1166,7 +1025,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             after,
             limit,
             bodies,
-        } => 'messages: {
+        }) => 'messages: {
             if let Some(reference) = reference {
                 ensure!(
                     reference.parse::<u64>().is_err(),
@@ -1221,9 +1080,9 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             empty_hint = "No messages match.";
             Ok(page)
         }
-        Cmd::Feed {
+        Cmd::Feed(Feed {
             action: Some(op), ..
-        } => match op {
+        }) => match op {
             FeedAction::Show {
                 ordinal,
                 subscriptions,
@@ -1235,12 +1094,12 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 };
                 get(&format!("feed/{ordinal}{view}"))
             }
-            FeedAction::Poll {
+            FeedAction::Extra(HostFeed::Poll {
                 ting,
                 after,
                 limit,
                 wait,
-            } => {
+            }) => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
                 query
                     .append_pair("after", &after.to_string())
@@ -1252,7 +1111,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 get(&format!("feed/poll?{}", query.finish()))
             }
             FeedAction::Change(op) => resources::subscribe(&client, host_ting.as_deref(), op),
-            FeedAction::Subscriptions { ting, matching, .. } => {
+            FeedAction::Subscriptions {
+                scope: Scope { ting },
+                matching,
+                ..
+            } => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
                 if let Some(ting) = ting {
                     query.append_pair("ting", &ting);
@@ -1263,37 +1126,16 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 get(&format!("feed/subscriptions?{}", query.finish()))
             }
         },
-        Cmd::Feed {
-            action: None,
-            page: _,
-            ting,
-            from,
-            to,
-            thread,
-            search,
-            since,
-            before,
-            after,
-        } => {
+        Cmd::Feed(mut feed) => {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
-            for (k, v) in [
-                ("ting", ting),
-                ("from", from),
-                ("to", to),
-                ("thread", thread),
-                ("search", search),
-                ("since", since),
-                ("before", before.map(|n| n.to_string())),
-                ("after", after.map(|n| n.to_string())),
-            ] {
-                if let Some(s) = v {
-                    query.append_pair(k, &s);
-                }
+            if let Some(ting) = feed.scope.ting.take() {
+                query.append_pair("ting", &ting);
             }
+            query.extend_pairs(feed.filters());
             empty_hint = "No deliveries yet. See skill connect.";
             get(&format!("feed?{}", query.finish()))
         }
-        Cmd::Read { reference } => {
+        Cmd::Shared(Shared::Read { reference }) => {
             ensure!(
                 reference.parse::<u64>().is_err(),
                 "For a feed ordinal use ting feed show {reference}"

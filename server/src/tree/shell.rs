@@ -4,50 +4,15 @@ use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
     LimitExceeded, ShellFeatures,
 };
+mod command;
 mod host;
 pub(super) use host::AsyncShell;
-use ting_skills::resources::render;
+use ting_skills::command::{Builtin as Command, Inside, Shared};
+use ting_skills::resources::Format;
 use vfs::Fs;
 
 pub(super) const COMMAND_DIR: &str = "/.config/scripts/bin";
 
-#[derive(Parser)]
-#[command(name = "ting", about = "Work with resources in this ting")]
-struct Inside {
-    /// Emit JSON
-    #[arg(long, global = true)]
-    json: bool,
-    #[command(subcommand)]
-    command: Command,
-}
-#[derive(Subcommand)]
-enum Command {
-    #[command(flatten)]
-    Resource(Action),
-    /// Manage subscriptions in this ting
-    #[command(subcommand)]
-    Feed(Subscription),
-    /// Post to actors and resources in this transaction
-    Send {
-        /// Path, resource ID or IAM. Repeat for multiple recipients
-        #[arg(long, required_unless_present = "reply", conflicts_with = "reply")]
-        to: Vec<String>,
-        /// Qualified reference of a message in this ting
-        #[arg(long)]
-        reply: Option<String>,
-        /// Short summary
-        #[arg(long)]
-        tldr: String,
-        /// Optional body, defaults to pipeline input
-        #[arg(long)]
-        body: Option<String>,
-    },
-    /// Read a built-in guide
-    Skill {
-        #[command(subcommand)]
-        topic: Option<ting_skills::Topic>,
-    },
-}
 #[async_trait::async_trait]
 impl Builtin for Fs {
     async fn execute(&self, ctx: BuiltinContext<'_>) -> bashkit::Result<ExecResult> {
@@ -67,57 +32,18 @@ impl Builtin for Fs {
             .0
             .lock()
             .map_err(|_| std::io::Error::other("Execution aborted"))?;
-        let paths = matches!(&args.command,Command::Resource(Action::Search(q)) if q.files_only);
-        let result = match args.command {
-            Command::Skill { topic } => {
-                if !args.json
-                    && let Some(topic) = topic
-                {
-                    return Ok(ExecResult::ok(topic.markdown()));
-                }
-                Ok(topic.map_or_else(ting_skills::index, ting_skills::Topic::document))
-            }
-            Command::Feed(op) => t.change(op),
-            Command::Resource(mut op) => {
-                if let Action::Workflow {
-                    query: ting_skills::workflow::Workflow::Create { content, .. },
-                } = &mut op
-                {
-                    *content = ctx.stdin.map(|s| s.to_string()).unwrap_or_default();
-                }
-                t.action(op)
-            }
-            Command::Send {
-                to,
-                reply,
-                tldr,
-                body,
-            } => {
-                let body =
-                    body.or_else(|| ctx.stdin.map(|s| s.to_string()).filter(|s| !s.is_empty()));
-                t.post(to, tldr, body, reply)
-            }
-        };
-        Ok(match result {
-            Ok(v) if args.json && v["structure"] == "schema" => {
-                ExecResult::ok(format!("{}\n", v["document"]))
-            }
-            Ok(v) if args.json => ExecResult::ok(format!("{v}\n")),
-            Ok(v) if paths => ExecResult::ok(ting_skills::resources::file_paths(&v)),
-            Ok(mut v) => {
-                if let Err(e) = messages::with_names(&t.app, &mut v) {
-                    return Ok(ExecResult::err(e.2, 1));
-                }
-                ting_skills::intelligible(&mut v);
-                let mut result = ExecResult::ok(render(&v));
-                result.stderr = ting_skills::structure::diagnostics(&v).into();
+        let json = args.json;
+        Ok(match t.command(args, ctx.stdin.map(|s| &**s)) {
+            Ok((stdout, stderr)) => {
+                let mut result = ExecResult::ok(stdout);
+                result.stderr = stderr.into();
                 result
             }
             Err(e) if e.1 == "structure" => {
                 let mut v: Value = serde_json::from_str(&e.2).unwrap_or_default();
                 v.as_object_mut().unwrap().remove("committed");
                 ExecResult::err(
-                    if args.json {
+                    if json {
                         format!("{v}\n")
                     } else {
                         ting_skills::structure::diagnostics(&v)
@@ -281,7 +207,8 @@ pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Res
     Ok(out)
 }
 
-pub(super) fn run(tree: Tree, req: &Call) -> Result {
+pub(super) fn run(mut tree: Tree, req: &Call) -> Result {
+    tree.personal_feed = true;
     let script = req.body["script"]
         .as_str()
         .ok_or_else(|| invalid("Expected script"))?;
@@ -292,18 +219,22 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
     })?;
     let mut tree = fs.0.lock().map_err(|_| unavailable())?;
     if out["exit_code"] != 0 {
+        // Failed scripts still return their output and bypass finish().
+        access(&*tree.app.db()?, req, &tree.ting, &tree.actor)?;
         if !tree.actions.is_empty() || tree.staged.keys().any(|p| !virtual_path(p)) {
             out["committed"] = json!(false);
         }
         return Ok(out);
     }
-    tree.finish(req, out.clone()).map_err(|mut e| {
-        if e.1 == "structure" {
+    match tree.finish(req, out.clone()) {
+        Err(mut e) if e.1 == "structure" => {
+            access(&*tree.app.db()?, req, &tree.ting, &tree.actor)?;
             let mut report: Value = serde_json::from_str(&e.2).unwrap_or_default();
             report["stdout"] = out["stdout"].clone();
             report["stderr"] = out["stderr"].clone();
             e.2 = report.to_string();
+            Err(e)
         }
-        e
-    })
+        result => result,
+    }
 }

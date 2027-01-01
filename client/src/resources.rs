@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Write;
-use ting_skills::resources::{Action, Subscription, qualifier, render};
+use ting_skills::resources::{Action, Subscription, qualifier};
 
 // Only mixed selectors and multi-request copies need the ID before dispatch.
 pub fn canonical(c: &Client, name: &str) -> Result<String> {
@@ -97,23 +97,7 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             "Workflow file exceeds 65536 bytes. Use ting cp and then ting workflow start."
         );
     }
-    let flag = match &op {
-        Action::Flag {
-            target,
-            name,
-            clear,
-        } => Some((target.clone(), name.clone(), *clear)),
-        _ => None,
-    };
-    let paths = matches!(&op, Action::Search(q) if q.files_only);
-    let scripts = matches!(op, Action::Scripts { command: None });
-    let is_meta = matches!(op, Action::Meta { .. });
-    let workflow_list = matches!(
-        op,
-        Action::Workflow {
-            query: ting_skills::workflow::Workflow::List { .. }
-        }
-    );
+    let format = op.format(json);
     let replay = retry::resource_action_replay(&op);
     let endpoint = format!("tings/{ting_id}/resources");
     let mut v = if replay == retry::ReplayClass::SafeRead {
@@ -134,45 +118,12 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             retry::ResponseValidation::both(&validate_shape, &retry::require_commit_receipt),
         )?
     };
-    if is_meta {
+    if matches!(op, Action::Meta { .. }) {
         provenance::attach(c, &mut v)
     }
-    if !json && let Some((target, name, clear)) = flag {
-        let (target, name) = (ting_skills::escape(&target), ting_skills::escape(&name));
-        let path = v["path"].as_str().map_or(target, ting_skills::escape);
-        if clear {
-            println!("Cleared flag {name} on {path}.")
-        } else {
-            println!(
-                "Flagged {name} on {path} at content revision {}.",
-                v["content_revision"]
-            )
-        }
-        return Ok(());
-    }
-    if !json && scripts && v["items"].as_array().is_some_and(Vec::is_empty) {
-        eprintln!("No custom commands. See skill resources.")
-    }
-    if !json && workflow_list && v["items"].as_array().is_some_and(Vec::is_empty) {
-        eprintln!("No active workflows. See skill workflow.")
-    }
-    if json {
-        println!(
-            "{}",
-            if v["structure"] == "schema" {
-                &v["document"]
-            } else {
-                &v
-            }
-        )
-    } else {
-        if paths {
-            print!("{}", ting_skills::resources::file_paths(&v));
-            return Ok(());
-        }
-        eprint!("{}", ting_skills::structure::diagnostics(&v));
-        print!("{}", render(&v))
-    }
+    let (stdout, stderr) = format.render(&v);
+    eprint!("{stderr}");
+    print!("{stdout}");
     Ok(())
 }
 pub fn exec(

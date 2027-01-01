@@ -443,6 +443,84 @@ fn meta(v: &Value) -> String {
     out
 }
 
+// The shell consumes the action during dispatch. Retain only what rendering needs.
+pub enum Format {
+    Json,
+    Paths,
+    Flag {
+        target: String,
+        name: String,
+        clear: bool,
+    },
+    List(&'static str),
+    Text,
+}
+
+impl Action {
+    pub fn format(&self, json: bool) -> Format {
+        if json {
+            return Format::Json;
+        }
+        match self {
+            Self::Search(q) if q.files_only => Format::Paths,
+            Self::Flag {
+                target,
+                name,
+                clear,
+            } => Format::Flag {
+                target: target.clone(),
+                name: name.clone(),
+                clear: *clear,
+            },
+            Self::Scripts { command: None } => {
+                Format::List("No custom commands. See skill resources.\n")
+            }
+            Self::Workflow {
+                query: crate::workflow::Workflow::List { .. },
+            } => Format::List("No active workflows. See skill workflow.\n"),
+            _ => Format::Text,
+        }
+    }
+}
+
+impl Format {
+    /// Return stdout and stderr separately so pipelines see only data.
+    pub fn render(&self, v: &Value) -> (String, String) {
+        let mut stderr = String::new();
+        let stdout = match self {
+            Self::Json if v["structure"] == "schema" => format!("{}\n", v["document"]),
+            Self::Json => format!("{v}\n"),
+            Self::Paths => file_paths(v),
+            Self::Flag {
+                name,
+                target,
+                clear,
+            } => {
+                let name = crate::escape(name);
+                let path = crate::escape(v["path"].as_str().unwrap_or(target));
+                if *clear {
+                    format!("Cleared flag {name} on {path}.\n")
+                } else {
+                    format!(
+                        "Flagged {name} on {path} at content revision {}.\n",
+                        v["content_revision"]
+                    )
+                }
+            }
+            Self::List(_) | Self::Text => {
+                if let Self::List(hint) = self
+                    && v["items"].as_array().is_some_and(Vec::is_empty)
+                {
+                    stderr.push_str(hint);
+                }
+                stderr += &crate::structure::diagnostics(v);
+                render(v)
+            }
+        };
+        (stdout, stderr)
+    }
+}
+
 pub fn file_paths(v: &Value) -> String {
     v["items"]
         .as_array()

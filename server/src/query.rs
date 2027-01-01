@@ -274,6 +274,19 @@ pub struct Page {
     pub membership_rev: Option<i64>,
 }
 impl Page {
+    pub(crate) fn value(self) -> Value {
+        json!({"items":self.items,"more":self.more,"through":self.through})
+    }
+
+    pub(crate) fn from_list(mut result: Value) -> Result<Self> {
+        Ok(Self {
+            items: std::mem::take(result["items"].as_array_mut().ok_or_else(unavailable)?),
+            more: result["next"].is_string(),
+            through: None,
+            membership_rev: None,
+        })
+    }
+
     pub fn state(mut items: Vec<Value>, limit: usize) -> Self {
         let more = items.len() > limit;
         items.truncate(limit);
@@ -323,7 +336,7 @@ pub fn once(app: &App, req: &Call, q: Query) -> Result {
         &[(&q, q.stream().and_then(|s| s.after))],
     )?
     .remove(0)?;
-    Ok(json!({"items":page.items,"more":page.more,"through":page.through}))
+    Ok(page.value())
 }
 
 pub type Read<'a> = (&'a Query, Option<i64>);
@@ -353,26 +366,31 @@ pub fn batch(app: &App, req: &Call, group: &str, reads: &[Read<'_>]) -> Result<V
     tree::views::read(app, req, group, &a, reads)
 }
 
+impl Query {
+    pub(crate) fn registry_params(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut params =
+            std::collections::BTreeMap::from([("limit".into(), self.limit().to_string())]);
+        let filter = match self {
+            Self::Actors { filter, id, .. } => {
+                if let Some(id) = id {
+                    params.insert("id".into(), id.clone());
+                }
+                filter
+            }
+            Self::Tings { filter, .. } => filter,
+            _ => return Err(invalid("Expected registry query")),
+        };
+        if let Some(f) = filter {
+            params.insert("filter".into(), f.clone());
+        }
+        Ok(params)
+    }
+}
+
 fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
     let mut call = req.clone();
-    call.query.clear();
-    call.query.insert("limit".into(), q.limit().to_string());
-    let (filter, ting) = match q {
-        Query::Actors {
-            ting, filter, id, ..
-        } => {
-            if let Some(id) = id {
-                call.query.insert("id".into(), id.clone());
-            }
-            (filter, ting.as_deref())
-        }
-        Query::Tings { filter, .. } => (filter, None),
-        _ => return Err(invalid("Expected registry query")),
-    };
-    if let Some(f) = filter {
-        call.query.insert("filter".into(), f.clone());
-    }
-    let mut result = if matches!(q, Query::Tings { .. }) {
+    call.query = q.registry_params()?;
+    let result = if matches!(q, Query::Tings { .. }) {
         let mut v = catalog::list(db, &call)?;
         if let Some(a) = sessions::optional(db, &call)? {
             let joined = sessions::joined(db, &a)?;
@@ -381,13 +399,10 @@ fn registry(db: &Connection, req: &Call, q: &Query) -> Result<Page> {
             }
         }
         v
+    } else if let Query::Actors { ting, .. } = q {
+        sessions::actors(db, &call, ting.as_deref())?
     } else {
-        sessions::actors(db, &call, ting)?
+        return Err(invalid("Expected registry query"));
     };
-    Ok(Page {
-        items: std::mem::take(result["items"].as_array_mut().unwrap()),
-        more: result["next"].is_string(),
-        through: None,
-        membership_rev: None,
-    })
+    Page::from_list(result)
 }

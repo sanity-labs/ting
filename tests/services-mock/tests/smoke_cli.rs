@@ -31,8 +31,12 @@ fn trial_inventory_tracks_the_tested_cli() {
         "SMOKE_TING_BIN" => Some(std::env::var("TING_BIN").expect("TING_BIN")),
         _ => None,
     };
-    let cfg = Config::from_lookup(&get).unwrap();
-    assert_eq!(cfg.subcommands, DEFAULT_SUBCOMMANDS);
+    let mut actual = Config::from_lookup(&get).unwrap().subcommands;
+    let mut expected = DEFAULT_SUBCOMMANDS.to_vec();
+    // Help order can change when a command moves between host and shared grammar.
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
     let cfg = Config::from_lookup(&|key| match key {
         "SMOKE_TING_SUBCOMMANDS" => Some("custom, other".into()),
         _ => get(key),
