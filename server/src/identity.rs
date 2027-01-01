@@ -179,7 +179,7 @@ impl Proof {
     }
 }
 
-fn proof_error() -> Error {
+pub(crate) fn proof_error() -> Error {
     Error(
         403,
         "identity_proof",

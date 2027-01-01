@@ -13,6 +13,7 @@ installers=[]
 
 [dependencies]
 ting-proof={path="../proof"}
+ting-services={path="../services"}
 ting-skills.workspace=true
 anyhow.workspace=true
 clap.workspace=true

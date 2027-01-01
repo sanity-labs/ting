@@ -243,28 +243,40 @@ pub async fn handle(
             run_admitted(&app.dispatch, &mut shell, move || {
                 let mut listener = None;
                 let mut deadline = None;
-                let result = slugs.request(&a, &mut req).and_then(|()| {
-                    let mut result = dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
-                    if req.method == "PATCH" {
-                        slugs.renamed(&result);
-                    }
-                    // Send warnings travel as headers, like deprecated slugs.
-                    if req.method == "POST"
-                        && req.path.ends_with("/messages")
-                        && let Some(list) =
-                            result.as_object_mut().and_then(|o| o.remove("warnings"))
-                    {
-                        slugs.extend(
-                            list.as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str),
-                        );
-                    }
-                    if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
-                        messages::with_names(&a, &mut result)?;
-                    }
-                    Ok(Json(result))
+                let service_route = services::is_service_route(&req);
+                let gate = if service_route {
+                    services::gate_general_token(&a, &req)
+                } else {
+                    Ok(())
+                };
+                let result = gate.and_then(|()| {
+                    slugs.request(&a, &mut req).and_then(|()| {
+                        let mut result =
+                            dispatch(&a, &req, wait != 0, &mut listener, &mut deadline)?;
+                        if req.method == "PATCH" {
+                            slugs.renamed(&result);
+                        }
+                        // Send warnings travel as headers, like deprecated slugs.
+                        if req.method == "POST"
+                            && req.path.ends_with("/messages")
+                            && let Some(list) =
+                                result.as_object_mut().and_then(|o| o.remove("warnings"))
+                        {
+                            slugs.extend(
+                                list.as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str),
+                            );
+                        }
+                        if names
+                            && !service_route
+                            && (req.path.starts_with("feed") || req.path.starts_with("tings/"))
+                        {
+                            messages::with_names(&a, &mut result)?;
+                        }
+                        Ok(Json(result))
+                    })
                 });
                 (req, slugs, result, listener, deadline)
             })
@@ -454,6 +466,12 @@ fn dispatch(
         ("POST", ["iam", "close"]) => return identity::close(app, req),
         ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
         ("GET", ["tings", ting_id, "messages"]) => return query::messages(app, req, ting_id),
+        ("GET", ["tings", ting_id, "commands"]) => {
+            return services::discovery::list(app, req, ting_id);
+        }
+        ("GET", ["tings", ting_id, "commands", service, name]) => {
+            return services::discovery::help(app, req, ting_id, service, name);
+        }
         _ => {}
     }
     if let ["admin", rest @ ..] = path.as_slice() {

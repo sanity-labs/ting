@@ -30,6 +30,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
         live: Default::default(),
         live_connections: Default::default(),
+        services: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),

@@ -137,7 +137,7 @@ impl Connections {
 }
 
 impl Guard {
-    fn authenticate(&mut self, token: String, client: Client) -> Result<()> {
+    pub(crate) fn authenticate(&mut self, token: String, client: Client) -> Result<()> {
         let mut s = self.connections.state.lock().map_err(|_| unavailable())?;
         debug_assert!(matches!(self.state, GuardState::Pending));
         // `total` already accounts for this upgraded socket.
@@ -180,7 +180,7 @@ fn authenticate(app: &App, req: &api::Call) -> Result<(String, Client)> {
 }
 
 #[derive(Clone)]
-pub struct Signals(broadcast::Sender<Option<String>>);
+pub struct Signals(pub(crate) broadcast::Sender<Option<String>>);
 impl Default for Signals {
     fn default() -> Self {
         Self(broadcast::channel(512).0)
@@ -204,6 +204,36 @@ struct Login {
     identity: Option<String>,
     #[serde(default)]
     proof: Map<String, String>,
+}
+
+pub(crate) fn apply_login_headers(
+    headers: &mut HeaderMap,
+    token: &str,
+    identity: Option<&str>,
+    proof: &Map<String, String>,
+) -> Result<()> {
+    headers.insert(
+        "authorization",
+        format!("Bearer {token}")
+            .parse()
+            .map_err(|_| auth::denied())?,
+    );
+    if let Some(id) = identity {
+        headers.append("x-ting-identity", id.parse().map_err(|_| auth::denied())?);
+    }
+    for (k, v) in proof {
+        if !matches!(
+            k.as_str(),
+            "signature" | "signature-input" | "content-digest" | "x-ting-keys"
+        ) {
+            return Err(auth::denied());
+        }
+        headers.append(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| auth::denied())?,
+            v.parse().map_err(|_| auth::denied())?,
+        );
+    }
+    Ok(())
 }
 
 pub async fn upgrade(
@@ -550,27 +580,12 @@ async fn run(
             return Err(auth::denied());
         };
         let login: Login = serde_json::from_str(&text).map_err(|_| auth::denied())?;
-        headers.insert(
-            "authorization",
-            format!("Bearer {}", login.token)
-                .parse()
-                .map_err(|_| auth::denied())?,
-        );
-        if let Some(id) = login.identity {
-            headers.append("x-ting-identity", id.parse().map_err(|_| auth::denied())?);
-        }
-        for (k, v) in login.proof {
-            if !matches!(
-                k.as_str(),
-                "signature" | "signature-input" | "content-digest" | "x-ting-keys"
-            ) {
-                return Err(auth::denied());
-            }
-            headers.append(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| auth::denied())?,
-                v.parse().map_err(|_| auth::denied())?,
-            );
-        }
+        apply_login_headers(
+            &mut headers,
+            &login.token,
+            login.identity.as_deref(),
+            &login.proof,
+        )?;
         let req = api::parse(app, Method::GET, uri, headers, Map::new(), &[])?;
         let (token, client) = authenticate(app, &req)?;
         guard.authenticate(token, client)?;

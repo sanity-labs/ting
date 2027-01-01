@@ -8,6 +8,7 @@ mod policy;
 mod query;
 mod restricted;
 mod router;
+mod services;
 mod sessions;
 mod shutdown;
 mod slugs;
@@ -96,6 +97,7 @@ struct App {
     admin: [u8; 32],
     live: live::Signals,
     live_connections: live::Connections,
+    services: services::Registry,
     waits: api::Waits,
     transfers: tree::Transfers,
     shells: Arc<Semaphore>,
@@ -344,6 +346,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         admin: hash(&token),
         live: Default::default(),
         live_connections: Default::default(),
+        services: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
@@ -424,6 +427,7 @@ fn http_router(app: App, max_request_bytes: usize) -> Router {
                 .delete(tree::file),
         )
         .route("/v1/live", axum::routing::get(live::upgrade))
+        .route("/v1/service", axum::routing::get(services::socket::upgrade))
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .with_state(app)
