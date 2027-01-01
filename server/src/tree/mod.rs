@@ -7,6 +7,7 @@ use ting_skills::resources::{Action, Search, Subscription, qualifier};
 
 pub(crate) mod automation;
 mod blob;
+pub(crate) mod models;
 mod stream;
 use blob::FileData;
 #[cfg(test)]

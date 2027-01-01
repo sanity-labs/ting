@@ -236,6 +236,8 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Explore providers, available models and role preferences. See ting skill models
+    Models(crate::models::Options),
     /// Inspect, operate and debug event-driven Monty handlers
     Automation {
         /// Select a ting by slug or ID

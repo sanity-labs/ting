@@ -53,6 +53,9 @@ struct Cli {
     /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
+    /// Host provider catalogue (defaults to TING_MODELS_FILE, otherwise disabled)
+    #[arg(long)]
+    models_file: Option<PathBuf>,
     /// Days to retain superseded file revisions
     #[arg(long, default_value_t = 30)]
     retention_days: u32,
@@ -88,6 +91,7 @@ enum Local {
 #[derive(Clone)]
 struct App {
     structures: tree::Cache,
+    models: tree::models::Catalogue,
     retention: i64,
     registry: Arc<Mutex<Connection>>,
     nonces: Arc<Mutex<identity::Nonces>>,
@@ -308,6 +312,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         args.listen.ip().is_loopback(),
         "Bind to loopback and use a TLS reverse proxy for remote access"
     );
+    let models = tree::models::Catalogue::load(
+        args.models_file
+            .or_else(|| std::env::var_os("TING_MODELS_FILE").map(PathBuf::from)),
+    )?;
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -336,6 +344,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let app = App {
         structures: Default::default(),
+        models,
         retention: i64::from(args.retention_days) * 86400000,
         nonces: Default::default(),
         registry: Arc::new(Mutex::new(db)),

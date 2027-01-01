@@ -42,6 +42,7 @@ topics! {
     Resources => "resources",
     Monty => "monty",
     Automation => "automation",
+    Models => "models",
     Structure => "structure",
     StructureRules => "structure-rules",
     StructureTemplates => "structure-templates",
@@ -82,6 +83,7 @@ impl Audience {
                 Resources,
                 Monty,
                 Automation,
+                Models,
                 Structure,
                 StructureRules,
                 StructureTemplates,
@@ -98,7 +100,7 @@ impl Audience {
                 Live,
                 Tui,
             ],
-            Self::Server => &[Admin, Api, Live, Messages, Restricted],
+            Self::Server => &[Admin, Models, Api, Live, Messages, Restricted],
         }
     }
 

@@ -81,6 +81,7 @@ async fn start(limits: Limits) -> Harness {
     .unwrap();
     let app = App {
         structures: Default::default(),
+        models: Default::default(),
         nonces: Arc::new(Mutex::new(identity::Nonces::with_limits(limits.nonces))),
         registry: Arc::new(Mutex::new(reg)),
         admin: hash(ADMIN_TOKEN),
