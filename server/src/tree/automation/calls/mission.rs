@@ -111,9 +111,22 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     let tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut bash = shell::interpreter(&fs);
-    let response = tokio::runtime::Handle::current().block_on(bash.exec(script));
+    let response = decide_shell::run(&fs, script, |t, first| {
+        job.check(&t.db)?;
+        job.authorize(&*app.db()?, ting)?;
+        if first {
+            mark_inflight(app, ting, job, &state.call, state.turn)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| e.2);
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
+    // After decide, only the tool receipt can commit. Check for any persistent
+    // effect even if the shell masked a failed write.
+    if t.readonly {
+        policy::require(t.actions.is_empty() && t.staged.keys().all(|p| virtual_path(p)))?;
+        t.readonly = false;
+    }
     let mut ok = false;
     let output = match response {
         Ok(r) if r.stdout_truncated || r.stderr_truncated => {
@@ -123,7 +136,7 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
             ok = r.exit_code == 0 && t.failed.is_none();
             json!({"exit_code":r.exit_code,"stdout":r.stdout.to_string(),"stderr":r.stderr.to_string(),"error":t.failed}).to_string()
         }
-        Err(_) => "Shell execution failed".into(),
+        Err(message) => message,
     };
     let stale = t.staged.keys().any(|p| {
         !virtual_path(p)

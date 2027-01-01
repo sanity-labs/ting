@@ -34,7 +34,6 @@ from ting import subscribe, custodian, decision, message
 def maintain(event):
     notice = event.reference
     assessment = decision(
-        role="judgement",
         state={"subject": event.tldr, "body": event.body},
         questions={
             "simple": {

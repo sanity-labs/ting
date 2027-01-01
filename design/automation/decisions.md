@@ -4,13 +4,14 @@ Draft · [Overview](README.md) · [Model roles](models.md) · [Async execution](
 
 A Decision evaluates one or more named questions against shared evidence. Give the script the full typed answers so it can choose a threshold, compare alternatives, ask for review or pick a model role for a mission. No tools or ambient access to the ting are needed.
 
+The default role is `decision`, shared with the shell’s [decide command](../file-scoring.md). To select another configured role, pass `role="fast"` in Monty or `--role fast` in the shell.
+
 ## One request, three judgements
 
 ```python
 from ting import decision
 
 result = decision(
-    role="judgement",
     state={"notice": "Acorn is now Oak. Historic editions retain Acorn."},
     questions={
         "exception": {

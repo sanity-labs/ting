@@ -108,14 +108,14 @@ routes = [
   { provider = "gateway", model = "deepseek-4.1-flash" },
 ]
 
-[roles.judgement]
+[roles.decision]
 description = "Typed decisions over supplied evidence"
 routes = [
   { provider = "gateway", model = "djev" },
 ]
 ```
 
-These names are examples. A ting needs only the roles it uses. A single entry expresses a hard preference. List a fallback only if its quality, cost and data destination are acceptable. In this example the operator considers Flash acceptable for review when the preferred route is unavailable. Remove that second entry if the job requires the larger model. A role can express a task, a capacity tier or a specific test fixture. The script always names a role, including when only one model is configured.
+These names are examples. A ting needs only the roles it uses. A single entry expresses a hard preference. List a fallback only if its quality, cost and data destination are acceptable. In this example the operator considers Flash acceptable for review when the preferred route is unavailable. Remove that second entry if the job requires the larger model. A role can express a task, a capacity tier or a specific test fixture. Shell `decide` and Monty `decision()` default to `decision`. Use `--role NAME` or `role="NAME"` to select another configured role. Custodians require an explicit tool-capable role.
 
 ## Resolving a call
 

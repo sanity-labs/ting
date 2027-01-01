@@ -27,7 +27,7 @@ Preserve existing `subscribe`, `resource(path)`, `workflow.get(id)`, `workflow.e
 | Work | `workflow.get(ref)`, `workflow.list(pattern, state=..., assignee=...)`, `workflow.update(...)` | Distinguish active work on a resource from an exact workflow ID |
 | People | `actor.get(ref="me")`, `actor.list()` | Current membership and visibility |
 | Discovery | `search(text, scope=...)`, `history(after=..., through=...)` | Ranked matches for discovery, ordered changes for coverage |
-| Intelligence | [`decision(role=..., questions=..., state=...)`](decisions.md), [`custodian(prompt=..., role=..., mission=...)`](custodians.md) | Each ends a transaction and returns a recorded result |
+| Intelligence | [`decision(questions=..., state=..., role="decision")`](decisions.md), [`custodian(prompt=..., role=..., mission=...)`](custodians.md) | Each ends a transaction and returns a recorded result |
 | Declarations | `@subscribe(...)`, `@schedule(...)` | Statically discovered in automation files |
 
 Choose a [model role](models.md) at each async model call. Resolve a prompt path relative to the script file or use an absolute ting path. Decisions return typed records under `result.answers[question_id]`. A binary answer exposes a numeric `.probability`. Custodians return a mission status and final report.

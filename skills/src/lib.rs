@@ -40,6 +40,7 @@ macro_rules! topics {
 topics! {
     Start => "start",
     Resources => "resources",
+    Search => "search",
     Monty => "monty",
     MontyRead => "monty-read",
     MontyWorkflow => "monty-workflow",
@@ -89,6 +90,7 @@ impl Audience {
             Self::Client => &[
                 Start,
                 Resources,
+                Search,
                 Monty,
                 MontyRead,
                 MontyWorkflow,

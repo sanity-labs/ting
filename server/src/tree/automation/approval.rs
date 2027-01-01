@@ -34,7 +34,9 @@ impl<'a> Visitor<'a> for Dependencies {
                     .iter()
                     .find(|k| k.arg.as_ref().is_some_and(|v| v.as_str() == key))
             };
-            if !kw("role").is_some_and(|k| alternatives(&k.value, &mut self.roles)) {
+            if n.id == "decision" && kw("role").is_none() {
+                self.roles.insert(decide::DEFAULT_ROLE.into());
+            } else if !kw("role").is_some_and(|k| alternatives(&k.value, &mut self.roles)) {
                 self.error = Some("Model role must be a literal or a choice of literals");
             }
             if n.id == "custodian"

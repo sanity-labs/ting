@@ -105,6 +105,7 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
         } => Some((target.clone(), name.clone(), *clear)),
         _ => None,
     };
+    let paths = matches!(&op, Action::Search(q) if q.files_only);
     let scripts = matches!(op, Action::Scripts { command: None });
     let is_meta = matches!(op, Action::Meta { .. });
     let workflow_list = matches!(
@@ -165,6 +166,10 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
             }
         )
     } else {
+        if paths {
+            print!("{}", ting_skills::resources::file_paths(&v));
+            return Ok(());
+        }
         eprint!("{}", ting_skills::structure::diagnostics(&v));
         print!("{}", render(&v))
     }
