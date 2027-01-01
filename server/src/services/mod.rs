@@ -1,9 +1,10 @@
-//! Service sockets (`GET /v1/service`) and command discovery.
+//! Service sockets (`GET /v1/service`), command discovery, and invoke/lookup calls.
 //!
 //! Lock order across the server: `App.registry` first, then `services::Registry.state`.
 //! Never acquire `App.registry` while holding `services::Registry.state`, and never
-//! hold either lock across an `.await`.
+//! hold either lock or an `App.dispatch` permit across an `.await` or I/O.
 
+pub mod call;
 pub mod discovery;
 pub mod socket;
 #[cfg(test)]
@@ -11,24 +12,48 @@ mod tests;
 
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use ting_services::{
-    CloseCode, CommandSpec, FIRST_DECLARE_TIMEOUT_SECS, LOGIN_TIMEOUT_SECS, MAX_LIST_BYTES,
-    MAX_LIST_COMMANDS, MAX_LIST_MEMBERS_SCANNED, SEND_TIMEOUT_SECS,
+    CALL_TIMEOUT_SECS, CallResult, CloseCode, CommandSpec, FIRST_DECLARE_TIMEOUT_SECS,
+    LOGIN_TIMEOUT_SECS, LookupResult, MAX_LIST_BYTES, MAX_LIST_COMMANDS, MAX_LIST_MEMBERS_SCANNED,
+    PENDING_GLOBAL, PENDING_PER_CALLER, PENDING_PER_SERVICE, PENDING_PER_TOKEN, RpcError,
+    SEND_TIMEOUT_SECS,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 const DEFAULT_SELF_CHECK_SECS: u64 = 15;
+
+/// Pending call/lookup tier limits across the daemon.
+#[derive(Clone, Copy)]
+pub struct PendingLimits {
+    pub per_caller: usize,
+    pub per_service: usize,
+    pub per_token: usize,
+    pub global: usize,
+}
+
+impl Default for PendingLimits {
+    fn default() -> Self {
+        Self {
+            per_caller: PENDING_PER_CALLER,
+            per_service: PENDING_PER_SERVICE,
+            per_token: PENDING_PER_TOKEN,
+            global: PENDING_GLOBAL,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct ServiceConfig {
     pub login_timeout: Duration,
     pub first_declare_timeout: Duration,
     pub send_timeout: Duration,
+    pub call_timeout: Duration,
     pub self_check_interval: Duration,
     pub max_list_commands: usize,
     pub max_list_bytes: usize,
     pub max_list_members: usize,
+    pub pending_limits: PendingLimits,
 }
 
 impl Default for ServiceConfig {
@@ -37,10 +62,12 @@ impl Default for ServiceConfig {
             login_timeout: Duration::from_secs(LOGIN_TIMEOUT_SECS),
             first_declare_timeout: Duration::from_secs(FIRST_DECLARE_TIMEOUT_SECS),
             send_timeout: Duration::from_secs(SEND_TIMEOUT_SECS),
+            call_timeout: Duration::from_secs(CALL_TIMEOUT_SECS),
             self_check_interval: Duration::from_secs(DEFAULT_SELF_CHECK_SECS),
             max_list_commands: MAX_LIST_COMMANDS,
             max_list_bytes: MAX_LIST_BYTES,
             max_list_members: MAX_LIST_MEMBERS_SCANNED,
+            pending_limits: PendingLimits::default(),
         }
     }
 }
@@ -66,25 +93,29 @@ pub(crate) struct WriterHandle {
     tx: mpsc::Sender<OutboundFrame>,
 }
 
-#[allow(dead_code)]
+pub(crate) fn busy_error() -> Error {
+    Error(
+        429,
+        "busy",
+        "Service or caller is busy; nothing was sent. Retry manually.".into(),
+    )
+}
+
 pub(crate) struct WriterReservation {
     tx: mpsc::Sender<OutboundFrame>,
     permit: OwnedSemaphorePermit,
 }
 
-#[allow(dead_code)]
 impl WriterHandle {
     pub(crate) fn try_reserve(&self) -> Result<WriterReservation> {
         if self.tx.is_closed() {
             return Err(missing());
         }
-        let permit = self.slot.clone().try_acquire_owned().map_err(|_| {
-            Error(
-                429,
-                "busy",
-                "Service connection is busy. Retry shortly.".into(),
-            )
-        })?;
+        let permit = self
+            .slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy_error())?;
         Ok(WriterReservation {
             tx: self.tx.clone(),
             permit,
@@ -92,7 +123,6 @@ impl WriterHandle {
     }
 }
 
-#[allow(dead_code)]
 impl WriterReservation {
     /// Synchronously hands off an already-encoded frame to the writer without waiting.
     pub(crate) fn handoff(self, text: String) -> std::result::Result<(), String> {
@@ -107,17 +137,175 @@ impl WriterReservation {
     }
 }
 
+/// Distinguishes pending `invoke` calls (which require `CallResult` matching `command`)
+/// from pending `lookup` calls (which require `LookupResult`).
+pub(crate) enum PendingKind {
+    Invoke { command: String },
+    Lookup,
+}
+
+/// Outcome delivered from the service WebSocket reader to a waiting HTTP caller.
+pub(crate) enum PendingOutcome {
+    CallResult(CallResult),
+    LookupResult(LookupResult),
+    ServiceError(RpcError),
+    InvalidReply,
+}
+
+/// One in-flight ting->service request registered on a specific generation.
+pub(crate) struct PendingCall {
+    pub kind: PendingKind,
+    pub tx: oneshot::Sender<PendingOutcome>,
+}
+
+/// Process-wide pending call/lookup tier counts across all generations.
+/// Protected by `services::Registry.state`.
+#[derive(Default)]
+pub(crate) struct PendingCounts {
+    by_caller: HashMap<String, usize>,
+    by_service: HashMap<String, usize>,
+    by_token: HashMap<String, usize>,
+    total: usize,
+}
+
+impl PendingCounts {
+    pub(crate) fn can_admit(
+        &self,
+        limits: &PendingLimits,
+        caller_iam: &str,
+        service_iam: &str,
+        caller_token_id: &str,
+        service_token_id: &str,
+    ) -> bool {
+        if self.total >= limits.global {
+            return false;
+        }
+        if self.by_caller.get(caller_iam).copied().unwrap_or(0) >= limits.per_caller {
+            return false;
+        }
+        if self.by_service.get(service_iam).copied().unwrap_or(0) >= limits.per_service {
+            return false;
+        }
+        if self.by_token.get(caller_token_id).copied().unwrap_or(0) >= limits.per_token {
+            return false;
+        }
+        if service_token_id != caller_token_id
+            && self.by_token.get(service_token_id).copied().unwrap_or(0) >= limits.per_token
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn increment(
+        &mut self,
+        caller_iam: &str,
+        service_iam: &str,
+        caller_token_id: &str,
+        service_token_id: &str,
+    ) {
+        *self.by_caller.entry(caller_iam.to_owned()).or_default() += 1;
+        *self.by_service.entry(service_iam.to_owned()).or_default() += 1;
+        *self.by_token.entry(caller_token_id.to_owned()).or_default() += 1;
+        if service_token_id != caller_token_id {
+            *self
+                .by_token
+                .entry(service_token_id.to_owned())
+                .or_default() += 1;
+        }
+        self.total += 1;
+    }
+
+    fn decrement(
+        &mut self,
+        caller_iam: &str,
+        service_iam: &str,
+        caller_token_id: &str,
+        service_token_id: &str,
+    ) {
+        dec_count(&mut self.by_caller, caller_iam);
+        dec_count(&mut self.by_service, service_iam);
+        dec_count(&mut self.by_token, caller_token_id);
+        if service_token_id != caller_token_id {
+            dec_count(&mut self.by_token, service_token_id);
+        }
+        self.total = self.total.saturating_sub(1);
+    }
+}
+
+fn dec_count(map: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = map.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
+}
+
+/// RAII guard for one pending call/lookup. Removes the pending map entry (if still
+/// present on the same generation) and releases every tier count on drop, covering
+/// normal completion, timeout, disconnect, shutdown, invalid reply, and client abort.
+pub(crate) struct PendingGuard {
+    registry: Registry,
+    service_iam: String,
+    generation: u64,
+    rpc_id: u64,
+    caller_iam: String,
+    caller_token_id: String,
+    service_token_id: String,
+}
+
+impl PendingGuard {
+    pub(crate) fn new(
+        registry: Registry,
+        service_iam: String,
+        generation: u64,
+        rpc_id: u64,
+        caller_iam: String,
+        caller_token_id: String,
+        service_token_id: String,
+    ) -> Self {
+        Self {
+            registry,
+            service_iam,
+            generation,
+            rpc_id,
+            caller_iam,
+            caller_token_id,
+            service_token_id,
+        }
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.registry.state.lock() {
+            if let Some(active) = s.active.get_mut(&self.service_iam)
+                && active.generation == self.generation
+            {
+                active.pending.remove(&self.rpc_id);
+            }
+            s.pending_counts.decrement(
+                &self.caller_iam,
+                &self.service_iam,
+                &self.caller_token_id,
+                &self.service_token_id,
+            );
+        }
+    }
+}
+
 pub(crate) struct ActiveGeneration {
     pub generation: u64,
     #[allow(dead_code)]
     pub admission_seq: u64,
-    #[allow(dead_code)]
     pub token_id: String,
     pub req: Arc<api::Call>,
     pub expires: Option<i64>,
     pub declaration: Option<Arc<Declaration>>,
-    #[allow(dead_code)]
     pub writer: WriterHandle,
+    pub next_rpc_id: u64,
+    pub pending: HashMap<u64, PendingCall>,
     evict: watch::Sender<Option<CloseCode>>,
 }
 
@@ -127,6 +315,7 @@ pub(crate) struct RegistryState {
     next_admission: u64,
     highest_registered: BTreeMap<String, u64>,
     in_flight_admissions: BTreeMap<String, usize>,
+    pub pending_counts: PendingCounts,
     pub active: BTreeMap<String, ActiveGeneration>,
 }
 
@@ -195,6 +384,14 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     pub before_publish_declare: Option<(
+        tokio::sync::oneshot::Sender<u64>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    pub before_handoff: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    pub before_release: Option<(
         tokio::sync::oneshot::Sender<u64>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
@@ -291,6 +488,8 @@ impl Registry {
                     expires,
                     declaration: None,
                     writer,
+                    next_rpc_id: 0,
+                    pending: HashMap::new(),
                     evict: evict_tx,
                 },
             );
@@ -348,6 +547,57 @@ impl Registry {
             let _ = entered.send(generation);
             let _ = release.await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_before_handoff_hook(&self) {
+        let hook = self.hooks.lock().unwrap().before_handoff.take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_before_release_hook(&self, rpc_id: u64) {
+        let hook = self.hooks.lock().unwrap().before_release.take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(rpc_id);
+            let _ = release.await;
+        }
+    }
+
+    /// Atomically removes and returns one pending call for `(iam, generation, rpc_id)`.
+    /// Enforces strictly one completion winner per call; late or duplicate IDs return `None`.
+    pub(crate) fn take_pending(
+        &self,
+        iam: &str,
+        generation: u64,
+        rpc_id: u64,
+    ) -> Option<PendingCall> {
+        let mut s = self.state.lock().ok()?;
+        let active = s.active.get_mut(iam)?;
+        if active.generation != generation {
+            return None;
+        }
+        active.pending.remove(&rpc_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_counts_for_test(&self) -> (usize, usize, usize, usize) {
+        let s = self.state.lock().unwrap();
+        (
+            s.pending_counts.total,
+            s.pending_counts.by_caller.len(),
+            s.pending_counts.by_service.len(),
+            s.pending_counts.by_token.len(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_pending_len(&self, iam: &str) -> usize {
+        let s = self.state.lock().unwrap();
+        s.active.get(iam).map_or(0, |g| g.pending.len())
     }
 
     /// Atomically replaces the declaration for `iam` only if `generation` is still active.
@@ -453,13 +703,25 @@ impl Drop for GenerationGuard {
     }
 }
 
+/// Returns `true` for async service call/lookup routes handled by `services::call`.
+pub fn is_service_call_route(req: &api::Call) -> bool {
+    let segs: Vec<&str> = req.path.split('/').collect();
+    matches!(
+        (req.method.as_str(), segs.as_slice()),
+        ("POST", ["tings", _, "commands"]) | ("GET", ["tings", _, "services", _, "calls", _])
+    )
+}
+
 /// Returns `true` for service HTTP routes that require a general token before
 /// slug resolution or any discovery.
 pub fn is_service_route(req: &api::Call) -> bool {
     let segs: Vec<&str> = req.path.split('/').collect();
     matches!(
         (req.method.as_str(), segs.as_slice()),
-        ("GET", ["tings", _, "commands"]) | ("GET", ["tings", _, "commands", _, _])
+        ("GET", ["tings", _, "commands"])
+            | ("GET", ["tings", _, "commands", _, _])
+            | ("POST", ["tings", _, "commands"])
+            | ("GET", ["tings", _, "services", _, "calls", _])
     )
 }
 
@@ -551,6 +813,15 @@ pub(crate) fn is_member(db: &Connection, agent_id: &str, ting_id: &str) -> Resul
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM joined_tings WHERE agent_id=? AND ting_id=?)")?
         .query_row(params![agent_id, ting_id], |r| r.get(0))?)
+}
+
+/// Reads the current join epoch for `(agent_id, ting_id)` from `joined_tings`.
+/// Every join generates a fresh epoch, so leave + rejoin produces a distinct value.
+pub(crate) fn join_epoch(db: &Connection, agent_id: &str, ting_id: &str) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?")?
+        .query_row(params![agent_id, ting_id], |r| r.get(0))
+        .optional()?)
 }
 
 /// Mints a fresh 128-bit random opaque revision (22 URL-safe unpadded base64 characters).

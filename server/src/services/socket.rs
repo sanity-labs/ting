@@ -374,12 +374,12 @@ fn parse_strict_safe_u64_token(tok: &str) -> Option<u64> {
 }
 
 /// Classification of a text frame that failed `parse_no_duplicate_keys` with
-/// `DuplicateKey` or `UnsafeNumber`. Never used for response correlation;
-/// only distinguishes syntax errors (`-32700` + close `4001`), silent-drop
-/// response frames, and unambiguous request `id` echoing for `-32600`.
+/// `DuplicateKey` or `UnsafeNumber`. Correlates an invalid response ONLY when
+/// there is a single unambiguous top-level safe-integer `id` (`id_count == 1`),
+/// never guessing when `id` is duplicated, missing, or non-integer.
 enum InvalidFrameKind {
     SyntaxError,
-    Response,
+    Response { id: Option<u64> },
     Request { id: Option<u64> },
 }
 
@@ -632,12 +632,11 @@ fn inspect_invalid_json_frame(raw: &str) -> InvalidFrameKind {
         return InvalidFrameKind::SyntaxError;
     }
 
+    let unambiguous_id = if id_count == 1 { id_value } else { None };
     if method_count == 0 && result_or_error_count > 0 {
-        InvalidFrameKind::Response
+        InvalidFrameKind::Response { id: unambiguous_id }
     } else {
-        InvalidFrameKind::Request {
-            id: if id_count == 1 { id_value } else { None },
-        }
+        InvalidFrameKind::Request { id: unambiguous_id }
     }
 }
 
@@ -677,6 +676,53 @@ impl RpcContext<'_> {
     }
 }
 
+fn deliver_invalid_reply(ctx: &RpcContext<'_>, id: Option<u64>) {
+    let Some(rpc_id) = id else {
+        return;
+    };
+    if let Some(pending) = ctx
+        .app
+        .services
+        .take_pending(ctx.iam, ctx.generation, rpc_id)
+    {
+        let _ = pending.tx.send(PendingOutcome::InvalidReply);
+    }
+}
+
+fn handle_response_frame(ctx: &RpcContext<'_>, text: &str, obj: &serde_json::Map<String, Value>) {
+    let Some(rpc_id) = parse_strict_u64(obj.get("id")) else {
+        return;
+    };
+    let Some(pending) = ctx
+        .app
+        .services
+        .take_pending(ctx.iam, ctx.generation, rpc_id)
+    else {
+        return;
+    };
+    let outcome = match RpcResponse::parse_frame(text) {
+        Ok(RpcResponse::Error {
+            id: Some(parsed_id),
+            error,
+        }) if parsed_id == rpc_id => PendingOutcome::ServiceError(error),
+        Ok(RpcResponse::Result {
+            id: parsed_id,
+            result,
+        }) if parsed_id == rpc_id => match pending.kind {
+            PendingKind::Invoke { command } => serde_json::from_value::<CallResult>(result)
+                .ok()
+                .filter(|res| res.validate_for_command(&command).is_ok())
+                .map_or(PendingOutcome::InvalidReply, PendingOutcome::CallResult),
+            PendingKind::Lookup => serde_json::from_value::<LookupResult>(result)
+                .ok()
+                .filter(|res| res.validate().is_ok())
+                .map_or(PendingOutcome::InvalidReply, PendingOutcome::LookupResult),
+        },
+        _ => PendingOutcome::InvalidReply,
+    };
+    let _ = pending.tx.send(outcome);
+}
+
 async fn handle_text_frame(
     ctx: &mut RpcContext<'_>,
     text: &str,
@@ -700,7 +746,9 @@ async fn handle_text_frame(
                         .await;
                     return Err(Some(CloseCode::ProtocolError));
                 }
-                InvalidFrameKind::Response => {}
+                InvalidFrameKind::Response { id } => {
+                    deliver_invalid_reply(ctx, id);
+                }
                 InvalidFrameKind::Request { id } => {
                     if let Some(n) = id {
                         let _ = ctx.id_tracker.observe(n);
@@ -723,7 +771,9 @@ async fn handle_text_frame(
                         .await;
                     return Err(Some(CloseCode::ProtocolError));
                 }
-                InvalidFrameKind::Response => {}
+                InvalidFrameKind::Response { id } => {
+                    deliver_invalid_reply(ctx, id);
+                }
                 InvalidFrameKind::Request { id } => {
                     if let Some(n) = id {
                         let _ = ctx.id_tracker.observe(n);
@@ -748,8 +798,11 @@ async fn handle_text_frame(
         return Ok(());
     };
 
-    // JSON-RPC response from service -> ting: unknown/late replies are dropped.
+    // JSON-RPC response from service -> ting: correlate by unambiguous integer ID.
+    // Unknown or late/duplicate replies are silently dropped; invalid replies resolve
+    // only their correlated pending call as `outcome_unknown`.
     if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        handle_response_frame(ctx, text, obj);
         return Ok(());
     }
 

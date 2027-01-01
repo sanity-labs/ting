@@ -2677,3 +2677,5 @@ async fn live_broadcast_backlog_does_not_starve_declare_or_writer() {
     })
     .await;
 }
+
+include!("call_tests.rs");
