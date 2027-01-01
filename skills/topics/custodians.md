@@ -14,13 +14,13 @@ def update(event):
 
 Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
 
-Use one `decide` command in `exec` to scan a subtree for several topics without loading every file into the custodian’s context.
+For question answering, use `decide -q` to rank evidence. For maintenance, use one `-s` per way a change could affect files. Scan a subtree in one `exec` without loading its contents into the custodian’s context.
 
 ```sh
 decide -g '/project/**' -s 'Discusses event types.' -s 'Mentions using channels for communication.'
 ```
 
-Each matching file gets a row with a probability per `-s`, in argument order, and its path. Add `-q` to rank by relevance to a question. The Decision model receives the selected text and instructions, possibly at another provider. Verify likely matches. Low scores can miss relevant files. Without a Decision model, use `rg` or `ting search`.
+Each row gives a path and one probability per statement. Check every column across all batches. A file may need attention for just one reason. Verify likely matches and check for omissions with `rg` or `ting search`. The Decision model receives the selected text and instructions, possibly at another provider.
 
 Split large scans by folder (32 files, 64 scores total, five seconds). Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
 
