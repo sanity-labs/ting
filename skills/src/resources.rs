@@ -3,6 +3,13 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchSort {
+    Created,
+    Updated,
+}
+
 #[derive(Args, Serialize, Deserialize, Clone, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Search {
@@ -37,7 +44,19 @@ pub struct Search {
     /// Active workflow state, pending or in-progress
     #[arg(long)]
     pub state: Vec<String>,
-    /// Maximum age, e.g. 7d
+    /// Newest first by date. Defaults to relevance with text, updated otherwise
+    #[arg(long, value_enum)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SearchSort>,
+    /// Reverse the result order (oldest first for dates)
+    #[arg(short = 'r', long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
+    /// Created within a duration, e.g. 7d
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_since: Option<String>,
+    /// Updated within a duration, e.g. 24h
     #[arg(long)]
     pub updated_since: Option<String>,
     /// Include hidden entries
@@ -123,7 +142,7 @@ pub enum Action {
         #[arg(long)]
         owner: Option<String>,
     },
-    /// Find text and metadata with ranked excerpts
+    /// Find files by text, metadata or date. See ting skill search
     Search(Box<Search>),
     /// Coordinate work on files and folders. See ting skill workflow
     Workflow {
@@ -328,6 +347,17 @@ fn meta(v: &Value) -> String {
         s("owner"),
         s("creator")
     );
+    for (label, key) in [("Created", "created_ms"), ("Updated", "updated_ms")] {
+        if let Some(time) = v[key]
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+        {
+            out += &format!(
+                "\n{label:13}{}",
+                time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            );
+        }
+    }
     out += "\nWorkflow     ";
     match v["workflow"].as_object() {
         Some(w) => {

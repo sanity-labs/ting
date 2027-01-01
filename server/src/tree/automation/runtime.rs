@@ -66,6 +66,8 @@ pub(in crate::tree) fn binding(
                 "owner": n.meta["owner"],
                 "revision": n.rev,
                 "content_revision": n.content_rev,
+                "created_ms": n.created,
+                "updated_ms": n.updated,
                 "flags": flags,
                 "approved": approved,
                 "archived": n.meta["archived"]==true,

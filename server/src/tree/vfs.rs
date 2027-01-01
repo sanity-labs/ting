@@ -55,7 +55,6 @@ fn meta(path: &str, n: Node) -> Metadata {
     // The tree stores content, not Unix permissions. Moving a text file
     // into or out of the command directory changes its executable bit.
     let command = parent(path) == shell::COMMAND_DIR && n.file.as_ref().is_some_and(|f| !f.binary);
-    let date = UNIX_EPOCH + Duration::from_millis(n.updated as u64);
     Metadata {
         file_type: if n.dir() {
             FileType::Directory
@@ -63,8 +62,8 @@ fn meta(path: &str, n: Node) -> Metadata {
             FileType::File
         },
         size: n.file.as_ref().map_or(0, |f| f.size),
-        modified: date,
-        created: date,
+        modified: UNIX_EPOCH + Duration::from_millis(n.updated as u64),
+        created: UNIX_EPOCH + Duration::from_millis(n.created as u64),
         mode: if n.dir() || command { 0o755 } else { 0o644 },
         ..Default::default()
     }

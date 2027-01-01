@@ -424,6 +424,7 @@ export interface ResourceMeta {
   owner: string | null;
   creator: string | null;
   fields: Record<string, string>;
+  created_ms: number;
   updated_ms: number;
   archived?: boolean;
   flags?: Record<string, ResourceFlag>;
@@ -457,6 +458,9 @@ export interface SearchResourcesParams {
   assigned_to?: string[];
   subscribed_by?: string[];
   state?: ("pending" | "in-progress")[];
+  sort?: "created" | "updated";
+  reverse?: boolean;
+  created_since?: string;
   updated_since?: string;
   all?: boolean;
 }
@@ -467,6 +471,8 @@ export interface SearchHit {
   reference: string;
   kind: ResourceKind;
   revision: number | null;
+  created_ms: number;
+  updated_ms: number;
   excerpt: string;
 }
 

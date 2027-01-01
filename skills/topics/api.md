@@ -71,7 +71,11 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 - `exec` accepts `{"script":"ls -la /","read_only":true}`. Check `exit_code`,
   `stdout` and `stderr`. A tree edit conflict returns HTTP 409 and `conflicts`.
 - `resources` accepts `{"op":"meta","target":"/docs"}` or
-  `{"op":"search","text":"rotation","scope":"/docs/**"}`.
+  `{"op":"search","text":"rotation","scope":"/docs/**","sort":"created"}`.
+  Metadata and search hits include `created_ms` and `updated_ms` in Unix
+  milliseconds. Search accepts `created_since` and `updated_since` durations
+  such as `7d`. Sort by `created` or `updated` for newest first, with
+  `"reverse":true` for oldest first. See `ting skill search` for defaults.
 - For the structure catalog, POST `{"op":"structure"}` to `resources`. Add
   `"target":"/docs"` to inspect a path or `"query":{"kind":"validate"}` to
   check the tree. In a structured ting, the target’s `workflows` array

@@ -1,4 +1,4 @@
-# Find files with rg, full-text search and decide
+# Find files by date or text and rank them with decide
 
 Use `rg` for matching lines, `ting search` for ranked resources and `decide` to evaluate the contents of a small set of files. Run these examples inside the virtual shell. From a host, wrap each pipeline in `ting exec`. Custodians use the same commands in `exec`.
 
@@ -10,6 +10,41 @@ rg -l Acorn /docs
 ```
 
 `-n` includes line numbers. `-l` prints each matching file path once. Use the latter for pipelines that need to open whole files.
+
+## Find new or recently changed files
+
+Use `ls` for one directory and `rg --files` to include subdirectories.
+
+```sh
+ls -lt /docs                          # Latest changes first
+ls -ltr /docs                         # Oldest changes first
+rg --files --sortr created /docs | head -n 10
+rg --files --sort created /docs       # Oldest files first
+rg --files --sortr modified /docs     # Most recently changed first
+find /docs -type f -mtime -7          # Changed in the past week
+find /docs -type f -newerBm /marker   # Created after /marker was modified
+```
+
+Use `ting search` to combine dates with text, globs or metadata filters.
+
+```sh
+ting search -l --sort created /docs
+ting search -l --sort created --reverse /docs
+ting search -l --created-since 7d --sort created '/docs/**/*.md'
+ting search -l Acorn /docs --updated-since 24h --sort updated
+ting meta --json /docs/login.md | jq '{path, created_ms, updated_ms}'
+```
+
+Text matches default to relevance. Without text, the latest updates come first.
+Both date sorts put newest first. Use `-r` or `--reverse` to reverse the order.
+The two age filters accept durations such as `30m`, `24h` or `7d`. With both
+filters, a resource must meet both conditions. Use `-a` to include hidden paths.
+
+`ting meta` and JSON search hits expose `created_ms` and `updated_ms` in Unix
+milliseconds. Creation follows the resource ID through moves and restores.
+Content edits, metadata changes, moves and restores advance the update time.
+A new copy starts with fresh dates. Overwriting an existing file keeps the
+destination's creation time. Changes committed together share a timestamp.
 
 ## Search the full-text index
 
