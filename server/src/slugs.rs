@@ -5,7 +5,7 @@ use api::Call;
 use std::collections::BTreeMap;
 use ting_skills::resources::{is_slug, is_ting_id, qualifier};
 
-fn lookup(db: &Connection, slug: &str) -> Result<(String, String)> {
+pub(crate) fn lookup(db: &Connection, slug: &str) -> Result<(String, String)> {
     Ok(db
         .prepare_cached(
             "SELECT t.id,t.slug FROM ting_slugs s JOIN tings t ON t.id=s.ting_id

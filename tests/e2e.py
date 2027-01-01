@@ -4351,6 +4351,80 @@ else:
         request("notifications/initialized", {}, None)
         return p, request
 
+    def test_session_defaults(self):
+        self.call("update", self.ting_id, "--slug", "engineering")
+        other = self.call("create", "--title", "Board")["id"]
+        defaults = {"name": "Orca", "description": "Maintainer", "join": ["engineering", self.ting_id]}
+        env = {"TING_SESSION_DEFAULTS": json.dumps(defaults)}
+        a = self.call("join", other, "--name", "Fin", actor="a", env=env)
+        self.assertEqual((a["name"], a["description"]), ("Fin", "Maintainer"))
+        self.assertCountEqual([t["id"] for t in a["joined"]], [self.ting_id, other])
+        self.call("leave", "engineering", actor="a", env=env)
+        self.call("iam", "--description", "Changed", actor="a", env=env)
+        for value in [env["TING_SESSION_DEFAULTS"], '{"join":["gone"]}', "bad json"]:
+            p, actor = self.connect("a", env={"TING_SESSION_DEFAULTS": value})
+            self.assertEqual(actor, a["actor_id"])
+            stop(p)
+        current = self.call("status", actor="a")
+        self.assertEqual((current["name"], current["description"]), ("Fin", "Changed"))
+        self.assertEqual([t["id"] for t in current["joined"]], [other])
+        self.connect("b", other, env=env)
+        b = self.call("status", actor="b")
+        self.assertEqual(b["name"], "Orca")
+        self.assertEqual([t["id"] for t in b["joined"]], [other])
+        for who, args, data in [
+            ("c", ("commands", "declare"), '{"commands":[]}'),
+            ("d", ("services", "publish", "orca"), ""),
+            ("e", ("iam", "--kind", "system"), ""),
+        ]:
+            actor = self.call(*args, actor=who, env=env, data=data)
+            self.assertEqual(actor["name"], "Orca")
+            self.assertEqual([t["id"] for t in actor["joined"]], [self.ting_id])
+
+    def test_session_defaults_atomic(self):
+        for defaults, error in [
+            ("bad json", "TING_SESSION_DEFAULTS"),
+            ('{"nam":"Orca"}', "TING_SESSION_DEFAULTS"),
+            ('{"name":" "}', "nonblank"),
+            (json.dumps({"join": [self.ting_id, "missing"]}), "404"),
+        ]:
+            self.call("join", self.ting_id, actor="a", env={"TING_SESSION_DEFAULTS": defaults}, error=error)
+            self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+        role = dict(identity="codex:a", tings=[self.ting_id], name="Fixed")
+        env = {"TING_TOKEN": self.restrict(**role), "TING_SESSION_DEFAULTS": json.dumps({"join": [self.ting_id]})}
+        self.call("iam", "--kind", "agent", actor="a", env=env, error="403")
+        env["TING_TOKEN"] = self.restrict(**role, manage={"subscriptions": True})
+        env["TING_SESSION_DEFAULTS"] = '{"name":"Another"}'
+        self.call("join", self.ting_id, actor="a", env=env, error="403")
+        other = self.call("create", "--title", "Off limits", "--slug", "hidden")["id"]
+        for slug in ["hidden", "missing"]:
+            env["TING_SESSION_DEFAULTS"] = json.dumps({"join": [slug]})
+            self.call("join", self.ting_id, actor="a", env=env, error="404")
+        env["TING_SESSION_DEFAULTS"] = json.dumps({"join": [other]})
+        self.call("join", self.ting_id, actor="a", env=env, error="403")
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+
+    def test_mcp_session_defaults(self):
+        self.env["TING_SESSION_DEFAULTS"] = json.dumps({
+            "name": "Orca", "description": "Maintainer", "join": [self.ting_id]})
+        session = "s-orca"
+        proc, req = self.mcp("spinor-mcp-client", session)
+        self.assertEqual(self.call("list", "actors", "--all")["items"], [])
+        start = dict(session_id=session, age_ms=0, reason="new")
+        self.assertEqual(req("spinor/channel/start", start)["result"], {})
+        intro = json.loads(line(proc.stdout))["params"]
+        self.assertFalse(intro["wake"])
+        self.assertNotIn("No tings joined", intro["content"])
+        for expected in ["Orca", "Maintainer", self.ting_id]:
+            self.assertIn(expected, intro["content"])
+        self.assertIn("result", req("spinor/channel/ack", {"event_id": intro["event_id"]}))
+        del self.env["TING_SESSION_DEFAULTS"]
+        iam = self.call("iam", env={"SPINOR_SESSION_ID": session})
+        self.assertIn(iam["actor_id"], intro["content"])
+        self.assertEqual([t["id"] for t in iam["joined"]], [self.ting_id])
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=4), 0)
+
     def test_mcp_spinor(self):
         self.call("join", self.ting_id, actor="a")
         session = "s-test"
