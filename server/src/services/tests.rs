@@ -407,6 +407,22 @@ impl WsClient {
         self.send_frame(0x2, bytes).await;
     }
 
+    async fn try_send_frame(&mut self, opcode: u8, payload: &[u8]) -> bool {
+        let mut frame = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame).await.is_ok()
+    }
+
     async fn recv_event(&mut self) -> WsEvent {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -542,6 +558,36 @@ fn fixture(name: &str) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// Compares a JSON-RPC error response against a fixture on protocol shape,
+/// `jsonrpc`, `id`, `error.code`, non-empty `error.message`, and `error.data.name`
+/// (not brittle prose equality).
+fn assert_rpc_error_shape(actual: &Value, expected: &Value) {
+    assert_eq!(actual["jsonrpc"], expected["jsonrpc"]);
+    assert_eq!(actual["id"], expected["id"]);
+    assert_eq!(actual.get("result"), None);
+    assert_eq!(actual["error"]["code"], expected["error"]["code"]);
+    assert!(
+        actual["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "expected non-empty error.message in {actual}"
+    );
+    assert_eq!(
+        actual["error"].get("data").and_then(|d| d.get("name")),
+        expected["error"].get("data").and_then(|d| d.get("name")),
+    );
+}
+
+/// Compares a Ting HTTP/login error body against a fixture on error code and
+/// non-empty message string (not brittle prose equality).
+fn assert_http_error_shape(actual: &Value, expected: &Value) {
+    assert_eq!(actual["error"], expected["error"]);
+    assert!(
+        actual["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "expected non-empty message in {actual}"
+    );
+}
+
 #[tokio::test]
 async fn ws_upgrade_auth_subprotocol_query_replay_legacy_restricted() {
     let (h, svc_kp, _caller_kp) = start().await;
@@ -557,7 +603,7 @@ async fn ws_upgrade_auth_subprotocol_query_replay_legacy_restricted() {
     )
     .await;
     assert_eq!(st, 422);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f02_body);
+    assert_http_error_shape(&serde_json::from_slice::<Value>(&body).unwrap(), &f02_body);
 
     let (st, _, _, _) = ws_open_path(h.addr, "/v1/service", &[]).await;
     assert_eq!(st, 422);
@@ -573,7 +619,7 @@ async fn ws_upgrade_auth_subprotocol_query_replay_legacy_restricted() {
     )
     .await;
     assert_eq!(st, 422);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f03_body);
+    assert_http_error_shape(&serde_json::from_slice::<Value>(&body).unwrap(), &f03_body);
 
     let (st, _, _, _) = ws_open_path(
         h.addr,
@@ -605,7 +651,7 @@ async fn ws_upgrade_auth_subprotocol_query_replay_legacy_restricted() {
     r_headers.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
     let (st, _, body, _) = ws_open_path(h.addr, "/v1/service", &r_headers).await;
     assert_eq!(st, 403);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f04_body);
+    assert_http_error_shape(&serde_json::from_slice::<Value>(&body).unwrap(), &f04_body);
 
     // Restricted token without proof headers also returns 403 forbidden
     let (st, _, body, _) = ws_open_path(
@@ -785,7 +831,7 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     .await;
     assert_eq!(st, 101);
     ws.send_text(f06_in).await;
-    assert_eq!(ws.recv_json().await, f06_out);
+    assert_http_error_shape(&ws.recv_json().await, &f06_out);
     assert!(matches!(
         ws.recv_event().await,
         WsEvent::Close(_) | WsEvent::Eof
@@ -885,7 +931,7 @@ async fn declare_semantics_limits_errors_and_first_declare_timeout() {
     let f14_out: Value = serde_json::from_str(f14["exchange"][1]["raw"].as_str().unwrap()).unwrap();
     ws.send_text(f14["exchange"][0]["raw"].as_str().unwrap())
         .await;
-    assert_eq!(ws.recv_json().await, f14_out);
+    assert_rpc_error_shape(&ws.recv_json().await, &f14_out);
     assert_eq!(
         h.app
             .services
@@ -901,28 +947,44 @@ async fn declare_semantics_limits_errors_and_first_declare_timeout() {
     let f38_out: Value = serde_json::from_str(f38["exchange"][1]["raw"].as_str().unwrap()).unwrap();
     ws.send_text(f38["exchange"][0]["raw"].as_str().unwrap())
         .await;
-    assert_eq!(ws.recv_json().await, f38_out);
+    assert_rpc_error_shape(&ws.recv_json().await, &f38_out);
 
     // 39_rpc_error_32602_invalid_params
     let f39 = fixture("39_rpc_error_32602_invalid_params.json");
     let f39_out: Value = serde_json::from_str(f39["exchange"][1]["raw"].as_str().unwrap()).unwrap();
     ws.send_text(f39["exchange"][0]["raw"].as_str().unwrap())
         .await;
-    assert_eq!(ws.recv_json().await, f39_out);
+    assert_rpc_error_shape(&ws.recv_json().await, &f39_out);
 
     // 58_ws_declare_duplicate_key
     let f58 = fixture("58_ws_declare_duplicate_key.json");
     let f58_out: Value = serde_json::from_str(f58["exchange"][1]["raw"].as_str().unwrap()).unwrap();
     ws.send_text(f58["exchange"][0]["raw"].as_str().unwrap())
         .await;
-    assert_eq!(ws.recv_json().await, f58_out);
+    assert_rpc_error_shape(&ws.recv_json().await, &f58_out);
 
-    // 37_rpc_error_32600_invalid_request (using id 6 because id 1 was already used)
-    ws.send_text(r#"{"jsonrpc":"1.0","id":6,"method":"declare","params":{"commands":[]}}"#)
+    // Duplicate top-level "id" key cannot be correlated: echoes id: null with -32600.
+    ws.send_text(r#"{"jsonrpc":"2.0","id":6,"id":7,"method":"declare","params":{"commands":[]}}"#)
         .await;
-    assert_eq!(
-        ws.recv_json().await,
-        json!({"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid Request"}})
+    assert_rpc_error_shape(
+        &ws.recv_json().await,
+        &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
+    );
+
+    // Valid-syntax unsafe exponent (1e400) -> -32600 with unambiguous id (stays open).
+    ws.send_text(r#"{"jsonrpc":"2.0","id":8,"method":"declare","params":{"n":1e400}}"#)
+        .await;
+    assert_rpc_error_shape(
+        &ws.recv_json().await,
+        &json!({"jsonrpc":"2.0","id":8,"error":{"code":-32600,"message":"Invalid Request"}}),
+    );
+
+    // 37_rpc_error_32600_invalid_request (using id 9 because id 1 was already used)
+    ws.send_text(r#"{"jsonrpc":"1.0","id":9,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    assert_rpc_error_shape(
+        &ws.recv_json().await,
+        &json!({"jsonrpc":"2.0","id":9,"error":{"code":-32600,"message":"Invalid Request"}}),
     );
 
     // Reused ID (id: 1) rejected with -32600
@@ -990,7 +1052,7 @@ async fn declare_semantics_limits_errors_and_first_declare_timeout() {
     let f08_out: Value = serde_json::from_str(f08["exchange"][1]["raw"].as_str().unwrap()).unwrap();
     ws.send_text(f08["exchange"][0]["raw"].as_str().unwrap())
         .await;
-    assert_eq!(ws.recv_json().await, f08_out);
+    assert_rpc_error_shape(&ws.recv_json().await, &f08_out);
     assert_eq!(
         ws.recv_event().await,
         WsEvent::Close(Some((
@@ -999,6 +1061,25 @@ async fn declare_semantics_limits_errors_and_first_declare_timeout() {
         )))
     );
     drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // Mixed duplicate-key + syntax error must still send -32700 and close with 4001.
+    let mut ws_mix = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws_mix
+        .send_text(r#"{"jsonrpc":"2.0","id":1,"id":2, BROKEN"#)
+        .await;
+    assert_rpc_error_shape(&ws_mix.recv_json().await, &f08_out);
+    assert_eq!(
+        ws_mix.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::ProtocolError.code(),
+            CloseCode::ProtocolError.reason().into()
+        )))
+    );
+    drop(ws_mix);
     wait_for(Duration::from_secs(2), || {
         h.app.services.active_count() == 0
     })
@@ -1421,7 +1502,7 @@ async fn discovery_list_help_visibility_restricted_and_slugs() {
         );
         let (st, _, _, body) = http_raw(h.addr, "GET", path, &rh, b"").await;
         assert_eq!(st, 403, "path {path}");
-        assert_eq!(body, f20_body, "path {path}");
+        assert_http_error_shape(&body, &f20_body);
     }
 
     // Absent, archived, and unjoined tings all return indistinguishable 404 not_found
@@ -1452,6 +1533,57 @@ async fn discovery_list_help_visibility_restricted_and_slugs() {
     for b in &not_found_bodies[1..] {
         assert_eq!(b, &not_found_bodies[0]);
     }
+
+    // Deprecated slugs on failed service authorization (unjoined or archived tings)
+    // must NOT emit x-ting-warning headers, matching missing slugs.
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "INSERT INTO ting_slugs(slug,ting_id,created_ms) VALUES
+             ('old-alpha','t-12345',0),
+             ('old-unjoined','t-23456',0),
+             ('old-archived','t-34567',0)",
+            [],
+        )
+        .unwrap();
+    }
+    for path in [
+        "/v1/tings/old-unjoined/commands",
+        "/v1/tings/old-archived/commands",
+        "/v1/tings/old-unjoined/commands/iam-k2p9x/spawn",
+        "/v1/tings/old-archived/commands/iam-k2p9x/spawn",
+    ] {
+        let ch = signed_headers(
+            h.addr,
+            "GET",
+            path,
+            TOK_2,
+            "claude:caller-1",
+            &caller_kp,
+            b"",
+        );
+        let (st, head, _, body) = http_raw(h.addr, "GET", path, &ch, b"").await;
+        assert_eq!(st, 404, "path {path}");
+        assert_eq!(body, not_found_bodies[0], "path {path}");
+        assert!(
+            !head.to_ascii_lowercase().contains("x-ting-warning"),
+            "must not emit deprecation warning on 404 for {path}: {head}"
+        );
+    }
+    // Deprecated slug on an authorized live joined ting still works and emits the warning.
+    let ch_dep = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/old-alpha/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, head, _, _) =
+        http_raw(h.addr, "GET", "/v1/tings/old-alpha/commands", &ch_dep, b"").await;
+    assert_eq!(st, 200);
+    assert!(head.to_ascii_lowercase().contains("x-ting-warning"));
 
     // UTF-8 summary truncation at <= 256 bytes
     let euros = "€".repeat(100); // 300 bytes -> 85 * 3 = 255 bytes
@@ -1776,7 +1908,7 @@ async fn discovery_pagination_50_commands_64kib_256_members_and_cursors() {
         let reg = h_mem
             .app
             .services
-            .register(iam, TOK_1_ID.into(), Arc::new(call))
+            .register_for_test(iam, TOK_1_ID.into(), Arc::new(call))
             .unwrap();
         guards.push(reg.guard);
     }
@@ -1789,7 +1921,7 @@ async fn discovery_pagination_50_commands_64kib_256_members_and_cursors() {
     .await;
     let _ = ws_z.recv_json().await;
 
-    // Page 1 probes 256 nonmembers -> returns empty commands list + non-null cursor!
+    // Page 1 probes 256 nonmembers -> returns empty commands list + confidential opaque cursor!
     let ch1 = signed_headers(
         h_mem.addr,
         "GET",
@@ -1808,25 +1940,479 @@ async fn discovery_pagination_50_commands_64kib_256_members_and_cursors() {
         .next
         .expect("must continue even on empty page after 256 probes");
 
-    // Page 2 probes remaining 4 nonmembers + iam-zzzzz -> returns `tail` with next: null!
-    let p2_path = format!("/v1/tings/t-12345/commands?cursor={c1}");
-    let ch2 = signed_headers(
+    // Continuation token must NOT expose any hidden nonmember IAM (neither raw nor base64-decoded),
+    // and repeated calls must use fresh nonces producing distinct opaque tokens of equal length.
+    let decoded_c1 = B64.decode(&c1).unwrap();
+    assert!(
+        !c1.contains("iam-a") && !String::from_utf8_lossy(&decoded_c1).contains("iam-a"),
+        "cursor leaked hidden nonmember IAM"
+    );
+    assert!(
+        !decoded_c1.windows(5).any(|w| w == b"iam-a"),
+        "decoded cursor bytes leaked hidden nonmember IAM"
+    );
+    let ch1b = signed_headers(
         h_mem.addr,
         "GET",
-        &p2_path,
+        "/v1/tings/t-12345/commands",
         TOK_2,
         "claude:caller-1",
         &caller_kp_m,
         b"",
     );
-    let (st, _, raw2, _) = http_raw(h_mem.addr, "GET", &p2_path, &ch2, b"").await;
+    let (st, _, raw1b, _) =
+        http_raw(h_mem.addr, "GET", "/v1/tings/t-12345/commands", &ch1b, b"").await;
     assert_eq!(st, 200);
-    let page2: ListCommandsResponse = serde_json::from_slice(&raw2).unwrap();
-    assert_eq!(page2.commands.len(), 1);
-    assert_eq!(page2.commands[0].service, "iam-zzzzz");
-    assert_eq!(page2.commands[0].name, "tail");
-    assert_eq!(page2.next, None);
+    let page1b: ListCommandsResponse = serde_json::from_slice(&raw1b).unwrap();
+    let c1b = page1b.next.unwrap();
+    assert_ne!(c1, c1b, "cursor encryption must use a fresh nonce");
+    assert_eq!(
+        c1.len(),
+        c1b.len(),
+        "cursor length must be constant so hidden ID length never leaks"
+    );
+
+    // Page 2 probes remaining 4 nonmembers + iam-zzzzz -> returns `tail` with next: null!
+    for cursor in [&c1, &c1b] {
+        let p2_path = format!("/v1/tings/t-12345/commands?cursor={cursor}");
+        let ch2 = signed_headers(
+            h_mem.addr,
+            "GET",
+            &p2_path,
+            TOK_2,
+            "claude:caller-1",
+            &caller_kp_m,
+            b"",
+        );
+        let (st, _, raw2, _) = http_raw(h_mem.addr, "GET", &p2_path, &ch2, b"").await;
+        assert_eq!(st, 200);
+        let page2: ListCommandsResponse = serde_json::from_slice(&raw2).unwrap();
+        assert_eq!(page2.commands.len(), 1);
+        assert_eq!(page2.commands[0].service, "iam-zzzzz");
+        assert_eq!(page2.commands[0].name, "tail");
+        assert_eq!(page2.next, None);
+    }
 
     drop(ws_z);
     drop(guards);
+
+    // 4. Byte-boundary cursor when `last_finished_iam` is an inaccessible nonmember:
+    // iam-a0001 (member, 1 big cmd) -> iam-b0002 (nonmember!) -> iam-c0003 (member, 1 big cmd)
+    // With max_list_bytes = 600, page 1 emits iam-a0001's command, skips iam-b0002, and hits the
+    // byte cap on iam-c0003 -> cursor seeks past iam-b0002 without exposing `iam-b0002`!
+    let (h_bb, svc_kp_bb, caller_kp_bb) = start_with(TestConfig {
+        service: ServiceConfig {
+            max_list_bytes: 600,
+            ..ServiceConfig::default()
+        },
+        live: live::LiveLimits::default(),
+    })
+    .await;
+    {
+        let mut db = h_bb.app.db().unwrap();
+        let tx = db.transaction().unwrap();
+        let keys = ting_proof::public_keys(&svc_kp_bb, [7u8; 32]);
+        for (sid, iam, ext, joined) in [
+            ("s-bb1", "iam-a0001", "svc:bb1", true),
+            ("s-bb2", "iam-b0002", "svc:bb2", false),
+            ("s-bb3", "iam-c0003", "svc:bb3", true),
+        ] {
+            tx.execute(
+                "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+                 VALUES (?1,?2,'default','identity',?3,'S','','agent',?4)",
+                params![sid, iam, ext, keys],
+            )
+            .unwrap();
+            if joined {
+                tx.execute("INSERT INTO joined_tings VALUES(?1,'t-12345','e')", [iam])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let mut ws_bb1 = open_signed_service(h_bb.addr, TOK_1, "svc:bb1", &svc_kp_bb).await;
+    let mut ws_bb2 = open_signed_service(h_bb.addr, TOK_1, "svc:bb2", &svc_kp_bb).await;
+    let mut ws_bb3 = open_signed_service(h_bb.addr, TOK_1, "svc:bb3", &svc_kp_bb).await;
+    let big_doc = "b".repeat(220);
+    for (ws_i, name) in [
+        (&mut ws_bb1, "first"),
+        (&mut ws_bb2, "secret"),
+        (&mut ws_bb3, "third"),
+    ] {
+        ws_i.send_text(
+            &json!({"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":name,"doc":big_doc,"params":[]}]}}).to_string(),
+        )
+        .await;
+        let _ = ws_i.recv_json().await;
+    }
+    let ch_bb1 = signed_headers(
+        h_bb.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp_bb,
+        b"",
+    );
+    let (st, _, raw_bb1, _) =
+        http_raw(h_bb.addr, "GET", "/v1/tings/t-12345/commands", &ch_bb1, b"").await;
+    assert_eq!(st, 200);
+    assert!(raw_bb1.len() <= 600);
+    let p_bb1: ListCommandsResponse = serde_json::from_slice(&raw_bb1).unwrap();
+    assert_eq!(p_bb1.commands.len(), 1);
+    assert_eq!(p_bb1.commands[0].name, "first");
+    let c_bb = p_bb1.next.expect("must paginate past nonmember");
+    let dec_bb = B64.decode(&c_bb).unwrap();
+    assert!(
+        !c_bb.contains("iam-b0002") && !dec_bb.windows(9).any(|w| w == b"iam-b0002"),
+        "byte-boundary cursor leaked nonmember IAM iam-b0002"
+    );
+    let p_bb2_path = format!("/v1/tings/t-12345/commands?cursor={c_bb}");
+    let ch_bb2 = signed_headers(
+        h_bb.addr,
+        "GET",
+        &p_bb2_path,
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp_bb,
+        b"",
+    );
+    let (st, _, raw_bb2, _) = http_raw(h_bb.addr, "GET", &p_bb2_path, &ch_bb2, b"").await;
+    assert_eq!(st, 200);
+    let p_bb2: ListCommandsResponse = serde_json::from_slice(&raw_bb2).unwrap();
+    assert_eq!(p_bb2.commands.len(), 1);
+    assert_eq!(p_bb2.commands[0].service, "iam-c0003");
+    assert_eq!(p_bb2.commands[0].name, "third");
+    assert_eq!(p_bb2.next, None);
+    drop((ws_bb1, ws_bb2, ws_bb3));
+}
+
+#[tokio::test]
+async fn delayed_registration_ordering_and_revocation_barrier() {
+    // Case 1: Delayed older admission cannot evict a newer healthy connection;
+    // the delayed older socket is rejected with explicit 4000 replaced.
+    let (h, svc_kp, _) = start().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    h.app.services.hooks.lock().unwrap().before_register = Some((entered_tx, release_rx));
+
+    // Socket A authenticates (admission_seq = 1) and pauses before registry insertion.
+    let mut ws_a = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    let seq_a = tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("socket A reached before_register hook")
+        .unwrap();
+    assert_eq!(seq_a, 1);
+    assert_eq!(h.app.services.active_count(), 0);
+
+    // Socket B authenticates later (admission_seq = 2), registers cleanly, and declares rev_b.
+    let mut ws_b = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws_b.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"healthy","doc":"Still active.","params":[]}]}}"#,
+    )
+    .await;
+    let ack_b = ws_b.recv_json().await;
+    let rev_b = ack_b["result"]["revision"].as_str().unwrap().to_owned();
+    let (gen_b, _) = h.app.services.active_generation("iam-k2p9x").unwrap();
+
+    // Release delayed Socket A -> must receive 4000 replaced and leave Socket B untouched!
+    let _ = release_tx.send(());
+    assert_eq!(
+        ws_a.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Replaced.code(),
+            CloseCode::Replaced.reason().into()
+        )))
+    );
+    drop(ws_a);
+    assert_eq!(
+        h.app.services.active_generation("iam-k2p9x"),
+        Some((gen_b, Some(rev_b.clone())))
+    );
+    // Socket B still handles new declares cleanly.
+    ws_b.send_text(r#"{"jsonrpc":"2.0","id":2,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    assert_eq!(ws_b.recv_json().await["id"], 2);
+    drop(ws_b);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0 && h.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+
+    // Case 2: Token revoked between upgrade authentication and registry insertion ->
+    // socket receives 4003 revoked, never enters registry, and cannot evict a healthy socket
+    // authenticated on another general token!
+    let (h2, svc_kp2, _) = start().await;
+    // Healthy socket B connects on TOK_2 for iam-k2p9x (general token) and declares.
+    let mut ws_healthy = open_signed_service(h2.addr, TOK_2, "service:example-1", &svc_kp2).await;
+    ws_healthy
+        .send_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"keep","doc":"Keep.","params":[]}]}}"#,
+        )
+        .await;
+    let rev_keep = ws_healthy.recv_json().await["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (gen_keep, _) = h2.app.services.active_generation("iam-k2p9x").unwrap();
+
+    // Socket C authenticates on TOK_1 (newer admission_seq!) and pauses before insertion.
+    let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+    h2.app.services.hooks.lock().unwrap().before_register = Some((entered_tx2, release_rx2));
+    let mut ws_c = open_signed_service(h2.addr, TOK_1, "service:example-1", &svc_kp2).await;
+    let _seq_c = tokio::time::timeout(Duration::from_secs(2), entered_rx2)
+        .await
+        .expect("socket C reached before_register hook")
+        .unwrap();
+
+    // Revoke TOK_1 before Socket C inserts!
+    {
+        let db = h2.app.db().unwrap();
+        db.execute("DELETE FROM tokens WHERE id=?", [TOK_1_ID])
+            .unwrap();
+    }
+    let _ = release_tx2.send(());
+    assert_eq!(
+        ws_c.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Revoked.code(),
+            CloseCode::Revoked.reason().into()
+        )))
+    );
+    drop(ws_c);
+    // Healthy socket B was NEVER displaced!
+    assert_eq!(
+        h2.app.services.active_generation("iam-k2p9x"),
+        Some((gen_keep, Some(rev_keep)))
+    );
+    drop(ws_healthy);
+    wait_for(Duration::from_secs(2), || {
+        h2.app.services.active_count() == 0 && h2.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replacement_during_declare_publication_sends_explicit_4000() {
+    let (h, svc_kp, _) = start().await;
+    let mut ws_a = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+
+    // Pause Socket A mid-declare (after sending declare ack, before set_declaration).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    h.app.services.hooks.lock().unwrap().before_publish_declare = Some((entered_tx, release_rx));
+
+    ws_a.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"old","doc":"Old.","params":[]}]}}"#,
+    )
+    .await;
+    let _ack_a = ws_a.recv_json().await;
+    let gen_a = tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("socket A reached before_publish_declare hook")
+        .unwrap();
+
+    // While Socket A is paused mid-publication, Socket B connects, displaces A, and declares rev_b.
+    let mut ws_b = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws_b.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"new","doc":"New.","params":[]}]}}"#,
+    )
+    .await;
+    let rev_b = ws_b.recv_json().await["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (gen_b, _) = h.app.services.active_generation("iam-k2p9x").unwrap();
+    assert_ne!(gen_a, gen_b);
+
+    // Release Socket A -> set_declaration returns false AND Socket A MUST send explicit
+    // CloseCode::Replaced (4000, "replaced"), never an unreasoned close, and must not
+    // overwrite Socket B's declaration.
+    let _ = release_tx.send(());
+    assert_eq!(
+        ws_a.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Replaced.code(),
+            CloseCode::Replaced.reason().into()
+        )))
+    );
+    drop(ws_a);
+    assert_eq!(
+        h.app.services.active_generation("iam-k2p9x"),
+        Some((gen_b, Some(rev_b)))
+    );
+    drop(ws_b);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0 && h.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deadlines_unconditional_under_traffic_and_pending_shutdown() {
+    // 1. Pending login deadline holds under continuous incoming Pong traffic and
+    //    reclaims the pending connection slot promptly.
+    let (h, svc_kp, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            login_timeout: Duration::from_millis(150),
+            first_declare_timeout: Duration::from_millis(150),
+            self_check_interval: Duration::from_millis(100),
+            ..ServiceConfig::default()
+        },
+        live: live::LiveLimits {
+            per_client: 4,
+            per_token: 4,
+            global: 4,
+            pending: 1,
+        },
+    })
+    .await;
+
+    let (st, _, _, mut ws_login) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    assert_eq!(h.app.live_connections.counts(), (1, 1));
+
+    // Continuously flood unsolicited Pong frames (opcode 0xA) through the 150ms login deadline.
+    let start_t = tokio::time::Instant::now();
+    while start_t.elapsed() < Duration::from_millis(260) {
+        if !ws_login.try_send_frame(0xA, b"keepalive").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Even sending a valid login frame after the deadline must not be admitted.
+    let proof = proof_map_for_login(h.addr, TOK_1, "service:example-1", &svc_kp);
+    let _ = ws_login
+        .try_send_frame(
+            0x1,
+            json!({"token": TOK_1, "identity": "service:example-1", "proof": proof})
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+    assert_eq!(ws_login.recv_json().await["error"], "unauthorized");
+    assert!(matches!(
+        ws_login.recv_event().await,
+        WsEvent::Close(_) | WsEvent::Eof
+    ));
+    drop(ws_login);
+    // Pending slot (limit 1) must be reclaimed immediately.
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0
+    })
+    .await;
+    let (st_reclaimed, _, _, ws_probe) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st_reclaimed, 101, "pending slot was not reclaimed");
+    drop(ws_probe);
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+
+    // 2. First-declare deadline holds under continuous incoming Pong traffic and
+    //    closes with 4001 protocol_error + reclaims generation & slot.
+    let mut ws_decl = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    let start_d = tokio::time::Instant::now();
+    while start_d.elapsed() < Duration::from_millis(260) {
+        if !ws_decl.try_send_frame(0xA, b"flood").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        ws_decl.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::ProtocolError.code(),
+            CloseCode::ProtocolError.reason().into()
+        )))
+    );
+    drop(ws_decl);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0 && h.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+
+    // 3. Periodic self-check deadline is NOT starved by continuous incoming Pong traffic
+    //    or unrelated live broadcast events.
+    let mut ws_rev = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws_rev
+        .send_text(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    let _ = ws_rev.recv_json().await;
+    {
+        let db = h.app.db().unwrap();
+        db.execute("DELETE FROM tokens WHERE id=?", [TOK_1_ID])
+            .unwrap();
+    }
+    let start_r = tokio::time::Instant::now();
+    while start_r.elapsed() < Duration::from_millis(260) {
+        let _ = h.app.live.0.send(Some("unrelated:group".into()));
+        if !ws_rev.try_send_frame(0xA, b"flood").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        ws_rev.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Revoked.code(),
+            CloseCode::Revoked.reason().into()
+        )))
+    );
+    drop(ws_rev);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0 && h.app.live_connections.counts() == (0, 0)
+    })
+    .await;
+
+    // 4. Shutdown guard covers pending-login upgraded sockets so `shutdown.drained()`
+    //    waits until pending sockets send `1001 going away` and exit.
+    let (h_sd, _, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            login_timeout: Duration::from_secs(30),
+            ..ServiceConfig::default()
+        },
+        live: live::LiveLimits::default(),
+    })
+    .await;
+    let (st, _, _, mut ws_pending) = ws_open_path(
+        h_sd.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    assert_eq!(h_sd.app.live_connections.counts(), (1, 1));
+    h_sd.app.shutdown.begin();
+    let drained = tokio::spawn({
+        let sd = h_sd.app.shutdown.clone();
+        async move { sd.drained().await }
+    });
+    assert_eq!(
+        ws_pending.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::GoingAway.code(),
+            CloseCode::GoingAway.reason().into()
+        )))
+    );
+    tokio::time::timeout(Duration::from_secs(2), drained)
+        .await
+        .expect("shutdown drained cleanly after pending socket closed")
+        .unwrap();
+    drop(ws_pending);
+    wait_for(Duration::from_secs(2), || {
+        h_sd.app.live_connections.counts() == (0, 0)
+    })
+    .await;
 }

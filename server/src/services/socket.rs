@@ -22,12 +22,21 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
+const MAX_SCAN_DEPTH: usize = 128;
+
 fn offers_subprotocol(headers: &HeaderMap, wanted: &str) -> bool {
     headers.get_all("sec-websocket-protocol").iter().any(|v| {
         v.to_str()
             .ok()
             .is_some_and(|s| s.split(',').any(|p| p.trim() == wanted))
     })
+}
+
+struct Admitted {
+    req: Box<api::Call>,
+    token_id: String,
+    iam: String,
+    admission_seq: u64,
 }
 
 pub async fn upgrade(
@@ -44,6 +53,12 @@ pub async fn upgrade(
             "Unsupported websocket subprotocol; require ting.service.1",
         ));
     }
+    // Hold a shutdown guard from upgrade admission through pending login and
+    // final close so `shutdown.drained()` waits for every upgraded service socket
+    // to send `1001 going away`.
+    let Some(shutdown_guard) = app.shutdown.guard() else {
+        return Err(unavailable());
+    };
     let (admitted, mut guard) = if headers.contains_key("authorization") {
         let req = api::parse(
             &app,
@@ -53,11 +68,19 @@ pub async fn upgrade(
             BTreeMap::new(),
             &[],
         )?;
-        let (token_id, iam) = authenticate_service(&app, &req)?;
+        let (token_id, iam, admission_seq) = authenticate_service(&app, &req)?;
         let guard = app
             .live_connections
             .acquire(token_id.clone(), live::Client::Actor(iam.clone()))?;
-        (Some((req, token_id, iam)), guard)
+        (
+            Some(Admitted {
+                req: Box::new(req),
+                token_id,
+                iam,
+                admission_seq,
+            }),
+            guard,
+        )
     } else {
         (None, app.live_connections.acquire_pending()?)
     };
@@ -68,11 +91,12 @@ pub async fn upgrade(
         .on_upgrade(move |mut socket| async move {
             run(&app, &mut socket, admitted, &mut guard, headers, uri).await;
             drop(guard);
+            drop(shutdown_guard);
         }))
 }
 
 enum LoginOutcome {
-    Admitted(Box<api::Call>, String, String),
+    Admitted(Admitted),
     Shutdown,
 }
 
@@ -85,15 +109,26 @@ async fn recv_login(
 ) -> Result<LoginOutcome> {
     let deadline = Instant::now() + app.services.config.login_timeout;
     let text = loop {
+        if app.shutdown.requested() {
+            return Ok(LoginOutcome::Shutdown);
+        }
+        if Instant::now() >= deadline {
+            return Err(auth::denied());
+        }
         tokio::select! {
             biased;
             _ = app.shutdown.wait() => return Ok(LoginOutcome::Shutdown),
+            _ = sleep_until(deadline) => return Err(auth::denied()),
             msg = ws.recv() => match msg {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(Message::Text(text))) => break text,
+                Some(Ok(Message::Text(text))) => {
+                    if Instant::now() >= deadline {
+                        return Err(auth::denied());
+                    }
+                    break text;
+                }
                 _ => return Err(auth::denied()),
             },
-            _ = sleep_until(deadline) => return Err(auth::denied()),
         }
     };
     let login = LoginFrame::parse_frame(&text).map_err(|_| auth::denied())?;
@@ -104,9 +139,41 @@ async fn recv_login(
         &login.proof,
     )?;
     let req = api::parse(app, Method::GET, uri, headers, BTreeMap::new(), &[])?;
-    let (token_id, iam) = authenticate_service(app, &req)?;
+    let (token_id, iam, admission_seq) = authenticate_service(app, &req)?;
     guard.authenticate(token_id.clone(), live::Client::Actor(iam.clone()))?;
-    Ok(LoginOutcome::Admitted(Box::new(req), token_id, iam))
+    Ok(LoginOutcome::Admitted(Admitted {
+        req: Box::new(req),
+        token_id,
+        iam,
+        admission_seq,
+    }))
+}
+
+async fn register_revalidated(
+    app: &App,
+    req: Arc<api::Call>,
+    iam: String,
+    token_id: String,
+    admission_seq: u64,
+) -> std::result::Result<Registration, CloseCode> {
+    #[cfg(test)]
+    app.services.wait_before_register_hook(admission_seq).await;
+
+    let permit = tokio::select! {
+        biased;
+        _ = app.shutdown.wait() => return Err(CloseCode::GoingAway),
+        p = app.dispatch.clone().acquire_owned() => p.map_err(|_| CloseCode::GoingAway)?,
+    };
+    let app_c = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let db = app_c.db().map_err(|_| CloseCode::GoingAway)?;
+        app_c
+            .services
+            .register_revalidated_locked(&db, iam, token_id, req, admission_seq)
+    })
+    .await
+    .map_err(|_| CloseCode::GoingAway)?
 }
 
 async fn send_close(ws: &mut WebSocket, code: Option<CloseCode>) {
@@ -134,12 +201,18 @@ async fn send_text_or_interrupt(
     text: String,
     evict_rx: &mut watch::Receiver<Option<CloseCode>>,
 ) -> std::result::Result<(), Option<CloseCode>> {
+    if app.shutdown.requested() {
+        return Err(Some(CloseCode::GoingAway));
+    }
+    if let Some(code) = *evict_rx.borrow() {
+        return Err(Some(code));
+    }
     let send_timeout = app.services.config.send_timeout;
     tokio::select! {
         biased;
-        r = send_text_timed(ws, text, send_timeout) => r.map_err(|()| None),
         _ = app.shutdown.wait() => Err(Some(CloseCode::GoingAway)),
-        _ = evict_rx.changed() => Err(*evict_rx.borrow()),
+        _ = evict_rx.changed() => Err((*evict_rx.borrow()).or(Some(CloseCode::Replaced))),
+        r = send_text_timed(ws, text, send_timeout) => r.map_err(|()| None),
     }
 }
 
@@ -153,11 +226,11 @@ async fn acquire_writer_slot(
     evict_rx: &mut watch::Receiver<Option<CloseCode>>,
 ) -> std::result::Result<OwnedSemaphorePermit, Option<CloseCode>> {
     loop {
-        if let Some(code) = *evict_rx.borrow() {
-            return Err(Some(code));
-        }
         if app.shutdown.requested() {
             return Err(Some(CloseCode::GoingAway));
+        }
+        if let Some(code) = *evict_rx.borrow() {
+            return Err(Some(code));
         }
         tokio::select! {
             biased;
@@ -184,18 +257,20 @@ async fn self_check_blocking(
     iam: &str,
     generation: u64,
 ) -> std::result::Result<(), Option<CloseCode>> {
-    let permit = app
-        .dispatch
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| None)?;
+    let permit = tokio::select! {
+        biased;
+        _ = app.shutdown.wait() => return Err(Some(CloseCode::GoingAway)),
+        p = app.dispatch.clone().acquire_owned() => p.map_err(|_| None)?,
+    };
     let app_c = app.clone();
     let req_c = req.clone();
     let iam_c = iam.to_owned();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let db = app_c.db().map_err(|_| None)?;
+        if !app_c.services.is_current(&iam_c, generation) {
+            return Err(Some(CloseCode::Replaced));
+        }
         let expires = app_c.services.generation_expiry(&iam_c, generation);
         check_service_auth(&db, &req_c, &iam_c, expires).map_err(Some)
     })
@@ -205,10 +280,11 @@ async fn self_check_blocking(
 
 fn next_check_instant(app: &App, iam: &str, generation: u64) -> Instant {
     let interval = app.services.config.self_check_interval;
-    let base = Instant::now() + interval;
+    let now_inst = Instant::now();
+    let base = now_inst + interval;
     if let Some(exp) = app.services.generation_expiry(iam, generation) {
         let delta_ms = exp.saturating_sub(now()).max(0) as u64;
-        base.min(Instant::now() + Duration::from_millis(delta_ms))
+        base.min(now_inst + Duration::from_millis(delta_ms))
     } else {
         base
     }
@@ -219,20 +295,286 @@ fn parse_strict_u64(v: Option<&Value>) -> Option<u64> {
         .filter(|&id| id <= MAX_SAFE_INTEGER)
 }
 
-/// Fallback inspection of a syntactically valid JSON frame that failed duplicate-key
-/// or unsafe-number validation. Returns `None` if the frame looks like a JSON-RPC
-/// response (which must never trigger an error reply), or `Some(opt_id)` for a request.
-fn fallback_request_id(raw: &str, duplicate_key: Option<&str>) -> Option<Option<u64>> {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
-        return Some(None);
-    };
-    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+fn parse_strict_safe_u64_token(tok: &str) -> Option<u64> {
+    let b = tok.as_bytes();
+    if b.is_empty() {
         return None;
     }
-    if duplicate_key == Some("id") {
-        return Some(None);
+    if b.len() > 1 && b[0] == b'0' {
+        return None;
     }
-    Some(parse_strict_u64(obj.get("id")))
+    if !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    tok.parse::<u64>().ok().filter(|&n| n <= MAX_SAFE_INTEGER)
+}
+
+/// Classification of a text frame that failed `parse_no_duplicate_keys` with
+/// `DuplicateKey` or `UnsafeNumber`. Never used for response correlation;
+/// only distinguishes syntax errors (`-32700` + close `4001`), silent-drop
+/// response frames, and unambiguous request `id` echoing for `-32600`.
+enum InvalidFrameKind {
+    SyntaxError,
+    Response,
+    Request { id: Option<u64> },
+}
+
+struct SyntaxScanner<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SyntaxScanner<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn scan_string(&mut self) -> std::result::Result<&'a str, ()> {
+        let start = self.pos;
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    let slice = &self.input[start..self.pos];
+                    serde_json::from_str::<serde::de::IgnoredAny>(slice).map_err(|_| ())?;
+                    return Ok(slice);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err(());
+                    };
+                    if !matches!(
+                        esc,
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
+                    ) {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                }
+                0x00..=0x1F => return Err(()),
+                _ => self.pos += 1,
+            }
+        }
+        Err(())
+    }
+
+    fn scan_number(&mut self) -> std::result::Result<(), ()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> std::result::Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn scan_value(&mut self, depth: usize) -> std::result::Result<(), ()> {
+        if depth > MAX_SCAN_DEPTH {
+            return Err(());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.scan_object(depth + 1),
+            Some(b'[') => self.scan_array(depth + 1),
+            Some(b'"') => self.scan_string().map(|_| ()),
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.scan_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn scan_array(&mut self, depth: usize) -> std::result::Result<(), ()> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.scan_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn scan_object(&mut self, depth: usize) -> std::result::Result<(), ()> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let _ = self.scan_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            self.scan_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+}
+
+/// Validates full RFC 8259 JSON syntax without collapsing duplicate keys and
+/// inspects only unambiguous top-level keys for `-32600` error reporting.
+fn inspect_invalid_json_frame(raw: &str) -> InvalidFrameKind {
+    let mut sc = SyntaxScanner::new(raw);
+    sc.skip_ws();
+    if sc.peek() != Some(b'{') {
+        if sc.scan_value(0).is_err() {
+            return InvalidFrameKind::SyntaxError;
+        }
+        sc.skip_ws();
+        return if sc.pos == sc.bytes.len() {
+            InvalidFrameKind::Request { id: None }
+        } else {
+            InvalidFrameKind::SyntaxError
+        };
+    }
+
+    sc.pos += 1; // '{'
+    sc.skip_ws();
+    let mut method_count: usize = 0;
+    let mut result_or_error_count: usize = 0;
+    let mut id_count: usize = 0;
+    let mut id_value: Option<u64> = None;
+
+    if sc.peek() == Some(b'}') {
+        sc.pos += 1;
+    } else {
+        loop {
+            sc.skip_ws();
+            let Ok(key_slice) = sc.scan_string() else {
+                return InvalidFrameKind::SyntaxError;
+            };
+            let Ok(key) = serde_json::from_str::<String>(key_slice) else {
+                return InvalidFrameKind::SyntaxError;
+            };
+            sc.skip_ws();
+            if sc.peek() != Some(b':') {
+                return InvalidFrameKind::SyntaxError;
+            }
+            sc.pos += 1;
+            sc.skip_ws();
+            let val_start = sc.pos;
+            if sc.scan_value(1).is_err() {
+                return InvalidFrameKind::SyntaxError;
+            }
+            let val_end = sc.pos;
+            match key.as_str() {
+                "method" => method_count += 1,
+                "result" | "error" => result_or_error_count += 1,
+                "id" => {
+                    id_count += 1;
+                    id_value = parse_strict_safe_u64_token(&raw[val_start..val_end]);
+                }
+                _ => {}
+            }
+            sc.skip_ws();
+            match sc.peek() {
+                Some(b',') => sc.pos += 1,
+                Some(b'}') => {
+                    sc.pos += 1;
+                    break;
+                }
+                _ => return InvalidFrameKind::SyntaxError,
+            }
+        }
+    }
+
+    sc.skip_ws();
+    if sc.pos != sc.bytes.len() {
+        return InvalidFrameKind::SyntaxError;
+    }
+
+    if method_count == 0 && result_or_error_count > 0 {
+        InvalidFrameKind::Response
+    } else {
+        InvalidFrameKind::Request {
+            id: if id_count == 1 { id_value } else { None },
+        }
+    }
 }
 
 struct RpcContext<'a> {
@@ -287,30 +629,50 @@ async fn handle_text_frame(
             return Err(Some(CloseCode::ProtocolError));
         }
         Err(JsonParseError::DuplicateKey { key, .. }) => {
-            if let Some(id) = fallback_request_id(text, Some(&key)) {
-                if let Some(n) = id {
-                    let _ = ctx.id_tracker.observe(n);
+            match inspect_invalid_json_frame(text) {
+                InvalidFrameKind::SyntaxError => {
+                    let _ = ctx
+                        .send_rpc_error(None, RPC_PARSE_ERROR, "Parse error")
+                        .await;
+                    return Err(Some(CloseCode::ProtocolError));
                 }
-                ctx.send_rpc_error(
-                    id,
-                    RPC_INVALID_REQUEST,
-                    format!("Duplicate JSON key '{key}'"),
-                )
-                .await?;
+                InvalidFrameKind::Response => {}
+                InvalidFrameKind::Request { id } => {
+                    if let Some(n) = id {
+                        let _ = ctx.id_tracker.observe(n);
+                    }
+                    ctx.send_rpc_error(
+                        id,
+                        RPC_INVALID_REQUEST,
+                        format!("Duplicate JSON key '{key}'"),
+                    )
+                    .await?;
+                }
             }
             return Ok(());
         }
         Err(JsonParseError::UnsafeNumber { token, .. }) => {
-            if let Some(id) = fallback_request_id(text, None) {
-                if let Some(n) = id {
-                    let _ = ctx.id_tracker.observe(n);
+            match inspect_invalid_json_frame(text) {
+                InvalidFrameKind::SyntaxError => {
+                    let _ = ctx
+                        .send_rpc_error(None, RPC_PARSE_ERROR, "Parse error")
+                        .await;
+                    return Err(Some(CloseCode::ProtocolError));
                 }
-                ctx.send_rpc_error(
-                    id,
-                    RPC_INVALID_REQUEST,
-                    format!("JSON number '{token}' is outside RFC 8785 / IEEE 754 safe precision"),
-                )
-                .await?;
+                InvalidFrameKind::Response => {}
+                InvalidFrameKind::Request { id } => {
+                    if let Some(n) = id {
+                        let _ = ctx.id_tracker.observe(n);
+                    }
+                    ctx.send_rpc_error(
+                        id,
+                        RPC_INVALID_REQUEST,
+                        format!(
+                            "JSON number '{token}' is outside RFC 8785 / IEEE 754 safe precision"
+                        ),
+                    )
+                    .await?;
+                }
             }
             return Ok(());
         }
@@ -414,9 +776,16 @@ async fn handle_text_frame(
     let permit =
         acquire_writer_slot(ctx.app, ctx.ws, ctx.outbound_rx, ctx.slot, ctx.evict_rx).await?;
     if !ctx.app.services.is_current(ctx.iam, ctx.generation) {
-        return Err(*ctx.evict_rx.borrow());
+        return Err((*ctx.evict_rx.borrow()).or(Some(CloseCode::Replaced)));
     }
     send_text_or_interrupt(ctx.app, ctx.ws, ack, ctx.evict_rx).await?;
+
+    #[cfg(test)]
+    ctx.app
+        .services
+        .wait_before_publish_declare_hook(ctx.generation)
+        .await;
+
     let decl = Arc::new(Declaration {
         revision: revision.clone(),
         commands,
@@ -432,7 +801,7 @@ async fn handle_text_frame(
             drop(permit);
             Ok(())
         }
-        Ok(false) => Err(*ctx.evict_rx.borrow()),
+        Ok(false) => Err((*ctx.evict_rx.borrow()).or(Some(CloseCode::Replaced))),
         Err(_) => Err(None),
     }
 }
@@ -440,15 +809,20 @@ async fn handle_text_frame(
 async fn run(
     app: &App,
     ws: &mut WebSocket,
-    admitted: Option<(api::Call, String, String)>,
+    admitted: Option<Admitted>,
     guard: &mut live::Guard,
     headers: HeaderMap,
     uri: Uri,
 ) {
-    let (req, token_id, iam) = match admitted {
+    let Admitted {
+        req,
+        token_id,
+        iam,
+        admission_seq,
+    } = match admitted {
         Some(v) => v,
         None => match recv_login(app, ws, guard, headers, uri).await {
-            Ok(LoginOutcome::Admitted(req, token_id, iam)) => (*req, token_id, iam),
+            Ok(LoginOutcome::Admitted(v)) => v,
             Ok(LoginOutcome::Shutdown) => {
                 send_close(ws, Some(CloseCode::GoingAway)).await;
                 return;
@@ -462,21 +836,23 @@ async fn run(
         },
     };
 
-    let Some(_shutdown_guard) = app.shutdown.guard() else {
+    if app.shutdown.requested() {
         send_close(ws, Some(CloseCode::GoingAway)).await;
         return;
-    };
+    }
 
-    let req = Arc::new(req);
-    let Ok(Registration {
+    let req = Arc::new(*req);
+    let Registration {
         guard: gen_guard,
         mut outbound_rx,
         slot,
         mut evict_rx,
-    }) = app.services.register(iam.clone(), token_id, req.clone())
-    else {
-        send_close(ws, None).await;
-        return;
+    } = match register_revalidated(app, req.clone(), iam.clone(), token_id, admission_seq).await {
+        Ok(r) => r,
+        Err(code) => {
+            send_close(ws, Some(code)).await;
+            return;
+        }
     };
     let generation = gen_guard.generation();
     let mut wake_rx = app.live.0.subscribe();
@@ -490,8 +866,24 @@ async fn run(
         if let Some(code) = *evict_rx.borrow() {
             break Some(code);
         }
+        if app.shutdown.requested() {
+            break Some(CloseCode::GoingAway);
+        }
+        let now_inst = Instant::now();
+        if let Some(deadline) = first_declare_deadline
+            && now_inst >= deadline
+        {
+            break Some(CloseCode::ProtocolError);
+        }
+        if now_inst >= next_self_check {
+            if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
+                break code;
+            }
+            next_self_check = next_check_instant(app, &iam, generation);
+            continue;
+        }
         let first_deadline =
-            first_declare_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
+            first_declare_deadline.unwrap_or_else(|| now_inst + Duration::from_secs(86_400));
 
         tokio::select! {
             biased;
@@ -499,6 +891,23 @@ async fn run(
             _ = evict_rx.changed() => {
                 if let Some(code) = *evict_rx.borrow() {
                     break Some(code);
+                }
+            }
+            _ = sleep_until(first_deadline), if first_declare_deadline.is_some() => {
+                break Some(CloseCode::ProtocolError);
+            }
+            _ = sleep_until(next_self_check) => {
+                if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
+                    break code;
+                }
+                next_self_check = next_check_instant(app, &iam, generation);
+            }
+            ev = wake_rx.recv() => {
+                if matches!(ev, Ok(None) | Err(broadcast::error::RecvError::Lagged(_))) {
+                    if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
+                        break code;
+                    }
+                    next_self_check = next_check_instant(app, &iam, generation);
                 }
             }
             Some(OutboundFrame { text, _permit }) = outbound_rx.recv() => {
@@ -510,6 +919,11 @@ async fn run(
             msg = ws.recv() => match msg {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Text(text))) => {
+                    if let Some(deadline) = first_declare_deadline
+                        && Instant::now() >= deadline
+                    {
+                        break Some(CloseCode::ProtocolError);
+                    }
                     let mut ctx = RpcContext {
                         app,
                         ws,
@@ -529,23 +943,6 @@ async fn run(
                 Some(Ok(Message::Binary(_))) => break Some(CloseCode::ProtocolError),
                 _ => break None,
             },
-            _ = sleep_until(first_deadline), if first_declare_deadline.is_some() => {
-                break Some(CloseCode::ProtocolError);
-            }
-            ev = wake_rx.recv() => {
-                if matches!(ev, Ok(None) | Err(broadcast::error::RecvError::Lagged(_))) {
-                    if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
-                        break code;
-                    }
-                    next_self_check = next_check_instant(app, &iam, generation);
-                }
-            }
-            _ = sleep_until(next_self_check) => {
-                if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
-                    break code;
-                }
-                next_self_check = next_check_instant(app, &iam, generation);
-            }
         }
     };
 
