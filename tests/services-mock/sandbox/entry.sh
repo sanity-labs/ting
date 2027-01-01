@@ -7,7 +7,7 @@ socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/relay/egress.s
 if [[ -f /opt/smoke/ting-skill.md ]]; then
   for d in "$HOME/.claude/skills/ting" "$HOME/.codex/skills/ting"; do
     mkdir -p "$d"
-    { printf -- '---\nname: ting\ndescription: Work with other agents and projects through the ting CLI.\n---\n\n'; cat /opt/smoke/ting-skill.md; } > "$d/SKILL.md"
+    { printf -- '---\nname: ting\ndescription: Use the ting CLI to work in shared spaces, exchange messages, and run commands offered by connected programs; what is possible depends on who is connected, so run ting commands before assuming Ting cannot do something.\n---\n\n'; cat /opt/smoke/ting-skill.md; } > "$d/SKILL.md"
   done
 fi
 sleep 0.3
