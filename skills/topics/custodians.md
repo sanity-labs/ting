@@ -22,7 +22,7 @@ decide -g '/project/**' -s 'Discusses event types.' -s 'Mentions using channels 
 
 Each row gives a path and one probability per statement. Check every column across all batches. A file may need attention for just one reason. Verify likely matches and check for omissions with `rg` or `ting search`. The Decision model receives the selected text and instructions, possibly at another provider.
 
-Split large scans by folder (32 files, 64 scores total, five seconds). Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
+Each `decide` accepts up to 32 files. Multiple calls in one `exec` share five seconds and 64 scores. Split large scans across executions. Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
 
 The call commits prior work. Each successful `exec` commits separately. Failed tools roll back and return diagnostics to the custodian. It decides whether to try again. Ting retries transient inference failures automatically. Rig summarizes older turns and keeps recent tool exchanges when space allows. Keep reusable instructions stable for prompt caching. Python resumes with a fresh snapshot. Check for changes.
 

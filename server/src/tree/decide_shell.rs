@@ -123,6 +123,7 @@ pub(super) async fn dispatch(
     call: &HostCallRequest,
     verify: &impl Fn(&Tree, bool) -> Result<()>,
     deadline: Instant,
+    scores_left: &mut usize,
 ) -> Result<ExecResult> {
     let role = command.role.clone();
     let (plan, approved, routes) = {
@@ -132,6 +133,14 @@ pub(super) async fn dispatch(
             Err(e) => return Ok(ExecResult::err(format!("decide: {}\n", e.2), 1)),
         };
         let plan = plan(&mut t, command, call)?;
+        *scores_left = scores_left
+            .checked_sub(plan.requests().count())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "More than {} scores in this exec. Split the scan across executions.",
+                    decide::MAX_CALLS
+                ))
+            })?;
         let approved = models::destinations(&t.db, std::iter::once(&role))?;
         t.begin_async_shell()?;
         (plan, approved, routes)

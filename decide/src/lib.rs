@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_FILES: usize = 32;
-const MAX_CALLS: usize = 64;
+pub const MAX_CALLS: usize = 64;
 
 pub const DEFAULT_ROLE: &str = "decision";
 
@@ -35,10 +35,10 @@ Examples
   cat /notice | decide --role fast -s 'This notice lists exceptions.'
 
 Limits
-  The configured model receives the selected text and instructions. Use one
-  decide per execution, separately from edits. The time limit is five seconds.
-  Up to 16 globs, 32 UTF-8 documents of 64 KiB each, 8 scores per document
-  and 64 scores total. Each score is a separate model request.
+  The configured model receives the selected text and instructions. Multiple
+  decide commands share five seconds and 64 scores per read-only execution.
+  Each command accepts up to 16 globs, 32 UTF-8 documents of 64 KiB each
+  and 8 scores per document. Each score is a separate model request.
   A model's token limit may be lower. Documents are never clipped."#;
 
 fn instruction(value: &str) -> Result<String, String> {
