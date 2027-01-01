@@ -58,6 +58,9 @@ fn open_ro(path: &Path) -> Option<Connection> {
 impl Snapshot {
     /// Reads the state directory. A missing store reads as empty.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        for f in ["provider.sqlite", "controller.sqlite"] {
+            anyhow::ensure!(dir.join(f).exists(), "the store {f} is missing");
+        }
         let mut snap = Snapshot::default();
         if dir.join("provider.sqlite").exists()
             && let Some(conn) = open_ro(&dir.join("provider.sqlite"))

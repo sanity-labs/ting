@@ -160,7 +160,7 @@ fn cli_preflight(
     let ok = run.exit_code == Some(0)
         && !run.timed_out
         && calls.len() == 1
-        && calls[0].command.contains("preflight.sh")
+        && is_preflight_command(&calls[0].command)
         && calls[0].is_error != Some(true)
         && ["bash", "shell", "command_execution", "exec"]
             .contains(&calls[0].tool.to_lowercase().as_str())
@@ -175,6 +175,29 @@ fn cli_preflight(
         );
     }
     Ok(())
+}
+
+const PREFLIGHT_CMD: &str = "bash /opt/smoke/preflight.sh";
+
+/// The exact command, alone or inside the shell prefix a CLI adds (`bash -lc '...'`).
+fn is_preflight_command(c: &str) -> bool {
+    let c = c.trim();
+    if c == PREFLIGHT_CMD {
+        return true;
+    }
+    let Some((shell, rest)) = c.split_once(' ') else {
+        return false;
+    };
+    let Some((flags, quoted)) = rest.split_once(' ') else {
+        return false;
+    };
+    let unquoted = ["'", "\""]
+        .iter()
+        .find_map(|q| quoted.strip_prefix(q)?.strip_suffix(q));
+    matches!(shell.rsplit('/').next(), Some("bash" | "sh" | "zsh"))
+        && flags.starts_with('-')
+        && flags.ends_with('c')
+        && unquoted == Some(PREFLIGHT_CMD)
 }
 
 fn run(rest: &[String]) -> anyhow::Result<()> {
@@ -287,4 +310,22 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
         out.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_preflight_command as ok;
+
+    #[test]
+    fn only_the_exact_preflight_command_counts() {
+        assert!(ok("bash /opt/smoke/preflight.sh"));
+        assert!(ok("bash -lc 'bash /opt/smoke/preflight.sh'"));
+        assert!(ok("/bin/bash -c \"bash /opt/smoke/preflight.sh\""));
+        assert!(!ok("echo SMOKE_PREFLIGHT_OK # preflight.sh"));
+        assert!(!ok(
+            "bash -lc 'echo SMOKE_PREFLIGHT_OK # bash /opt/smoke/preflight.sh'"
+        ));
+        assert!(!ok("cat /opt/smoke/preflight.sh"));
+        assert!(!ok("bash /opt/smoke/preflight.sh; true"));
+    }
 }

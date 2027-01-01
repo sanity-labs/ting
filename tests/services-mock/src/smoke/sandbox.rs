@@ -107,6 +107,15 @@ impl Sandbox {
                 if !meta.is_file() {
                     bail!("{auth_var}: {src} must be a regular file, not a symlink or directory");
                 }
+                // The source must be that login file: same name, and JSON.
+                if Path::new(src).file_name() != Path::new(dest).file_name()
+                    || std::fs::read_to_string(src)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .is_none()
+                {
+                    bail!("{auth_var}: {src} is not a JSON file named like {dest}");
+                }
                 Ok((PathBuf::from(src), dest.to_owned()))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -401,13 +410,26 @@ mod tests {
     #[test]
     fn only_known_login_files_and_model_hosts_are_accepted() {
         let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("f");
-        std::fs::write(&f, "x").unwrap();
+        let f = dir.path().join("auth.json");
+        std::fs::write(&f, "{}").unwrap();
+        let bashrc = dir.path().join(".bashrc");
+        std::fs::write(&bashrc, "{}").unwrap();
+        let text = dir.path().join("text").join("auth.json");
+        std::fs::create_dir(text.parent().unwrap()).unwrap();
+        std::fs::write(&text, "export X=1").unwrap();
         let link = dir.path().join("l");
         std::os::unix::fs::symlink(&f, &link).unwrap();
         let ok = |a: String| Sandbox::from_lookup(&get(a), "A").is_ok();
         assert!(ok(format!("{}:.codex/auth.json", f.display())));
         assert!(!ok(format!("{}:.bashrc", f.display())));
+        assert!(
+            !ok(format!("{}:.codex/auth.json", bashrc.display())),
+            "wrong name"
+        );
+        assert!(
+            !ok(format!("{}:.codex/auth.json", text.display())),
+            "not JSON"
+        );
         assert!(!ok(format!("{}:.codex/auth.json", link.display())));
         assert!(!ok(format!("{}:.codex/auth.json", dir.path().display())));
         let other = |k: &'static str, v: &'static str| {

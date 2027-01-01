@@ -62,6 +62,7 @@ pub fn wait_idle(dir: &Path, iam: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
         let idle = dir.join("provider.sqlite").exists()
+            && dir.join("controller.sqlite").exists()
             && provider.open().is_ok_and(|c| {
                 c.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
                     .is_ok_and(|n| n == 0)
@@ -127,6 +128,13 @@ mod tests {
     #[test]
     fn wait_idle_sees_jobs() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(!wait_idle(
+            dir.path(),
+            "iam-k2p9x",
+            Duration::from_millis(50)
+        ));
+        reset(dir.path(), task(1).unwrap(), "iam-k2p9x").unwrap();
+        std::fs::remove_file(dir.path().join("controller.sqlite")).unwrap();
         assert!(!wait_idle(
             dir.path(),
             "iam-k2p9x",
