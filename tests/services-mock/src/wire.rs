@@ -3,8 +3,8 @@
 //!
 //! Order on a connection: the upgrade, a raw `Login` frame (no JSON-RPC
 //! envelope, no ack), then `declare`. After that the mock answers `invoke` and
-//! `lookup` through [`Service`]. A close with code 4000 (`replaced`) ends the
-//! run for good; every other close is retried with backoff.
+//! `lookup` through [`Service`]. Close 4000 (`replaced`) and permanent login
+//! refusals end the run. Other closes are retried with backoff.
 
 use std::collections::BTreeSet;
 use std::net::TcpStream;
@@ -120,6 +120,7 @@ impl Wire {
 
     /// A new connection starts with no revisions and no request history.
     pub fn new_connection(&self) {
+        self.declared.store(false, Ordering::SeqCst);
         self.revisions.lock().unwrap().clear();
         *self.last_in.lock().unwrap() = 0;
         *self.pending_declare.lock().unwrap() = None;
@@ -276,6 +277,29 @@ pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
             }
             Err(e) => return Err(e.into()),
         };
+        // A reset can lose the close frame even after the login error arrived.
+        // Only a pre-RPC error has a string code. Temporary failures (including
+        // login_timeout, busy and unavailable) still follow the backoff path.
+        if !wire.declared.load(Ordering::SeqCst)
+            && let Message::Text(t) = &msg
+            && let Ok(v) = serde_json::from_str::<Value>(t)
+            && v.get("jsonrpc").is_none()
+            && let Some(code) = v["error"].as_str()
+            && matches!(
+                code,
+                "identity_proof"
+                    | "identity_closed"
+                    | "unauthorized"
+                    | "forbidden"
+                    | "invalid_input"
+                    | "no_identity"
+                    | "not_found"
+                    | "conflict"
+            )
+        {
+            let _ = socket.close(None);
+            return Ok(Closed::LoginRefused(code.to_owned()));
+        }
         match msg {
             Message::Text(t) => match wire.handle_text(&t) {
                 Ok(Reply::Send(frame)) => {

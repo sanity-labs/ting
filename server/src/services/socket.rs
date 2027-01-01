@@ -98,6 +98,7 @@ pub async fn upgrade(
 enum LoginOutcome {
     Admitted(Box<Admitted>),
     Shutdown,
+    Disconnected,
     Refused {
         error: Error,
         close: Option<CloseCode>,
@@ -122,34 +123,29 @@ async fn recv_login(
     mut headers: HeaderMap,
     uri: Uri,
 ) -> LoginOutcome {
+    let timed_out = || LoginOutcome::Refused {
+        error: Error(408, "login_timeout", "Login frame timed out".into()),
+        close: None,
+    };
     let deadline = Instant::now() + app.services.config.login_timeout;
     let text = loop {
         if app.shutdown.requested() {
             return LoginOutcome::Shutdown;
         }
         if Instant::now() >= deadline {
-            return LoginOutcome::Refused {
-                error: auth::denied(),
-                close: None,
-            };
+            return timed_out();
         }
         tokio::select! {
             biased;
             _ = app.shutdown.wait() => return LoginOutcome::Shutdown,
             _ = sleep_until(deadline) => {
-                return LoginOutcome::Refused {
-                    error: auth::denied(),
-                    close: None,
-                };
+                return timed_out();
             }
             msg = ws.recv() => match msg {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Text(text))) => {
                     if Instant::now() >= deadline {
-                        return LoginOutcome::Refused {
-                            error: auth::denied(),
-                            close: None,
-                        };
+                        return timed_out();
                     }
                     break text;
                 }
@@ -159,12 +155,7 @@ async fn recv_login(
                         close: Some(CloseCode::LoginRefused),
                     };
                 }
-                _ => {
-                    return LoginOutcome::Refused {
-                        error: auth::denied(),
-                        close: None,
-                    };
-                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return LoginOutcome::Disconnected,
             },
         }
     };
@@ -245,7 +236,20 @@ async fn send_close(ws: &mut WebSocket, code: Option<CloseCode>) {
         code: c.code(),
         reason: c.reason().into(),
     });
-    let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(frame))).await;
+    // A provider can pipeline declare immediately after login. Dropping the
+    // transport with unread frames can reset TCP and lose the terminal close
+    // code. Discard those frames while waiting for the peer's close, bounded
+    // by a single deadline even if it keeps writing.
+    let _ = timeout(Duration::from_secs(1), async {
+        if ws.send(Message::Close(frame)).await.is_ok() {
+            while let Some(Ok(msg)) = ws.recv().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 async fn send_text_timed(
@@ -949,6 +953,7 @@ async fn run(
         Some(v) => v,
         None => match recv_login(app, ws, guard, headers, uri).await {
             LoginOutcome::Admitted(v) => *v,
+            LoginOutcome::Disconnected => return,
             LoginOutcome::Shutdown => {
                 send_close(ws, Some(CloseCode::GoingAway)).await;
                 return;
@@ -989,6 +994,12 @@ async fn run(
         Some(Instant::now() + app.services.config.first_declare_timeout);
     let mut next_self_check = next_check_instant(app, &iam, generation);
 
+    // Only the socket task writes to the WebSocket. Control frames do not
+    // consume the ordered application writer slot or change RPC ordering.
+    let heartbeat = app.services.config.heartbeat_interval;
+    let mut probe_at = Instant::now() + heartbeat;
+    let mut outstanding_ping = None;
+
     let close_code: Option<CloseCode> = loop {
         if let Some(code) = *evict_rx.borrow() {
             break Some(code);
@@ -1001,6 +1012,26 @@ async fn run(
             && now_inst >= deadline
         {
             break Some(CloseCode::ProtocolError);
+        }
+        if first_declare_deadline.is_none() && now_inst >= probe_at {
+            if outstanding_ping.is_some() {
+                break Some(CloseCode::GoingAway);
+            }
+            let nonce = OsRng.r#gen::<[u8; 8]>();
+            let ping = Message::Ping(nonce.to_vec().into());
+            tokio::select! {
+                biased;
+                _ = app.shutdown.wait() => break Some(CloseCode::GoingAway),
+                _ = evict_rx.changed() => break *evict_rx.borrow(),
+                sent = timeout(heartbeat, ws.send(ping)) => {
+                    if !matches!(sent, Ok(Ok(()))) {
+                        break None;
+                    }
+                }
+            }
+            outstanding_ping = Some(nonce);
+            probe_at = Instant::now() + heartbeat;
+            continue;
         }
         if now_inst >= next_self_check {
             if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
@@ -1023,6 +1054,7 @@ async fn run(
             _ = sleep_until(first_deadline), if first_declare_deadline.is_some() => {
                 break Some(CloseCode::ProtocolError);
             }
+            _ = sleep_until(probe_at), if first_declare_deadline.is_none() => continue,
             _ = sleep_until(next_self_check) => {
                 if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
                     break code;
@@ -1033,7 +1065,12 @@ async fn run(
             // cannot starve reading replies or declarations; `acquire_writer_slot`
             // still drains any in-flight outbound frame before sending an ack/error.
             msg = ws.recv() => match msg {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Ping(_))) => continue,
+                Some(Ok(Message::Pong(payload))) => {
+                    if outstanding_ping.is_some_and(|nonce| payload.as_ref() == nonce) {
+                        outstanding_ping = None;
+                    }
+                }
                 Some(Ok(Message::Text(text))) => {
                     if let Some(deadline) = first_declare_deadline
                         && Instant::now() >= deadline

@@ -53,6 +53,7 @@ pub struct ServiceConfig {
     pub send_timeout: Duration,
     pub writer_wait_timeout: Duration,
     pub call_timeout: Duration,
+    pub heartbeat_interval: Duration,
     pub self_check_interval: Duration,
     pub max_list_commands: usize,
     pub max_list_bytes: usize,
@@ -68,6 +69,7 @@ impl Default for ServiceConfig {
             send_timeout: Duration::from_secs(SEND_TIMEOUT_SECS),
             writer_wait_timeout: Duration::from_millis(DEFAULT_WRITER_WAIT_MS),
             call_timeout: Duration::from_secs(CALL_TIMEOUT_SECS),
+            heartbeat_interval: Duration::from_secs(10),
             self_check_interval: Duration::from_secs(DEFAULT_SELF_CHECK_SECS),
             max_list_commands: MAX_LIST_COMMANDS,
             max_list_bytes: MAX_LIST_BYTES,
@@ -102,7 +104,7 @@ pub(crate) fn busy_error() -> Error {
     Error(
         429,
         "busy",
-        "Service or caller is busy; nothing was sent. Retry manually.".into(),
+        "Service or caller is busy. This attempt was not sent. Check any earlier attempt with lookup.".into(),
     )
 }
 

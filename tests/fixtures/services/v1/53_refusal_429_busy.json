@@ -4,7 +4,7 @@
   "transport": "http",
   "direction": "caller_to_ting",
   "method": "POST /v1/tings/{ting}/commands",
-  "description": "Writer not ready or pending call tier limit reached (8/caller, 64/service, 256/token, 1024/server) returns 429 busy; guaranteed nothing was sent.",
+  "description": "Writer not ready or pending call tier limit reached (8/caller, 64/service, 256/token, 1024/server) returns 429 busy; only this attempt is guaranteed unsent.",
   "preconditions": {
     "token_kind": "general",
     "active_revision": "Vx3q9k7DfPz2Lm8RtY4wAb",
@@ -82,7 +82,7 @@
           "application/json"
         ]
       ],
-      "raw_body": "{\"error\":\"busy\",\"message\":\"Service or caller is busy; nothing was sent. Retry manually.\"}"
+      "raw_body": "{\"error\":\"busy\",\"message\":\"Service or caller is busy. This attempt was not sent. Check any earlier attempt with lookup.\"}"
     }
   ],
   "expected": {

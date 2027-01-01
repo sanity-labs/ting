@@ -300,6 +300,7 @@ struct WsClient {
 
 #[derive(Debug, PartialEq, Eq)]
 enum WsEvent {
+    Ping(Vec<u8>),
     Text(String),
     Close(Option<(u16, String)>),
     Eof,
@@ -425,6 +426,15 @@ impl WsClient {
     }
 
     async fn recv_event(&mut self) -> WsEvent {
+        loop {
+            match self.recv_raw_event().await {
+                WsEvent::Ping(payload) => self.send_frame(0xA, &payload).await,
+                event => return event,
+            }
+        }
+    }
+
+    async fn recv_raw_event(&mut self) -> WsEvent {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if self.buf.len() >= 2 {
@@ -460,11 +470,7 @@ impl WsClient {
                                 };
                                 return WsEvent::Close(parsed);
                             }
-                            0x9 => {
-                                // Respond to Ping with Pong
-                                let _ = self.send_frame(0xA, &payload).await;
-                                continue;
-                            }
+                            0x9 => return WsEvent::Ping(payload),
                             _ => continue,
                         }
                     }
@@ -867,6 +873,8 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
         &json!({"token": TOK_1, "identity": "service:example-1", "proof": wrong_proof}).to_string(),
     )
     .await;
+    // The first declaration normally follows login without waiting for an ack.
+    ws.send_text(&sample_declare_json(1)).await;
     assert_http_error_shape(&ws.recv_json().await, &f61_out);
     assert_eq!(
         ws.recv_close().await,
@@ -917,7 +925,7 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     );
     drop(ws);
 
-    // Temporary refusal #1: login timeout -> unauthorized frame + close WITHOUT 4004 (retry with backoff)
+    // Temporary refusal #1: login timeout -> login_timeout frame + close WITHOUT 4004 (retry with backoff)
     let (st, _, _, mut ws) = ws_open_path(
         h.addr,
         "/v1/service",
@@ -925,7 +933,7 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     )
     .await;
     assert_eq!(st, 101);
-    assert_eq!(ws.recv_json().await["error"], "unauthorized");
+    assert_eq!(ws.recv_json().await["error"], "login_timeout");
     assert_eq!(ws.recv_close().await, None);
     drop(ws);
 
@@ -2469,7 +2477,7 @@ async fn deadlines_unconditional_under_traffic_and_pending_shutdown() {
                 .as_bytes(),
         )
         .await;
-    assert_eq!(ws_login.recv_json().await["error"], "unauthorized");
+    assert_eq!(ws_login.recv_json().await["error"], "login_timeout");
     assert!(matches!(
         ws_login.recv_event().await,
         WsEvent::Close(_) | WsEvent::Eof

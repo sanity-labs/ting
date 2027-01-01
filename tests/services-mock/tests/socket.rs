@@ -391,3 +391,30 @@ fn the_wire_refuses_bad_ids_bad_keys_and_old_revisions() {
     assert!(!wire.has_revision(&rev));
     assert!(call(1, &key, &rev)["result"].is_object());
 }
+
+#[test]
+fn lost_close_preserves_permanent_login_errors_only() {
+    for code in [
+        "identity_proof",
+        "unauthorized",
+        "login_timeout",
+        "busy",
+        "unavailable",
+    ] {
+        let (addr, _) = tingd(true, move |_, ws| {
+            let _ = recv(ws);
+            let _ = recv(ws);
+            ws.send(Message::text(
+                json!({"error": code, "message": "login failed"}).to_string(),
+            ))
+            .unwrap();
+            // Drop the socket without sending a close frame.
+        });
+        let result = wire::run_once(&config(&addr), &wire(&Env::new())).unwrap();
+        if matches!(code, "identity_proof" | "unauthorized") {
+            assert_eq!(result, Closed::LoginRefused(code.into()));
+        } else {
+            assert_eq!(result, Closed::Dropped);
+        }
+    }
+}

@@ -166,7 +166,7 @@ fn main() -> anyhow::Result<()> {
             let stop = std::sync::atomic::AtomicBool::new(false);
             match wire::run(&cfg, &wire::Wire::new(service), &stop)? {
                 wire::Closed::LoginRefused(reason) => bail!(
-                    "tingd refused the login for good ({reason}): the IAM's keys do not match. Enrol the mock with `mock-provider enrol`, not by hand"
+                    "tingd refused the login for good ({reason}): check the token, identity and keys. Enrol the mock with `mock-provider enrol`, not by hand"
                 ),
                 wire::Closed::Replaced => {
                     bail!("replaced by another copy of this service; not reconnecting")

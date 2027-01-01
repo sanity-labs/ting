@@ -430,13 +430,20 @@ fn the_mock_against_a_real_tingd() {
     for f in ["identity.txt", "iam.txt"] {
         std::fs::copy(w.dir.join(f), bad.join(f)).unwrap();
     }
-    let out = Command::new(MOCK)
-        .args(["run", "--dir", bad.to_str().unwrap()])
-        .env_clear()
-        .env("TING_URL", &w.base)
-        .env("TING_TOKEN", &w.token)
-        .output()
-        .unwrap();
+    let mut refused = Proc(Some(
+        Command::new(MOCK)
+            .args(["run", "--dir", bad.to_str().unwrap()])
+            .env_clear()
+            .env("TING_URL", &w.base)
+            .env("TING_TOKEN", &w.token)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    wait_for("permanent login refusal to stop the provider", 5, || {
+        refused.exited()
+    });
+    let out = refused.0.take().unwrap().wait_with_output().unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("refused the login for good"), "{err}");

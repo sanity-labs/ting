@@ -2753,3 +2753,53 @@ async fn saturated_caller_gets_immediate_busy_without_blocking_other_callers() {
     .await;
     drop(ws);
 }
+
+#[tokio::test]
+async fn heartbeat_requires_matching_pong_and_releases_pending_calls_on_eviction() {
+    let (h, svc, caller) = start_with(TestConfig {
+        service: ServiceConfig {
+            heartbeat_interval: Duration::from_millis(250),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc).await;
+    let revision = declare_default(&mut ws, 1).await;
+    let WsEvent::Ping(first) = ws.recv_raw_event().await else {
+        panic!("expected ping")
+    };
+    ws.send_frame(0xA, &first).await;
+    let body = invoke_body(
+        "t-12345",
+        "iam-k2p9x",
+        "status",
+        &revision,
+        json!({"name":"nova"}),
+    );
+    let addr = h.addr;
+    let pending = tokio::spawn(async move {
+        post_invoke_signed(
+            addr,
+            "t-12345",
+            TOK_2,
+            "claude:caller-1",
+            &caller,
+            KEY_1,
+            &body,
+        )
+        .await
+    });
+    assert_eq!(ws.recv_json().await["method"], "invoke");
+    let WsEvent::Ping(second) = ws.recv_raw_event().await else {
+        panic!("expected next ping")
+    };
+    assert_ne!(first, second);
+    ws.send_frame(0xA, &first).await;
+    assert_eq!(ws.recv_close().await, Some((1001, "going away".into())));
+    let (status, _, _, reply) = pending.await.unwrap();
+    assert_payload_free_504(status, &reply);
+    assert_eq!(h.app.services.active_count(), 0);
+    let mut fresh = open_signed_service(h.addr, TOK_1, "service:example-1", &svc).await;
+    assert_ne!(declare_default(&mut fresh, 1).await, revision);
+}
