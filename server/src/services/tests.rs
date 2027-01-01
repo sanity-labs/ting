@@ -115,6 +115,7 @@ async fn start_with(cfg: TestConfig) -> (Harness, Ed25519KeyPair, Ed25519KeyPair
     workers.initialize("t-23456", None).unwrap();
     let app = App {
         structures: Default::default(),
+        models: Default::default(),
         nonces: Default::default(),
         registry: Arc::new(Mutex::new(reg)),
         admin: hash(ADMIN_TOKEN),
