@@ -1,10 +1,10 @@
 {
   "id": "15_ws_declare_crossed_call_dispatched",
   "version": "ting.service.1",
-  "transport": "ws",
+  "transport": "http+ws",
   "direction": "service_to_ting",
   "method": "declare",
-  "description": "Crossed redeclaration: service sends declare for rev B while tingd already queued an invoke for rev A on its single writer. The invoke for rev A arrives before declare's response minting rev B, and the provider dispatches by revision A.",
+  "description": "Crossed redeclaration: service sends declare for rev B while tingd already queued an invoke for rev A on its single writer. The invoke for rev A arrives before declare's response minting rev B; the provider dispatches by revision A and replies accepted, while tingd rechecks the pinned revision at release time, sees rev B is now active, and returns payload-free HTTP 504 outcome_unknown to the caller.",
   "preconditions": {
     "active_revision": "Vx3q9k7DfPz2Lm8RtY4wAb"
   },
@@ -67,12 +67,28 @@
       "kind": "jsonrpc_response",
       "method": "invoke",
       "raw": "{\"jsonrpc\":\"2.0\",\"id\":17,\"result\":{\"state\":\"accepted\",\"command\":\"spawn\",\"text\":\"Starting nova (reviewer).\"}}"
+    },
+    {
+      "step": 5,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 504,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"outcome_unknown\",\"message\":\"The call outcome could not be confirmed. Use ting lookup.\"}"
     }
   ],
   "expected": {
-    "disposition": "accept",
-    "state": "accepted",
+    "disposition": "unknown_outcome",
+    "http_status": 504,
+    "http_error": "outcome_unknown",
+    "provider_state": "accepted",
     "wire_valid": true,
-    "notes": "tingd serializes declare responses and invokes on one writer; no invoke for rev B may precede step 3. Provider binds step 3 to step 1 by id=2 and dispatches step 2 using rev A handlers."
+    "notes": "tingd serializes declare responses and invokes on one writer; no invoke for rev B may precede step 3. Provider binds step 3 to step 1 by id=2 and dispatches step 2 using rev A handlers (replying accepted on the socket). Because rev B became active in step 3 before step 4 arrived, tingd rechecks the pinned revision A at release and withholds the accepted payload, returning payload-free HTTP 504 outcome_unknown to the caller; a subsequent lookup (which does not check revision) recovers the committed job."
   }
 }

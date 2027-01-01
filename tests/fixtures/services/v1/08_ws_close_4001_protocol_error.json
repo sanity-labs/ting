@@ -4,7 +4,7 @@
   "transport": "ws",
   "direction": "service_to_ting",
   "method": "close",
-  "description": "An unparseable websocket text frame closes the generation with 4001 protocol_error; client reconnects with backoff.",
+  "description": "An unparseable websocket text frame receives JSON-RPC -32700 (id null) and closes the generation with 4001 protocol_error; client reconnects with backoff.",
   "substitutions": {},
   "exchange": [
     {
@@ -18,6 +18,14 @@
       "step": 2,
       "transport": "ws",
       "direction": "ting_to_service",
+      "kind": "jsonrpc_response",
+      "method": null,
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    },
+    {
+      "step": 3,
+      "transport": "ws",
+      "direction": "ting_to_service",
       "kind": "ws_close",
       "code": 4001,
       "reason": "protocol_error"
@@ -25,6 +33,7 @@
   ],
   "expected": {
     "disposition": "close",
+    "rpc_error_code": -32700,
     "close_code": 4001,
     "close_reason": "protocol_error",
     "reconnect": true,
