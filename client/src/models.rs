@@ -140,6 +140,9 @@ pub fn run(c: &Client, options: Options, json: bool) -> Result<()> {
             if let Some(n) = v["compact_after_tokens"].as_u64() {
                 println!("Compaction  after {n} context tokens");
             }
+            if let Some(n) = v["chat_timeout_seconds"].as_u64() {
+                println!("Chat timeout  {n} seconds per request");
+            }
             println!(
                 "Source  {}  {}  {}",
                 safe(&v["source"]),

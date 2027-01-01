@@ -62,8 +62,10 @@ struct Model {
     context_length: Option<u64>,
     max_output_tokens: Option<u64>,
     compact_after_tokens: Option<u64>,
+    chat_timeout_seconds: Option<u32>,
 }
 
+pub(crate) const DEFAULT_CHAT_TIMEOUT_SECONDS: u32 = 30 * 60;
 pub(crate) const DEFAULT_CONTEXT_LENGTH: u64 = 32_000;
 
 // Return the usable threshold, independent of cumulative usage. The host
@@ -189,6 +191,10 @@ impl Config {
                     .all(|c| CAPABILITIES.contains(&c.as_str())
                         && (c == "image" || typed == DECISIONS.contains(&c.as_str()))),
                 "Unsupported capability for this protocol"
+            );
+            ensure!(
+                m.chat_timeout_seconds.is_none_or(|n| !typed && n > 0),
+                "chat_timeout_seconds must be positive and only applies to chat models"
             );
             ensure!(
                 m.context_length != Some(0)
@@ -365,6 +371,7 @@ pub(crate) struct Route {
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub compact_after_tokens: u64,
+    pub chat_timeout_seconds: u32,
 }
 
 pub(super) fn destinations<'a>(db: &Connection, names: impl Iterator<Item = &'a String>) -> Result {
@@ -410,6 +417,9 @@ pub(crate) fn resolve(
                 context_length: m.context_length,
                 max_output_tokens: m.max_output_tokens,
                 compact_after_tokens: m.compact_after_tokens(),
+                chat_timeout_seconds: m
+                    .chat_timeout_seconds
+                    .unwrap_or(DEFAULT_CHAT_TIMEOUT_SECONDS),
             });
         }
     }

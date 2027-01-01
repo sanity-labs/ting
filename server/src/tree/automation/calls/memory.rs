@@ -161,6 +161,7 @@ mod tests {
             base_url: String::new(),
             key: None,
             context_length: window,
+            chat_timeout_seconds: models::DEFAULT_CHAT_TIMEOUT_SECONDS,
             max_output_tokens: None,
             compact_after_tokens: models::compact_after_tokens(
                 window.unwrap_or(models::DEFAULT_CONTEXT_LENGTH),

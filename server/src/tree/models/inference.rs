@@ -45,8 +45,16 @@ pub(crate) fn classify(e: ProviderError, retries: u32) -> Failure {
         (base + jitter).max(policy.delay_for(&e, index, SystemTime::now()))
     });
     let status = e.provider_response_status().map(|s| s.as_u16());
+    // Rig retains the transport error as a source. Only expose its category:
+    // formatting the source could disclose the provider URL or credentials.
+    let timed_out =
+        std::iter::successors(std::error::Error::source(&e), |err| err.source()).any(|err| {
+            err.downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+        });
     let reason = match status {
         Some(code) => format!("Provider returned HTTP {code} ({class})"),
+        None if timed_out => format!("Model request timed out ({class})"),
         None => format!("Model request failed ({class})"),
     };
     Failure {
@@ -72,7 +80,9 @@ mod tests {
             .unwrap_err();
         assert!(err.is_timeout());
         let e = ProviderError::Http(Arc::new(rig_reqwest::from_reqwest(err)));
-        assert!(classify(e, 0).delay.is_some());
+        let failure = classify(e, 0);
+        assert!(failure.delay.is_some());
+        assert_eq!(failure.error.2, "Model request timed out (transport)");
     }
 
     #[test]
