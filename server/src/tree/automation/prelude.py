@@ -4,6 +4,11 @@ def subscribe(target, events=None, because=None, exclude_self=False):
         return handler
     return identity
 
+def schedule(cron, tz="UTC", missed="latest", because=None):
+    def identity(handler):
+        return handler
+    return identity
+
 def resource(path):
     return _ting_resource(str(path))
 

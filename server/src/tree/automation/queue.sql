@@ -16,7 +16,7 @@ JOIN engine e ON e.seq=(SELECT max(seq) FROM engine WHERE seq<t.seq)
 JOIN definitions d ON d.seq<t.seq AND (d.end_seq IS NULL OR t.seq<d.end_seq) AND d.enabled
 JOIN hooks h ON h.definition=d.seq
 LEFT JOIN causes c ON c.seq=t.seq LEFT JOIN runs parent ON parent.id=c.run
-WHERE t.seq>?1 AND t.seq<=?2 AND v.type NOT IN ('automation.stopped','automation.started')
+WHERE t.seq>?1 AND t.seq<=?2 AND v.type NOT IN ('automation.stopped','automation.started','automation.missed')
   AND (NOT h.exclude_self OR v.actor_id IS NOT json_extract(d.grants,'$.iam'))
   AND ting_accepts(h.filters,v.type) AND CASE WHEN t.recipient IS NULL
      THEN h.target!='me' AND ting_hook(h.target,t.resource,t.path)

@@ -40,13 +40,26 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
     if let Test {
         name,
         event,
+        at,
         handler,
         apply,
     } = &op
     {
         // Handler output can include identities, messages and file content.
         policy::require(grant.users == policy::Selector::All)?;
-        let v = worker::test(app, ting, name, event, handler.as_deref(), *apply)?;
+        let v = match (event, at, apply) {
+            (Some(event), None, _) => {
+                worker::test(app, ting, name, event, handler.as_deref(), *apply)?
+            }
+            (None, Some(at), false) => {
+                worker::test_at(app, req, ting, actor, name, at, handler.as_deref())?
+            }
+            _ => {
+                return Err(invalid(
+                    "Choose --event or --at. A simulated time cannot use --apply",
+                ));
+            }
+        };
         access(&*app.db()?, req, ting, actor)?;
         return Ok(v);
     }
@@ -214,6 +227,7 @@ pub(super) fn switch(
         SELECT ?,resource,revision,name,description,?,?,?,?,? FROM definitions WHERE seq=?",
         params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
     db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because,exclude_self FROM hooks WHERE definition=?",params![seq,prev])?;
+    timers::switch(db, prev, seq, on, now())?;
     inspect::definition(db, name)
 }
 

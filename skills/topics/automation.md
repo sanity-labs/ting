@@ -91,3 +91,39 @@ Structure rules are checked only when you apply. `--apply` needs the engine
 running and is refused if this revision already handled the event.
 `replay` is different: it resubmits only events skipped while the engine
 was stopped or the authorization changed.
+
+## Scheduled handlers
+
+Put one literal schedule on a function, optionally alongside subscriptions.
+
+```python
+from ting import schedule
+
+@schedule("0 8-16 * * 1-5", tz="Europe/Oslo", missed="latest")
+def hourly(event):
+    print(event.scheduled_at, event.scheduled_local, event.missed_count)
+```
+
+Use numeric minute, hour, day of month, month and weekday (Sunday 0 or 7).
+Lists, ranges and steps work. When both day fields are restricted either
+can match. UTC is the default zone. A nonexistent local minute is skipped
+and a repeated minute runs at the first occurrence only.
+
+`ting automation show hourly` lists the next occurrence. Simulate any exact
+minute, even before enabling, with
+`ting automation test hourly --at 2027-01-04T07:00:00Z`. This preview uses
+current content and discards effects. It warns if the instant is off schedule.
+`--at` cannot be combined with `--event` or `--apply`.
+
+After downtime, `latest` runs once for the latest due instant and reports
+the earlier count. `each` drains every due instant in order. `skip` records
+the missed range. Starting after a deliberate stop records skipped ranges
+regardless of policy. Combined or skipped runs produce `automation.missed`
+on the script file. A pending or running occurrence retains its own input.
+
+A scheduled event has type `automation.schedule`, empty targets and matches,
+and fields `cron`, `tz`, `missed`, `scheduled_at`, `scheduled_local`,
+`scheduled_ms`, `first_at`, `previous_at`, `started_at` and `missed_count`.
+Times ending in `_at` are UTC RFC3339 strings. `previous_at` is null for the
+first occurrence. A schedule position tracks time covered, independent of
+whether the work succeeded.

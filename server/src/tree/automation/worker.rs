@@ -11,14 +11,16 @@ const PER_TING: i64 = 2;
 // One short-lived dispatch loop per dirty ting. No task, poll or SQL work
 // on commits in tings that have never installed a definition.
 #[derive(Default, Clone)]
-pub(crate) struct Scheduler(Arc<Mutex<Map<String, State>>>);
+pub(crate) struct Scheduler(Arc<Mutex<Map<String, State>>>, Arc<OnceLock<i64>>);
 #[derive(Default)]
 struct State {
     scheduled: bool,
     dirty: bool,
+    alarm: Option<(i64, tokio::task::AbortHandle)>,
 }
 impl Scheduler {
     pub(crate) fn start(&self, app: &App, tings: Vec<String>) -> Result<()> {
+        self.1.get_or_init(now);
         for ting in tings {
             let active = app.workers.run(&ting, |db| {
                 let tx = db.transaction()?;
@@ -43,6 +45,43 @@ impl Scheduler {
             }
         }
         Ok(())
+    }
+    // Only tings with an active deadline have a sleeper. A new schedule
+    // replaces the old alarm. The minute cap notices wall clock adjustments
+    // without polling the database or holding a connection.
+    fn alarm(&self, app: &App, ting: &str, next: Option<i64>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut states = self.0.lock().unwrap();
+        let Some(state) = states.get_mut(ting) else {
+            return;
+        };
+        if let Some((at, task)) = &state.alarm
+            && Some(*at) == next
+            && !task.is_finished()
+        {
+            return;
+        }
+        if let Some((_, task)) = state.alarm.take() {
+            task.abort();
+        }
+        if let Some(at) = next {
+            let (app, ting) = (app.clone(), ting.to_owned());
+            let task = handle.spawn(async move {
+                while let Ok(delay) = u64::try_from(at - now()) {
+                    if delay == 0 {
+                        break;
+                    }
+                    tokio::select! {
+                        _=app.shutdown.wait()=>return,
+                        _=tokio::time::sleep(Duration::from_millis(delay.min(60_000)))=>{}
+                    }
+                }
+                app.automations.wake(&app, &ting);
+            });
+            state.alarm = Some((at, task.abort_handle()));
+        }
     }
     pub(in crate::tree) fn arm(&self, ting: &str) {
         self.0.lock().unwrap().entry(ting.into()).or_default();
@@ -190,7 +229,21 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
         if end > cursor {
             tx.execute("UPDATE automation_progress SET cursor=?", [end])?;
         }
+        if running {
+            timers::advance(
+                &tx,
+                epoch,
+                now(),
+                app.automations.1.get().copied().unwrap_or(0),
+            )?;
+        }
         let step = if running { dispatch(&tx)? } else { Step::Idle };
+        let idle = matches!(step, Step::Idle);
+        let alarm = if idle && running {
+            timers::next(&tx)?
+        } else {
+            None
+        };
         let changed = head(&tx)? > before;
         let wake = if changed {
             index_events(&tx, before)?
@@ -198,14 +251,19 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
             vec![]
         };
         tx.commit()?;
+        if idle {
+            app.automations.alarm(app, ting, alarm);
+        }
         if changed {
             publish(app, ting, wake)?;
         }
-        Ok(if end < before && matches!(step, Step::Idle) {
-            Step::More
-        } else {
-            step
-        })
+        Ok(
+            if idle && (end < before || alarm.is_some_and(|at| at <= now())) {
+                Step::More
+            } else {
+                step
+            },
+        )
     })
 }
 fn dispatch(db: &Connection) -> Result<Step> {
@@ -701,6 +759,89 @@ pub(super) fn test(
         "operation":data["operation"],"effects":data["effects"],"warnings":data["warnings"]});
     if let Err(e) = outcome {
         v["error"] = json!(e.2);
+    }
+    Ok(v)
+}
+
+// A preview uses the caller's current authority. It can therefore test
+// disabled code, without minting an identity or a scheduler receipt.
+pub(super) fn test_at(
+    app: &App,
+    req: &Call,
+    ting: &str,
+    actor: &str,
+    name: &str,
+    at: &str,
+    handler: Option<&str>,
+) -> Result {
+    let at = chrono::DateTime::parse_from_rfc3339(at)
+        .map_err(|_| invalid("Expected RFC3339 --at with time zone"))?
+        .timestamp_millis();
+    if at.rem_euclid(60_000) != 0 {
+        return Err(invalid("Use an exact minute for --at"));
+    }
+    let grants = {
+        let reg = app.db()?;
+        let token = auth::user(&reg, req)?;
+        let membership: String = reg.query_row(
+            "SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?",
+            params![actor, ting],
+            |r| r.get(0),
+        )?;
+        json!({"token":token,"membership":membership,"actions":["resource.read","resource.write","message.send"]})
+    };
+    let (job, s, revision) = app.workers.run(ting, |db| {
+        let (definition, resource, revision): (i64, String, i64) = db.query_row(
+            "SELECT seq,resource,revision FROM definitions WHERE end_seq IS NULL AND name=?",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut schedules = timers::Schedule::list(db, definition)?
+            .into_iter()
+            .filter(|s| handler.is_none_or(|h| h == s.handler));
+        let s = schedules
+            .next()
+            .ok_or_else(|| invalid("No matching scheduled handler"))?;
+        if schedules.next().is_some() {
+            return Err(invalid("Choose a scheduled handler with --handler"));
+        }
+        let job = Job {
+            id: id("test-", 16),
+            source: 0,
+            definition,
+            name: name.into(),
+            handler: s.handler.clone(),
+            resource,
+            grants,
+            actor: actor.into(),
+            attempt: 1,
+            epoch: engine(db)?.0,
+            root: 0,
+            depth: 1,
+            test: true,
+        };
+        Ok((job, s, revision))
+    })?;
+    let spec = cron::Cron::parse(&s.cron, &s.tz)?;
+    let matched = spec.next(at - 1)? == at;
+    let utc = cron::utc(at)?;
+    let local = spec.local(at)?;
+    let mut data = json!({"at_ms":at,"revision":revision,"input":{
+        "type":"automation.schedule","id":"preview","seq":0,"ting":ting,"reference":format!("{ting}.preview"),
+        "actor":"system","sender":"system","created_ms":at,"body":null,"tldr":null,"has_body":false,
+        "thread_id":null,"reply_to":null,"to":[],"targets":[],"matches":[],
+        "scheduled_at":utc,"scheduled_local":local,"scheduled_ms":at,"previous_at":null,"started_at":utc,
+        "first_at":utc,"missed_count":0,"cron":s.cron,"tz":s.tz,"missed":s.missed
+    }});
+    if !matched {
+        data["warnings"] = json!(["This time does not match the declared schedule."]);
+    }
+    let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut 0);
+    let mut v = json!({"name":name,"revision":revision,"handler":s.handler,
+        "at":utc,"local":local,"cron":s.cron,"tz":s.tz,"matches":matched,
+        "committed":false,"stdout":data["stdout"],"stderr":data["stderr"],"effects":data["effects"],"warnings":data["warnings"]});
+    if let Err(e) = outcome {
+        v["error"] = json!(e.2)
     }
     Ok(v)
 }
