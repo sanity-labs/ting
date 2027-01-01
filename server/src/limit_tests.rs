@@ -93,6 +93,7 @@ async fn start(limits: Limits) -> Harness {
         waits: api::Waits::with_limits(limits.waits),
         transfers: tree::Transfers::with_limits(limits.transfers),
         automations: Default::default(),
+        manual_scans: Arc::new(Semaphore::new(4)),
         shells: Arc::new(Semaphore::new(limits.shells)),
         dispatch: Arc::new(Semaphore::new(limits.dispatch)),
         shutdown: Default::default(),

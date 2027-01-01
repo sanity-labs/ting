@@ -783,6 +783,9 @@ impl Client {
         };
         let body = enriched.as_deref().or(body);
         let mut req = self.raw_on(agent, method, path, key).timeout(timeout);
+        if method == "POST" && path.ends_with("/exec") {
+            req = req.set("X-Ting-Exec-Timeout-Ms", &timeout.as_millis().to_string());
+        }
         if self.names {
             req = req.set("X-Ting-Names", "true");
         }

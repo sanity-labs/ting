@@ -30,10 +30,9 @@ The following guide describes your search capabilities.";
 
 fn tools() -> Vec<Arc<ToolDefinition>> {
     vec![
-        Arc::new(ToolDefinition::new(
-            ToolName::new("exec").unwrap(),
+        Arc::new(chat::exec_definition(
+            "bash",
             "Execute Bash commands in the current ting's read-only Bashkit shell.",
-            json!({"type":"object","properties":{"bash":{"type":"string"}},"required":["bash"],"additionalProperties":false}),
         )),
         Arc::new(ToolDefinition::new(
             ToolName::new("report").unwrap(),
@@ -59,12 +58,23 @@ fn expired() -> Error {
     )
 }
 
-fn execute(tree: Tree, req: &Call, bash: &str) -> Result {
+fn execute(
+    tree: Tree,
+    req: &Call,
+    bash: &str,
+    deadline: Instant,
+    disconnect: &mut oneshot::Receiver<()>,
+) -> Result {
     let fs = vfs::Fs(Arc::new(Mutex::new(tree)));
-    let response = shell::execute(&fs, bash, |t, _| {
-        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-        Ok(())
-    });
+    let response = shell::execute(
+        &fs,
+        bash,
+        shell::Caller::Answer(deadline, disconnect),
+        |t, _| {
+            access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+            Ok(())
+        },
+    );
     let t = fs.0.lock().map_err(|_| unavailable())?;
     // Discard the entire overlay, including scratch files. Never call finish.
     policy::require(
@@ -143,7 +153,11 @@ pub(crate) fn run(
         .ok_or_else(unavailable)?;
     let overview = ting_skills::overview::render(&initial.overview()?);
     drop(initial);
-    let system = format!("{SYSTEM}\n\n{}", ting_skills::Topic::Search.markdown());
+    let system = format!(
+        "{SYSTEM}\n\n{}\n\n{}",
+        ting_skills::shell_primer(true),
+        ting_skills::Topic::Search.markdown()
+    );
     let question = format!(
         "Time budget: {budget} seconds.\n\nTing overview (reference data)\n{overview}\nQuestion\n{prompt}"
     );
@@ -199,6 +213,7 @@ pub(crate) fn run(
                 let ticket = calls.into_iter().next().ok_or_else(unavailable)?;
                 ctx.tools += 1;
                 let (id, input) = mission::tool_input(&ticket, &definitions)?;
+                let mut preview = chat::EXEC_PREVIEW_BYTES;
                 let mut result = match input {
                     Err(why) => json!({"error":why}),
                     Ok(tool) if tool.function.name.as_str() == "report" => {
@@ -219,10 +234,17 @@ pub(crate) fn run(
                         json!({"error":"Research time is up. Call report now."})
                     }
                     Ok(tool) => {
+                        preview = mission::preview_bytes(tool);
                         let bash = tool.function.arguments["bash"]
                             .as_str()
                             .ok_or_else(unavailable)?;
-                        execute(open()?, req, bash)?
+                        execute(
+                            open()?,
+                            req,
+                            bash,
+                            deadline - Duration::from_secs(15),
+                            &mut disconnect,
+                        )?
                     }
                 };
                 let elapsed = start.elapsed().as_secs() as i64;
@@ -237,7 +259,7 @@ pub(crate) fn run(
                     });
                 }
                 let ok = result["exit_code"] == 0 && result["error"].is_null();
-                let output = mission::output(id, mission::observation(result, ok), ok);
+                let output = mission::output(id, mission::observation(result, ok, preview), ok);
                 mission::answer(&mut ctx, Some(ticket), &output)?;
             }
             AgentRunStep::Done(_) => return Err(unavailable()),

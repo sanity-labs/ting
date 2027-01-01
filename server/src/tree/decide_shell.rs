@@ -4,8 +4,15 @@ use super::*;
 use bashkit::{ExecResult, HostCallRequest};
 use decide::{Document, Files};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use tokio::time::{Instant, timeout_at};
+use std::cell::Cell;
 use vfs::Fs;
+
+#[derive(Default)]
+pub(super) struct Scores {
+    pub planned: Cell<usize>,
+    pub attempts: Cell<usize>,
+    pub received: Cell<usize>,
+}
 
 // Every inline, full-text-indexed file must fit the shell's byte limit.
 const _: () = assert!(decide::MAX_BYTES == FILE);
@@ -91,12 +98,15 @@ async fn ask(
     body: &str,
     instruction: &str,
     recheck: &impl Fn() -> Result<()>,
+    scores: &Scores,
 ) -> Result<f64> {
     let req = json!({"state":body,"questions":{"q1":{"type":"binary","instructions":instruction}}});
-    // Retry only this score within the shared shell deadline. Neither
+    // Retry only this score within the caller deadline. Neither
     // the pipeline nor successful answers in this group are repeated.
     let mut retries = 0;
     let value = loop {
+        recheck()?;
+        scores.attempts.set(scores.attempts.get() + 1);
         match automation::calls::decision::send(client, route, &req, retries).await {
             Ok(value) => break value,
             Err(failure) => {
@@ -106,8 +116,12 @@ async fn ask(
                 else {
                     return Err(invalid(failure.error.2));
                 };
+                if delay > automation::calls::decision::REQUEST_TIMEOUT {
+                    return Err(invalid(
+                        "Decision provider requested a long backoff. Try later or use local search.",
+                    ));
+                }
                 tokio::time::sleep(delay).await;
-                recheck()?;
                 retries += 1;
             }
         }
@@ -122,59 +136,60 @@ pub(super) async fn dispatch(
     command: decide::Command,
     call: &HostCallRequest,
     verify: &impl Fn(&Tree, bool) -> Result<()>,
-    deadline: Instant,
-    scores_left: &mut usize,
+    clock: &mut shell::Clock<'_>,
+    scores: &Scores,
 ) -> Result<ExecResult> {
     let role = command.role.clone();
-    let (plan, approved, routes) = {
+    let (plan, approved, routes, app) = {
         let mut t = fs.0.lock().map_err(|_| unavailable())?;
         let routes = match models::resolve(&t.app, &t.db, &t.ting, &role, &["binary"]) {
             Ok(routes) => routes,
             Err(e) => return Ok(ExecResult::err(format!("decide: {}\n", e.2), 1)),
         };
         let plan = plan(&mut t, command, call)?;
-        *scores_left = scores_left
-            .checked_sub(plan.requests().count())
-            .ok_or_else(|| {
-                invalid(format!(
-                    "More than {} scores in this exec. Split the scan across executions.",
-                    decide::MAX_CALLS
-                ))
-            })?;
+        let planned = scores.planned.get() + plan.requests().count();
+        if planned > decide::MAX_CALLS {
+            return Err(invalid(format!(
+                "More than {} scores in this exec ({planned} requested). Each -s or -q costs one score per file. Split the scan across exec calls, including loops.",
+                decide::MAX_CALLS
+            )));
+        }
+        scores.planned.set(planned);
         let approved = models::destinations(&t.db, std::iter::once(&role))?;
         t.begin_async_shell()?;
-        (plan, approved, routes)
+        (plan, approved, routes, t.app.clone())
     };
     let route = &routes[0];
     let client = automation::calls::decision::client()?;
-    let mut values = vec![];
     let tasks: Vec<_> = plan.requests().collect();
     let check = |first| {
         let t = fs.0.lock().map_err(|_| unavailable())?;
-        if Instant::now() >= deadline {
-            return Err(invalid("Decision deadline reached. Narrow the input."));
-        }
         verify(&t, first)?;
         policy::require(models::destinations(&t.db, std::iter::once(&role))? == approved)
     };
     let recheck = || check(false);
-    for group in tasks.chunks(4) {
-        check(values.is_empty())?;
-        let answers = timeout_at(
-            deadline,
-            stream::iter(
-                group
-                    .iter()
-                    .map(|&(body, q)| ask(&client, route, body, q, &recheck)),
-            )
-            .buffered(4)
-            .try_collect::<Vec<_>>(),
-        )
-        .await
-        .map_err(|_| {
-            invalid("Decision timed out. Provider outcome unknown. Narrow the input.")
-        })??;
-        values.extend(answers);
+    let mut values = vec![0.; tasks.len()];
+    if !tasks.is_empty() {
+        // Fill an open slot immediately. Only a complete ordered set is
+        // rendered, even when a slow score finishes after later requests.
+        let work = async {
+            check(true)?;
+            let client = &client;
+            let answers = stream::iter(tasks.into_iter().enumerate().map(
+                |(i, (body, q))| async move {
+                    let value = ask(client, route, body, q, &recheck, scores).await?;
+                    scores.received.set(scores.received.get() + 1);
+                    Ok::<_, Error>((i, value))
+                },
+            ))
+            .buffer_unordered(4);
+            tokio::pin!(answers);
+            while let Some((i, value)) = answers.try_next().await? {
+                values[i] = value;
+            }
+            Ok(())
+        };
+        clock.wait(&app, recheck, work).await?;
     }
     {
         let t = fs.0.lock().map_err(|_| unavailable())?;

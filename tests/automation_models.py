@@ -60,7 +60,7 @@ def answer_tool(n, name, **args):
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
                       context_length=None, prompt_tokens=None, tool_batches=None,
-                      compact_after_tokens=None, faults=None):
+                      compact_after_tokens=None, faults=None, summary=None, score_delay=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -89,7 +89,10 @@ class AutomationModels:
                     instruction = data["questions"]["q1"]["instructions"]
                     if instruction == "wait":
                         ready.set()
-                        resume.wait(timeout=6)
+                        if score_delay is None:
+                            resume.wait(timeout=6)
+                        else:
+                            time.sleep(score_delay)
                     if instruction == "too many tokens":
                         self.send_response(400)
                         self.end_headers()
@@ -128,7 +131,7 @@ class AutomationModels:
                     msg = {"role": "assistant", "content": "Completed article"}
                     reason = "stop"
                     if compact:
-                        msg["content"] = "Finished batch " + str(n)
+                        msg["content"] = summary or "Finished batch " + str(n)
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
@@ -277,6 +280,7 @@ END""")
         outputs = [json.loads(m["content"]) for m in last["messages"] if m["role"] == "tool"]
         self.assertIn("0.8", outputs[0]["stdout"])
         self.assertIn("current Acorn", outputs[1]["stdout"])
+        self.assertIn("/tmp was cleared", outputs[1]["scratch"])
         self.assertIn("Read-only", str(outputs[2]))
         for item in outputs[2:]:
             self.assertTrue(item.get("error") or item["exit_code"] != 0, item)
@@ -547,6 +551,24 @@ END""")
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(self.shell("echo allowed >/doc")["exit_code"], 0)
 
+    def test_decide_nested_tools(self):
+        self.model_fixture()
+        self.shell("echo current >/doc; echo old >/other")
+        result = self.shell("printf '/doc\\n/other\\n' | xargs -P 2 -n 1 decide --tsv -s 'This is current.'")
+        self.assertEqual(sorted(result["stdout"].splitlines()), ["0.1\t/other", "0.9\t/doc"])
+        for effect in [
+            "echo /new | xargs -n 1 -P 2 touch",
+            """awk 'BEGIN {print "bad" > "/other"}'""",
+        ]:
+            failure = self.shell(f"decide -s test /doc; {effect}; true", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+        self.assertEqual(self.shell("cat /other")["stdout"], "old\n")
+        self.assertNotEqual(self.shell("cat /new")["exit_code"], 0)
+        denied = self.shell("echo test | xargs ting send --to /doc --tldr", read_only=True)
+        self.assertIn("writable execution", denied["stderr"])
+        limited = self.shell("seq 1 2010 | xargs -P 4 -n 1 true", code=422)
+        self.assertIn("maximum command count", limited["message"])
+
     def test_decide_multiple_commands(self):
         requests, _, _ = self.model_fixture()
         self.shell("mkdir /docs; echo current >/docs/a; echo old >/docs/b")
@@ -568,6 +590,100 @@ cat /tmp/scores""")
         self.assertIn("64 scores", failure["message"])
         self.assertEqual(len(requests), 3)
 
+    def test_decide_custodian_slow_groups(self):
+        requests, _, resume = self.model_fixture(
+            scripts=["decide -g '/sample*' -s wait -s wait; echo last | decide -s after"], score_delay=2.6)
+        # Only delay scores, never the final chat turn. Two waves exceed 5s.
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("for i in 1 2 3; do echo current >/sample$i; done; echo notice >/notice")
+        self.assertEqual(self.terminal(timeout=20)["status"], "succeeded")
+        self.assertEqual(len([p for p, _ in requests if p == "/systemone"]), 8)
+        result = str(requests[-1][1]["messages"][-1])
+        self.assertIn("/sample3", result)
+        self.assertIn("after", result)
+        stats = json.loads(requests[-1][1]["messages"][-1]["content"])["decision"]
+        self.assertGreaterEqual(stats["wait_ms"], 5000)
+        self.assertLess(stats["active_ms"], 5000)
+        self.assertEqual([stats[k] for k in ("planned", "attempts", "received")], [7, 7, 7])
+
+    def test_decide_coverage_check(self):
+        self.model_fixture()
+        self.shell("mkdir /docs; for i in 1 2 3; do echo x >/docs/$i; done")
+        result = self.shell("""set -e -o pipefail
+find /docs -type f | sort > /tmp/expected
+head -2 /tmp/expected | decide --paths -s test --json > /tmp/result.json
+jq -r '.items[].path' /tmp/result.json | sort -u > /tmp/seen
+comm -23 /tmp/expected /tmp/seen""")
+        self.assertEqual(result["stdout"], "/docs/3\n")
+
+    def test_decide_rolling_window(self):
+        requests, ready, resume = self.model_fixture()
+        # Hold request one. The fifth must start before the first finishes.
+        cmd = "echo current | decide -s wait -s a -s b -s c -s 'This is current.'"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.shell, cmd)
+            try:
+                self.assertTrue(ready.wait(3))
+                until = time.monotonic() + 2
+                while len(requests) < 5 and time.monotonic() < until:
+                    time.sleep(0.02)
+                self.assertEqual(len(requests), 5)
+            finally:
+                resume.set()
+            result = pending.result()
+        self.assertEqual(result["stdout"].splitlines(), [
+            "0.200   wait", "0.200   a", "0.200   b", "0.200   c", "0.900   This is current."])
+
+    def test_decide_custodian_stop_during_wait(self):
+        requests, ready, resume = self.model_fixture(
+            scripts=["echo current | decide -s wait; echo late | decide -s after"])
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        try:
+            self.assertTrue(ready.wait(timeout=8))
+            self.automation("stop", because="Review")
+            self.assertEqual(self.terminal(timeout=3)["status"], "interrupted")
+        finally:
+            resume.set()
+        self.assertEqual(len(requests), 3)
+
+    def test_decide_manual_capacity_and_deadline(self):
+        requests, _, resume = self.model_fixture()
+        cmd = "echo current | decide -s wait"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = [pool.submit(self.shell, cmd) for _ in range(4)]
+            try:
+                start = time.monotonic()
+                while len(requests) < 4 and time.monotonic() - start < 3:
+                    time.sleep(0.02)
+                self.assertEqual(len(requests), 4)
+                self.assertIn("capacity", self.shell(cmd, code=422)["message"])
+                self.assertEqual(self.shell("echo alive")["stdout"], "alive\n")
+            finally:
+                resume.set()
+            for result in pending:
+                self.assertEqual(result.result()["exit_code"], 0)
+        resume.clear()
+        try:
+            value = self.http("POST", f"tings/{self.ting_id}/exec", {"script": cmd},
+                              identity="codex:a", code=422, **{"X-Ting-Exec-Timeout-Ms": "5500"})
+            self.assertIn("deadline", value["message"])
+        finally:
+            resume.set()
+        self.assertEqual(self.shell(cmd)["exit_code"], 0)
+
+    def test_answer_decide_respects_research_budget(self):
+        calls = [
+            [answer_tool(1, "exec", bash="echo current | decide -s wait")],
+            [answer_tool(2, "report", answer="Partial result")],
+        ]
+        requests, _, resume = self.model_fixture(batches=2, tool_batches=calls, score_delay=3)
+        resume.set()
+        result = self.call("answer", "--role", "review", "--time", "1s", "-p", "Check", actor="a")
+        self.assertEqual(result["answer"], "Partial result")
+        self.assertIn("deadline", str(requests[-1][1]["messages"][-1]))
+
     def test_decide_concurrent_edit(self):
         requests, ready, resume = self.model_fixture()
         self.shell("echo old >/article")
@@ -586,6 +702,20 @@ cat /tmp/scores""")
                 resume.set()
             result.result(timeout=6)
         self.assertEqual(len(requests), 2)
+
+    def test_mission_checked_edits(self):
+        requests, _, resume = self.model_fixture(scripts=["perl /article >/tmp/x; cat /tmp/x >/article"])
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo original >/article; echo notice >/notice")
+        self.assertEqual(self.terminal()["status"], "succeeded")
+        chat = [data for path, data in requests if path == "/chat/completions"]
+        self.assertIn("set -e -o pipefail", str(chat[0]["messages"][0]))
+        self.assertIn('{"script":"ls /"}', str(chat[0]["tools"]))
+        result = str(chat[-1]["messages"][-1])
+        self.assertIn("Previously nonempty file is now empty at /article", result)
+        self.assertIn("command not found", result)
+        self.assertEqual(self.shell("cat /article")["stdout"], "")
 
     def test_decide_custodian(self):
         scan = (
@@ -612,7 +742,10 @@ echo notice >/notice""")
             [p for p, _ in requests],
             ["/chat/completions"] + ["/systemone"] * 5 + ["/chat/completions"],
         )
-        self.assertIn(scan, str(requests[0][1]["messages"][0]["content"]))
+        system = requests[0][1]["messages"][0]["content"][0]["text"]
+        self.assertIn(scan, system)
+        self.assertIn("64 scores", system)
+        self.assertIn('{"script":"ls /"}', system)
         messages = requests[-1][1]["messages"]
         result = str(messages[-1]["content"])
         self.assertIn("0.100   0.900   /project/delivery/guide.md", result)
@@ -864,10 +997,65 @@ echo notice >/notice""")
         self.assertIn("401", run["details"]["error"])
         self.assertNotIn("private response", str(run))
 
+    def test_mission_preview_per_call(self):
+        calls = [
+            answer_tool(1, "exec", script="cat /evidence"),
+            answer_tool(2, "exec", script="cat /evidence /evidence", max_output_bytes=131072),
+            answer_tool(3, "exec", script="cat /evidence /evidence"),
+            answer_tool(4, "exec", script="echo draft >/tmp/new; cp /tmp/new /article"),
+        ]
+        requests, _, resume = self.model_fixture(
+            batches=len(calls), tool_batches=[[c] for c in calls], context_length=1_048_576)
+        evidence = "data" * 16384
+        self.call("cp", "-", ":/evidence", actor="a", data=evidence)
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        outputs = [json.loads(m["content"]) for m in requests[-1][1]["messages"]
+                   if m["role"] == "tool"]
+        self.assertEqual(outputs[0]["stdout"], evidence)
+        self.assertEqual(outputs[1]["stdout"], evidence * 2)
+        self.assertNotIn("truncated", outputs[1])
+        self.assertEqual(outputs[2]["truncated"]["stdout"], {
+            "shown_bytes": 65536, "total_bytes": 131072, "complete_lines": 0, "total_lines": 1})
+        self.assertIn("/tmp was cleared", outputs[3]["scratch"])
+        self.assertEqual(self.shell("cat /article")["stdout"], "draft\n")
+
+    def test_mission_invalid_preview_never_executes(self):
+        calls = [[answer_tool(i, "exec", script="echo bad >>/article", max_output_bytes=size)]
+                 for i, size in enumerate([0, 1_048_577, "big", 1.5])]
+        calls.append([answer_tool(4, "exec", script="echo corrected >>/article")])
+        requests, _, resume = self.model_fixture(batches=len(calls), tool_batches=calls)
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        results = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), 5)
+        for error in results[:-1]:
+            self.assertIn("max_output_bytes", error)
+        self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
+
+    def test_answer_preview_override(self):
+        calls = [[answer_tool(1, "exec", bash="cat /evidence", max_output_bytes=1_048_576)],
+                 [answer_tool(2, "report", answer="Checked")]]
+        requests, _, resume = self.model_fixture(
+            batches=len(calls), tool_batches=calls, context_length=1_048_576)
+        evidence = "data" * 20000
+        self.call("cp", "-", ":/evidence", actor="a", data=evidence)
+        resume.set()
+        self.call("answer", "--role", "review", "-p", "Check", actor="a")
+        self.assertIn("64 KiB", str(requests[0][1]["tools"]))
+        result = json.loads(requests[-1][1]["messages"][-1]["content"])
+        self.assertEqual(result["stdout"], evidence)
+
     def test_mission_stderr_survives_large_stdout(self):
         requests, _, resume = self.model_fixture(
             batches=2, scripts=[
-                "cat /evidence; echo diagnose >&2; echo bad >>/article; false",
+                "cat /evidence /evidence; echo diagnose >&2; echo bad >>/article; false",
                 "echo corrected >>/article"])
         self.shell("echo " + "data" * 10000 + " >/evidence")
         resume.set()
@@ -880,6 +1068,11 @@ echo notice >/notice""")
         self.assertTrue(observation["rolled_back"])
         self.assertIn("diagnose", observation["stderr"])
         self.assertIn("truncated", observation["stdout"])
+        self.assertIn("64 KiB", str(requests[1][1]["tools"]))
+        clip = observation["truncated"]["stdout"]
+        self.assertEqual(clip["total_bytes"], 80002)
+        self.assertEqual(clip["shown_bytes"], 65536 - len("diagnose\n"))
+        self.assertEqual((clip["complete_lines"], clip["total_lines"]), (1, 2))
         self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
 
     def test_mission_stop_prevents_replay(self):
@@ -901,7 +1094,7 @@ echo notice >/notice""")
 
     def test_mission_oversized_summary_keeps_history(self):
         requests, _, resume = self.model_fixture(
-            context_length=1_048_576, prompt_tokens=[410_000, 100])
+            context_length=1_048_576, prompt_tokens=[410_000, 100], summary="verbose " * 1024)
         resume.set()
         self.call("automation", "enable", "edit", actor="a")
         self.shell("echo notice >/notice")

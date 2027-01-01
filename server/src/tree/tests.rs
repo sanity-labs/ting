@@ -34,6 +34,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
+        manual_scans: Arc::new(Semaphore::new(4)),
         shells: Arc::new(Semaphore::new(8)),
         dispatch: Arc::new(Semaphore::new(4)),
         shutdown: Default::default(),

@@ -5,12 +5,14 @@ use bashkit::{
     LimitExceeded, ShellFeatures,
 };
 mod command;
+mod help;
 mod host;
-pub(super) use host::AsyncShell;
+pub(super) use host::{AsyncShell, Caller, Clock};
 use ting_skills::command::{Builtin as Command, Inside, Shared};
 use ting_skills::resources::Format;
 use vfs::Fs;
 
+pub(super) const MAX_STDOUT: usize = 1024 * 1024;
 pub(super) const COMMAND_DIR: &str = "/.config/scripts/bin";
 
 #[async_trait::async_trait]
@@ -68,6 +70,10 @@ impl Builtin for PythonHint {
     }
 }
 
+fn blocked(name: &str) -> bool {
+    matches!(name, "bash" | "sh" | "exec" | "source" | ".")
+}
+
 fn allowed(name: &str) -> bool {
     matches!(
         name,
@@ -81,6 +87,23 @@ fn allowed(name: &str) -> bool {
             | "rg"
             | "grep"
             | "sed"
+            | "awk"
+            | "seq"
+            | "expr"
+            | "date"
+            | "fold"
+            | "rev"
+            | "nl"
+            | "od"
+            | "base64"
+            | "tac"
+            | "paste"
+            | "join"
+            | "column"
+            | "comm"
+            | "cmp"
+            | "which"
+            | "xargs"
             | "jq"
             | "sort"
             | "uniq"
@@ -125,11 +148,14 @@ fn allowed(name: &str) -> bool {
             | "python3"
     )
 }
+#[cfg(test)]
 pub(super) fn interpreter(fs: &Fs) -> Bash {
     build(fs, monty::manual(fs.clone()))
 }
 pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
-    let timeout = Duration::from_secs(5);
+    with_timeout(fs, command, host::ACTIVE)
+}
+fn with_timeout(fs: &Fs, command: Box<dyn Builtin>, timeout: Duration) -> Bash {
     let memory = 32 * 1024 * 1024;
     let limits = ExecutionLimits::new()
         .timeout(timeout)
@@ -137,9 +163,10 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         .max_total_loop_iterations(10000)
         .max_aggregate_input_bytes(READ_BUDGET as u64)
         .max_live_intermediate_bytes(memory as u64)
-        .max_stdout_bytes(1024 * 1024)
+        .max_stdout_bytes(MAX_STDOUT)
         .max_stderr_bytes(128 * 1024);
-    Bash::builder()
+    let help = help::Help::default();
+    let bash = Bash::builder()
         .fs(Arc::new(fs.clone()))
         .cwd("/")
         .rootfs(false)
@@ -154,18 +181,20 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         // Bashkit couples PATH lookup to these interpreter-only commands.
         // They bypass builtin_filter, so keep the previous restrictions here.
         .before_tool(Box::new(|event| match event.name.as_str() {
-            "bash" | "sh" | "exec" | "source" | "." => HookAction::Cancel(event.name),
+            name if blocked(name) => HookAction::Cancel(event.name),
             _ => HookAction::Continue(event),
         }))
         .builtin_filter(allowed)
         // Opt in at build time without registering Bashkit's python aliases.
         .env("BASHKIT_ALLOW_INPROCESS_PYTHON", "1")
+        .builtin("help", Box::new(help.clone()))
         .builtin("monty", command)
         .builtin("python", Box::new(PythonHint))
         .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))
         .host_call_builtin("decide")
-        .build()
+        .build();
+    help.install(bash)
 }
 
 pub(super) fn execution_error(e: bashkit::Error) -> Error {
@@ -185,9 +214,15 @@ pub(super) fn execution_error(e: bashkit::Error) -> Error {
 }
 
 // The caller owns publication and any associated receipt.
-pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Result<()>) -> Result {
+pub(super) fn execute(
+    fs: &Fs,
+    script: &str,
+    caller: Caller<'_>,
+    verify: impl Fn(&Tree, bool) -> Result<()>,
+) -> Result {
     check_text(script, 128 * 1024, "Script")?;
-    let r = host::run(fs, script, verify)?;
+    let agent = !matches!(caller, Caller::Manual(_));
+    let r = host::run(fs, script, caller, verify)?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",
@@ -203,7 +238,17 @@ pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Res
     for warning in tree.warnings.borrow().iter() {
         stderr.push_str(&format!("Warning: {warning}\n"));
     }
-    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    let mut out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    if agent
+        && tree
+            .staged
+            .iter()
+            .any(|(path, node)| below(path, "/tmp") && node.is_some())
+    {
+        out["scratch"] = json!(
+            "/tmp was cleared when this call ended. Create and use temporary files in the same exec."
+        );
+    }
     Ok(out)
 }
 
@@ -213,10 +258,15 @@ pub(super) fn run(mut tree: Tree, req: &Call) -> Result {
         .as_str()
         .ok_or_else(|| invalid("Expected script"))?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut out = execute(&fs, script, |t, _| {
-        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-        Ok(())
-    })?;
+    let mut out = execute(
+        &fs,
+        script,
+        Caller::Manual(req.exec_wait.clone()),
+        |t, _| {
+            access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+            Ok(())
+        },
+    )?;
     let mut tree = fs.0.lock().map_err(|_| unavailable())?;
     if out["exit_code"] != 0 {
         // Failed scripts still return their output and bypass finish().

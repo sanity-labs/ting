@@ -185,7 +185,15 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
                     .ok_or_else(unavailable)?,
             )?;
             let script = args["script"].as_str().ok_or_else(unavailable)?;
-            return tool(app, ting, job, state, None, call["id"].clone(), Ok(script));
+            return tool(
+                app,
+                ting,
+                job,
+                state,
+                None,
+                call["id"].clone(),
+                Ok((script, chat::EXEC_PREVIEW_BYTES)),
+            );
         }
         ctx.agent = Some(resume(chat::legacy_history(&ctx.messages)?)?);
         ctx.messages.clear();
@@ -196,9 +204,12 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
             let call = calls.first().ok_or_else(unavailable)?;
             let (id, input) = tool_input(call, &[Arc::new(chat::exec())])?;
             let script = match input {
-                Ok(tool) => Ok(tool.function.arguments["script"]
-                    .as_str()
-                    .ok_or_else(unavailable)?),
+                Ok(tool) => Ok((
+                    tool.function.arguments["script"]
+                        .as_str()
+                        .ok_or_else(unavailable)?,
+                    preview_bytes(tool),
+                )),
                 Err(why) => Err(why),
             };
             return tool(app, ting, job, state, Some(call.clone()), id, script);
@@ -312,21 +323,49 @@ pub(super) fn answer(
     agent.answer(answer).map_err(agent_error)
 }
 
+// Rig validates the bounded integer before dispatch, including whole JSON
+// numbers such as 65536.0. The limit belongs only to the current ticket.
+pub(super) fn preview_bytes(tool: &ToolCall) -> usize {
+    tool.function
+        .arguments
+        .get("max_output_bytes")
+        .and_then(Value::as_f64)
+        .map_or(chat::EXEC_PREVIEW_BYTES, |v| v as usize)
+}
+
 // Bound individual streams before serializing. A noisy stdout must not hide
 // stderr, the exit status or the reason a successful command rolled back.
-pub(super) fn observation(mut result: Value, ok: bool) -> String {
+pub(super) fn observation(mut result: Value, ok: bool, mut budget: usize) -> String {
     if !ok {
         result["rolled_back"] = json!(true);
     }
-    let mut budget = 32768;
-    for key in ["error", "stderr", "stdout"] {
+    let streams = ["error", "stderr", "stdout"];
+    for (i, key) in streams.iter().copied().enumerate() {
+        // Reserve up to half for later streams, but show any result that fits.
+        let remaining: usize = streams[i + 1..]
+            .iter()
+            .filter_map(|k| result[*k].as_str())
+            .map(str::len)
+            .sum();
+        let limit = budget - remaining.min(budget / 2);
         if let Some(Value::String(text)) = result.get_mut(key) {
-            let limit = if key == "stdout" { budget } else { budget / 2 };
             if text.len() > limit {
+                // These are output lines, not source line numbers. A pipeline
+                // may combine several files or end in the middle of a line.
+                let total_bytes = text.len();
+                let total_lines = text.lines().count();
                 text.truncate(text.floor_char_boundary(limit));
-                text.push_str("\n[truncated, request smaller portions]");
+                let shown_bytes = text.len();
+                let complete_lines = text.matches('\n').count();
+                text.push_str("\n[truncated]");
+                budget -= shown_bytes;
+                result["truncated"][key] = json!({
+                    "shown_bytes": shown_bytes, "total_bytes": total_bytes,
+                    "complete_lines": complete_lines, "total_lines": total_lines,
+                });
+            } else {
+                budget -= text.len();
             }
-            budget = budget.saturating_sub(text.len());
         }
     }
     result.to_string()
@@ -339,7 +378,7 @@ fn tool(
     mut state: CallState,
     ticket: Option<PendingToolCall>,
     id: Value,
-    script: std::result::Result<&str, String>,
+    script: std::result::Result<(&str, usize), String>,
 ) -> Result<()> {
     state.context.tools += 1;
     // A read-only decide pipeline may have been interrupted inside exec.
@@ -349,7 +388,7 @@ fn tool(
     } else {
         script
     };
-    let script = match script {
+    let (script, preview) = match script {
         Err(why) => {
             return save_observation(
                 app,
@@ -369,7 +408,7 @@ fn tool(
     let tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let response = shell::execute(&fs, script, |t, first| {
+    let response = shell::execute(&fs, script, shell::Caller::Custodian, |t, first| {
         job.check(&t.db)?;
         job.authorize(&*app.db()?, ting)?;
         if first {
@@ -394,6 +433,9 @@ fn tool(
         }
         Err(e) => return Err(e),
     };
+    if let Some(block) = &t.async_shell {
+        result["decision"] = block.metrics.clone();
+    }
     let stale = t.staged.keys().find(|&p| {
         !virtual_path(p)
             && state
@@ -425,7 +467,37 @@ fn tool(
             state.context.reads.remove(p);
         }
     }
-    let msg = output(id.clone(), observation(result.clone(), ok), ok);
+    // Only the successful atomic boundary can publish this observation.
+    // Keep the original result for the rollback path below.
+    let mut observed = result.clone();
+    if ok {
+        let paths = t.staged.iter().filter(|(p, _)| !virtual_path(p));
+        let count = paths.clone().count();
+        if count > 0 || !t.actions.is_empty() {
+            let mut effects = json!({"paths":count,"actions":t.actions.len()});
+            if observed["stderr"].as_str().is_some_and(|s| !s.is_empty()) {
+                effects["warning"] =
+                    json!("Committed with diagnostics. Inspect stderr and verify saved content.");
+            }
+            for (path, node) in paths {
+                if node
+                    .as_ref()
+                    .and_then(|n| n.file.as_ref())
+                    .is_some_and(|f| f.size == 0)
+                    && t.original(path)?
+                        .and_then(|n| n.file)
+                        .is_some_and(|f| f.size > 0)
+                {
+                    effects["warning"] = json!(format!(
+                        "Previously nonempty file is now empty at {path}. Check stderr and verify immediately."
+                    ));
+                    break;
+                }
+            }
+            observed["committed"] = effects;
+        }
+    }
+    let msg = output(id.clone(), observation(observed, ok, preview), ok);
     let boundary = Boundary::Tool {
         call: state.call,
         turn: state.turn,
@@ -450,7 +522,7 @@ fn tool(
                     return Err(unavailable());
                 };
                 result["error"] = json!(format!("Edit rejected ({}): {}", e.1, e.2));
-                let msg = output(id, observation(result, false), false);
+                let msg = output(id, observation(result, false, preview), false);
                 context.reads = prior;
                 return save_observation(
                     app,
@@ -481,4 +553,36 @@ fn save_observation(app: &App, ting: &str, job: &Job, boundary: Boundary) -> Res
         tx.commit()?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_preview_counts_complete_lines_and_preserves_utf8() {
+        let limit = chat::EXEC_PREVIEW_BYTES;
+        let exact = json!({"stdout":"a".repeat(limit)});
+        let read = |value| serde_json::from_str::<Value>(&observation(value, true, limit)).unwrap();
+        assert_eq!(read(exact.clone()), exact);
+
+        let diagnostic = json!({"stderr":"e".repeat(limit - 1), "stdout":"x"});
+        assert_eq!(read(diagnostic.clone()), diagnostic);
+
+        let prefix = format!("one\ntwo\n{}", "x".repeat(limit - 9));
+        let result = read(json!({"stdout":format!("{prefix}🪟\nlast")}));
+        assert_eq!(
+            result["truncated"]["stdout"],
+            json!({
+                "complete_lines":2, "total_lines":4, "shown_bytes":limit-1, "total_bytes":limit+8,
+            })
+        );
+        assert!(result["stdout"].as_str().unwrap().starts_with(&prefix));
+
+        let both = read(json!({"stderr":"e".repeat(limit), "stdout":"out\n".repeat(limit)}));
+        for stream in ["stderr", "stdout"] {
+            assert!(both["truncated"][stream]["shown_bytes"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(both["truncated"]["stdout"]["total_lines"], limit);
+    }
 }

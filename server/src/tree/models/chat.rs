@@ -124,11 +124,32 @@ pub(crate) fn legacy_history(history: &[Value]) -> Result<Vec<Message>> {
     Ok(messages)
 }
 
-pub(crate) fn exec() -> ToolDefinition {
+pub(crate) const EXEC_PREVIEW_BYTES: usize = 64 * 1024;
+
+pub(crate) fn exec_definition(key: &str, description: &str) -> ToolDefinition {
     ToolDefinition::new(
         tool_name(),
-        "Run a script in Ting's virtual Bashkit shell. Each call gets a fresh view. Persistent effects of a successful command commit together. No host files or network. Run ting --help for available commands.",
-        json!({"type":"object","properties":{"script":{"type":"string"}},"additionalProperties":false,"required":["script"]}),
+        format!(
+            "{description} Output previews share {} KiB per call. Set max_output_bytes for larger reads. If truncated, narrow the read or request more. Never repeat writes to recover output. Leave room for the next turn.",
+            EXEC_PREVIEW_BYTES / 1024
+        ),
+        json!({
+            "type":"object", "additionalProperties":false, "required":[key],
+            "properties":{
+                (key):{"type":"string"},
+                "max_output_bytes":{
+                    "type":"integer", "minimum":1, "maximum":shell::MAX_STDOUT,
+                    "description":"Optional preview size for this call only. Diagnostics take priority."
+                }
+            }
+        }),
+    )
+}
+
+pub(crate) fn exec() -> ToolDefinition {
+    exec_definition(
+        "script",
+        r#"Run a script in Ting's virtual Bashkit shell, e.g. {"script":"ls /"}. Successful effects commit together. No host files or direct network access."#,
     )
 }
 

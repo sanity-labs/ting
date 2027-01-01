@@ -45,6 +45,7 @@ topics! {
     Start => "start",
     Services => "services",
     Resources => "resources",
+    Shell => "shell",
     Search => "search",
     Monty => "monty",
     MontyRead => "monty-read",
@@ -78,12 +79,28 @@ topics! {
 #[derive(Clone, Copy)]
 pub enum Audience {
     Client,
+    Shell,
     Server,
+}
+
+/// The first two paragraphs cover discovery and editing respectively.
+pub fn shell_primer(read_only: bool) -> &'static str {
+    let guide = Topic::Shell
+        .markdown()
+        .split_once("\n## ")
+        .expect("shell primer")
+        .0;
+    if read_only {
+        guide.split("\n\n").nth(1).expect("shell introduction")
+    } else {
+        guide
+    }
 }
 
 impl Audience {
     pub fn intro(self) -> &'static str {
         match self {
+            Self::Shell => shell_primer(false),
             Self::Client => include_str!("../root/ting.md"),
             Self::Server => include_str!("../root/tingd.md"),
         }
@@ -94,6 +111,7 @@ impl Audience {
         match self {
             Self::Client => &[
                 Start,
+                Shell,
                 Resources,
                 Search,
                 Monty,
@@ -123,6 +141,10 @@ impl Audience {
                 Live,
                 Tui,
             ],
+            Self::Shell => &[
+                Shell, Search, Resources, Monty, Decisions, Structure, History, Workflow, Send,
+                Messages, Feed, Services, Models, Automation, Custodians,
+            ],
             Self::Server => &[
                 Admin,
                 Providers,
@@ -143,7 +165,7 @@ impl Audience {
             return command;
         };
         match self.topics().iter().position(|&item| item == topic) {
-            Some(order) => command.display_order(order),
+            Some(order) => command.hide(false).display_order(order),
             None => command.hide(true),
         }
     }

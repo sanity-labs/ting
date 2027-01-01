@@ -111,6 +111,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),
+        manual_scans: Arc::new(Semaphore::new(4)),
         shells: Arc::new(Semaphore::new(8)),
         dispatch: Arc::new(Semaphore::new(1)),
         shutdown: Default::default(),

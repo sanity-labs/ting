@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 pub const MAX_BYTES: usize = 64 * 1024;
-const MAX_FILES: usize = 32;
+pub const MAX_FILES: usize = 32;
 pub const MAX_CALLS: usize = 64;
 
 pub const DEFAULT_ROLE: &str = "decision";
@@ -36,7 +36,8 @@ Examples
 
 Limits
   The configured model receives the selected text and instructions. Multiple
-  decide commands share five seconds and 64 scores per read-only execution.
+  decide commands share 64 scores per read-only execution. Provider waits
+  pause the five-second shell clock. Caller deadlines still apply.
   Each command accepts up to 16 globs, 32 UTF-8 documents of 64 KiB each
   and 8 scores per document. Each score is a separate model request.
   A model's token limit may be lower. Documents are never clipped."#;
