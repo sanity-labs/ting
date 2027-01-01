@@ -60,6 +60,36 @@ struct Model {
     capabilities: Set<String>,
     context_length: Option<u64>,
     max_output_tokens: Option<u64>,
+    // Omission must preserve existing route fingerprints and approvals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compact_after_tokens: Option<u64>,
+}
+
+pub(crate) const DEFAULT_CONTEXT_LENGTH: u64 = 32_000;
+
+// Return the usable threshold, independent of cumulative usage. The host
+// may request earlier compaction but cannot spend the model's reply budget.
+pub(crate) fn compact_after_tokens(
+    window: u64,
+    output: Option<u64>,
+    requested: Option<u64>,
+) -> u64 {
+    let reserve = rig_memory::CompactionSettings::default()
+        .reserve_tokens
+        .min(window / 4)
+        .max(output.filter(|&n| n < window).unwrap_or(0));
+    let default = if window >= 1_000_000 { 400_000 } else { window };
+    requested.unwrap_or(default).min(window - reserve)
+}
+
+impl Model {
+    fn compact_after_tokens(&self) -> u64 {
+        compact_after_tokens(
+            self.context_length.unwrap_or(DEFAULT_CONTEXT_LENGTH),
+            self.max_output_tokens,
+            self.compact_after_tokens,
+        )
+    }
 }
 
 struct Provider {
@@ -162,7 +192,9 @@ impl Config {
                 "Unsupported capability for this protocol"
             );
             ensure!(
-                m.context_length != Some(0) && m.max_output_tokens != Some(0),
+                m.context_length != Some(0)
+                    && m.max_output_tokens != Some(0)
+                    && m.compact_after_tokens != Some(0),
                 "Expected positive token limits"
             );
         }
@@ -333,6 +365,7 @@ pub(crate) struct Route {
     pub key: Option<String>,
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    pub compact_after_tokens: u64,
     pub fingerprint: String,
 }
 fn route_id(c: &Candidate, p: &Provider, m: &Model) -> String {
@@ -391,6 +424,7 @@ pub(crate) fn resolve(
                 key: p.key.clone(),
                 context_length: m.context_length,
                 max_output_tokens: m.max_output_tokens,
+                compact_after_tokens: m.compact_after_tokens(),
                 fingerprint: route_id(c, p, m),
             });
         }

@@ -346,6 +346,7 @@ tings = ["t-12345"]
 protocol = "openai-chat"
 capabilities = ["tools"]
 context_length = 1048576
+compact_after_tokens = 400000
 
 [providers.gateway.models.djev]
 protocol = "systemone"
@@ -368,9 +369,15 @@ tingd --data-dir ./data --models-file /etc/ting/providers.toml
 - **Omitting `tings` exposes the provider to every ting on this daemon.** Use stable IDs to restrict it. An empty list disables access.
 - Choose `credential_env` or explicit `anonymous = true`. Only loopback permits plain HTTP. Never put credentials in a ting.
 - Set `list_models = false` for a static catalogue. Set `expose_discovered = true` to list undeclared IDs after refresh. Only explicitly configured models can be used.
-- Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. Optional model fields `context_length` and `max_output_tokens` take positive token counts.
+- Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. The optional `context_length`, `compact_after_tokens` and `max_output_tokens` fields take positive token counts.
 
-Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Rig checks the estimated request size against the last measured turn plus new tool results, using the larger value. It normally reserves 16,384 tokens for the reply. On small windows Ting reduces that reserve to a quarter of the window. A larger configured `max_output_tokens` increases the reserve when it fits.
+Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Set `compact_after_tokens` independently for each tool model. If omitted, models with windows of at least 1,000,000 tokens compact above 400,000 current tokens. Smaller models use the full window minus reply space. Set it to 1,000,000 on the example model to use nearly the entire window.
+
+The window minus reply space caps any explicit threshold. Rig normally reserves 16,384 tokens, reduced to a quarter of the window on small models. A larger `max_output_tokens` increases the reserve when it fits. For example, a 128,000-token model with the default reserve compacts above 111,616 tokens. Check the effective threshold with `ting models show PROVIDER MODEL`.
+
+Enabling an automation saves a checksum of each referenced role and its ordered routes, including the provider URL and declared model settings. Changing those settings, including adding or changing `compact_after_tokens`, requires a new review and re-enabling the affected automation. Rotating a credential alone leaves the checksum unchanged.
+
+Rig compares the estimated next request with the last measured turn plus new tool results and uses the larger value. Cached tokens count toward the window. Cumulative usage across turns does not trigger compaction.
 
 Rig summarizes older turns separately, preserving the approved instructions, mission and roughly 20,000 recent tokens when space allows. It keeps tool calls with their results and rolls prior summaries forward. Compaction changes the working context only. Tool receipts and committed edits survive.
 

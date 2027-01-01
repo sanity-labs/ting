@@ -10,6 +10,8 @@ ting models --provider gateway --refresh
 ting models show gateway deepseek-4.1-flash
 ```
 
+`show` includes the effective compaction threshold for declared tool models. It applies to current context, including cached tokens.
+
 Only `--refresh` contacts the provider for listings. It needs a regular token. Failed refreshes mark cached data stale. Page with `--limit` and `--cursor`. A discovered ID needs host declaration. Configured means credentials are present or anonymous access is enabled. Neither proves inference works.
 
 Save this as `/.config/models.toml` in the ting. Use exact visible provider and model IDs. Keep secrets on the host.

@@ -1,6 +1,6 @@
 # Configure model providers in tingd
 
-Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample IDs and set `context_length` to the served window (default 32,000 tokens). Rig compacts older turns near the limit, reserving up to 16,384 tokens by default. Set `max_output_tokens` for a specific reply budget.
+Keep this host TOML outside tings. Set the named variables in the daemon's environment. Use the gateway's HTTPS API root including its version. Replace the sample IDs and set `context_length` to the served window (default 32,000 tokens). For windows of 1M tokens or more, compaction defaults to 400,000 current tokens. Smaller models use the full window minus reply space. Override with `compact_after_tokens` per tool model. `max_output_tokens` sets a reply budget. Check the effective threshold with `ting models show PROVIDER MODEL`.
 
 ```toml
 version = 1
@@ -14,6 +14,7 @@ tings = ["t-12345"]
 protocol = "openai-chat"
 capabilities = ["tools"]
 context_length = 1048576
+compact_after_tokens = 400000
 
 [providers.gateway.models.djev]
 protocol = "systemone"

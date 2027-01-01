@@ -50,7 +50,8 @@ def tool_request(index):
 
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
-                      context_length=None, prompt_tokens=None, tool_batches=None):
+                      context_length=None, prompt_tokens=None, tool_batches=None,
+                      compact_after_tokens=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -164,6 +165,7 @@ capabilities=["binary","box","image"]
 protocol="openai-chat"
 capabilities=["tools"]
 {f"context_length={context_length}" if context_length is not None else ""}
+{f"compact_after_tokens={compact_after_tokens}" if compact_after_tokens is not None else ""}
 """)
         self.env["TING_MODELS_FILE"] = str(path)
         self.restart_automation()
@@ -322,11 +324,29 @@ END""")
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
         self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
 
+    def test_mission_default_compaction(self):
+        # Cumulative input exceeds 400k on turn two. Only the current
+        # context crosses the threshold on turn three.
+        requests, _, resume = self.model_fixture(
+            batches=3, context_length=1_048_576,
+            prompt_tokens=[250_000, 300_000, 410_000, 411_000]
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        calls = [data for path, data in requests if path == "/chat/completions"]
+        self.assertEqual([bool(data.get("tools")) for data in calls],
+                         [True, True, True, False, True])
+        self.assertIn("Finished batch 3", str(calls[-1]["messages"]))
+
     def test_mission_full_context(self):
         # 950,000 input tokens still fit. A second turn crosses
         # the threshold. The summary request itself must not trigger another.
         requests, _, resume = self.model_fixture(
-            batches=2, context_length=1_048_576, prompt_tokens=[950_000, 1_040_000, 1_041_000]
+            batches=2, context_length=1_048_576, compact_after_tokens=1_000_000,
+            prompt_tokens=[950_000, 1_010_000, 1_011_000]
         )
         resume.set()
         self.call("automation", "enable", "edit", actor="a")
@@ -463,6 +483,18 @@ END""")
             + "\nEND"
         )
         self.assertFalse(self.automation("show", name="edit")["enabled"])
+        self.assertEqual(requests, [])
+
+    def test_mission_compaction_setting_review(self):
+        requests, _, _ = self.model_fixture(context_length=1_048_576)
+        self.call("automation", "enable", "edit", actor="a")
+        review = self.automation("show", name="edit")["review_id"]
+        path = Path(self.tmp) / "providers.toml"
+        path.write_text(path.read_text() + "\ncompact_after_tokens=850000\n")
+        self.restart_automation()
+        changed = self.automation("show", name="edit")
+        self.assertNotEqual(changed["review_id"], review)
+        self.assertFalse(changed["enabled"])
         self.assertEqual(requests, [])
 
     def test_mission_denied_write(self):

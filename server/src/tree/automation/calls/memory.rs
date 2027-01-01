@@ -16,7 +16,9 @@ pub(super) struct Plan {
 }
 
 fn window(route: &Route) -> u64 {
-    route.context_length.unwrap_or(32_000)
+    route
+        .context_length
+        .unwrap_or(models::DEFAULT_CONTEXT_LENGTH)
 }
 
 pub(super) fn plan(ctx: &Context, route: &Route, req: &CompletionRequest) -> Result<Option<Plan>> {
@@ -27,13 +29,12 @@ pub(super) fn plan(ctx: &Context, route: &Route, req: &CompletionRequest) -> Res
         return Ok(None);
     }
     let window = window(route);
-    let mut settings = CompactionSettings::default();
-    // Scale Rig's defaults down on small windows. Leave room for a configured
-    // reply and for fresh turns after keeping the recent tool exchanges.
-    settings.reserve_tokens = settings
-        .reserve_tokens
-        .min(window / 4)
-        .max(route.max_output_tokens.filter(|&n| n < window).unwrap_or(0));
+    // Rig expresses its threshold as the number of tokens to keep free.
+    // Preserve the full served window for building the summary request.
+    let settings = CompactionSettings {
+        reserve_tokens: window.saturating_sub(route.compact_after_tokens),
+        ..Default::default()
+    };
     let used = memory::request_estimate(req).max(ctx.last_turn_tokens.map_or(0, |measured| {
         measured.saturating_add(
             tail.last()
@@ -160,6 +161,11 @@ mod tests {
             key: None,
             context_length: window,
             max_output_tokens: None,
+            compact_after_tokens: models::compact_after_tokens(
+                window.unwrap_or(models::DEFAULT_CONTEXT_LENGTH),
+                None,
+                None,
+            ),
             fingerprint: String::new(),
         }
     }
@@ -202,6 +208,21 @@ mod tests {
     }
 
     #[test]
+    fn configured_threshold_respects_window_and_reply_reserve() {
+        use models::compact_after_tokens as threshold;
+        assert_eq!(threshold(1_048_576, None, None), 400_000);
+        assert_eq!(threshold(1_000_000, None, None), 400_000);
+        assert_eq!(threshold(524_288, None, None), 507_904);
+        assert_eq!(threshold(524_288, None, Some(450_000)), 450_000);
+        assert_eq!(threshold(1_048_576, None, Some(900_000)), 900_000);
+        assert_eq!(threshold(1_048_576, None, Some(1_048_576)), 1_032_192);
+        assert_eq!(threshold(128_000, None, None), 111_616);
+        assert_eq!(threshold(128_000, Some(32_000), Some(200_000)), 96_000);
+        assert_eq!(threshold(32_000, None, None), 24_000);
+        assert_eq!(threshold(32_000, None, Some(10_000)), 10_000);
+    }
+
+    #[test]
     fn oversized_last_batch_leaves_no_unusable_suffix() {
         let req = CompletionRequest::new(Message::user("x".repeat(120_000))).messages([
             Message::system("instructions"),
@@ -221,7 +242,7 @@ mod tests {
     fn measured_turn_survives_restart_and_counts_only_new_tool_results() {
         let mut ctx = Context::default();
         ctx.usage.insert("input_tokens".into(), 3_000_000);
-        ctx.last_turn_tokens = Some(1_032_000);
+        ctx.last_turn_tokens = Some(399_900);
         let restored: Context = serde_json::from_slice(&serde_json::to_vec(&ctx).unwrap()).unwrap();
         let r = route(Some(1_048_576));
         assert!(plan(&restored, &r, &request(32)).unwrap().is_none());

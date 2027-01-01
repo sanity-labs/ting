@@ -137,6 +137,9 @@ pub fn run(c: &Client, options: Options, json: bool) -> Result<()> {
         }
         Some(Show { .. }) => {
             model_line(&v);
+            if let Some(n) = v["compact_after_tokens"].as_u64() {
+                println!("Compaction  after {n} context tokens");
+            }
             println!(
                 "Source  {}  {}  {}",
                 safe(&v["source"]),
