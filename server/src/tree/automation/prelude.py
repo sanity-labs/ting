@@ -12,7 +12,25 @@ def schedule(cron, tz="UTC", missed="latest", because=None):
 def resource(path):
     return _ting_resource(str(path))
 
+class _RecordPage:
+    def __init__(self, rows, offset=0, limit=128):
+        if not isinstance(limit, int) or limit < 1 or limit > 8192:
+            raise ValueError("Page size must be between 1 and 8192")
+        self.limit = limit
+        self.rows = rows
+        self.items = rows[offset:offset + limit]
+        self.offset = offset + len(self.items)
+        self.complete = self.offset == len(rows)
+
+    def next(self):
+        if self.complete:
+            raise ValueError("No further items")
+        return _RecordPage(self.rows, self.offset, self.limit)
+
 class Actors:
+    def list(self, *, limit=128):
+        return _RecordPage(_ting_actors(), limit=limit)
+
     def get(self, ref="me"):
         return _ting_actor(ref)
 
@@ -24,21 +42,12 @@ class Messages:
 
 message = Messages()
 
-class _WorkflowPage:
-    def __init__(self, rows, offset):
-        self.rows = rows
-        self.items = rows[offset:offset + 128]
-        self.offset = offset + len(self.items)
-        self.complete = self.offset == len(rows)
-
-    def next(self):
-        if self.complete:
-            raise ValueError("No further workflows")
-        return _WorkflowPage(self.rows, self.offset)
-
 class Workflows:
-    def list(self, pattern="/**", *, state=None, assignee=None):
-        return _WorkflowPage(_ting_workflows(pattern, state, assignee), 0)
+    def list(self, pattern="/**", *, state=None, assignee=None, limit=128):
+        return _RecordPage(_ting_workflows(pattern, state, assignee), limit=limit)
+
+    def update(self, id, *, state=None, assignee=None, description=None):
+        return _ting_workflow_update(str(id), state, assignee, description)
 
     def ensure_task(self, project, key, description):
         return _ting_task(project.id, key, description)

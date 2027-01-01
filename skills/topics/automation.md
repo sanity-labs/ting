@@ -169,3 +169,13 @@ resource. A staged workflow change uses step time and has no sequence yet.
 its ID. A repeated key returns `None`. Keys are scoped to this ting and
 sending IAM. The key and message commit together. A concurrent update can
 cause a conflict, so read current activity again before retrying.
+
+Use `actor.list()` for visible current members in IAM order. It returns
+the same page interface. Both lists accept `limit=` to set the page size.
+Member records include `id`, `name`, `description`, `kind` and `connected`.
+
+`workflow.update(id, state=..., assignee=..., description=...)` accepts an
+exact workflow ID and one or more changes. Use `assignee="none"` to unassign.
+Guard a transition with `state="pending:in-progress"` to require a pending
+task. The returned record reflects the staged update. Earlier records keep
+their original values. All local changes commit together.

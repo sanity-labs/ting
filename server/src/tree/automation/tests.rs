@@ -428,3 +428,63 @@ fn once_is_atomic_and_current_activity_prevents_a_stale_nudge() {
         1
     );
 }
+
+#[test]
+fn members_are_filtered_and_workflow_edits_are_staged() {
+    let (_root, app, mut req) = board();
+    app.db().unwrap().execute_batch("
+        INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind)
+            VALUES ('bob','iam-bbbbb','default','identity','b','Bob','','agent');
+        INSERT INTO joined_tings VALUES ('iam-bbbbb','t-12345','join-bob');
+    ").unwrap();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir(DIR, true).unwrap();
+    t.put(&child(DIR,"assign.py"),br#"from ting import actor, workflow, schedule
+
+@schedule("0 9 * * *")
+def assign(event):
+    page = actor.list(limit=1)
+    assert not page.complete
+    members = []
+    while True:
+        members.append(page.items[0].name)
+        if page.complete:
+            break
+        page = page.next()
+    assert "Bob" in members and "Alice" in members
+    current = workflow.get("/issues/issue")
+    changed = workflow.update(current.id, state="in-progress:pending", assignee="none", description="Investigate")
+    assert changed.active_seq is None
+    assert current.assignee and changed.assignee is None
+    assert workflow.get(current.id).description == "Investigate"
+    print(workflow.list(state="pending").items[0].state)
+"#).unwrap();
+    commit(&mut t, &req).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entry = rt.enter();
+    req.body = json!({"op":"test","name":"assign","at":"2027-01-02T09:00:00Z"});
+    let v = request(&app, &req, TING_ID, A).unwrap();
+    assert_eq!(v["stdout"], "pending\n", "{v}");
+    assert_eq!(v["effects"][0]["kind"], "workflow");
+
+    let mut restricted = Tree::open(&app, &req, TING_ID, A, true).unwrap();
+    restricted.policy.users = policy::Selector::Ids(Set::new());
+    let visible = reminders::actors(&restricted, None).unwrap();
+    assert_eq!(visible.as_ref().items().unwrap().len(), 1);
+    assert_eq!(
+        reminders::actors(&restricted, Some("iam-bbbbb"))
+            .unwrap()
+            .type_name(),
+        "NoneType"
+    );
+    let id: String = restricted
+        .db
+        .query_row(
+            "SELECT id FROM workflow_versions WHERE state='in-progress'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reminders::update(&mut restricted, &id, Some("completed"), None, None).is_err());
+    assert!(restricted.actions.is_empty());
+}
