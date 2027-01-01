@@ -101,6 +101,10 @@ class AutomationModels:
                             p = 0.9 if "current" in data["state"] else 0.1
                         if instruction == "This is historical.":
                             p = 0.9 if "old" in data["state"] else 0.1
+                        if instruction == "Discusses event types.":
+                            p = 0.9 if "events" in data["state"] else 0.1
+                        if instruction == "Mentions using channels for communication.":
+                            p = 0.9 if "channels" in data["state"] else 0.1
                         response = {"model": "check", "answers": {"q1": {"type": "noul", "noul": p}}}
                 elif self.path == "/systemone":
                     response = {
@@ -416,33 +420,36 @@ END""")
         self.assertEqual(len(requests), 1)
 
     def test_decide_custodian(self):
-        scan = "decide -g '/knowledge/**/*.md' -q 'How are inbox events routed?'"
+        scan = (
+            "decide -g '/project/**' -s 'Discusses event types.' "
+            "-s 'Mentions using channels for communication.'"
+        )
         requests, _, resume = self.model_fixture(scripts=[scan])
         resume.set()
+        self.assertIn(scan, self.shell("ting skill custodians")["stdout"])
         self.install("""from ting import subscribe, custodian
 
 @subscribe("/notice", events="resource")
 def review(event):
     custodian(prompt="prompts/editor.md", role="review", mission="Find evidence")
 """, name="edit")
-        self.shell("""mkdir -p /knowledge/delivery
-echo 'current routing details' >/knowledge/delivery/inbox.md
-echo 'old installation notes' >/knowledge/setup.md
+        self.shell("""mkdir -p /project/delivery
+echo 'Send messages via channels.' >/project/delivery/guide.md
+echo 'Supported events include moves and deletions.' >/project/types.txt
 echo notice >/notice""")
         run = self.terminal()
         self.assertEqual(run["status"], "succeeded", str(run)[:2000])
         self.assertEqual(
             [p for p, _ in requests],
-            ["/chat/completions", "/systemone", "/systemone", "/chat/completions"],
+            ["/chat/completions"] + ["/systemone"] * 4 + ["/chat/completions"],
         )
         self.assertIn(scan, str(requests[0][1]["messages"][0]["content"]))
-        bodies = {data["state"].strip() for _, data in requests[1:3]}
-        self.assertEqual(bodies, {"current routing details", "old installation notes"})
         messages = requests[-1][1]["messages"]
         result = str(messages[-1]["content"])
-        self.assertLess(result.index("/knowledge/delivery/inbox.md"), result.index("/knowledge/setup.md"))
-        for body in bodies:
-            self.assertNotIn(body, str(messages))
+        self.assertIn("0.100   0.900   /project/delivery/guide.md", result)
+        self.assertIn("0.900   0.100   /project/types.txt", result)
+        for _, data in requests[1:-1]:
+            self.assertNotIn(data["state"].strip(), str(messages))
 
     def test_decide_custodian_retries_only_the_score(self):
         requests, _, resume = self.model_fixture(

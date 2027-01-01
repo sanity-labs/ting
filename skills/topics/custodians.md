@@ -14,13 +14,15 @@ def update(event):
 
 Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
 
-For knowledge base updates, ask about the changed behavior to find articles that use different wording. In a read-only `exec`, rank a small section before reading individual articles.
+Use one `decide` command in `exec` to scan a subtree for several topics without loading every file into the custodian’s context.
 
 ```sh
-decide -g '/knowledge/**/*.md' -q 'How are inbox events routed?'
+decide -g '/project/**' -s 'Discusses event types.' -s 'Mentions using channels for communication.'
 ```
 
-The Decision model receives the selected articles and question, possibly at another provider. Only paths and scores enter the custodian’s context. Split larger trees by folder (32 files and five seconds per call). Cross-check exact mentions with `rg`, follow links and read likely matches before editing. Low scores can miss indirect effects. Without a Decision model, use the index, `rg` and `ting search`. Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
+Each matching file gets a row with a probability per `-s`, in argument order, and its path. Add `-q` to rank by relevance to a question. The Decision model receives the selected text and instructions, possibly at another provider. Verify likely matches. Low scores can miss relevant files. Without a Decision model, use `rg` or `ting search`.
+
+Split large scans by folder (32 files, 64 scores total, five seconds). Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
 
 The call commits prior work. Each successful `exec` commits separately. Failed tools roll back and return diagnostics to the custodian. It decides whether to try again. Ting retries transient inference failures automatically. Rig summarizes older turns and keeps recent tool exchanges when space allows. Keep reusable instructions stable for prompt caching. Python resumes with a fresh snapshot. Check for changes.
 
