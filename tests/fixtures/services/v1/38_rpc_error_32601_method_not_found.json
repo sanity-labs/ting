@@ -1,0 +1,32 @@
+{
+  "id": "38_rpc_error_32601_method_not_found",
+  "version": "ting.service.1",
+  "transport": "ws",
+  "direction": "service_to_ting",
+  "method": "unknown",
+  "description": "Standard JSON-RPC -32601 Method not found for an unrecognized JSON-RPC method.",
+  "substitutions": {},
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "ws",
+      "direction": "service_to_ting",
+      "kind": "jsonrpc_request",
+      "method": "unknown",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown\",\"params\":{}}"
+    },
+    {
+      "step": 2,
+      "transport": "ws",
+      "direction": "ting_to_service",
+      "kind": "jsonrpc_response",
+      "method": null,
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+    }
+  ],
+  "expected": {
+    "disposition": "error",
+    "rpc_error_code": -32601,
+    "wire_valid": false
+  }
+}

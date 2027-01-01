@@ -4734,6 +4734,7 @@ dependencies = [
  "tempfile",
  "terminal-colorsaurus",
  "ting-proof",
+ "ting-services",
  "ting-skills",
  "tokio",
  "tungstenite",
@@ -4751,6 +4752,14 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ring",
+]
+
+[[package]]
+name = "ting-services"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4807,6 +4816,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "ting-proof",
+ "ting-services",
  "ting-skills",
  "tokio",
  "tokio-stream",

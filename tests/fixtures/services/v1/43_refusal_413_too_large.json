@@ -1,0 +1,100 @@
+{
+  "id": "43_refusal_413_too_large",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "caller_to_ting",
+  "method": "POST /v1/tings/{ting}/commands",
+  "description": "Arguments whose encoded JSON-RPC invoke frame exceeds 128 KiB (131,072 bytes) are refused with 413 too_large before sending.",
+  "preconditions": {
+    "token_kind": "general",
+    "active_revision": "Vx3q9k7DfPz2Lm8RtY4wAb"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-k2p9x": {
+      "role": "service_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "Vx3q9k7DfPz2Lm8RtY4wAb": {
+      "role": "revision",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "tingd"
+    },
+    "Qm3vT8kLp2XcR7nW4yZa9B": {
+      "role": "idempotency_key",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "caller"
+    },
+    "tok-fedcba9876543210.examplecaller": {
+      "role": "caller_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    },
+    "__PAD_131072__": {
+      "role": "oversized_text",
+      "repeat_char": "a",
+      "repeat_count": 131072,
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "POST",
+      "path": "/v1/tings/t-12345/commands",
+      "headers": [
+        [
+          "authorization",
+          "Bearer tok-fedcba9876543210.examplecaller"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ],
+        [
+          "idempotency-key",
+          "Qm3vT8kLp2XcR7nW4yZa9B"
+        ],
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"ref\":\"t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb\",\"args\":{\"name\":\"nova\",\"brief\":\"__PAD_131072__\"}}"
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 413,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"too_large\",\"message\":\"Encoded invoke frame exceeds 128 KiB limit\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 413,
+    "http_error": "too_large",
+    "sent_to_service": false,
+    "wire_valid": false
+  }
+}

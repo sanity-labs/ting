@@ -126,3 +126,32 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   Limits: 8 active transfers per actor, 64 per user token and 256 globally
   (cross-ting copies hold two slots; HTTP 429 `busy` when full). Long-poll waits (`wait > 0`) allow up to 16 per
   actor, 2,048 per user token and 8,192 globally.
+
+Connected services require a general (unrestricted) user token (restricted
+tokens receive HTTP 403 `forbidden`). The Ting deployment is the trust boundary.
+All joined callers with a general token can invoke the service in any shared live
+ting. The caller IAM may be unkeyed. See `ting skill services` for calls and
+`ting skill service-provider` for the WebSocket protocol.
+
+- `GET /v1/service` upgrades to WebSocket subprotocol `ting.service.1` using a
+  signed upgrade or a pre-RPC login frame within 5 s for a live keyed IAM.
+  Services send JSON-RPC 2.0 `declare {commands}` (up to 64 commands, 16 params
+  each, 128 KiB frame cap) and answer `invoke` and `lookup` requests. Persist
+  claims by `(ting, caller, key)` before acting and preserve them on replacement.
+  Echo ping payloads in pong frames within 10 s. Close
+  codes: `4000 replaced` and `4004 login_refused` (do not reconnect),
+  `4001 protocol_error`, `4002 expired`, `4003 revoked`, and `1001` (reconnect
+  with backoff).
+- `GET /v1/tings/{ting}/commands` lists active commands in bounded pages (up to
+  50 items or 64 KiB, 256 candidates per scan) with an opaque `next` cursor.
+  `GET /v1/tings/{ting}/commands/{service}/{name}` returns full command help.
+- `POST /v1/tings/{ting}/commands` with `Idempotency-Key` (22 chars from
+  `[A-Za-z0-9_-]`) and `{"ref":"TING/SERVICE/CMD@REV","args":{…}}` calls one
+  pinned command. Errors: `403 forbidden`, `404 not_found`,
+  `409 declaration_changed`, `413 too_large`, `422 invalid_args`/`invalid_input`,
+  `429 busy`, `502 service_error` (`service: {code, message, data?}`), and
+  `504 outcome_unknown`.
+- `GET /v1/tings/{ting}/services/{iam}/calls/{key}` checks an earlier call for
+  the resolved caller IAM without starting work (`Cache-Control: no-store`).
+  Pending call/lookup limits: 8 per caller, 64 per service, 256 per token, 1,024
+  globally; 30 s reply timeout.

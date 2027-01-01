@@ -1,0 +1,26 @@
+{
+  "id": "09_ws_close_4002_expired",
+  "version": "ting.service.1",
+  "transport": "ws",
+  "direction": "ting_to_service",
+  "method": "close",
+  "description": "Credential expiry detected during periodic auth::user self-check closes the socket with 4002 expired; client reconnects with backoff.",
+  "substitutions": {},
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "ws",
+      "direction": "ting_to_service",
+      "kind": "ws_close",
+      "code": 4002,
+      "reason": "expired"
+    }
+  ],
+  "expected": {
+    "disposition": "close",
+    "close_code": 4002,
+    "close_reason": "expired",
+    "reconnect": true,
+    "wire_valid": true
+  }
+}

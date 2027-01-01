@@ -1,0 +1,102 @@
+{
+  "id": "49_refusal_422_invalid_input_duplicate_key_header",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "caller_to_ting",
+  "method": "POST /v1/tings/{ting}/commands",
+  "description": "Duplicate Idempotency-Key HTTP headers are rejected with 422 invalid_input.",
+  "preconditions": {
+    "token_kind": "general"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-k2p9x": {
+      "role": "service_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "Vx3q9k7DfPz2Lm8RtY4wAb": {
+      "role": "revision",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "tingd"
+    },
+    "Qm3vT8kLp2XcR7nW4yZa9B": {
+      "role": "idempotency_key",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "caller"
+    },
+    "Hn7pW2mKv5YdQ8xB3cJf4E": {
+      "role": "idempotency_key_2",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "caller"
+    },
+    "tok-fedcba9876543210.examplecaller": {
+      "role": "caller_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "POST",
+      "path": "/v1/tings/t-12345/commands",
+      "headers": [
+        [
+          "authorization",
+          "Bearer tok-fedcba9876543210.examplecaller"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ],
+        [
+          "idempotency-key",
+          "Qm3vT8kLp2XcR7nW4yZa9B"
+        ],
+        [
+          "content-type",
+          "application/json"
+        ],
+        [
+          "idempotency-key",
+          "Hn7pW2mKv5YdQ8xB3cJf4E"
+        ]
+      ],
+      "raw_body": "{\"ref\":\"t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb\",\"args\":{\"name\":\"nova\",\"brief\":\"Summarize /README.md\"}}"
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 422,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"invalid_input\",\"message\":\"Duplicate Idempotency-Key header\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 422,
+    "http_error": "invalid_input",
+    "sent_to_service": false,
+    "wire_valid": false
+  }
+}

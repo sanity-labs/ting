@@ -1,4 +1,4 @@
-# Delegate a narrow role to a worker
+# Issue a token with limited Ting permissions
 
 Use a regular token. Start with a fresh identity if the worker must have no
 history. A worker with the grant and keys inherits the existing feed and bodies.
@@ -28,7 +28,9 @@ permanent IAM closure across every ting. Wildcard actions include closure.
 An identity grant follows the selector if it is reused. A user allowlist
 names specific IAMs and does not transfer to their successors. Profile locks must match
 stored values; renaming an IAM invalidates tokens locked to the old name. Catalog management, subscription management and content access
-are separate grants. Only regular tokens can issue restricted tokens.
+are separate grants. Only regular tokens can issue restricted tokens. Services
+are not delegable in version 1, so restricted tokens cannot serve, list,
+inspect, call or look up service commands, even with wildcard grants.
 
 Resource commands require a joined identity, ting visibility and
 `resource.read`. This also grants ledger access, including direct messages

@@ -1,0 +1,77 @@
+{
+  "id": "02_ws_upgrade_wrong_subprotocol",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "service_to_ting",
+  "method": "GET /v1/service",
+  "description": "Server refuses a websocket upgrade that does not offer subprotocol ting.service.1.",
+  "substitutions": {
+    "tok-0123456789abcdef.exampleservice": {
+      "role": "service_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "service:example-1": {
+      "role": "service_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "service_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/service",
+      "headers": [
+        [
+          "connection",
+          "Upgrade"
+        ],
+        [
+          "upgrade",
+          "websocket"
+        ],
+        [
+          "sec-websocket-version",
+          "13"
+        ],
+        [
+          "sec-websocket-protocol",
+          "ting.service.2"
+        ],
+        [
+          "authorization",
+          "Bearer tok-0123456789abcdef.exampleservice"
+        ],
+        [
+          "x-ting-identity",
+          "service:example-1"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_service",
+      "kind": "http_response",
+      "status": 422,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"invalid_input\",\"message\":\"Unsupported websocket subprotocol; require ting.service.1\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 422,
+    "http_error": "invalid_input",
+    "wire_valid": true
+  }
+}

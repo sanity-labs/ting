@@ -8,8 +8,8 @@ use ting_skills::resources::{Action, Subscription};
 #[command(
     version,
     mut_subcommands = scope_help,
-    about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
+    about = "Coordinate work, exchange messages, and run commands offered by connected programs.\nWhat is possible in a ting depends on who is connected; run `ting commands` before concluding Ting cannot do something.",
+    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nRun `ting commands` to see commands offered by connected services in a ting.\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
@@ -279,6 +279,46 @@ pub enum Cmd {
     #[command(flatten)]
     Shared(Shared<HostSend, Scope, crate::models::HostOptions>),
 
+    /// List connected service commands in a ting, or inspect one command's help
+    #[command(
+        after_help = "Examples\n  ting commands\n  ting commands --in t-12345\n  ting commands translate\n  ting commands iam-k2p9x/translate\n\nRun a command with `ting run REF ARGS` using the full reference printed here.\nSee `ting skill services` for references, keys and recovery."
+    )]
+    Commands {
+        /// Optional command name, SERVICE/NAME, or full reference to inspect
+        name: Option<String>,
+        /// Ting slug or ID (defaults to TING_IN or the sole joined ting)
+        #[arg(long = "in")]
+        ting: Option<String>,
+    },
+    /// Call a connected service command by its full reference
+    #[command(
+        after_help = "Examples\n  ting run t-12345/iam-k2p9x/translate@Vx3q9k7DfPz2Lm8RtY4wAb '{\"text\":\"Good morning\",\"language\":\"fr\"}'\n  ting run t-12345/iam-k2p9x/glossary@Vx3q9k7DfPz2Lm8RtY4wAb - < args.json\n\nAlways pass a full reference from `ting commands` (short names are never run).\nBefore sending, `ting run` prints a pasteable `ting lookup` command on its own\nstderr line. `--json` applies to results on stdout only; errors and the lookup\nline are plain text on stderr.\nA Ting refusal before dispatch (409, 422 or 429 busy) covers this attempt\nonly. A proxy 429 leaves the outcome unknown. Check the original lookup\nbefore repeating with the same caller, ting, service, command, arguments\nand --request-id. Never use a fresh key to recover an unknown outcome.\nFailed and stranded results exit nonzero. Accepted and started exit zero\nwhile work is pending. Only done confirms success. See `ting skill services`."
+    )]
+    Run {
+        /// Full command reference TING/SERVICE-IAM/COMMAND@REVISION from `ting commands`
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// JSON object of named arguments, or - to read from stdin
+        #[arg(value_name = "ARGS", allow_hyphen_values = true)]
+        args: String,
+        /// Reuse an exact 22-character key for an identical repeat call
+        #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
+        request_id: Option<String>,
+    },
+    /// Check the status of an earlier `ting run` call without starting work
+    #[command(
+        after_help = "Example\n  ting lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B\n\nUse the exact command printed to stderr by `ting run`.\n`--json` applies to results on stdout only; errors are plain text on stderr.\nNever starts work. A refused repeat says nothing about an earlier call.\nThe state none is a snapshot. An earlier call may still arrive.\nFailed and stranded results exit nonzero. Check for done before assuming\nsuccess, even when the exit status is zero. See `ting skill services`."
+    )]
+    Lookup {
+        /// Ting slug or ID (e.g. t-12345)
+        ting: String,
+        /// Service IAM ID (e.g. iam-k2p9x)
+        service: String,
+        /// 22-character call key printed by `ting run`
+        #[arg(allow_hyphen_values = true)]
+        key: String,
+    },
+
     /// Serve MCP guides and supported session channels over stdio
     Mcp {
         /// Also expose the authenticated ting_query read tool
@@ -417,6 +457,7 @@ mod tests {
         let host_only = [
             "answer",
             "automation",
+            "commands",
             "connect",
             "cp",
             "create",
@@ -424,9 +465,11 @@ mod tests {
             "iam",
             "join",
             "leave",
+            "lookup",
             "mcp",
             "profile",
             "restricted",
+            "run",
             "self-update",
             "token",
             "tui",
@@ -494,6 +537,52 @@ mod tests {
             panic!()
         };
         assert_eq!(body.as_deref(), Some("- item"));
+    }
+    #[test]
+    fn service_subcommands_parse_args_and_stdin() {
+        for args in [
+            "commands",
+            "commands --in t-12345",
+            "commands spawn --in t-12345",
+            "commands iam-k2p9x/spawn --in t-12345",
+            "commands t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb {}",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb -",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb {} --request-id Qm3vT8kLp2XcR7nW4yZa9B",
+            "run t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb {} --request-id -m3vT8kLp2XcR7nW4yZa9B",
+            "lookup t-12345 iam-k2p9x Qm3vT8kLp2XcR7nW4yZa9B",
+            "lookup t-12345 iam-k2p9x -m3vT8kLp2XcR7nW4yZa9B",
+            "lookup t-12345 iam-k2p9x -m3vT8kLp2XcR7nW4yZa9B --json",
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("ting").chain(args.split(' ')));
+            assert!(parsed.is_ok(), "{args}");
+        }
+        let cli = Cli::try_parse_from([
+            "ting",
+            "lookup",
+            "t-12345",
+            "iam-k2p9x",
+            "-m3vT8kLp2XcR7nW4yZa9B",
+        ])
+        .unwrap();
+        let Some(Cmd::Lookup { key, .. }) = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(key, "-m3vT8kLp2XcR7nW4yZa9B");
+
+        let cli = Cli::try_parse_from([
+            "ting",
+            "run",
+            "t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb",
+            "{}",
+            "--request-id",
+            "-m3vT8kLp2XcR7nW4yZa9B",
+        ])
+        .unwrap();
+        let Some(Cmd::Run { request_id, .. }) = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(request_id.as_deref(), Some("-m3vT8kLp2XcR7nW4yZa9B"));
     }
     #[test]
     fn host_selector_may_precede_structure_and_history_subcommands() {

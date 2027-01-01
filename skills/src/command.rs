@@ -67,7 +67,7 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
         /// JSON query object, or - for stdin
         query: String,
     },
-    /// Show the current actor and ting context
+    /// Show the current actor and ting context, including connected commands
     Status,
     /// Explore providers, available models and role preferences. See ting skill models
     Models(crate::models::Options<ModelOptions>),
