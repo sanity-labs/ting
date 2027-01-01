@@ -120,7 +120,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        for t in &TASKS {
+        for t in TASKS.iter().chain(&crate::smoke::tasks::EXTRA_TASKS) {
             reset(dir.path(), t, iam).unwrap();
         }
     }

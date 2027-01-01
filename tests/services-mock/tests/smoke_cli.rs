@@ -41,7 +41,11 @@ fn tasks_lists_all_five() {
     let o = smoke(&["tasks"], &[]);
     let t = text(&o);
     assert!(o.status.success());
-    assert!(t.contains("Is nova running?") && t.contains("orion"));
+    assert!(t.contains("Is the agent nova running?") && t.contains("orion"));
+    assert!(
+        t.contains("Is nova running?"),
+        "the extra task lists its old prompt"
+    );
 }
 
 fn env_for() -> Vec<(&'static str, String)> {

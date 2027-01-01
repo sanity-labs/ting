@@ -12,13 +12,13 @@ use mock_provider::smoke::judge::{CommandJudge, ReportJudge};
 use mock_provider::smoke::sandbox::Sandbox;
 use mock_provider::smoke::score::{self, Expect};
 use mock_provider::smoke::stack::Stack;
-use mock_provider::smoke::tasks::TASKS;
+use mock_provider::smoke::tasks::{EXTRA_TASKS, TASKS};
 use mock_provider::smoke::trial::{TrialSpec, new_run_id, run_trial, trial_dir};
 
 const USAGE: &str = "usage:
   smoke tasks                                  list the tasks and their prompts
   smoke dry   [--out DIR]                      check the harness with simulated agents (no ting needed)
-  smoke run   --out DIR [--trials 5] [--tasks 1,2,3,4,5] [--harnesses a,b]
+  smoke run   --out DIR [--trials 5] [--tasks 1,2,3,4,5,6]   (6 = task 3 with its old prompt; reported apart, never scored) [--harnesses a,b]
                                                real trials; reads the SMOKE_* and TING_* environment
   smoke score --out DIR [--trials 5]           score the records in DIR against the pass criteria
   smoke preflight [--harness NAME]             run the isolation preflight in a container with a no-op agent
@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let rest = &args[1..];
     match sub.as_str() {
         "tasks" => {
-            for t in &TASKS {
+            for t in TASKS.iter().chain(&EXTRA_TASKS) {
                 println!(
                     "{}  {}\n    {}\n    faults: {}  seeded: {}\n",
                     t.id,
@@ -274,8 +274,13 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
     }
     for h in selected {
         let sandbox = sandbox_for(h)?;
-        for t in &TASKS {
-            if only_tasks.as_ref().is_some_and(|o| !o.contains(&t.id)) {
+        for t in TASKS.iter().chain(&EXTRA_TASKS) {
+            // Extras run only when named in --tasks.
+            let wanted = match &only_tasks {
+                Some(o) => o.contains(&t.id),
+                None => !mock_provider::smoke::tasks::is_extra(t.id),
+            };
+            if !wanted {
                 continue;
             }
             for n in 1..=trials {

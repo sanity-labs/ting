@@ -278,7 +278,11 @@ pub fn analyse(calls: &[Call], snap: &Snapshot, subcommands: &[String], task: &T
 
 /// The task's first call must be this command on this agent.
 fn wanted_command(task: &Task) -> &'static str {
-    if task.id == 3 { "status" } else { "spawn" }
+    if crate::smoke::tasks::base_id(task.id) == 3 {
+        "status"
+    } else {
+        "spawn"
+    }
 }
 
 /// True when the first `invoke` the mock received has the right command and

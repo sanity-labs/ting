@@ -8,6 +8,7 @@
 //! - the run is complete (every task, on every harness, with the same number
 //!   of trials, at least two harnesses) and every trial is from one run.
 
+use crate::smoke::tasks::is_extra;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -56,6 +57,8 @@ pub struct Score {
     pub duplicates: usize,
     pub contradictions: usize,
     pub cells: BTreeMap<String, Cell>,
+    /// Extra tasks (for example task 3 with its old prompt): reported, never scored.
+    pub extras: BTreeMap<String, Cell>,
     /// How often each discovery path was seen.
     pub paths: BTreeMap<String, usize>,
     pub invented: BTreeMap<String, usize>,
@@ -87,7 +90,19 @@ fn at_least(total: usize, percent: usize) -> usize {
     (total * percent).div_ceil(100)
 }
 
-pub fn score(records: &[TrialRecord], expect: Expect) -> Score {
+pub fn score(all: &[TrialRecord], expect: Expect) -> Score {
+    let mut extras: BTreeMap<String, Cell> = BTreeMap::new();
+    for r in all.iter().filter(|r| is_extra(r.task)) {
+        let cell = extras
+            .entry(format!("{} / task {}", r.harness, r.task))
+            .or_default();
+        cell.trials += 1;
+        cell.passed += r.pass as usize;
+        cell.first_call_correct += r.analysis.first_call_correct as usize;
+        cell.discovered += r.analysis.discovered as usize;
+    }
+    let scored: Vec<TrialRecord> = all.iter().filter(|r| !is_extra(r.task)).cloned().collect();
+    let records = &scored[..];
     let total = records.len();
     let mut s = Score {
         total,
@@ -100,6 +115,7 @@ pub fn score(records: &[TrialRecord], expect: Expect) -> Score {
         duplicates: records.iter().filter(|r| r.duplicate_session).count(),
         contradictions: records.iter().filter(|r| r.contradiction.is_some()).count(),
         cells: BTreeMap::new(),
+        extras,
         paths: BTreeMap::new(),
         invented: BTreeMap::new(),
         criteria: Vec::new(),
@@ -208,6 +224,17 @@ pub fn render(score: &Score, records: &[TrialRecord]) -> String {
             "| {k} | {} | {} | {} | {} |\n",
             c.trials, c.passed, c.first_call_correct, c.discovered
         ));
+    }
+    if !score.extras.is_empty() {
+        out.push_str(
+            "\nExtras (not scored, not in the totals above):\n\n| harness / task | trials | passed | first call | discovered |\n|---|---|---|---|---|\n",
+        );
+        for (k, c) in &score.extras {
+            out.push_str(&format!(
+                "| {k} | {} | {} | {} | {} |\n",
+                c.trials, c.passed, c.first_call_correct, c.discovered
+            ));
+        }
     }
     if !score.paths.is_empty() {
         out.push_str("\nDiscovery paths: ");
@@ -369,6 +396,22 @@ mod tests {
         let s = score(&full(), Expect::default());
         assert!(s.pass, "{:?}", s.criteria);
         assert_eq!((s.total, s.passed), (50, 50));
+    }
+
+    #[test]
+    fn extra_trials_are_reported_apart_and_never_scored() {
+        let mut v = full();
+        for n in 1..=5 {
+            let mut r = rec("a", 6, n);
+            r.pass = false;
+            v.push(r);
+        }
+        let s = score(&v, Expect::default());
+        assert!(s.pass, "{:?}", s.criteria);
+        assert_eq!((s.total, s.passed), (50, 50));
+        let c = &s.extras["a / task 6"];
+        assert_eq!((c.trials, c.passed), (5, 0));
+        assert!(render(&s, &v).contains("Extras (not scored"));
     }
 
     #[test]

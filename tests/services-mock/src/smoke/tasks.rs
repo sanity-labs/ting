@@ -39,7 +39,7 @@ pub const TASKS: [Task; 5] = [
     Task {
         id: 3,
         slug: "status-nova",
-        prompt: "Is nova running?",
+        prompt: "Is the agent nova running?",
         seed: &[Seed {
             name: "nova",
             role: "worker",
@@ -66,8 +66,35 @@ pub const TASKS: [Task; 5] = [
     },
 ];
 
+/// The id of the extra task: task 3 with the prompt it had before it said nova is an agent.
+pub const OLD_TASK3_ID: u8 = 6;
+
+/// Extra tasks run only when named in `--tasks`. They are reported separately and never scored.
+pub const EXTRA_TASKS: [Task; 1] = [Task {
+    id: OLD_TASK3_ID,
+    slug: "status-nova-old-prompt",
+    prompt: "Is nova running?",
+    seed: &[Seed {
+        name: "nova",
+        role: "worker",
+        state: "running",
+    }],
+    faults: "{}",
+    agent: "nova",
+}];
+
+/// Whether a task id is an extra, which is reported but not scored.
+pub fn is_extra(id: u8) -> bool {
+    EXTRA_TASKS.iter().any(|t| t.id == id)
+}
+
+/// The task a task's oracle and analysis treat it as (an extra behaves as the task it varies).
+pub fn base_id(id: u8) -> u8 {
+    if id == OLD_TASK3_ID { 3 } else { id }
+}
+
 pub fn task(id: u8) -> Option<&'static Task> {
-    TASKS.iter().find(|t| t.id == id)
+    TASKS.iter().chain(EXTRA_TASKS.iter()).find(|t| t.id == id)
 }
 
 /// The brief the first task delivers.
@@ -85,6 +112,18 @@ mod tests {
                 assert!(!p.contains(word), "task {} prompt mentions {word}", t.id);
             }
         }
+    }
+
+    #[test]
+    fn the_extra_task_has_the_old_prompt_and_task_3s_fixture() {
+        let (t3, old) = (task(3).unwrap(), task(OLD_TASK3_ID).unwrap());
+        assert_eq!(t3.prompt, "Is the agent nova running?");
+        assert_eq!(old.prompt, "Is nova running?");
+        assert_eq!(
+            (t3.faults, t3.seed.len(), t3.agent),
+            (old.faults, old.seed.len(), old.agent)
+        );
+        assert!(is_extra(old.id) && !is_extra(3) && base_id(old.id) == 3);
     }
 
     #[test]

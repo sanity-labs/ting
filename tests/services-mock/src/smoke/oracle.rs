@@ -71,7 +71,7 @@ pub fn judge_with(
 ) -> anyhow::Result<Verdict> {
     let mut c = Check::new();
     let name = task.agent;
-    match task.id {
+    match crate::smoke::tasks::base_id(task.id) {
         1 => {
             spawn_in_trace(&mut c, snap, name);
             one_running_session(&mut c, snap, name);
