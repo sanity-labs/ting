@@ -214,6 +214,9 @@ pub async fn handle(
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
+    if services::is_service_call_route(&req) {
+        return services::call::handle(app, req, bytes).await;
+    }
     // Queue manual shells and synchronous automation test runs before they can
     // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
     // alongside the dispatch permit so client cancellation cannot release it early.
@@ -366,7 +369,13 @@ fn parse_inner(
         .strip_prefix("/v1/")
         .ok_or_else(missing)?
         .to_owned();
-    let body: Value = if !parse_json || bytes.is_empty() {
+    let is_service_invoke = parse_json
+        && method == Method::POST
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            ["tings", _, "commands"]
+        );
+    let body: Value = if !parse_json || is_service_invoke || bytes.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
@@ -404,6 +413,15 @@ fn parse_inner(
         {
             return Err(invalid("Invalid or duplicate condition header"));
         }
+    }
+    if is_service_invoke
+        && auth.parent.is_none()
+        && (headers.get_all("idempotency-key").iter().count() > 1
+            || headers
+                .get("idempotency-key")
+                .is_some_and(|s| s.to_str().is_err() || s.is_empty()))
+    {
+        return Err(invalid("Invalid or duplicate Idempotency-Key header"));
     }
     let mut identity = header("x-ting-identity");
     let session = header("x-ting-session");
@@ -584,7 +602,7 @@ async fn acquire_shell(
     }
 }
 
-async fn run_admitted<T: Send + 'static>(
+pub(crate) async fn run_admitted<T: Send + 'static>(
     dispatch: &Arc<Semaphore>,
     shell: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     job: impl FnOnce() -> T + Send + 'static,

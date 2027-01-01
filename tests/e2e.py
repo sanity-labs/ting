@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from automations import AutomationTests
-from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
+from restart_tests import CommandRetries, ConnectRestarts, ServiceCallRestarts, _ServiceWs  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("TING_BIN", ROOT / "target/debug"))
@@ -5196,6 +5196,153 @@ echo text >'/docs/[draft].md'
             self.assertIn("422", resp_head.splitlines()[0])
         finally:
             sock.close()
+
+    def test_services_invoke_and_lookup(self):
+        # Register a service IAM and a caller IAM in self.ting_id using real tingd.
+        u = self.ting_id
+        svc_id = "service:e2e-demo"
+        caller_id = "codex:e2e-caller"
+        svc_iam = self.http("POST", "iam", {"name": "E2E Service"}, identity=svc_id)["actor_id"]
+        caller_iam = self.http("POST", "iam", {"name": "E2E Caller"}, identity=caller_id)["actor_id"]
+        self.http("PUT", f"tings/{u}/join", {}, identity=svc_id)
+        self.http("PUT", f"tings/{u}/join", {}, identity=caller_id)
+
+        host, port_s = self.env["TING_URL"].split("//")[1].split(":")
+        port = int(port_s)
+
+        # Open /v1/service using the login-frame auth path (no auth headers on upgrade).
+        ws = _ServiceWs.connect(host, port, "/v1/service", {})
+        try:
+            login_proof = self.signed(
+                "GET",
+                "/v1/service",
+                {"authorization": "Bearer " + self.env["TING_TOKEN"], "x-ting-identity": svc_id},
+                b"",
+            )
+            ws.send_text(json.dumps({
+                "token": self.env["TING_TOKEN"],
+                "identity": svc_id,
+                "proof": {
+                    k: v for k, v in login_proof.items()
+                    if k in ("x-ting-keys", "content-digest", "signature-input", "signature")
+                },
+            }))
+            # Declare commands.
+            ws.send_text(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "declare",
+                "params": {
+                    "commands": [
+                        {
+                            "name": "spawn",
+                            "doc": "Start a worker.\n\nReturns accepted.",
+                            "params": [
+                                {"name": "name", "type": "text", "required": True},
+                                {"name": "role", "type": "enum", "required": False, "values": ["worker", "reviewer"]},
+                            ],
+                        }
+                    ]
+                },
+            }))
+            kind, raw_ack = ws.recv_event()
+            self.assertEqual(kind, "text")
+            rev = json.loads(raw_ack)["result"]["revision"]
+
+            # Discover and inspect help.
+            listed = self.http("GET", f"tings/{u}/commands", identity=caller_id)
+            self.assertEqual(len(listed["commands"]), 1)
+            self.assertEqual(listed["commands"][0]["ref"], f"{u}/{svc_iam}/spawn@{rev}")
+            helped = self.http("GET", f"tings/{u}/commands/{svc_iam}/spawn", identity=caller_id)
+            self.assertEqual(helped["ref"], f"{u}/{svc_iam}/spawn@{rev}")
+
+            # 422 invalid_args (enum violation) sends nothing to service.
+            key1 = "Qm3vT8kLp2XcR7nW4yZa9B"
+            bad_body = json.dumps({
+                "ref": f"{u}/{svc_iam}/spawn@{rev}",
+                "args": {"name": "nova", "role": "admin"},
+            }).encode()
+            data, _ = self.raw_http(
+                "POST", f"tings/{u}/commands", bad_body,
+                identity=caller_id, code=422, **{"Idempotency-Key": key1, "Content-Type": "application/json"},
+            )
+            self.assertEqual(json.loads(data)["error"], "invalid_args")
+            ws.assert_no_frame(0.15)
+
+            # Happy-path invoke -> accepted (200).
+            ok_body = json.dumps({
+                "ref": f"{u}/{svc_iam}/spawn@{rev}",
+                "args": {"name": "nova", "role": "reviewer"},
+            }).encode()
+            box = {}
+
+            def do_invoke(body, key, expected_code):
+                d, _ = self.raw_http(
+                    "POST", f"tings/{u}/commands", body,
+                    identity=caller_id, code=expected_code,
+                    **{"Idempotency-Key": key, "Content-Type": "application/json"},
+                )
+                box["json"] = json.loads(d)
+
+            th = threading.Thread(target=do_invoke, args=(ok_body, key1, 200))
+            th.start()
+            k, f = ws.recv_event()
+            self.assertEqual(k, "text")
+            rpc = json.loads(f)
+            self.assertEqual(rpc["method"], "invoke")
+            self.assertEqual(rpc["params"]["caller"], caller_iam)
+            ws.send_text(json.dumps({
+                "jsonrpc": "2.0",
+                "id": rpc["id"],
+                "result": {"state": "accepted", "command": "spawn", "text": "Starting nova."},
+            }))
+            th.join(timeout=5)
+            self.assertEqual(box["json"]["state"], "accepted")
+
+            # Service error 1002 key_reused -> HTTP 502 service_error preserving service object.
+            box.clear()
+            th = threading.Thread(target=do_invoke, args=(ok_body, key1, 502))
+            th.start()
+            k, f = ws.recv_event()
+            rpc2 = json.loads(f)
+            ws.send_text(json.dumps({
+                "jsonrpc": "2.0",
+                "id": rpc2["id"],
+                "error": {"code": 1002, "message": "Key already used", "data": {"name": "key_reused"}},
+            }))
+            th.join(timeout=5)
+            self.assertEqual(box["json"]["error"], "service_error")
+            self.assertEqual(box["json"]["service"]["code"], 1002)
+            self.assertEqual(box["json"]["service"]["data"], {"name": "key_reused"})
+
+            # Lookup key1 -> done, and unknown key -> none.
+            def do_lookup(key):
+                d, _ = self.raw_http(
+                    "GET", f"tings/{u}/services/{svc_iam}/calls/{key}",
+                    identity=caller_id, code=200,
+                )
+                box["lookup"] = json.loads(d)
+
+            for lookup_key, reply in [
+                (key1, {"state": "done", "command": "spawn", "text": "Finished nova."}),
+                ("Hn7pW2mKv5YdQ8xB3cJf4E", {"state": "none"}),
+            ]:
+                box.clear()
+                th = threading.Thread(target=do_lookup, args=(lookup_key,))
+                th.start()
+                k, f = ws.recv_event()
+                lrpc = json.loads(f)
+                self.assertEqual(lrpc["method"], "lookup")
+                self.assertEqual(lrpc["params"], {"ting": u, "caller": caller_iam, "key": lookup_key})
+                ws.send_text(json.dumps({"jsonrpc": "2.0", "id": lrpc["id"], "result": reply}))
+                th.join(timeout=5)
+                self.assertEqual(box["lookup"], reply)
+
+            # Verify no messages were emitted to the ting.
+            msgs = self.http("GET", f"tings/{u}/messages", identity=caller_id)
+            self.assertEqual(msgs.get("items", []), [])
+        finally:
+            ws.close()
 
 
 if __name__ == "__main__":
