@@ -12,6 +12,10 @@ pub enum Automation {
     Show {
         /// Automation name or run ID
         name: String,
+        /// Page through older operation records using next_before
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
     },
     /// List subscriptions, optionally matched against a path or ID
     Subscriptions {
@@ -74,20 +78,28 @@ pub enum Automation {
         #[arg(long)]
         because: Option<String>,
     },
-    /// Authorize this revision. Read only unless --allow is supplied
+    /// Authorize this revision to read, write and send in this ting
     Enable {
         /// Automation name without .py
         name: String,
         /// Reason for the change
         #[arg(long)]
         because: Option<String>,
-        /// Grant resource.write or message.send, comma-separated
-        #[arg(long, value_delimiter = ',')]
+        /// Limit permissions, for example --allow resource.read
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "resource.write,message.send"
+        )]
         #[serde(default)]
         allow: Vec<String>,
         /// Require this specific revision, as shown by automation list
         #[arg(long)]
         revision: Option<i64>,
+        /// Require a matching review_id from automation show
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<String>,
     },
     /// End an automation's authorization
     Disable {
@@ -110,13 +122,17 @@ pub enum Automation {
         #[serde(default)]
         apply: bool,
     },
-    /// Run a handler on a past event. Dry run unless --apply is given
+    /// Test a past event or simulate a scheduled run. Dry run unless --apply is given
     Test {
         /// Automation name without .py
         name: String,
         /// Event ledger sequence or ID (evt-… or msg-…)
-        #[arg(long)]
-        event: String,
+        #[arg(long, required_unless_present = "at", conflicts_with = "at")]
+        event: Option<String>,
+        /// Simulate the clock at an RFC3339 instant, without committing
+        #[arg(long, required_unless_present = "event", conflicts_with = "apply")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
         /// Handler function name, when the automation has several
         #[arg(long)]
         handler: Option<String>,

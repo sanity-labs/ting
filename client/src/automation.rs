@@ -160,7 +160,12 @@ fn automation_op_name(action: &Automation) -> &'static str {
 }
 /// A dry run whose handler raised, or an applied run that did not succeed.
 fn test_failed(v: &Value) -> bool {
-    v["error"].is_string() || (v["run"].is_string() && v["status"] != "succeeded")
+    v["error"].is_string()
+        || (v["run"].is_string()
+            && !matches!(
+                v["status"].as_str(),
+                Some("succeeded" | "waiting" | "calling" | "ready" | "running" | "pending")
+            ))
 }
 fn state(v: &Value) {
     println!(
@@ -174,6 +179,20 @@ fn state(v: &Value) {
         v["cursor"],
         v["head"]
     );
+    if let Some(n) = v["backlog"]["pending"].as_i64()
+        && n > 0
+    {
+        println!("Pending {n}  oldest {}", v["backlog"]["oldest_ms"]);
+    }
+    if let Some(time) = v["next_schedule_ms"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        println!(
+            "Next schedule {}",
+            time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+    }
     if v["incident"].is_object() {
         println!(
             "Trace   ting automation trace {}",
@@ -203,6 +222,14 @@ fn definition(v: &Value) {
     } else {
         println!("Disabled {name} at revision {}.", v["revision"])
     }
+    if v["iam"].is_string() {
+        println!(
+            "Actor  {}  {}  {}",
+            safe(&v["display_name"]),
+            safe(&v["iam"]),
+            safe(&v["identity"])
+        );
+    }
 }
 fn test(v: &Value) {
     let target = format!("{}.{}", safe(&v["name"]), safe(&v["handler"]));
@@ -211,6 +238,8 @@ fn test(v: &Value) {
             "{} {target} to {} as run {}: {} ({}).",
             if v["status"] == "succeeded" {
                 "Applied"
+            } else if !test_failed(v) {
+                "Submitted"
             } else {
                 "Failed to apply"
             },
@@ -221,11 +250,21 @@ fn test(v: &Value) {
         );
         return;
     }
-    println!(
-        "Dry run of {target} on {} (sequence {}). Nothing was committed.",
-        safe(&v["event"]),
-        v["seq"]
-    );
+    if v["at"].is_string() {
+        println!(
+            "Dry run of {target} at {} ({} {}, revision {}). Nothing was committed.",
+            safe(&v["at"]),
+            safe(&v["local"]),
+            safe(&v["tz"]),
+            v["revision"]
+        );
+    } else {
+        println!(
+            "Dry run of {target} on {} (sequence {}). Nothing was committed.",
+            safe(&v["event"]),
+            v["seq"]
+        );
+    }
     for (label, key) in [("Stdout", "stdout"), ("Stderr", "stderr")] {
         let text = v[key].as_str().unwrap_or_default();
         if !text.is_empty() {
@@ -264,6 +303,13 @@ fn test(v: &Value) {
             _ => println!("Would {}", safe(&e["kind"])),
         }
     }
+    if let Some(kind) = v["operation"]["kind"].as_str() {
+        println!(
+            "Paused before {} using role {}. No model was contacted.",
+            ting_skills::escape(kind),
+            safe(&v["operation"]["role"])
+        );
+    }
     for w in v["warnings"].as_array().into_iter().flatten() {
         println!("Warning: {}", safe(w))
     }
@@ -272,5 +318,7 @@ fn test(v: &Value) {
         println!("The handler failed. Fix it and test again.");
         return;
     }
-    println!("Add --apply to commit this as a run.");
+    if v["at"].is_null() {
+        println!("Add --apply to commit this as a run.");
+    }
 }

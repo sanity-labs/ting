@@ -2,7 +2,7 @@
 name="tingd"
 version.workspace=true
 edition.workspace=true
-rust-version="1.96"
+rust-version="1.97.1"
 publish.workspace=true
 license.workspace=true
 repository.workspace=true
@@ -12,6 +12,7 @@ dist=true
 installers=[]
 
 [dependencies]
+curve25519-dalek="5.1"
 ting-proof={path="../proof"}
 ting-skills.workspace=true
 anyhow.workspace=true
@@ -29,11 +30,18 @@ subtle="2"
 ring="0.17"
 
 bashkit={git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d",default-features=false,features=["jq","python"]}
+monty={package="bashkit-monty",git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d"}
+monty-types={package="bashkit-monty-types",git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d"}
+stacker="0.1"
 async-trait="0.1"
 globset="0.4"
 similar="2.7"
 blake3 = "1"
 tempfile = "3"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+rig-core = { version = "=0.48.0", default-features = false, features = ["rustls", "reqwest"] }
+rig-reqwest = { version = "=0.48.0", default-features = false }
 fs2 = "0.4"
 tokio-stream = "0.1"
 
@@ -45,6 +53,7 @@ jsonschema = { version = "0.60", default-features = false }
 ruff_python_ast = "0.0.14"
 ruff_python_parser = "0.0.14"
 ruff_text_size = "0.0.14"
+chrono-tz = "0.10"
 
 [dev-dependencies]
 shlex.workspace=true

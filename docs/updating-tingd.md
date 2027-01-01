@@ -20,15 +20,20 @@ ting database migrating from schema 12 to 13. Earlier schema migrations exist in
 `tingd` but were not exercised in that drill, nor were Linux hosts or specific
 service managers.
 
+Before upgrading a model-enabled server, check `ting automation runs` in each
+ting. Let active missions finish where possible. Incompatible interpreter
+checkpoints can fail permanently on resume. Keep the matching host configuration
+and a full backup for recovery.
+
 ## Data directory layout
 
 A complete backup must include the entire `--data-dir` tree, not just
 `registry.sqlite`:
 
 - `registry.sqlite` (and any `registry.sqlite-wal` / `registry.sqlite-shm` side
-  files) — current schema **13** (upgrades schemas 10–12 on startup).
+  files) — current schema **14** (upgrades schemas 10–13 on startup). Protect the private automation keys in this file.
 - `tings/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema
-  **13** (upgrades schemas 11–12 on startup/open).
+  **15** (upgrades schemas 11–14 on startup/open).
 - `tings/<id>/blobs/` — per-ting immutable content-addressed blobs for binary
   and large files.
 - `actors/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema
@@ -68,7 +73,8 @@ or `shasum -a 256 -c` to print a harmless formatting warning alongside `OK`.)
 Before stopping anything, confirm from your service manager (systemd unit,
 launchd plist, or supervisor config) the **exact** live `tingd` binary path
 (`OLD_TINGD_BIN`), every service configuration and environment file
-(`TING_ADMIN_TOKEN`, `--listen`, `--data-dir`, `--retention-days`, etc.), and
+(`TING_ADMIN_TOKEN`, `--listen`, `--data-dir`, `--retention-days`, optional
+`--models-file` or `TING_MODELS_FILE`, provider credential sources), and
 the data directory. Resolve `DATA_DIR` up front and use only the resolved path
 for the rest of the runbook:
 
@@ -208,6 +214,9 @@ Make a **second disposable copy** of `$BACKUP_DIR/data` and verify both every
 SQLite file (including `actors/*.sqlite`, which startup alone will not open) and
 a live loopback start of the **old** `tingd` binary with no external access.
 Never test directly against `$BACKUP_DIR/data`. Stop if the copy fails.
+Keep provider credentials and network access out of the verification copy.
+Starting a restored copy can resume pending automations. Before a real
+rollback, reconcile any external requests made since the backup.
 
 ```sh
 VERIFY_DIR="$(mktemp -d)" &&
@@ -224,7 +233,7 @@ find "$VERIFY_DIR/data" -name '*.sqlite' | LC_ALL=C sort | while IFS= read -r db
 done
 
 # 2. Start the old binary on loopback (uses the same TING_ADMIN_TOKEN)
-"$BACKUP_DIR/tingd" --data-dir "$VERIFY_DIR/data" --listen 127.0.0.1:17744 &
+env -u TING_MODELS_FILE "$BACKUP_DIR/tingd" --data-dir "$VERIFY_DIR/data" --listen 127.0.0.1:17744 &
 verify_pid=$!
 
 # Verify listing, reading, blobs, and actor feeds against http://127.0.0.1:17744

@@ -519,6 +519,10 @@ fn dispatch(
                 kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages" | "files"),
             ],
         ) => tree::request(app, req, ting_id, &a, kind),
+        ("GET", ["tings", ting_id, "models"])
+        | ("POST", ["tings", ting_id, "models", "refresh"]) => {
+            tree::models::request(app, req, ting_id, &a)
+        }
         ("POST", ["tings", ting_id, "automation"]) => {
             tree::automation::request(app, req, ting_id, &a)
         }

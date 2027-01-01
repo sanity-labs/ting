@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from automations import AutomationTests
+from automation_models import AutomationModels
+from model_catalogue import ModelCatalogueTests
 from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,7 +230,7 @@ class Unreachable(unittest.TestCase):
             self.assertEqual(err, "")
 
 
-class Ting(AutomationTests, unittest.TestCase):
+class Ting(AutomationTests, AutomationModels, ModelCatalogueTests, unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
         if addr == "127.0.0.1:0" and "TING_URL" in self.env:
             addr = self.env["TING_URL"].split("//")[1]
@@ -4302,7 +4304,7 @@ BODY
         self.call("update", self.ting_id, "--slug", "notes")
         self.assertEqual(self.call("exec", "--in", "notes", "cat /note", actor="a")["stdout"], "retained\n")
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (13,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (14,))
 
     def test_slug_upgrade_preserves_reused_identity(self):
         closed = self.call("join", self.ting_id, actor="a")["actor_id"]
@@ -4471,7 +4473,7 @@ BODY
     def test_registry_requires_fresh_directory(self):
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (13,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (14,))
             db.execute("PRAGMA user_version=9")
         attempt = subprocess.run(
             [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],

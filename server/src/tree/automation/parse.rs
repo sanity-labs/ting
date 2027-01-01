@@ -13,10 +13,12 @@ pub(super) struct Hook {
     pub target: String,
     pub filters: String,
     pub because: String,
+    pub exclude_self: bool,
 }
 pub(super) struct Module {
     pub doc: String,
     pub hooks: Vec<Hook>,
+    pub schedules: Vec<timers::Schedule>,
     pub source: String,
 }
 fn string(e: &Expr) -> Option<String> {
@@ -56,7 +58,7 @@ impl<'a> Visitor<'a> for Nested {
     }
     fn visit_expr(&mut self, e: &'a Expr) {
         if let Expr::Name(n) = e
-            && n.id == "subscribe"
+            && matches!(n.id.as_str(), "subscribe" | "schedule")
         {
             self.0 = Some(n.range)
         }
@@ -79,10 +81,12 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
     };
     let ast =
         ruff_python_parser::parse_module(source).map_err(|e| error(e.location, &e.to_string()))?;
+    actor::display(path, source)?;
     let body = &ast.syntax().body;
     let mut out = Module {
         doc: doc(body),
         hooks: vec![],
+        schedules: vec![],
         source: source.into(),
     };
     let mut names = Set::new();
@@ -104,14 +108,26 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         && (a.asname.is_some()
                             || !matches!(
                                 a.name.as_str(),
-                                "subscribe" | "resource" | "workflow" | "send" | "signal"
+                                "subscribe"
+                                    | "resource"
+                                    | "search"
+                                    | "history"
+                                    | "workflow"
+                                    | "send"
+                                    | "signal"
+                                    | "schedule"
+                                    | "decision"
+                                    | "custodian"
+                                    | "actor"
+                                    | "message"
+                                    | "reply"
                             ))
                     {
                         return Err(fail("Unknown or aliased Ting binding"));
                     }
                     let n = a.asname.as_ref().unwrap_or(&a.name).as_str();
-                    if !ting && n == "subscribe" {
-                        return Err(fail("Reserved name subscribe"));
+                    if !ting && matches!(n, "subscribe" | "schedule") {
+                        return Err(fail("Reserved trigger name"));
                     }
                     bind(n)?;
                 }
@@ -126,7 +142,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         .as_ref()
                         .map(|s| s.as_str())
                         .unwrap_or_else(|| a.name.as_str().split('.').next().unwrap());
-                    if n == "subscribe" || a.name.as_str() == "ting" {
+                    if matches!(n, "subscribe" | "schedule") || a.name.as_str() == "ting" {
                         return Err(fail("Use from ting import subscribe"));
                     }
                     bind(n)?;
@@ -136,15 +152,15 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                 let Expr::Name(n) = &a.targets[0] else {
                     return Err(fail("Expected a named constant"));
                 };
-                if n.id == "subscribe" {
-                    return Err(fail("Reserved name subscribe"));
+                if matches!(n.id.as_str(), "subscribe" | "schedule") {
+                    return Err(fail("Reserved trigger name"));
                 }
                 bind(n.id.as_str())?;
             }
             Stmt::FunctionDef(f) => {
                 bind(f.name.as_str())?;
                 let args = &f.parameters;
-                if f.name.as_str() == "subscribe"
+                if matches!(f.name.as_str(), "subscribe" | "schedule")
                     || f.is_async
                     || f.returns.is_some()
                     || f.type_params.is_some()
@@ -164,6 +180,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     return Err(error(r, "Subscriptions must be top-level decorators"));
                 }
                 let description = doc(&f.body);
+                let mut scheduled = false;
                 for d in &f.decorator_list {
                     if args.args.len() != 1
                         || !args.kwonlyargs.is_empty()
@@ -176,6 +193,39 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     let Expr::Call(c) = &d.expression else {
                         return Err(bad("Expected @subscribe(target, ...)"));
                     };
+                    if out.hooks.len() + out.schedules.len() >= 64 {
+                        return Err(bad("At most 64 triggers per automation"));
+                    }
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id=="schedule") {
+                        if scheduled || c.arguments.args.len() != 1 {
+                            return Err(bad(
+                                "A handler takes one @schedule with one literal cron expression",
+                            ));
+                        }
+                        scheduled = true;
+                        let mut schedule = timers::Schedule {
+                            handler: f.name.to_string(),
+                            description: description.clone(),
+                            cron: string(&c.arguments.args[0])
+                                .ok_or_else(|| bad("Expected a literal cron expression"))?,
+                            tz: "UTC".to_owned(),
+                            missed: "latest".to_owned(),
+                            because: summary(&description).to_owned(),
+                        };
+                        for kw in &c.arguments.keywords {
+                            let value = string(&kw.value)
+                                .ok_or_else(|| bad("Expected a literal schedule option"))?;
+                            match kw.arg.as_ref().map(|n| n.as_str()) {
+                                Some("tz") => schedule.tz = value,
+                                Some("missed") => schedule.missed = value,
+                                Some("because") => schedule.because = value,
+                                _ => return Err(bad("Expected tz, missed or because")),
+                            }
+                        }
+                        schedule.validate().map_err(|e| bad(&e.2))?;
+                        out.schedules.push(schedule);
+                        continue;
+                    }
                     if !matches!(c.func.as_ref(),Expr::Name(n) if n.id=="subscribe")
                         || c.arguments.args.len() != 1
                     {
@@ -183,11 +233,22 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     }
                     let raw = string(&c.arguments.args[0])
                         .ok_or_else(|| bad("Expected literal subscription target"))?;
-                    let target = subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?;
+                    let target = if raw == "me" {
+                        raw
+                    } else {
+                        subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?
+                    };
+                    let mut exclude_self = false;
                     let mut filters = String::new();
                     let mut because = summary(&description).to_string();
                     for kw in &c.arguments.keywords {
                         match kw.arg.as_ref().map(|n| n.as_str()) {
+                            Some("exclude_self") => {
+                                let Expr::BooleanLiteral(v) = &kw.value else {
+                                    return Err(bad("Expected a literal boolean"));
+                                };
+                                exclude_self = v.value;
+                            }
                             Some("events") => {
                                 let event = |e: &Expr| {
                                     string(e).ok_or_else(|| bad("Expected literal event type"))
@@ -208,15 +269,13 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                             _ => return Err(bad("Expected events or because")),
                         }
                     }
-                    if out.hooks.len() >= 64 {
-                        return Err(bad("At most 64 subscriptions per automation"));
-                    }
                     out.hooks.push(Hook {
                         handler: f.name.to_string(),
                         description: description.clone(),
                         target,
                         filters,
                         because,
+                        exclude_self,
                     });
                 }
             }
@@ -227,9 +286,9 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
             }
         }
     }
-    if out.hooks.is_empty() {
+    if out.hooks.is_empty() && out.schedules.is_empty() {
         return Err(invalid(format!(
-            "{path}: expected at least one @subscribe handler"
+            "{path}: expected at least one @subscribe or @schedule handler"
         )));
     }
     for range in imports.into_iter().rev() {

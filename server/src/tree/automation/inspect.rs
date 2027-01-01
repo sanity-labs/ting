@@ -46,11 +46,16 @@ pub(super) fn details(db: &Connection, id: &str, data: &Value) -> Result<()> {
 }
 pub(super) fn prune(db: &Connection) -> Result<()> {
     let at = now();
+    db.execute(
+        "DELETE FROM operation_history WHERE at<? AND run NOT IN (SELECT run FROM continuations)",
+        [at - DAY],
+    )?;
+    db.execute("DELETE FROM continuations WHERE EXISTS (SELECT 1 FROM runs WHERE id=continuations.run AND status IN ('skipped','interrupted','failed'))",[])?;
     db.execute("DELETE FROM details WHERE at<?", [at - DAY])?;
     db.execute("DELETE FROM details WHERE rowid <= (SELECT rowid FROM details ORDER BY rowid DESC LIMIT 1 OFFSET 256)",[])?;
     db.execute("DELETE FROM automation_log WHERE at<?", [at - DAY])?;
     db.execute("DELETE FROM automation_log WHERE position <= (SELECT max(position)-4096 FROM automation_log)",[])?;
-    db.execute("UPDATE runs SET outcome=NULL,snapshot=NULL,ended=NULL,started=NULL WHERE started<? AND status NOT IN ('running','pending')",[at-7*DAY])?;
+    db.execute("UPDATE runs SET outcome=NULL,snapshot=NULL,ended=NULL,started=NULL WHERE started<? AND status NOT IN ('running','pending','waiting','ready','calling')",[at-7*DAY])?;
     Ok(())
 }
 fn value(s: Option<String>) -> Value {
@@ -72,6 +77,8 @@ pub(super) fn status(db: &Connection) -> Result {
             "disabled": r.get::<_,i64>(8)?
         })))?;
     v["head"] = json!(head(db)?);
+    v["next_schedule_ms"] = json!(timers::next(db)?);
+    v["backlog"] = db.query_row("SELECT count(*),min(e.created_ms) FROM runs r JOIN events e ON r.source=e.seq WHERE r.status='pending'",[],|r| Ok(json!({"pending":r.get::<_,i64>(0)?,"oldest_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["invalid"] = json!(strings(
         db,
         "SELECT path||' '||reason FROM invalid_definitions ORDER BY path LIMIT 512",
@@ -120,7 +127,7 @@ fn subscriptions(
         ),
         _ => return Err(invalid("Expected absolute path or resource ID")),
     };
-    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision FROM definitions d JOIN hooks h ON d.seq=h.definition
+    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision,h.exclude_self FROM definitions d JOIN hooks h ON d.seq=h.definition
         WHERE end_seq IS NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR ting_hook(h.target,coalesce(?3,''),?2)) ORDER BY d.name,h.rowid")?
         .query_map(params![name,path,id],|r|Ok(json!({
             "name": r.get::<_,String>(0)?,
@@ -131,6 +138,7 @@ fn subscriptions(
             "description": r.get::<_,String>(5)?,
             "enabled": r.get::<_,bool>(6)?,
             "reason": r.get::<_,String>(7)?,
+            "exclude_self":r.get::<_,bool>(9)?,
             "revision": r.get::<_,i64>(8)?
         })))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -148,10 +156,30 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
             "actor": r.get::<_,String>(5)?,
             "at": r.get::<_,i64>(6)?,
             "actions": value(r.get(7)?)["actions"],
+            "approval":value(r.get(7)?)["approval"],
             "failed": r.get::<_,bool>(8)?
         }))
     })?;
+    if let Some((iam, identity, display)) = db
+        .query_row(
+            "SELECT agent_id,identity,display_name FROM automation_actors WHERE resource=?",
+            [v["resource"].as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        v["iam"] = json!(iam);
+        v["identity"] = json!(identity);
+        v["display_name"] = json!(display);
+    }
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
+    v["schedules"] = json!(timers::describe(db, name)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
     Ok(v)
 }
@@ -172,7 +200,7 @@ fn runs(
     limit: i64,
 ) -> Result<Vec<Value>> {
     let cutoff = cutoff(since)?;
-    Ok(db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id
+    let mut out=db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id,json_extract(d.grants,'$.iam')
         FROM runs r JOIN definitions d ON d.seq=r.definition JOIN events e ON e.seq=r.source JOIN events root ON root.seq=r.root
         WHERE (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR r.id=?2) AND coalesce(r.started,r.ended,e.created_ms)>=?3 ORDER BY r.rowid DESC LIMIT ?4")?
         .query_map(params![name,id,cutoff,limit],|r|{
@@ -197,10 +225,16 @@ fn runs(
             "root": r.get::<_,String>(13)?,
             "depth": r.get::<_,i64>(14)?,
             "resource": resource,
-            "identity": format!("automation-{resource}"),
+            "identity": r.get::<_,Option<String>>(17)?.unwrap_or_else(||format!("automation-{resource}")),
             "actor": r.get::<_,String>(16)?
         }))
-        })?.collect::<rusqlite::Result<_>>()?)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in &mut out {
+        if row["type"] == "automation.schedule" {
+            timers::enrich(db, row["seq"].as_i64().unwrap(), row)?;
+        }
+    }
+    Ok(out)
 }
 fn detail(db: &Connection, id: &str) -> Result {
     Ok(value(
@@ -251,15 +285,17 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"items":items}))
         }
-        Show { name } if valid(&name, "run-", 16) => {
+        Show { name, before } if valid(&name, "run-", 16) => {
             let mut v = runs(db, None, Some(&name), None, 1)?
                 .pop()
                 .ok_or_else(missing)?;
             v["details"] = detail(db, &name)?;
+            v["operations"] = calls::history(db, &name, before)?;
             v["expired"] = json!(v["details"].is_null() && v["ended"].is_number());
             Ok(v)
         }
-        Show { name } => definition(db, &name),
+        Show { name, before: None } => definition(db, &name),
+        Show { .. } => Err(invalid("Use --before with a run ID")),
         Runs { name, since } => Ok(json!({"items":runs(db,name.as_deref(),None,since,500)?})),
         Trace { id } => trace(db, &id),
         Subscriptions { matching } => {

@@ -1,0 +1,34 @@
+# Discover models and set role preferences
+
+Join the ting first. Use `--in TING` if needed. Host setup is in `tingd skill providers`.
+
+```sh
+ting models providers
+ting models --supports tools
+ting models --supports decision
+ting models --provider gateway --refresh
+ting models show gateway deepseek-4.1-flash
+```
+
+Only `--refresh` contacts the provider for listings. It needs a regular token. Failed refreshes mark cached data stale. Page with `--limit` and `--cursor`. A discovered ID needs host declaration. Configured means credentials are present or anonymous access is enabled. Neither proves inference works.
+
+Save this as `/.config/models.toml` in the ting. Use exact visible provider and model IDs. Keep secrets on the host.
+
+```toml
+version = 1
+[roles.review]
+description = "Review knowledge articles"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+
+[roles.judgement]
+description = "Classify notices"
+routes = [{ provider = "gateway", model = "djev" }]
+```
+
+```sh
+ting models roles
+ting models explain review --supports tools
+ting models explain judgement --supports binary,choice
+```
+
+Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after changes.

@@ -6,6 +6,8 @@
 
 See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon pins the [Sanity Labs Bashkit fork](https://github.com/sanity-labs/bashkit/tree/047276771fb4fc8af447a0f088dafc9e00c3293d) for segmented file reads. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
 
+For [automation handlers](automation/execution.md), this transaction applies to one local step. A Decision or custodian call ends that step. Each tool invocation and resumed Python step gets a fresh view. Manual shell scripts remain synchronous.
+
 ## One execution, one ting
 
 ```sh

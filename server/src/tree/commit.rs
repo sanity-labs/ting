@@ -9,6 +9,7 @@ pub(super) enum Effect {
     Subscription(subscriptions::Record, bool),
     Send {
         mid: String,
+        once: Option<String>,
         direct: Set<String>,
         owners: Map<String, String>,
         resources: Set<String>,
@@ -336,6 +337,7 @@ impl Tree {
                 }
                 Effect::Send {
                     mid,
+                    once,
                     direct,
                     owners,
                     resources,
@@ -345,6 +347,9 @@ impl Tree {
                     thread,
                     reply,
                 } => {
+                    if let Some(key)=once && tx.execute("INSERT INTO sent_once(sender,key,message) VALUES(?,?,?) ON CONFLICT(sender,key) DO NOTHING", params![self.actor,key,mid])?==0 {
+                        return Err(conflict("Message already sent for this key"));
+                    }
                     tx.prepare_cached(
                         "INSERT INTO events(id,type,actor_id,created_ms,thread_id,reply_to,tldr,resource_id)
                          VALUES(?,'message',?,?,?,?,?,?)"
@@ -472,6 +477,10 @@ impl Tree {
             Origin::Automation(j) => (None, Some(j)),
         };
         self.reduce()?;
+        if let Some(job) = job {
+            job.protect_prompts(&self.staged)?;
+        }
+        self.validate_model_roles()?;
         let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
@@ -574,6 +583,13 @@ impl Tree {
                 }
             }
             let changed = definitions.install(&tx, &self.actor)?;
+            if !self.staged.is_empty() {
+                automation::approval::invalidate(&self.app, &tx, &self.ting, Some(&self.staged))?;
+                // A handler cannot replace an approved prompt, even outside /.config.
+                if let Some(job) = job {
+                    job.check(&tx)?;
+                }
+            }
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;
             if let Some(req) = req {
@@ -585,7 +601,13 @@ impl Tree {
             self.effects(&tx, &reg, at)?;
             drop(reg);
             if let Some(job) = job {
-                job.complete(&tx, before.unwrap(), self.base, &out)?;
+                job.complete(
+                    &tx,
+                    before.unwrap(),
+                    self.base,
+                    &out,
+                    self.boundary.as_ref(),
+                )?;
             }
             let wake = match before {
                 Some(seq) => automation::index_events(&tx, seq)?,
@@ -611,6 +633,9 @@ impl Tree {
                 }
             }
             tx.commit()?;
+            if changed {
+                automation::actor::project(&reg, db, &self.ting)?;
+            }
             drop(reg);
             if changed {
                 self.app.automations.arm(&self.ting);

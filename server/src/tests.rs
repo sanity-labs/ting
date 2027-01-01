@@ -99,6 +99,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL,NULL);").unwrap();
     let app = App {
         structures: Default::default(),
+        models: Default::default(),
         retention: 86400000,
         nonces: Default::default(),
         registry: Arc::new(Mutex::new(reg)),

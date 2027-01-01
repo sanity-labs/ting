@@ -1,11 +1,11 @@
 //! No shell interpolation of source, event fields or argument values.
 use super::*;
-use bashkit::{ExcType, ExtFunctionResult, MontyException, MontyObject as Obj, Python};
+use bashkit::MontyObject as Obj;
 use commit::Effect;
 use ting_skills::workflow::{StartOptions, Workflow};
 use vfs::Fs;
 
-fn object(v: &Value) -> Obj {
+pub(in crate::tree) fn object(v: &Value) -> Obj {
     match v {
         Value::Null => Obj::none(),
         Value::Bool(b) => Obj::bool(*b),
@@ -16,16 +16,38 @@ fn object(v: &Value) -> Obj {
     }
 }
 
-fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> {
+pub(in crate::tree) fn binding(
+    tree: &mut Tree,
+    run: &str,
+    func: &str,
+    args: &[Obj],
+) -> Result<Obj> {
     let string = |i: usize| {
         args.get(i)
             .and_then(|s| s.as_ref().as_str())
             .ok_or_else(|| invalid("Expected a string"))
     };
+    let optional = |i: usize| {
+        if args.get(i).is_some_and(|obj| obj.type_name() == "NoneType") {
+            Ok(None)
+        } else {
+            string(i).map(Some)
+        }
+    };
     if tree.actions.len() >= ITEMS {
         return tree.fail("Too many actions");
     }
     match func {
+        "_ting_actor" => reminders::actors(tree, Some(string(0)?)),
+        "_ting_actors" => reminders::actors(tree, None),
+        "_ting_workflow_update" => {
+            reminders::update(tree, string(0)?, optional(1)?, optional(2)?, optional(3)?)
+        }
+        "_ting_workflows" => reminders::workflows(tree, string(0)?, optional(1)?, optional(2)?),
+        "_ting_message" => {
+            reminders::message(tree, string(0)?, string(1)?, string(2)?, optional(3)?)
+        }
+        "_ting_query" => queries::run(tree, string(0)?),
         "_ting_resource" => {
             let path = tree.resolve(string(0)?)?;
             let Some(n) = tree.get(&path)? else {
@@ -50,30 +72,16 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 "fields": n.meta["fields"]
             })))
         }
-        "_ting_workflow" => {
-            let id = string(0)?;
-            let row: Option<(Value, String)> = tree
-                .db
-                .prepare_cached(
-                    "SELECT id,state,assignee,description,resource FROM workflow_versions
-                     WHERE id=? AND next_seq IS NULL",
-                )?
-                .query_row([id], |r| {
-                    Ok((
-                        json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,
-                            "assignee":r.get::<_,Option<String>>(2)?,
-                            "description":r.get::<_,Option<String>>(3)?}),
-                        r.get::<_, String>(4)?,
-                    ))
-                })
-                .optional()?;
-            Ok(match row {
-                None => Obj::none(),
-                Some((mut v, resource)) => {
-                    v["path"] = json!(Tree::live(&tree.db, &resource).ok());
-                    object(&v)
-                }
-            })
+        "_ting_workflow" => reminders::workflow(tree, string(0)?),
+        "_ting_reply" => {
+            let body = string(2)?;
+            let v = tree.post(
+                vec![],
+                string(1)?.into(),
+                (!body.is_empty()).then(|| body.into()),
+                Some(string(0)?.into()),
+            )?;
+            Ok(Obj::string(v["id"].as_str().unwrap()))
         }
         "_ting_send" => {
             let body = string(2)?;
@@ -136,7 +144,12 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 .ok_or_else(|| invalid("Expected boolean readiness"))?;
             let p = tree.resolve(project)?;
             let n = tree.node(&p)?;
-            let gate = format!("{}:{key}", tree.actor);
+            let gate = format!(
+                "{}:{key}",
+                tree.automation
+                    .as_ref()
+                    .map_or_else(|| tree.actor.clone(), |rid| format!("automation-{rid}"))
+            );
             if tree
                 .actions
                 .iter()
@@ -188,6 +201,9 @@ fn input(t: &Tree, job: &Job) -> Result {
         )
         .optional()?
     );
+    if event["type"] == "automation.schedule" {
+        timers::enrich(db, job.source, &mut event)?;
+    }
     let targets=db.prepare("SELECT resource,path FROM event_targets WHERE seq=?1 UNION ALL SELECT resource,path FROM reconcile_targets WHERE seq=?1")?
         .query_map([job.source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut matches = vec![];
@@ -195,7 +211,7 @@ fn input(t: &Tree, job: &Job) -> Result {
     for (rid, path) in targets {
         let mut query=db.prepare_cached(
             "SELECT target,filters,because FROM hooks WHERE definition=? AND handler=?
-                AND ting_hook(target,?,?) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))"
+                AND target!='me' AND ting_hook(target,?,?) AND (NOT exclude_self OR ?6!=?7) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))"
         )?;
         let reasons = query
             .query_map(
@@ -204,7 +220,9 @@ fn input(t: &Tree, job: &Job) -> Result {
                     job.handler,
                     rid,
                     path,
-                    event["type"].as_str()
+                    event["type"].as_str(),
+                    event["actor"].as_str(),
+                    t.actor
                 ],
                 |r| {
                     Ok(json!({
@@ -218,6 +236,17 @@ fn input(t: &Tree, job: &Job) -> Result {
         all.push(json!({"id":rid,"path":path}));
         if !reasons.is_empty() {
             matches.push(json!({"id":rid,"path":path,"subscriptions":reasons}));
+        }
+    }
+    if event["to"]
+        .as_array()
+        .is_some_and(|to| to.iter().any(|v| v == &t.actor))
+    {
+        let reasons=db.prepare_cached("SELECT filters,because FROM hooks WHERE definition=? AND handler=? AND target='me' AND ting_accepts(filters,?)")?
+            .query_map(params![job.definition,job.handler,event["type"].as_str()],|r|Ok(json!({"target":"me","events":filters(r.get(0)?),"because":r.get::<_,String>(1)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !reasons.is_empty() {
+            matches.push(json!({"id":t.actor,"path":null,"subscriptions":reasons}));
         }
     }
     event["targets"] = json!(all);
@@ -239,14 +268,7 @@ pub(super) fn execute(app: &App, ting: &str, job: &Job) -> Result<()> {
     Ok(())
 }
 // A dry run stops before the commit and reports what the handler staged.
-pub(super) fn handler(
-    app: &App,
-    ting: &str,
-    job: &Job,
-    dry: bool,
-    data: &mut Value,
-    base: &mut i64,
-) -> Result<()> {
+pub(super) fn snapshot(app: &App, ting: &str, job: &Job) -> Result<Tree> {
     job.authorize(&*app.db()?, ting)?;
     let policy = policy::Policy {
         actions: serde_json::from_value(job.grants["actions"].clone())
@@ -255,14 +277,21 @@ pub(super) fn handler(
         tings: policy::Selector::Ids(Set::from([ting.to_owned()])),
         ..Default::default()
     };
-    let mut t = Tree::snapshot(
-        app,
-        ting,
-        &format!("automation-{}", job.resource),
-        false,
-        policy,
-    )?;
+    let mut t = Tree::snapshot(app, ting, &job.iam(), false, policy)?;
+    t.automation = Some(job.resource.clone());
+    Ok(t)
+}
+pub(super) fn handler(
+    app: &App,
+    ting: &str,
+    job: &Job,
+    dry: bool,
+    data: &mut Value,
+    base: &mut i64,
+) -> Result<()> {
+    let mut t = snapshot(app, ting, job)?;
     *base = t.base;
+    t.at = data["at_ms"].as_i64().unwrap_or(t.at);
     if !dry {
         job.check(&t.db)?;
     }
@@ -270,11 +299,20 @@ pub(super) fn handler(
     let n = t.node(&path)?;
     let source = t.content(&n)?;
     let mut m = parse::parse(&path, text(&path, &source)?)?;
-    if !m.hooks.iter().any(|h| h.handler == job.handler) {
+    if !m.hooks.iter().any(|h| h.handler == job.handler)
+        && !m.schedules.iter().any(|h| h.handler == job.handler)
+    {
         return Err(invalid("Missing declared handler"));
     }
-    data["input"] = input(&t, job)?;
+    if dry && data["at_ms"].is_i64() {
+        if n.id != job.resource || data["revision"] != n.rev {
+            return Err(conflict("Definition revision changed during preview"));
+        }
+    } else {
+        data["input"] = input(&t, job)?;
+    }
     if dry
+        && !data["at_ms"].is_i64()
         && data["input"]["matches"]
             .as_array()
             .is_some_and(Vec::is_empty)
@@ -287,49 +325,16 @@ pub(super) fn handler(
     m.source
         .push_str(&format!("\n{}(_ting_event())\n", job.handler));
     t.put("/tmp/handler.py", m.source.as_bytes())?;
+    let resume = if dry {
+        None
+    } else {
+        calls::resume(&t.db, job)?
+    };
+    let clock = t.at;
     let fs = Fs(Arc::new(Mutex::new(t)));
-    let host = fs.clone();
-    let event = object(&data["input"]);
-    let run = job.id.clone();
-    let mut bash = shell::build(&fs, |limits| {
-        Box::new(
-            Python::with_limits(limits).with_external_handler_and_prelude(
-                [
-                    "_ting_event",
-                    "_ting_resource",
-                    "_ting_send",
-                    "_ting_task",
-                    "_ting_signal",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-                Arc::new(move |func, args, _| {
-                    let result = if func == "_ting_event" {
-                        Ok(event.clone())
-                    } else {
-                        host.0
-                            .lock()
-                            .map_err(|_| unavailable())
-                            .and_then(|mut t| binding(&mut t, &run, &func, &args))
-                    };
-                    Box::pin(async move {
-                        match result {
-                            Ok(v) => ExtFunctionResult::Return(v),
-                            Err(e) => ExtFunctionResult::Error(MontyException::new(
-                                ExcType::RuntimeError,
-                                Some(e.2),
-                            )),
-                        }
-                    })
-                }),
-                include_str!("prelude.py").into(),
-            ),
-        )
-    });
-    let result = tokio::runtime::Handle::current()
-        .block_on(bash.exec("monty /tmp/handler.py"))
-        .map_err(|e| invalid(e.to_string()))?;
+
+    let (result, pending) = monty::handler(&fs, &job.id, object(&data["input"]), clock, resume)?;
+
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
     data["reads"] = json!(t.observed);
     data["attempted"] = json!({
@@ -343,6 +348,14 @@ pub(super) fn handler(
     }
     if result.exit_code != 0 {
         return Err(invalid("Monty execution failed"));
+    }
+    if let Some(pending) = pending {
+        if !dry {
+            calls::suspend(&mut t, job, pending)?;
+        } else {
+            data["operation"] = pending.operation;
+            data["checkpoint_bytes"] = json!(pending.checkpoint.len());
+        }
     }
     if dry {
         let mut effects = vec![];

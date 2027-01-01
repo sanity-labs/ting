@@ -1,6 +1,22 @@
 use super::*;
 use ting_skills::automation::Automation::*;
 
+fn describe_review(app: &App, db: &Connection, ting: &str, v: &mut Value) -> Result<()> {
+    if v["enabled"].is_boolean()
+        && let Some(name) = v["name"].as_str().map(str::to_owned)
+    {
+        match approval::collect(app, db, ting, &name) {
+            Ok(deps) => {
+                v["review_id"] = json!(approval::review_id(db, &name, &deps)?);
+                v["destinations"] = models::destinations(db, &deps["roles"])?;
+                v["dependencies"] = deps;
+            }
+            Err(error) => v["review_error"] = json!(error.2),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result {
     let op = serde_json::from_value(req.body.clone()).map_err(|e| invalid(format!("{e}")))?;
     let grant = access(&*app.db()?, req, ting, actor)?;
@@ -26,6 +42,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
         let mut v = inspect::read(&db, op)?;
+        describe_review(app, &db, ting, &mut v)?;
         if let Some(actor) = v["actor"].as_str()
             && !grant.users.allows(actor)
         {
@@ -40,13 +57,26 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
     if let Test {
         name,
         event,
+        at,
         handler,
         apply,
     } = &op
     {
         // Handler output can include identities, messages and file content.
         policy::require(grant.users == policy::Selector::All)?;
-        let v = worker::test(app, ting, name, event, handler.as_deref(), *apply)?;
+        let v = match (event, at, apply) {
+            (Some(event), None, _) => {
+                worker::test(app, ting, name, event, handler.as_deref(), *apply)?
+            }
+            (None, Some(at), false) => {
+                worker::test_at(app, req, ting, actor, name, at, handler.as_deref())?
+            }
+            _ => {
+                return Err(invalid(
+                    "Choose --event or --at. A simulated time cannot use --apply",
+                ));
+            }
+        };
         access(&*app.db()?, req, ting, actor)?;
         return Ok(v);
     }
@@ -64,7 +94,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         let tx = db.transaction()?;
         let before = head(&tx)?;
         let token = auth::user(&*app.db()?, req)?;
-        let result = match op {
+        let mut result = match op {
             Stop { because } => transition(&tx, actor, false, because, None)?,
             Start { because } => transition(&tx, actor, true, because, None)?,
             Enable {
@@ -72,6 +102,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                 because,
                 allow,
                 revision,
+                review,
             } => {
                 if allow.iter().any(|x| {
                     !matches!(
@@ -88,7 +119,13 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                     params![actor, ting],
                     |r| r.get(0),
                 )?;
-                let grants = json!({"token":token,"actions":actions,"membership":membership});
+                let approval=approval::collect(app,&tx,ting,&name)?;
+                if let Some(expected)=review && approval::review_id(&tx,&name,&approval)? != expected {
+                    return Err(conflict("Definition or dependencies changed. Review the automation again."));
+                }
+                let iam = super::actor::bind(app, &tx, ting, &name, revision)?;
+                let grants =
+                    json!({"approval":approval,"iam":iam,"token":token,"actions":actions,"membership":membership});
                 switch(&tx, actor, &name, Some(grants), because, revision)?
             }
             Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
@@ -96,11 +133,13 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
             Reconcile { apply, .. } => worker::reconcile(&tx, actor, plan.unwrap(), apply)?,
             _ => unreachable!(),
         };
+        describe_review(app, &tx, ting, &mut result)?;
         let listeners = index_events(&tx, before)?;
         let reg = app.db()?;
         access(&reg, req, ting, actor)?;
         identity::live(&reg, actor)?;
         tx.commit()?;
+        super::actor::project(&reg, db, ting)?;
         drop(reg);
         app.automations.arm(ting);
         publish(app, ting, listeners)?;
@@ -152,11 +191,13 @@ pub(super) fn transition(
         ],
     )?;
     if !on {
-        db.execute("UPDATE runs SET status='skipped',ended=?,outcome='Engine stopped' WHERE status='pending'",[now()])?;
+        db.execute("UPDATE runs SET status='skipped',ended=?,outcome='Engine stopped' WHERE status IN ('pending','waiting','ready','calling')",[now()])?;
+        db.execute("UPDATE runs SET status='interrupted',ended=?,outcome='Engine stopped during async work' WHERE status IN ('running','skipped') AND id IN (SELECT run FROM continuations)",[now()])?;
+        inspect::prune(db)?;
     }
     inspect::status(db)
 }
-fn switch(
+pub(super) fn switch(
     db: &Connection,
     actor: &str,
     name: &str,
@@ -206,7 +247,8 @@ fn switch(
     db.execute("INSERT INTO definitions(seq,resource,revision,name,description,enabled,actor,at,reason,grants)
         SELECT ?,resource,revision,name,description,?,?,?,?,? FROM definitions WHERE seq=?",
         params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
-    db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because FROM hooks WHERE definition=?",params![seq,prev])?;
+    db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because,exclude_self FROM hooks WHERE definition=?",params![seq,prev])?;
+    timers::switch(db, prev, seq, on, now())?;
     inspect::definition(db, name)
 }
 

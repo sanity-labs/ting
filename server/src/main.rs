@@ -35,16 +35,12 @@ use std::{
 use ting_skills::Audience;
 use tokio::sync::Semaphore;
 
-// Bashkit meters each in-process Monty run through this allocator.
-#[global_allocator]
-static ALLOC: bashkit::MeteredAllocator = bashkit::MeteredAllocator;
-
 #[derive(Parser)]
 #[command(
     version,
     about = "Serve Ting on loopback. Set TING_ADMIN_TOKEN before startup.",
     args_conflicts_with_subcommands = true,
-    after_help = "Run tingd skill admin for setup and token rotation."
+    after_help = "Run tingd skill admin for setup and token rotation. See tingd skill providers for model configuration."
 )]
 struct Cli {
     /// Loopback address and port
@@ -53,6 +49,9 @@ struct Cli {
     /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
+    /// Host provider catalogue (defaults to TING_MODELS_FILE, otherwise disabled)
+    #[arg(long)]
+    models_file: Option<PathBuf>,
     /// Days to retain superseded file revisions
     #[arg(long, default_value_t = 30)]
     retention_days: u32,
@@ -88,6 +87,7 @@ enum Local {
 #[derive(Clone)]
 struct App {
     structures: tree::Cache,
+    models: tree::models::Catalogue,
     retention: i64,
     registry: Arc<Mutex<Connection>>,
     nonces: Arc<Mutex<identity::Nonces>>,
@@ -241,7 +241,7 @@ fn main() -> anyhow::Result<()> {
 fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 10..=13),
+        matches!(version, 0 | 10..=14),
         "Incompatible registry schema. Start tingd with a fresh data directory."
     );
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -308,6 +308,10 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         args.listen.ip().is_loopback(),
         "Bind to loopback and use a TLS reverse proxy for remote access"
     );
+    let models = tree::models::Catalogue::load(
+        args.models_file
+            .or_else(|| std::env::var_os("TING_MODELS_FILE").map(PathBuf::from)),
+    )?;
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -336,6 +340,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let app = App {
         structures: Default::default(),
+        models,
         retention: i64::from(args.retention_days) * 86400000,
         nonces: Default::default(),
         registry: Arc::new(Mutex::new(db)),

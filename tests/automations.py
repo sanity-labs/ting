@@ -46,7 +46,7 @@ class AutomationTests:
             if len(rows) >= count and (
                 rows[0]["status"] == state
                 if state
-                else all(r["status"] not in ("running", "pending") for r in rows)
+                else all(r["status"] not in ("running", "pending", "waiting", "calling", "ready") for r in rows)
             ):
                 return rows
             time.sleep(0.01)
@@ -316,7 +316,7 @@ def ping(e):
         self.assertEqual(self.messages(), 2)
         self.assertEqual(self.automation("show", name=done["run"])["status"], "succeeded")
         text = self.text_call("messages", "--in", self.ting_id, "--limit", "5", actor="a")
-        self.assertIn("check (automation)", text.stdout)
+        self.assertIn(f"check ({row['identity']})", text.stdout)
         self.automation("test", name="check", event="evt-nonexistent0", code=422)
         self.automation("test", name="missing", event="1", code=422)
 
@@ -405,7 +405,51 @@ def ping(e):
         events = self.call("feed", "poll", "--wait", "0", actor="a")["events"]
         # a never hears its own write, but hears the automation's message.
         self.assertEqual([e["tldr"] for e in events], ["automation saw it"])
-        self.assertTrue(events[0]["sender"].startswith("automation-"))
+        self.assertTrue(events[0]["sender"] == self.automation("show",name="check")["iam"])
+
+    def test_automation_named_iam_and_direct_reply(self):
+        self.automation_setup()
+        script = """# ting: name = Knowledge keeper
+from ting import reply, subscribe
+@subscribe("me", events="message")
+def answer(event):
+    reply(event.reference, "Received " + event.tldr)"""
+        actor = self.install(script, allow=["message.send"])
+        self.assertEqual(actor["identity"], f"automation:{self.ting_id}:check")
+        self.assertEqual(actor["display_name"], "Knowledge keeper")
+        self.assertTrue(actor["iam"].startswith("iam-"))
+        self.send(actor["iam"], "question")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", self.automation("show", name=row["id"]))
+        event = self.call("feed", "poll", "--wait", "0", actor="a")["events"][0]
+        self.assertEqual(event["sender"], actor["iam"])
+        self.assertEqual(event["tldr"], "Received question")
+        self.assertEqual(event["cause"]["run"], row["id"])
+        self.shell(f"mv {DIR}/check.py {DIR}/renamed.py")
+        self.restart_automation()
+        new = self.automation("enable", name="renamed")
+        self.assertEqual(new["iam"], actor["iam"])
+        self.assertEqual(new["identity"], actor["identity"])
+        self.shell(f"cp {DIR}/renamed.py {DIR}/check.py")
+        self.automation("enable", name="check", code=409)
+
+    def test_automation_excludes_self_and_protects_config(self):
+        self.automation_setup()
+        self.shell("echo topic >/topic")
+        self.install("""@subscribe("/topic", events="message", exclude_self=True)
+def react(event):
+    send("/topic", "reply")""", allow=["message.send"])
+        self.send("/topic", "question")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        time.sleep(.1)
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        self.install("""from pathlib import Path
+@subscribe("/src")
+def check(event):
+    Path("/.config/dirty").write_text("bad")""", allow=["resource.write"])
+        self.shell("echo text >/src")
+        self.assertEqual(self.wait_runs(2)[0]["status"], "failed")
+        self.assertNotEqual(self.shell("cat /.config/dirty")["exit_code"], 0)
 
     def test_automation_loop_stop_and_agent_alert(self):
         self.automation_setup()
@@ -484,7 +528,7 @@ def notify(e):
         page = self.call("feed", "poll", "--wait", "0", actor="a")
         self.assertEqual([e["summary"] for e in page["events"]], ["Ready", "Ready"])
         self.assertTrue(
-            all(e["sender"].startswith("automation-") for e in page["events"])
+            all(e["sender"] == self.automation("show",name="check")["iam"] for e in page["events"])
         )
 
     def test_automation_logs_and_access(self):

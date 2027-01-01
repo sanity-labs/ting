@@ -7,6 +7,7 @@ use ting_skills::resources::{Action, Search, Subscription, qualifier};
 
 pub(crate) mod automation;
 mod blob;
+pub(crate) mod models;
 mod stream;
 use blob::FileData;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod commit;
 mod files;
 pub(crate) use files::file;
 mod history;
+mod monty;
 mod ops;
 mod shell;
 mod structure;
@@ -135,6 +137,8 @@ struct Tree {
     actor: String,
     at: i64,
     base: i64,
+    automation: Option<String>,
+    boundary: Option<automation::calls::Boundary>,
     readonly: bool,
     write: bool,
     send: bool,
@@ -143,6 +147,7 @@ struct Tree {
     policy: policy::Policy,
     paths: Set<String>,
     observed: Map<String, Option<i64>>,
+    content_reads: Set<String>,
     addressed: Set<String>,
     subscription_snapshot: std::cell::Cell<Option<i64>>,
     dirs: Set<String>,
@@ -211,6 +216,8 @@ impl Tree {
             ting: ting.into(),
             at: now(),
             base,
+            automation: None,
+            boundary: None,
             readonly,
             write: policy.actions.allows("resource.write"),
             send: policy.actions.allows("message.send"),
@@ -219,6 +226,7 @@ impl Tree {
             app: app.clone(),
             paths: Set::new(),
             observed: Map::new(),
+            content_reads: Set::new(),
             addressed: Set::new(),
             subscription_snapshot: Default::default(),
             dirs: Set::new(),
@@ -388,6 +396,9 @@ impl Tree {
         }
         let n = bytes.min(left) as usize;
         self.reads += n;
+        if self.automation.is_some() && !virtual_path(p) {
+            self.content_reads.insert(p.into());
+        }
         Ok(n)
     }
     fn read_file(&mut self, n: &Node, p: &str) -> Result<Vec<u8>> {
@@ -443,7 +454,7 @@ impl Tree {
         Ok(paths.into_iter().collect())
     }
     fn writable(&mut self, p: &str) -> Result<()> {
-        if self.actor.starts_with("automation-") && below(p, "/.config") {
+        if self.automation.is_some() && below(p, "/.config") {
             return self.fail("Automations cannot write configuration");
         }
         if p == "/tmp" || below(p, "/.actors") {
@@ -727,6 +738,7 @@ impl Tree {
         result["notified"] = notified;
         self.actions.push(commit::Effect::Send {
             mid,
+            once: None,
             direct,
             owners,
             resources,

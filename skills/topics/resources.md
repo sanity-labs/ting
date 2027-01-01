@@ -86,7 +86,7 @@ cannot claim another actor. `ting meta` shows the uploader's name. Copies betwee
 nothing. `ting meta /file` shows it, and `--json` adds a `provenance` object
 (`host`, `git`, `by` (actor ID, omitted when you cannot see it), `by_name`, `digest`, `changed_since`).
 Upgrade the daemon before the CLI: an older daemon rejects the new upload manifest. A ting migrated by
-this version (schema 13) cannot be reopened by an older daemon.
+this version (schema 15) cannot be reopened by an older daemon.
 
 
 ```

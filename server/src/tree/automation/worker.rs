@@ -11,25 +11,32 @@ const PER_TING: i64 = 2;
 // One short-lived dispatch loop per dirty ting. No task, poll or SQL work
 // on commits in tings that have never installed a definition.
 #[derive(Default, Clone)]
-pub(crate) struct Scheduler(Arc<Mutex<Map<String, State>>>);
+pub(crate) struct Scheduler(Arc<Mutex<Map<String, State>>>, Arc<OnceLock<i64>>);
 #[derive(Default)]
 struct State {
     scheduled: bool,
     dirty: bool,
+    alarm: Option<(i64, tokio::task::AbortHandle)>,
 }
 impl Scheduler {
     pub(crate) fn start(&self, app: &App, tings: Vec<String>) -> Result<()> {
+        self.1.get_or_init(now);
         for ting in tings {
             let active = app.workers.run(&ting, |db| {
                 let tx = db.transaction()?;
+                let before=head(&tx)?;
                 rebuild(&tx)?;
+                approval::invalidate(app,&tx,&ting,None)?;
+                if head(&tx)?>before { index_events(&tx,before)?; }
                 tx.execute("UPDATE runs SET status='pending' WHERE status='running'", [])?;
+                tx.execute("UPDATE runs SET status='waiting' WHERE status='calling'",[])?;
                 inspect::prune(&tx)?;
                 let active = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM definitions) OR EXISTS(SELECT 1 FROM runs WHERE status='pending')",
                     [], |r| r.get::<_, bool>(0),
                 )?;
                 tx.commit()?;
+                if active {actor::project(&*app.db()?,db,&ting)?;}
                 Ok(active)
             })?;
             if active {
@@ -38,6 +45,43 @@ impl Scheduler {
             }
         }
         Ok(())
+    }
+    // Only tings with an active deadline have a sleeper. A new schedule
+    // replaces the old alarm. The minute cap notices wall clock adjustments
+    // without polling the database or holding a connection.
+    fn alarm(&self, app: &App, ting: &str, next: Option<i64>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut states = self.0.lock().unwrap();
+        let Some(state) = states.get_mut(ting) else {
+            return;
+        };
+        if let Some((at, task)) = &state.alarm
+            && Some(*at) == next
+            && !task.is_finished()
+        {
+            return;
+        }
+        if let Some((_, task)) = state.alarm.take() {
+            task.abort();
+        }
+        if let Some(at) = next {
+            let (app, ting) = (app.clone(), ting.to_owned());
+            let task = handle.spawn(async move {
+                while let Ok(delay) = u64::try_from(at - now()) {
+                    if delay == 0 {
+                        break;
+                    }
+                    tokio::select! {
+                        _=app.shutdown.wait()=>return,
+                        _=tokio::time::sleep(Duration::from_millis(delay.min(60_000)))=>{}
+                    }
+                }
+                app.automations.wake(&app, &ting);
+            });
+            state.alarm = Some((at, task.abort_handle()));
+        }
     }
     pub(in crate::tree) fn arm(&self, ting: &str) {
         self.0.lock().unwrap().entry(ting.into()).or_default();
@@ -78,6 +122,10 @@ async fn dispatch_loop(app: App, ting: String) {
         match tokio::task::spawn_blocking(move || claim(&a, &t)).await {
             Ok(Ok(Step::Run(job))) => {
                 tokio::spawn(run_job(app.clone(), ting.clone(), *job, permit, guard));
+            }
+            Ok(Ok(Step::Operation(job))) => {
+                drop(permit);
+                tokio::spawn(calls::run(app.clone(), ting.clone(), *job, guard));
             }
             Ok(Ok(Step::More)) => continue,
             Ok(Ok(Step::Idle)) => {
@@ -132,6 +180,7 @@ async fn run_job(
 #[derive(Debug)]
 pub(super) enum Step {
     Run(Box<Job>),
+    Operation(Box<Job>),
     More,
     Idle,
 }
@@ -154,6 +203,16 @@ pub(in crate::tree) struct Job {
 
 pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
     app.workers.run(ting, |db| {
+        // Archival takes this same writer. A previously armed alarm must
+        // retire without advancing the journal or scheduling another run.
+        if !app
+            .db()?
+            .prepare_cached("SELECT 1 FROM tings WHERE id=? AND state='live'")?
+            .exists([ting])?
+        {
+            app.automations.alarm(app, ting, None);
+            return Ok(Step::Idle);
+        }
         let tx = db.transaction()?;
         let before = head(&tx)?;
         let (epoch, running) = engine(&tx)?;
@@ -180,7 +239,21 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
         if end > cursor {
             tx.execute("UPDATE automation_progress SET cursor=?", [end])?;
         }
+        if running {
+            timers::advance(
+                &tx,
+                epoch,
+                now(),
+                app.automations.1.get().copied().unwrap_or(0),
+            )?;
+        }
         let step = if running { dispatch(&tx)? } else { Step::Idle };
+        let idle = matches!(step, Step::Idle);
+        let alarm = if idle && running {
+            timers::next(&tx)?
+        } else {
+            None
+        };
         let changed = head(&tx)? > before;
         let wake = if changed {
             index_events(&tx, before)?
@@ -188,14 +261,19 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
             vec![]
         };
         tx.commit()?;
+        if idle {
+            app.automations.alarm(app, ting, alarm);
+        }
         if changed {
             publish(app, ting, wake)?;
         }
-        Ok(if end < before && matches!(step, Step::Idle) {
-            Step::More
-        } else {
-            step
-        })
+        Ok(
+            if idle && (end < before || alarm.is_some_and(|at| at <= now())) {
+                Step::More
+            } else {
+                step
+            },
+        )
     })
 }
 fn dispatch(db: &Connection) -> Result<Step> {
@@ -211,14 +289,14 @@ fn dispatch(db: &Connection) -> Result<Step> {
     let job = db
         .query_row(
             "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
-                r.attempt,r.epoch,r.root,r.depth
+                r.attempt,r.epoch,r.root,r.depth,r.status
          FROM runs r JOIN definitions d ON d.seq=r.definition
-         WHERE r.status='pending' AND NOT EXISTS(
-           SELECT 1 FROM runs a WHERE a.status='running' AND a.resource=r.resource)
+         WHERE r.status IN ('pending','waiting','ready') AND NOT EXISTS(
+           SELECT 1 FROM runs a WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id)
          ORDER BY r.source LIMIT 1",
             [],
             |r| {
-                Ok(Job {
+                Ok((Job {
                     id: r.get(0)?,
                     source: r.get(1)?,
                     definition: r.get(2)?,
@@ -232,13 +310,18 @@ fn dispatch(db: &Connection) -> Result<Step> {
                     root: r.get(10)?,
                     depth: r.get(11)?,
                     test: false,
-                })
+                }, r.get::<_,String>(12)?))
             },
         )
         .optional()?;
-    let Some(job) = job else {
+    let Some((mut job, status)) = job else {
         return Ok(Step::Idle);
     };
+    if status == "waiting" {
+        job.attempt -= 1;
+    } else if status == "ready" {
+        job.attempt = 1;
+    }
     if epoch != job.epoch || !job.current(db)? || job.attempt > ATTEMPTS {
         let why = if job.attempt > ATTEMPTS {
             "Retry limit reached"
@@ -246,11 +329,15 @@ fn dispatch(db: &Connection) -> Result<Step> {
             "Engine or authorized revision changed"
         };
         db.execute(
-            "UPDATE runs SET status='skipped',outcome=?,ended=? WHERE id=?",
+            "UPDATE runs SET status=CASE WHEN id IN (SELECT run FROM continuations) THEN 'interrupted' ELSE 'skipped' END,outcome=?,ended=? WHERE id=?",
             params![why, now(), job.id],
         )?;
         inspect::log(db, &job.id, "finish", why)?;
         return Ok(Step::More);
+    }
+    if status == "waiting" {
+        db.execute("UPDATE runs SET status='calling' WHERE id=?", [&job.id])?;
+        return Ok(Step::Operation(Box::new(job)));
     }
     let at = now();
     db.execute("DELETE FROM attempts WHERE at<?", [at - WINDOW])?;
@@ -293,6 +380,14 @@ fn dispatch(db: &Connection) -> Result<Step> {
         }
     }
     db.execute("INSERT INTO attempts VALUES(?,?)", params![job.id, at])?;
+    if status == "ready" {
+        db.execute(
+            "UPDATE runs SET status='running',attempt=1 WHERE id=?",
+            [&job.id],
+        )?;
+        inspect::log(db, &job.id, "resume", "Resuming from checkpoint")?;
+        return Ok(Step::Run(Box::new(job)));
+    }
     db.execute(
         "UPDATE runs SET status='running',attempt=?,started=? WHERE id=?",
         params![job.attempt, at, job.id],
@@ -307,6 +402,12 @@ fn dispatch(db: &Connection) -> Result<Step> {
 }
 
 impl Job {
+    pub(super) fn iam(&self) -> String {
+        self.grants["iam"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("automation-{}", self.resource))
+    }
     fn current(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM definitions d JOIN resources r ON r.id=d.resource
@@ -328,8 +429,20 @@ impl Job {
         }
         Ok(())
     }
+    pub(in crate::tree) fn protect_prompts(
+        &self,
+        staged: &Map<String, Option<Node>>,
+    ) -> Result<()> {
+        if let Some(prompts) = self.grants["approval"]["prompts"].as_object() {
+            policy::require(!prompts.keys().any(|p| staged.contains_key(p)))?;
+        }
+        Ok(())
+    }
     pub(in crate::tree) fn authorize(&self, reg: &Connection, ting: &str) -> Result<()> {
         sessions::target(reg, ting, true)?;
+        if let Some(iam) = self.grants["iam"].as_str() {
+            policy::require(reg.prepare_cached("SELECT 1 FROM automation_keys k JOIN joined_tings j USING(agent_id,ting_id) WHERE k.ting_id=? AND k.resource=? AND k.agent_id=?")?.exists(params![ting,self.resource,iam])?)?;
+        }
         policy::require(reg.query_row("SELECT EXISTS(SELECT 1 FROM tokens WHERE id=? AND revoked_ms IS NULL AND generation=(SELECT generation FROM scope))
             AND EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=? AND epoch=?)",params![self.grants["token"].as_str(),ting,self.actor,self.grants["membership"].as_str()],|r|r.get(0))?)
     }
@@ -368,6 +481,7 @@ impl Job {
         before: i64,
         base: i64,
         out: &Value,
+        boundary: Option<&calls::Boundary>,
     ) -> Result<()> {
         let ids = strings(
             db,
@@ -381,6 +495,10 @@ impl Job {
         };
         let mut data = out.clone();
         data["committed"] = json!(ids);
+        if let Some(boundary) = boundary {
+            self.link(db, before)?;
+            return boundary.save(db, self, &data);
+        }
         self.health(db, false)?;
         self.link(db, before)?;
         self.record(db, "succeeded", &outcome, base, &data)
@@ -395,8 +513,11 @@ impl Job {
     ) -> Result<()> {
         let at = now();
         let reason = &reason[..reason.floor_char_boundary(1024.min(reason.len()))];
-        if db.execute("UPDATE runs SET status=?,ended=?,outcome=?,snapshot=? WHERE id=? AND status='running' AND attempt=?",
+        if db.execute("UPDATE runs SET status=?,ended=?,outcome=?,snapshot=? WHERE id=? AND status IN ('running','calling') AND attempt=?",
             params![status,at,reason,base,self.id,self.attempt])?!=1{return Err(conflict("Run already finished"))}
+        if status != "pending" {
+            db.execute("DELETE FROM continuations WHERE run=?", [&self.id])?;
+        }
         inspect::details(db, &self.id, data)?;
         inspect::log(db, &self.id, "finish", reason)?;
         inspect::prune(db)
@@ -413,7 +534,13 @@ impl Job {
             let tx = db.transaction()?;
             let before = head(&tx)?;
             let stale = self.check(&tx).is_err() || error.1 == "stale_run";
-            let status = if stale {
+            let status = if stale
+                && tx
+                    .prepare_cached("SELECT 1 FROM continuations WHERE run=?")?
+                    .exists([&self.id])?
+            {
+                "interrupted"
+            } else if stale {
                 "skipped"
             } else if error.0 == 409 && self.attempt < ATTEMPTS {
                 "pending"
@@ -459,13 +586,13 @@ pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result
     }
     let count: i64 = db.query_row(
         "SELECT count(*) FROM runs r JOIN definitions d ON d.seq=r.definition
-        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND d.enabled AND d.end_seq IS NULL",
+        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=r.id) AND d.enabled AND d.end_seq IS NULL",
         params![from, to],
         |r| r.get(0),
     )?;
     if apply {
         db.execute("UPDATE runs SET epoch=?,status='pending',ended=NULL,outcome=NULL
-            WHERE source BETWEEN ? AND ? AND status='skipped' AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
+            WHERE source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=runs.id) AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
     }
     Ok(json!({"from":from,"to":to,"eligible":count,"submitted":if apply{count}else{0}}))
 }
@@ -549,6 +676,9 @@ pub(super) fn test(
         }
         .optional()?;
         let seq = seq.ok_or_else(|| invalid("Unknown event. Pass a ledger sequence or an event ID"))?;
+        if db.prepare_cached("SELECT 1 FROM occurrences WHERE source=?")?.exists([seq])? {
+            return Err(invalid("Scheduled occurrences are internal. Use --at to preview a schedule"));
+        }
         let (epoch, running) = engine(db)?;
         if apply && !running {
             return Err(conflict("Start the engine before applying a test"));
@@ -571,6 +701,9 @@ pub(super) fn test(
             "SELECT DISTINCT handler FROM hooks WHERE definition=? ORDER BY handler",
             [definition],
         )?;
+        if handlers.is_empty() {
+            return Err(invalid(format!("{name} has no event subscriptions. Use --at to preview a schedule")));
+        }
         let handler = match handler {
             Some(h) if handlers.iter().any(|x| x == h) => h.to_owned(),
             Some(h) => {
@@ -621,7 +754,7 @@ pub(super) fn test(
                 )));
             }
             if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status='running')",
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status IN ('running','waiting','ready','calling'))",
                 [&job.resource],
                 |r| r.get::<_, bool>(0),
             )? {
@@ -655,9 +788,110 @@ pub(super) fn test(
     let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut base);
     let mut v = json!({"name":name,"handler":job.handler,"event":event,"seq":job.source,
         "committed":false,"stdout":data["stdout"],"stderr":data["stderr"],
-        "effects":data["effects"],"warnings":data["warnings"]});
+        "operation":data["operation"],"effects":data["effects"],"warnings":data["warnings"]});
     if let Err(e) = outcome {
         v["error"] = json!(e.2);
+    }
+    Ok(v)
+}
+
+// An enabled preview uses the existing approval and IAM. For disabled
+// code, simulate effects under the caller's authority without minting a
+// new identity or a scheduler receipt. Keep any IAM bound to the file.
+pub(super) fn test_at(
+    app: &App,
+    req: &Call,
+    ting: &str,
+    actor: &str,
+    name: &str,
+    at: &str,
+    handler: Option<&str>,
+) -> Result {
+    let instant = chrono::DateTime::parse_from_rfc3339(at)
+        .map_err(|_| invalid("Expected RFC3339 --at with time zone"))?;
+    if instant.timestamp().rem_euclid(60) != 0 || instant.timestamp_subsec_nanos() != 0 {
+        return Err(invalid("Use an exact minute for --at"));
+    }
+    let at = instant.timestamp_millis();
+    let (job, s, revision) = app.workers.run(ting, |db| {
+        let (definition, resource, revision, enabled): (i64, String, i64, bool) = db.query_row(
+            "SELECT seq,resource,revision,enabled FROM definitions WHERE end_seq IS NULL AND name=?",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?.ok_or_else(|| invalid(format!("No automation named {name}")))?;
+        let (actor, grants) = if enabled {
+            let (by, raw): (String, String) = db.query_row(
+                "SELECT actor,grants FROM definitions WHERE seq=?",
+                [definition], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            (by, serde_json::from_str(&raw).map_err(|_| unavailable())?)
+        } else {
+            let iam: Option<String> = db.query_row(
+                "SELECT agent_id FROM automation_actors WHERE resource=?",
+                [&resource], |r| r.get(0),
+            ).optional()?;
+            let reg = app.db()?;
+            let token = auth::user(&reg, req)?;
+            let membership: String = reg.query_row(
+                "SELECT epoch FROM joined_tings WHERE agent_id=? AND ting_id=?",
+                params![actor, ting], |r| r.get(0),
+            )?;
+            (actor.to_owned(), json!({"iam":iam,"token":token,"membership":membership,
+                "actions":["resource.read","resource.write","message.send"]}))
+        };
+        let mut schedules = timers::Schedule::list(db, definition)?
+            .into_iter()
+            .filter(|s| handler.is_none_or(|h| h == s.handler));
+        let s = schedules
+            .next()
+            .ok_or_else(|| invalid("No matching scheduled handler"))?;
+        if schedules.next().is_some() {
+            return Err(invalid("Choose a scheduled handler with --handler"));
+        }
+        let job = Job {
+            id: id("test-", 16),
+            source: 0,
+            definition,
+            name: name.into(),
+            handler: s.handler.clone(),
+            resource,
+            grants,
+            actor,
+            attempt: 1,
+            epoch: engine(db)?.0,
+            root: 0,
+            depth: 1,
+            test: true,
+        };
+        Ok((job, s, revision))
+    })?;
+    let spec = cron::Cron::parse(&s.cron, &s.tz)?;
+    let matched = spec.next(at - 1)? == at;
+    let utc = cron::utc(at)?;
+    let local = spec.local(at)?;
+    let mut data = json!({"at_ms":at,"revision":revision,"input":{
+        "type":"automation.schedule","id":"preview","seq":0,"ting":ting,"reference":format!("{ting}.preview"),
+        "actor":"system","sender":"system","created_ms":at,"body":null,"tldr":null,"has_body":false,
+        "thread_id":null,"reply_to":null,"to":[],"targets":[],"matches":[],
+        "scheduled_at":utc,"scheduled_local":local,"scheduled_ms":at,"previous_at":null,"started_at":utc,
+        "first_at":utc,"missed_count":0,"cron":s.cron,"tz":s.tz,"missed":s.missed
+    }});
+    let mut warnings = vec![];
+    if !matched {
+        warnings.push("This time does not match the declared schedule.");
+    }
+    if job.grants["iam"].is_null() {
+        warnings.push("No automation IAM yet. actor.get() returns None before first enable.");
+    }
+    if !warnings.is_empty() {
+        data["warnings"] = json!(warnings);
+    }
+    let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut 0);
+    let mut v = json!({"name":name,"revision":revision,"handler":s.handler,"identity":job.grants["iam"],
+        "at":utc,"local":local,"cron":s.cron,"tz":s.tz,"matches":matched,
+        "committed":false,"operation":data["operation"],"stdout":data["stdout"],"stderr":data["stderr"],"effects":data["effects"],"warnings":data["warnings"]});
+    if let Err(e) = outcome {
+        v["error"] = json!(e.2)
     }
     Ok(v)
 }

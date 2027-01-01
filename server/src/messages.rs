@@ -127,14 +127,13 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
                 value["workflow"]=db.prepare_cached("SELECT id,state,assignee,description FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"assignee":r.get::<_,Option<String>>(2)?,"description":r.get::<_,Option<String>>(3)?})))?;
             }
         }
-        if value["sender"].as_str().is_some_and(|a|a.starts_with("automation-") || a=="system")
-            && let Some(cause)=db.prepare_cached("SELECT c.run,src.id,root.id FROM causes c
+        if let Some(cause)=db.prepare_cached("SELECT c.run,src.id,root.id FROM causes c
                 JOIN runs run ON c.run=run.id JOIN events src ON src.seq=run.source
                 JOIN events root ON root.seq=run.root WHERE c.seq=?")?
                 .query_row([r.get::<_,i64>(8)?],|r|Ok(json!({"run":r.get::<_,String>(0)?,"event":r.get::<_,String>(1)?,"root":r.get::<_,String>(2)?}))).optional()?{
             value["cause"]=cause;
         }
-        // Automations have no registry profile. Name them after their definition.
+        // Historical synthetic actors predate automation IAMs.
         if let Some(rid) = value["sender"].as_str().and_then(|a| a.strip_prefix("automation-"))
             && let Ok(Some(name)) = db
                 .prepare_cached("SELECT name FROM definitions WHERE resource=? ORDER BY seq DESC LIMIT 1")
@@ -165,7 +164,10 @@ pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
 }
 
 pub fn recipients(req: &Call, a: &str, rows: &mut [Value]) {
-    let users = &req.auth.policy.users;
+    filter_recipients(&req.auth.policy.users, a, rows);
+}
+
+pub(crate) fn filter_recipients(users: &policy::Selector, a: &str, rows: &mut [Value]) {
     if *users != policy::Selector::All {
         for row in rows {
             if let Some(to) = row["to"].as_array_mut() {
