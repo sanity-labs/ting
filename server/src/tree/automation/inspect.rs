@@ -120,7 +120,7 @@ fn subscriptions(
         ),
         _ => return Err(invalid("Expected absolute path or resource ID")),
     };
-    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision FROM definitions d JOIN hooks h ON d.seq=h.definition
+    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision,h.exclude_self FROM definitions d JOIN hooks h ON d.seq=h.definition
         WHERE end_seq IS NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR ting_hook(h.target,coalesce(?3,''),?2)) ORDER BY d.name,h.rowid")?
         .query_map(params![name,path,id],|r|Ok(json!({
             "name": r.get::<_,String>(0)?,
@@ -131,6 +131,7 @@ fn subscriptions(
             "description": r.get::<_,String>(5)?,
             "enabled": r.get::<_,bool>(6)?,
             "reason": r.get::<_,String>(7)?,
+            "exclude_self":r.get::<_,bool>(9)?,
             "revision": r.get::<_,i64>(8)?
         })))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -151,6 +152,24 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
             "failed": r.get::<_,bool>(8)?
         }))
     })?;
+    if let Some((iam, identity, display)) = db
+        .query_row(
+            "SELECT agent_id,identity,display_name FROM automation_actors WHERE resource=?",
+            [v["resource"].as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        v["iam"] = json!(iam);
+        v["identity"] = json!(identity);
+        v["display_name"] = json!(display);
+    }
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
     Ok(v)

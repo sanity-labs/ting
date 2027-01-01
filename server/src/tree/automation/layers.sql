@@ -1,0 +1,8 @@
+BEGIN IMMEDIATE;
+CREATE TABLE automation_actors(
+ resource TEXT PRIMARY KEY, agent_id TEXT UNIQUE NOT NULL, identity TEXT UNIQUE NOT NULL,
+ display_name TEXT NOT NULL
+) STRICT;
+ALTER TABLE hooks ADD COLUMN exclude_self INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version=14;
+COMMIT;

@@ -241,7 +241,7 @@ fn main() -> anyhow::Result<()> {
 fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 10..=13),
+        matches!(version, 0 | 10..=14),
         "Incompatible registry schema. Start tingd with a fresh data directory."
     );
     db.execute_batch("PRAGMA journal_mode=WAL;")?;

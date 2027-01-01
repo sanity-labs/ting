@@ -4387,6 +4387,7 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
+ "curve25519-dalek",
  "fs2",
  "globset",
  "jsonschema",

@@ -135,6 +135,7 @@ struct Tree {
     actor: String,
     at: i64,
     base: i64,
+    automation: Option<String>,
     readonly: bool,
     write: bool,
     send: bool,
@@ -211,6 +212,7 @@ impl Tree {
             ting: ting.into(),
             at: now(),
             base,
+            automation: None,
             readonly,
             write: policy.actions.allows("resource.write"),
             send: policy.actions.allows("message.send"),
@@ -443,7 +445,7 @@ impl Tree {
         Ok(paths.into_iter().collect())
     }
     fn writable(&mut self, p: &str) -> Result<()> {
-        if self.actor.starts_with("automation-") && below(p, "/.config") {
+        if self.automation.is_some() && below(p, "/.config") {
             return self.fail("Automations cannot write configuration");
         }
         if p == "/tmp" || below(p, "/.actors") {

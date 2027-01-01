@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod actor;
 mod parse;
 const DIR: &str = "/.config/scripts/automations";
 fn summary(doc: &str) -> &str {
@@ -157,14 +158,15 @@ fn install(db: &Connection, n: &Node, path: &str, m: &Module, seq: i64, actor: &
 fn hooks(db: &Connection, seq: i64, m: &Module) -> Result<()> {
     for h in &m.hooks {
         db.execute(
-            "INSERT INTO hooks VALUES(?,?,?,?,?,?)",
+            "INSERT INTO hooks VALUES(?,?,?,?,?,?,?)",
             params![
                 seq,
                 h.handler,
                 h.description,
                 h.target,
                 h.filters,
-                h.because
+                h.because,
+                h.exclude_self
             ],
         )?;
     }

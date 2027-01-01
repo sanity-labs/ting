@@ -74,15 +74,19 @@ pub enum Automation {
         #[arg(long)]
         because: Option<String>,
     },
-    /// Authorize this revision. Read only unless --allow is supplied
+    /// Authorize this revision to read, write and send in this ting
     Enable {
         /// Automation name without .py
         name: String,
         /// Reason for the change
         #[arg(long)]
         because: Option<String>,
-        /// Grant resource.write or message.send, comma-separated
-        #[arg(long, value_delimiter = ',')]
+        /// Limit legacy permissions to this comma-separated list
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "resource.write,message.send"
+        )]
         #[serde(default)]
         allow: Vec<String>,
         /// Require this specific revision, as shown by automation list

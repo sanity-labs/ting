@@ -1,5 +1,5 @@
 # Imported bindings for one fresh Monty interpreter.
-def subscribe(target, events=None, because=None):
+def subscribe(target, events=None, because=None, exclude_self=False):
     def identity(handler):
         return handler
     return identity
@@ -21,3 +21,6 @@ def send(to, tldr, body=""):
 
 def signal(project, key, ready, tldr):
     return _ting_signal(project.id, key, ready, tldr)
+
+def reply(ref, tldr, body=""):
+    return _ting_reply(ref, tldr, body)

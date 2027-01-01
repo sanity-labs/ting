@@ -611,6 +611,9 @@ impl Tree {
                 }
             }
             tx.commit()?;
+            if changed {
+                automation::actor::project(&reg, db, &self.ting)?;
+            }
             drop(reg);
             if changed {
                 self.app.automations.arm(&self.ting);

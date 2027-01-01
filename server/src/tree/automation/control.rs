@@ -88,7 +88,9 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                     params![actor, ting],
                     |r| r.get(0),
                 )?;
-                let grants = json!({"token":token,"actions":actions,"membership":membership});
+                let iam = super::actor::bind(app, &tx, ting, &name, revision)?;
+                let grants =
+                    json!({"iam":iam,"token":token,"actions":actions,"membership":membership});
                 switch(&tx, actor, &name, Some(grants), because, revision)?
             }
             Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
@@ -101,6 +103,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         access(&reg, req, ting, actor)?;
         identity::live(&reg, actor)?;
         tx.commit()?;
+        super::actor::project(&reg, db, ting)?;
         drop(reg);
         app.automations.arm(ting);
         publish(app, ting, listeners)?;
@@ -206,7 +209,7 @@ fn switch(
     db.execute("INSERT INTO definitions(seq,resource,revision,name,description,enabled,actor,at,reason,grants)
         SELECT ?,resource,revision,name,description,?,?,?,?,? FROM definitions WHERE seq=?",
         params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
-    db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because FROM hooks WHERE definition=?",params![seq,prev])?;
+    db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because,exclude_self FROM hooks WHERE definition=?",params![seq,prev])?;
     inspect::definition(db, name)
 }
 

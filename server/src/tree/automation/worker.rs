@@ -30,6 +30,7 @@ impl Scheduler {
                     [], |r| r.get::<_, bool>(0),
                 )?;
                 tx.commit()?;
+                if active {actor::project(&*app.db()?,db,&ting)?;}
                 Ok(active)
             })?;
             if active {
@@ -307,6 +308,12 @@ fn dispatch(db: &Connection) -> Result<Step> {
 }
 
 impl Job {
+    pub(super) fn iam(&self) -> String {
+        self.grants["iam"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("automation-{}", self.resource))
+    }
     fn current(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM definitions d JOIN resources r ON r.id=d.resource
@@ -330,6 +337,9 @@ impl Job {
     }
     pub(in crate::tree) fn authorize(&self, reg: &Connection, ting: &str) -> Result<()> {
         sessions::target(reg, ting, true)?;
+        if let Some(iam) = self.grants["iam"].as_str() {
+            policy::require(reg.prepare_cached("SELECT 1 FROM automation_keys k JOIN joined_tings j USING(agent_id,ting_id) WHERE k.ting_id=? AND k.resource=? AND k.agent_id=?")?.exists(params![ting,self.resource,iam])?)?;
+        }
         policy::require(reg.query_row("SELECT EXISTS(SELECT 1 FROM tokens WHERE id=? AND revoked_ms IS NULL AND generation=(SELECT generation FROM scope))
             AND EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=? AND epoch=?)",params![self.grants["token"].as_str(),ting,self.actor,self.grants["membership"].as_str()],|r|r.get(0))?)
     }

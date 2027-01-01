@@ -57,4 +57,8 @@ WHEN EXISTS(SELECT 1 FROM agents WHERE agent_id=NEW.agent_id AND keys IS NOT NUL
 BEGIN
  INSERT OR IGNORE INTO identity_tings VALUES(NEW.agent_id,NEW.ting_id);
 END;
-PRAGMA user_version=13;
+CREATE TABLE IF NOT EXISTS automation_keys(
+ ting_id TEXT REFERENCES tings(id), resource TEXT NOT NULL, agent_id TEXT UNIQUE NOT NULL REFERENCES agents(agent_id),
+ seeds BLOB NOT NULL CHECK(length(seeds)=64), PRIMARY KEY(ting_id,resource)
+) STRICT;
+PRAGMA user_version=14;

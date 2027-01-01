@@ -75,6 +75,16 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 }
             })
         }
+        "_ting_reply" => {
+            let body = string(2)?;
+            let v = tree.post(
+                vec![],
+                string(1)?.into(),
+                (!body.is_empty()).then(|| body.into()),
+                Some(string(0)?.into()),
+            )?;
+            Ok(Obj::string(v["id"].as_str().unwrap()))
+        }
         "_ting_send" => {
             let body = string(2)?;
             let v = tree.post(
@@ -136,7 +146,12 @@ fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> 
                 .ok_or_else(|| invalid("Expected boolean readiness"))?;
             let p = tree.resolve(project)?;
             let n = tree.node(&p)?;
-            let gate = format!("{}:{key}", tree.actor);
+            let gate = format!(
+                "{}:{key}",
+                tree.automation
+                    .as_ref()
+                    .map_or_else(|| tree.actor.clone(), |rid| format!("automation-{rid}"))
+            );
             if tree
                 .actions
                 .iter()
@@ -195,7 +210,7 @@ fn input(t: &Tree, job: &Job) -> Result {
     for (rid, path) in targets {
         let mut query=db.prepare_cached(
             "SELECT target,filters,because FROM hooks WHERE definition=? AND handler=?
-                AND ting_hook(target,?,?) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))"
+                AND target!='me' AND ting_hook(target,?,?) AND (NOT exclude_self OR ?6!=?7) AND (?5='automation.reconcile' OR ting_accepts(filters,?5))"
         )?;
         let reasons = query
             .query_map(
@@ -204,7 +219,9 @@ fn input(t: &Tree, job: &Job) -> Result {
                     job.handler,
                     rid,
                     path,
-                    event["type"].as_str()
+                    event["type"].as_str(),
+                    event["actor"].as_str(),
+                    t.actor
                 ],
                 |r| {
                     Ok(json!({
@@ -218,6 +235,17 @@ fn input(t: &Tree, job: &Job) -> Result {
         all.push(json!({"id":rid,"path":path}));
         if !reasons.is_empty() {
             matches.push(json!({"id":rid,"path":path,"subscriptions":reasons}));
+        }
+    }
+    if event["to"]
+        .as_array()
+        .is_some_and(|to| to.iter().any(|v| v == &t.actor))
+    {
+        let reasons=db.prepare_cached("SELECT filters,because FROM hooks WHERE definition=? AND handler=? AND target='me' AND ting_accepts(filters,?)")?
+            .query_map(params![job.definition,job.handler,event["type"].as_str()],|r|Ok(json!({"target":"me","events":filters(r.get(0)?),"because":r.get::<_,String>(1)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !reasons.is_empty() {
+            matches.push(json!({"id":t.actor,"path":null,"subscriptions":reasons}));
         }
     }
     event["targets"] = json!(all);
@@ -255,13 +283,8 @@ pub(super) fn handler(
         tings: policy::Selector::Ids(Set::from([ting.to_owned()])),
         ..Default::default()
     };
-    let mut t = Tree::snapshot(
-        app,
-        ting,
-        &format!("automation-{}", job.resource),
-        false,
-        policy,
-    )?;
+    let mut t = Tree::snapshot(app, ting, &job.iam(), false, policy)?;
+    t.automation = Some(job.resource.clone());
     *base = t.base;
     if !dry {
         job.check(&t.db)?;
@@ -298,6 +321,7 @@ pub(super) fn handler(
                     "_ting_event",
                     "_ting_resource",
                     "_ting_send",
+                    "_ting_reply",
                     "_ting_task",
                     "_ting_signal",
                 ]

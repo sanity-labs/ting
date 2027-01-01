@@ -13,6 +13,7 @@ pub(super) struct Hook {
     pub target: String,
     pub filters: String,
     pub because: String,
+    pub exclude_self: bool,
 }
 pub(super) struct Module {
     pub doc: String,
@@ -79,6 +80,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
     };
     let ast =
         ruff_python_parser::parse_module(source).map_err(|e| error(e.location, &e.to_string()))?;
+    actor::display(path, source)?;
     let body = &ast.syntax().body;
     let mut out = Module {
         doc: doc(body),
@@ -104,7 +106,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         && (a.asname.is_some()
                             || !matches!(
                                 a.name.as_str(),
-                                "subscribe" | "resource" | "workflow" | "send" | "signal"
+                                "subscribe" | "resource" | "workflow" | "send" | "signal" | "reply"
                             ))
                     {
                         return Err(fail("Unknown or aliased Ting binding"));
@@ -183,11 +185,22 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     }
                     let raw = string(&c.arguments.args[0])
                         .ok_or_else(|| bad("Expected literal subscription target"))?;
-                    let target = subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?;
+                    let target = if raw == "me" {
+                        raw
+                    } else {
+                        subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?
+                    };
+                    let mut exclude_self = false;
                     let mut filters = String::new();
                     let mut because = summary(&description).to_string();
                     for kw in &c.arguments.keywords {
                         match kw.arg.as_ref().map(|n| n.as_str()) {
+                            Some("exclude_self") => {
+                                let Expr::BooleanLiteral(v) = &kw.value else {
+                                    return Err(bad("Expected a literal boolean"));
+                                };
+                                exclude_self = v.value;
+                            }
                             Some("events") => {
                                 let event = |e: &Expr| {
                                     string(e).ok_or_else(|| bad("Expected literal event type"))
@@ -217,6 +230,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         target,
                         filters,
                         because,
+                        exclude_self,
                     });
                 }
             }
