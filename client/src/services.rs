@@ -958,7 +958,7 @@ fn format_run_error(
                 }
                 (409, "declaration_changed") if !fail.may_have_committed => {
                     return anyhow::anyhow!(
-                        "Declaration changed (HTTP 409): command '{}/{}' changed since you listed it. Nothing was sent. Run `ting commands {}/{} --in {}` to get the new reference.",
+                        "Declaration changed (HTTP 409 declaration_changed): command '{}/{}' changed since you listed it. Nothing was sent. Run `ting commands {}/{} --in {}` to get the new reference.",
                         cmd_ref.service,
                         cmd_ref.command,
                         cmd_ref.service,
@@ -1757,8 +1757,8 @@ mod tests {
             (
                 "409 Conflict",
                 r#"{"error":"declaration_changed","message":"The command changed"}"#,
+                "Declaration changed (HTTP 409 declaration_changed)",
                 "Nothing was sent",
-                "ting commands",
             ),
             (
                 "413 Payload Too Large",
