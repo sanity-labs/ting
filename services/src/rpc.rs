@@ -5,16 +5,17 @@ use crate::id::{
     is_valid_error_name, is_valid_iam_id, is_valid_key, is_valid_name, is_valid_revision,
     is_valid_ting_id,
 };
-use crate::json::{is_rfc8785_safe_number, parse_no_duplicate_keys};
+use crate::json::{MAX_SAFE_INTEGER, is_rfc8785_safe_number, parse_no_duplicate_keys};
 use crate::{
     ERR_CLAIMS_FULL, ERR_CLAIMS_UNAVAILABLE, ERR_KEY_REUSED, MAX_FRAME_BYTES, RPC_INVALID_PARAMS,
     RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, SERVICE_ERROR_MAX,
-    SERVICE_ERROR_MIN, WireError,
+    SERVICE_ERROR_MIN, WireError, obj,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 
-/// Tracks strictly increasing integer JSON-RPC IDs for one direction on a connection.
+/// Tracks strictly increasing non-negative safe integer JSON-RPC IDs (`0..=2^53-1`)
+/// for one direction on a connection.
 #[derive(Debug, Default, Clone)]
 pub struct RpcIdTracker {
     last: Option<u64>,
@@ -29,9 +30,14 @@ impl RpcIdTracker {
         self.last
     }
 
-    /// Validates that `id` is strictly greater than any previously observed ID
-    /// in this direction, then records it.
+    /// Validates that `id` is within the safe integer range and strictly greater
+    /// than any previously observed ID in this direction, then records it.
     pub fn observe(&mut self, id: u64) -> Result<(), WireError> {
+        if id > MAX_SAFE_INTEGER {
+            return Err(WireError::InvalidRequest(format!(
+                "JSON-RPC id {id} exceeds safe integer limit {MAX_SAFE_INTEGER}"
+            )));
+        }
         if let Some(prev) = self.last
             && id <= prev
         {
@@ -53,8 +59,8 @@ pub struct DirectionIdTrackers {
 }
 
 /// Parameters for `invoke` (`ting -> service`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InvokeParams {
     pub ting: String,
     pub caller: String,
@@ -62,6 +68,27 @@ pub struct InvokeParams {
     pub command: String,
     pub revision: String,
     pub args: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for InvokeParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let ting = obj::take_string(&mut map, "ting").map_err(de::Error::custom)?;
+        let caller = obj::take_string(&mut map, "caller").map_err(de::Error::custom)?;
+        let key = obj::take_string(&mut map, "key").map_err(de::Error::custom)?;
+        let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+        let revision = obj::take_string(&mut map, "revision").map_err(de::Error::custom)?;
+        let args = obj::take_object(&mut map, "args").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        Ok(Self {
+            ting,
+            caller,
+            key,
+            command,
+            revision,
+            args,
+        })
+    }
 }
 
 impl InvokeParams {
@@ -123,12 +150,23 @@ impl InvokeParams {
 }
 
 /// Parameters for `lookup` (`ting -> service`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LookupParams {
     pub ting: String,
     pub caller: String,
     pub key: String,
+}
+
+impl<'de> Deserialize<'de> for LookupParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let ting = obj::take_string(&mut map, "ting").map_err(de::Error::custom)?;
+        let caller = obj::take_string(&mut map, "caller").map_err(de::Error::custom)?;
+        let key = obj::take_string(&mut map, "key").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        Ok(Self { ting, caller, key })
+    }
 }
 
 impl LookupParams {
@@ -181,48 +219,29 @@ pub enum CallResult {
     },
 }
 
-fn take_exact_string(map: &mut Map<String, Value>, field: &str) -> Result<String, String> {
-    match map.remove(field) {
-        Some(Value::String(s)) => Ok(s),
-        Some(_) => Err(format!("field '{field}' must be a string")),
-        None => Err(format!("missing required field '{field}'")),
-    }
-}
-
-fn ensure_no_extra_fields(map: &Map<String, Value>) -> Result<(), String> {
-    if let Some(extra) = map.keys().next() {
-        return Err(format!("unknown field '{extra}'"));
-    }
-    Ok(())
-}
-
 impl<'de> Deserialize<'de> for CallResult {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = Map::<String, Value>::deserialize(deserializer)?;
-        let state = take_exact_string(&mut map, "state").map_err(serde::de::Error::custom)?;
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let state = obj::take_string(&mut map, "state").map_err(de::Error::custom)?;
         let res = match state.as_str() {
             "accepted" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
-                let text = take_exact_string(&mut map, "text").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+                let text = obj::take_string(&mut map, "text").map_err(de::Error::custom)?;
                 Self::Accepted { command, text }
             }
             "started" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
                 Self::Started { command }
             }
             "done" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
-                let text = take_exact_string(&mut map, "text").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+                let text = obj::take_string(&mut map, "text").map_err(de::Error::custom)?;
                 Self::Done { command, text }
             }
             "failed" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
-                let step = take_exact_string(&mut map, "step").map_err(serde::de::Error::custom)?;
-                let text = take_exact_string(&mut map, "text").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+                let step = obj::take_string(&mut map, "step").map_err(de::Error::custom)?;
+                let text = obj::take_string(&mut map, "text").map_err(de::Error::custom)?;
                 Self::Failed {
                     command,
                     step,
@@ -230,17 +249,16 @@ impl<'de> Deserialize<'de> for CallResult {
                 }
             }
             "stranded" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
                 Self::Stranded { command }
             }
             other => {
-                return Err(serde::de::Error::custom(format!(
+                return Err(de::Error::custom(format!(
                     "invalid call result state '{other}'"
                 )));
             }
         };
-        ensure_no_extra_fields(&map).map_err(serde::de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
         Ok(res)
     }
 }
@@ -315,26 +333,23 @@ pub enum LookupResult {
 }
 
 impl<'de> Deserialize<'de> for LookupResult {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = Map::<String, Value>::deserialize(deserializer)?;
-        let state = take_exact_string(&mut map, "state").map_err(serde::de::Error::custom)?;
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let state = obj::take_string(&mut map, "state").map_err(de::Error::custom)?;
         let res = match state.as_str() {
             "started" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
                 Self::Started { command }
             }
             "done" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
-                let text = take_exact_string(&mut map, "text").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+                let text = obj::take_string(&mut map, "text").map_err(de::Error::custom)?;
                 Self::Done { command, text }
             }
             "failed" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
-                let step = take_exact_string(&mut map, "step").map_err(serde::de::Error::custom)?;
-                let text = take_exact_string(&mut map, "text").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
+                let step = obj::take_string(&mut map, "step").map_err(de::Error::custom)?;
+                let text = obj::take_string(&mut map, "text").map_err(de::Error::custom)?;
                 Self::Failed {
                     command,
                     step,
@@ -342,18 +357,17 @@ impl<'de> Deserialize<'de> for LookupResult {
                 }
             }
             "stranded" => {
-                let command =
-                    take_exact_string(&mut map, "command").map_err(serde::de::Error::custom)?;
+                let command = obj::take_string(&mut map, "command").map_err(de::Error::custom)?;
                 Self::Stranded { command }
             }
             "none" => Self::None,
             other => {
-                return Err(serde::de::Error::custom(format!(
+                return Err(de::Error::custom(format!(
                     "invalid lookup result state '{other}'"
                 )));
             }
         };
-        ensure_no_extra_fields(&map).map_err(serde::de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
         Ok(res)
     }
 }
@@ -399,13 +413,34 @@ impl LookupResult {
 }
 
 /// JSON-RPC 2.0 error object (`{code, message, data?}`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only (rejects positional arrays).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for RpcError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let code = match map.remove("code") {
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| de::Error::custom("error 'code' must be an integer"))?,
+            Some(_) => return Err(de::Error::custom("error 'code' must be an integer")),
+            None => return Err(de::Error::custom("missing required field 'code'")),
+        };
+        let message = obj::take_string(&mut map, "message").map_err(de::Error::custom)?;
+        let data = map.remove("data");
+        obj::finish(&map).map_err(de::Error::custom)?;
+        Ok(Self {
+            code,
+            message,
+            data,
+        })
+    }
 }
 
 impl RpcError {
@@ -506,8 +541,9 @@ impl RpcRequest {
     }
 
     /// Parses and validates a raw JSON-RPC 2.0 request text frame.
-    /// Enforces `<= MAX_FRAME_BYTES`, no duplicate JSON keys, `"jsonrpc": "2.0"`,
-    /// integer `id`, exact allowed envelope keys, and method parameter validation.
+    /// Enforces `<= MAX_FRAME_BYTES`, no duplicate JSON keys, safe integer tokens,
+    /// `"jsonrpc": "2.0"`, safe non-negative integer `id`, exact allowed envelope
+    /// keys, object-only `params`, and method parameter validation.
     pub fn parse_frame(raw: &str) -> Result<Self, WireError> {
         check_frame_len(raw.len())?;
         let val = parse_no_duplicate_keys(raw)?;
@@ -535,11 +571,19 @@ impl RpcRequest {
                 "JSON-RPC 'method' must be a string".into(),
             ));
         };
+        if !matches!(method, "declare" | "invoke" | "lookup") {
+            return Err(WireError::UnknownMethod(method.to_owned()));
+        }
         let Some(params_val) = obj.get("params") else {
             return Err(WireError::InvalidParams(
                 "JSON-RPC request missing 'params'".into(),
             ));
         };
+        if !params_val.is_object() {
+            return Err(WireError::InvalidParams(
+                "JSON-RPC 'params' must be a JSON object".into(),
+            ));
+        }
         match method {
             "declare" => {
                 let params: DeclareParams = serde_json::from_value(params_val.clone())
@@ -559,7 +603,7 @@ impl RpcRequest {
                 params.validate()?;
                 Ok(Self::Lookup { id, params })
             }
-            other => Err(WireError::UnknownMethod(other.to_owned())),
+            _ => unreachable!(),
         }
     }
 
@@ -619,8 +663,8 @@ impl RpcResponse {
 
     /// Parses and validates the JSON-RPC 2.0 response envelope, enforcing
     /// `<= MAX_FRAME_BYTES`, no duplicate JSON keys, `"jsonrpc": "2.0"`,
-    /// integer `id` (`null` allowed only on `-32700` / `-32600` errors),
-    /// XOR `result` vs `error`, and error code/name validation.
+    /// safe integer `id` (`null` allowed only on `-32700` / `-32600` errors),
+    /// XOR `result` vs `error`, object-only `error`, and error code/name validation.
     pub fn parse_frame(raw: &str) -> Result<Self, WireError> {
         check_frame_len(raw.len())?;
         let val = parse_no_duplicate_keys(raw)?;
@@ -654,9 +698,20 @@ impl RpcResponse {
                 WireError::InvalidReply("JSON-RPC result response requires integer 'id'".into())
             })?;
             let result = obj["result"].clone();
+            if !result.is_object() {
+                return Err(WireError::InvalidReply(
+                    "JSON-RPC 'result' must be a JSON object".into(),
+                ));
+            }
             Ok(Self::Result { id, result })
         } else {
-            let error: RpcError = serde_json::from_value(obj["error"].clone())
+            let error_val = &obj["error"];
+            if !error_val.is_object() {
+                return Err(WireError::InvalidReply(
+                    "JSON-RPC 'error' must be a JSON object".into(),
+                ));
+            }
+            let error: RpcError = serde_json::from_value(error_val.clone())
                 .map_err(|e| WireError::InvalidReply(format!("Invalid JSON-RPC error: {e}")))?;
             error.validate()?;
             let id = match id_val {
@@ -747,10 +802,11 @@ fn check_frame_len(len: usize) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Strictly extracts an integer JSON-RPC ID (`u64`); rejects floats (like `1.0`),
-/// negative numbers, strings, booleans, and null.
+/// Strictly extracts a non-negative safe integer JSON-RPC ID (`0..=2^53-1`);
+/// rejects floats (like `1.0`), negative numbers, strings, booleans, and null.
 fn parse_strict_u64(v: Option<&Value>) -> Option<u64> {
     v.and_then(Value::as_u64)
+        .filter(|&id| id <= MAX_SAFE_INTEGER)
 }
 
 /// Serializes `frame` to JSON text and enforces the 128 KiB frame cap.
@@ -810,6 +866,7 @@ mod tests {
             )
             .is_err()
         );
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"declare","params":{"commands":[]}}"#).is_err());
 
         // Float error code rejected
         assert!(RpcResponse::parse_frame(r#"{"jsonrpc":"2.0","id":1,"error":{"code":1002.0,"message":"x","data":{"name":"key_reused"}}}"#).is_err());
@@ -829,6 +886,59 @@ mod tests {
         );
         // Bad data.name pattern on 2001 rejected
         assert!(RpcResponse::parse_frame(r#"{"jsonrpc":"2.0","id":1,"error":{"code":2001,"message":"x","data":{"name":"Bad-Name"}}}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_positional_arrays_and_null_non_enum_values_on_wire() {
+        // Positional arrays for declare params, command, param, invoke params, lookup params
+        assert!(
+            RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":[[]]}"#)
+                .is_err()
+        );
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[["spawn","doc",[]]]}}"#).is_err());
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"spawn","doc":"d","params":[["name","text",true,null,null]]}]}}"#).is_err());
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"spawn","doc":"d","params":[{"name":"name","type":"text","values":null}]}]}}"#).is_err());
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"invoke","params":["t-12345","iam-def23","Qm3vT8kLp2XcR7nW4yZa9B","spawn","Vx3q9k7DfPz2Lm8RtY4wAb",{}]}"#).is_err());
+        assert!(RpcRequest::parse_frame(r#"{"jsonrpc":"2.0","id":1,"method":"lookup","params":["t-12345","iam-def23","Qm3vT8kLp2XcR7nW4yZa9B"]}"#).is_err());
+
+        // Positional arrays for error, declare result, call result, lookup result
+        assert!(
+            RpcResponse::parse_frame(
+                r#"{"jsonrpc":"2.0","id":1,"error":[1001,"oops",{"name":"claims_unavailable"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            RpcResponse::parse_declare(
+                r#"{"jsonrpc":"2.0","id":1,"result":["Vx3q9k7DfPz2Lm8RtY4wAb"]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            RpcResponse::parse_invoke(
+                r#"{"jsonrpc":"2.0","id":1,"result":["accepted","spawn","ok"]}"#,
+                "spawn"
+            )
+            .is_err()
+        );
+        assert!(
+            RpcResponse::parse_lookup(r#"{"jsonrpc":"2.0","id":1,"result":["started","spawn"]}"#)
+                .is_err()
+        );
+
+        // Beyond-machine-range integer args in RPC invoke rejected as InvalidArgs (-32602)
+        for bad in [
+            "9007199254740992",
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+        ] {
+            let raw = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"invoke","params":{{"ting":"t-12345","caller":"iam-def23","key":"Qm3vT8kLp2XcR7nW4yZa9B","command":"scale","revision":"Vx3q9k7DfPz2Lm8RtY4wAb","args":{{"count":{bad}}}}}}}"#
+            );
+            let err = RpcRequest::parse_frame(&raw).unwrap_err();
+            assert_eq!(err.rpc_code(), RPC_INVALID_PARAMS, "for {bad}: {err:?}");
+        }
     }
 
     #[test]

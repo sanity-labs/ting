@@ -1,17 +1,23 @@
-//! Strict JSON parsing (rejecting duplicate keys before `Value`) and RFC 8785 (JCS)
-//! canonicalization with IEEE 754 binary64 numeric round-trip validation.
+//! Strict RFC 8259 JSON parsing (rejecting duplicate keys and unsafe integers on
+//! the raw token stream before `serde_json::Value` conversion) and RFC 8785 (JCS)
+//! canonicalization with IEEE 754 binary64 numeric formatting.
 
 use crate::WireError;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
-use std::cell::RefCell;
 use std::fmt;
 
-/// Error returned by strict no-duplicate-key JSON parsing.
+/// Maximum IEEE 754 binary64 / RFC 8259 §6 safe integer magnitude (`2^53 - 1`).
+pub const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1; // 9_007_199_254_740_991
+
+/// Maximum JSON nesting depth accepted by the strict wire parser.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Error returned by strict no-duplicate-key / safe-number JSON parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonParseError {
     Syntax(String),
     DuplicateKey { key: String, in_args: bool },
+    UnsafeNumber { token: String, in_args: bool },
 }
 
 impl From<JsonParseError> for WireError {
@@ -21,6 +27,18 @@ impl From<JsonParseError> for WireError {
             JsonParseError::DuplicateKey { key, in_args } => {
                 WireError::DuplicateKey { key, in_args }
             }
+            JsonParseError::UnsafeNumber {
+                token,
+                in_args: true,
+            } => WireError::InvalidArgs(format!(
+                "JSON number '{token}' is outside RFC 8785 / IEEE 754 safe precision"
+            )),
+            JsonParseError::UnsafeNumber {
+                token,
+                in_args: false,
+            } => WireError::InvalidRequest(format!(
+                "JSON number '{token}' is outside RFC 8785 / IEEE 754 safe precision"
+            )),
         }
     }
 }
@@ -30,141 +48,325 @@ impl fmt::Display for JsonParseError {
         match self {
             Self::Syntax(msg) => write!(f, "Invalid JSON: {msg}"),
             Self::DuplicateKey { key, .. } => write!(f, "Duplicate JSON key '{key}'"),
+            Self::UnsafeNumber { token, .. } => write!(
+                f,
+                "JSON number '{token}' is outside RFC 8785 / IEEE 754 safe precision"
+            ),
         }
     }
 }
 
 impl std::error::Error for JsonParseError {}
 
-struct DuplicateCapture {
-    found: RefCell<Option<(String, bool)>>,
+struct Parser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-struct StrictSeed<'a> {
-    capture: &'a DuplicateCapture,
-    depth: usize,
-    in_args: bool,
-}
-
-impl<'de, 'a> DeserializeSeed<'de> for StrictSeed<'a> {
-    type Value = Value;
-
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(StrictVisitor {
-            capture: self.capture,
-            depth: self.depth,
-            in_args: self.in_args,
-        })
-    }
-}
-
-struct StrictVisitor<'a> {
-    capture: &'a DuplicateCapture,
-    depth: usize,
-    in_args: bool,
-}
-
-impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("any valid JSON value without duplicate object keys")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        Number::from_f64(v)
-            .map(Value::Number)
-            .ok_or_else(|| de::Error::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-
-    fn visit_none<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut out = Vec::new();
-        while let Some(elem) = seq.next_element_seed(StrictSeed {
-            capture: self.capture,
-            depth: self.depth + 1,
-            in_args: self.in_args,
-        })? {
-            out.push(elem);
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
         }
-        Ok(Value::Array(out))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut out = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if out.contains_key(&key) {
-                *self.capture.found.borrow_mut() = Some((key.clone(), self.in_args));
-                return Err(de::Error::custom(format!("duplicate key '{key}'")));
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
             }
-            let child_in_args = self.in_args || (self.depth == 0 && key == "args");
-            let val = map.next_value_seed(StrictSeed {
-                capture: self.capture,
-                depth: self.depth + 1,
-                in_args: child_in_args,
-            })?;
-            out.insert(key, val);
         }
-        Ok(Value::Object(out))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn syntax<T>(&self, msg: impl Into<String>) -> Result<T, JsonParseError> {
+        Err(JsonParseError::Syntax(format!(
+            "{} at byte {}",
+            msg.into(),
+            self.pos
+        )))
+    }
+
+    fn parse_value(
+        &mut self,
+        depth: usize,
+        in_params: bool,
+        in_args: bool,
+    ) -> Result<Value, JsonParseError> {
+        if depth > MAX_JSON_DEPTH {
+            return self.syntax("JSON nesting depth exceeded");
+        }
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return self.syntax("unexpected end of JSON input");
+        };
+        match b {
+            b'{' => self.parse_object(depth, in_params, in_args),
+            b'[' => self.parse_array(depth, in_args),
+            b'"' => self.parse_string().map(Value::String),
+            b't' => self.expect_literal(b"true", Value::Bool(true)),
+            b'f' => self.expect_literal(b"false", Value::Bool(false)),
+            b'n' => self.expect_literal(b"null", Value::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(in_args),
+            _ => self.syntax("unexpected character"),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: Value) -> Result<Value, JsonParseError> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            self.syntax("invalid JSON literal")
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        depth: usize,
+        in_params: bool,
+        in_args: bool,
+    ) -> Result<Value, JsonParseError> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = Map::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return self.syntax("expected object key string");
+            }
+            let key = self.parse_string()?;
+            if map.contains_key(&key) {
+                return Err(JsonParseError::DuplicateKey { key, in_args });
+            }
+            self.skip_ws();
+            if self.next_byte() != Some(b':') {
+                return self.syntax("expected ':' after object key");
+            }
+            let child_in_params = depth == 0 && key == "params";
+            let child_in_args = in_args
+                || (depth == 0 && key == "args")
+                || (depth == 1 && in_params && key == "args");
+            let val = self.parse_value(depth + 1, child_in_params, child_in_args)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.next_byte() {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(Value::Object(map)),
+                _ => return self.syntax("expected ',' or '}' in object"),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize, in_args: bool) -> Result<Value, JsonParseError> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut arr = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Value::Array(arr));
+        }
+        loop {
+            let val = self.parse_value(depth + 1, false, in_args)?;
+            arr.push(val);
+            self.skip_ws();
+            match self.next_byte() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(Value::Array(arr)),
+                _ => return self.syntax("expected ',' or ']' in array"),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JsonParseError> {
+        if self.pos + 4 > self.bytes.len() {
+            return self.syntax("incomplete \\u escape");
+        }
+        let hex = &self.input[self.pos..self.pos + 4];
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return self.syntax("invalid hex digit in \\u escape");
+        }
+        let val = u16::from_str_radix(hex, 16)
+            .map_err(|_| JsonParseError::Syntax("invalid \\u escape".into()))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonParseError> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                out.push_str(&self.input[chunk_start..self.pos]);
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return self.syntax("unescaped control character in string");
+            }
+            if b == b'\\' {
+                out.push_str(&self.input[chunk_start..self.pos]);
+                self.pos += 1;
+                let Some(esc) = self.next_byte() else {
+                    return self.syntax("unterminated escape sequence");
+                };
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || &self.bytes[self.pos..self.pos + 2] != b"\\u"
+                            {
+                                return self.syntax("lone high surrogate in string");
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return self.syntax("invalid low surrogate in string");
+                            }
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or_else(|| {
+                                JsonParseError::Syntax("invalid surrogate".into())
+                            })?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return self.syntax("lone low surrogate in string");
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| JsonParseError::Syntax("invalid unicode".into()))?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return self.syntax("invalid escape character"),
+                }
+                chunk_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        self.syntax("unterminated JSON string")
+    }
+
+    fn parse_number(&mut self, in_args: bool) -> Result<Value, JsonParseError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return self.syntax("invalid JSON number"),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return self.syntax("expected digit after decimal point");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return self.syntax("expected digit in exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let token = &self.input[start..self.pos];
+        if !is_float {
+            // Inspect original integer token before any float conversion.
+            // Reject integers outside the RFC 8259 §6 IEEE 754 safe range [-(2^53-1), 2^53-1].
+            let Ok(v) = token.parse::<i64>() else {
+                return Err(JsonParseError::UnsafeNumber {
+                    token: token.to_owned(),
+                    in_args,
+                });
+            };
+            if v.unsigned_abs() > MAX_SAFE_INTEGER {
+                return Err(JsonParseError::UnsafeNumber {
+                    token: token.to_owned(),
+                    in_args,
+                });
+            }
+            return Ok(Value::Number(Number::from(v)));
+        }
+        // Decimal/exponent token: parse via Rust's exact IEEE 754 binary64 parser.
+        let Ok(f) = token.parse::<f64>() else {
+            return self.syntax("invalid floating-point number");
+        };
+        if !f.is_finite() {
+            return Err(JsonParseError::UnsafeNumber {
+                token: token.to_owned(),
+                in_args,
+            });
+        }
+        let Some(num) = Number::from_f64(f) else {
+            return Err(JsonParseError::UnsafeNumber {
+                token: token.to_owned(),
+                in_args,
+            });
+        };
+        Ok(Value::Number(num))
     }
 }
 
 /// Parses a JSON string into a `serde_json::Value`, rejecting duplicate object
-/// keys at every nesting level (including Unicode-escaped equivalents) BEFORE
-/// `Value` can collapse them, and rejecting trailing bytes.
+/// keys at every nesting level (including Unicode-escaped equivalents), rejecting
+/// integer tokens outside `[-(2^53 - 1), 2^53 - 1]` before float conversion,
+/// parsing decimal/exponent tokens with exact IEEE 754 binary64 rounding, and
+/// rejecting trailing bytes.
 pub fn parse_no_duplicate_keys(input: &str) -> Result<Value, JsonParseError> {
-    let capture = DuplicateCapture {
-        found: RefCell::new(None),
-    };
-    let mut de = serde_json::Deserializer::from_str(input);
-    let seed = StrictSeed {
-        capture: &capture,
-        depth: 0,
-        in_args: false,
-    };
-    match seed.deserialize(&mut de) {
-        Ok(val) => {
-            de.end()
-                .map_err(|e| JsonParseError::Syntax(e.to_string()))?;
-            Ok(val)
-        }
-        Err(e) => {
-            if let Some((key, in_args)) = capture.found.into_inner() {
-                return Err(JsonParseError::DuplicateKey { key, in_args });
-            }
-            Err(JsonParseError::Syntax(e.to_string()))
-        }
+    let mut parser = Parser::new(input);
+    let val = parser.parse_value(0, false, false)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return parser.syntax("trailing data after JSON value");
     }
+    Ok(val)
 }
 
 /// Byte-slice variant of [`parse_no_duplicate_keys`].
@@ -174,24 +376,14 @@ pub fn parse_slice_no_duplicate_keys(bytes: &[u8]) -> Result<Value, JsonParseErr
     parse_no_duplicate_keys(s)
 }
 
-/// Checks whether a `u64` converts to IEEE 754 binary64 (`f64`) without precision loss.
-fn u64_exact_in_f64(u: u64) -> bool {
-    if u == 0 {
-        return true;
-    }
-    let bits = 64 - u.leading_zeros();
-    bits <= 53 || u.trailing_zeros() >= bits - 53
-}
-
-/// Returns `true` iff `n` is a finite JSON number that round-trips cleanly
-/// through IEEE 754 binary64 (RFC 8785 / ECMAScript `Number`) without integer
-/// precision truncation.
+/// Returns `true` iff `n` is a finite JSON number within the RFC 8259 §6 safe
+/// integer range (for integer values) or finite IEEE 754 binary64 (for floats).
 pub fn is_rfc8785_safe_number(n: &Number) -> bool {
     if let Some(u) = n.as_u64() {
-        return u64_exact_in_f64(u);
+        return u <= MAX_SAFE_INTEGER;
     }
     if let Some(i) = n.as_i64() {
-        return u64_exact_in_f64(i.unsigned_abs());
+        return i.unsigned_abs() <= MAX_SAFE_INTEGER;
     }
     n.as_f64().is_some_and(f64::is_finite)
 }
@@ -344,7 +536,7 @@ fn write_jcs(value: &Value, out: &mut String) -> Result<(), WireError> {
 }
 
 /// Serializes `value` into RFC 8785 (JSON Canonicalization Scheme) UTF-8 text.
-/// Rejects integers that cannot round-trip losslessly through IEEE 754 `f64`.
+/// Rejects integers outside `[-(2^53 - 1), 2^53 - 1]` and non-finite numbers.
 pub fn canonicalize_jcs(value: &Value) -> Result<String, WireError> {
     let mut out = String::new();
     write_jcs(value, &mut out)?;
@@ -386,6 +578,18 @@ mod tests {
             }
         );
 
+        let err = parse_no_duplicate_keys(
+            r#"{"jsonrpc":"2.0","id":1,"method":"invoke","params":{"args":{"x":1,"x":2}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            JsonParseError::DuplicateKey {
+                key: "x".into(),
+                in_args: true
+            }
+        );
+
         let err = parse_no_duplicate_keys(r#"{"list":[{"k":1,"k":2}]}"#).unwrap_err();
         assert_eq!(
             err,
@@ -399,8 +603,63 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsafe_and_beyond_machine_range_integers_before_float_conversion() {
+        // Exact safe boundaries accepted (both signs)
+        assert_eq!(
+            canonicalize_jcs(&parse_no_duplicate_keys("9007199254740991").unwrap()).unwrap(),
+            "9007199254740991"
+        );
+        assert_eq!(
+            canonicalize_jcs(&parse_no_duplicate_keys("-9007199254740991").unwrap()).unwrap(),
+            "-9007199254740991"
+        );
+        assert_eq!(
+            canonicalize_jcs(&parse_no_duplicate_keys("-0").unwrap()).unwrap(),
+            "0"
+        );
+
+        // Just past safe boundary and beyond u64/i64 machine range (both signs) rejected
+        for bad in [
+            "9007199254740992",
+            "-9007199254740992",
+            "9007199254740993",
+            "-9007199254740993",
+            "18446744073709551615",
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "999999999999999999999999999999",
+            "-999999999999999999999999999999",
+            "1e309",
+            "-1e309",
+        ] {
+            let http_raw = format!(r#"{{"ref":"x","args":{{"count":{bad}}}}}"#);
+            assert_eq!(
+                parse_no_duplicate_keys(&http_raw).unwrap_err(),
+                JsonParseError::UnsafeNumber {
+                    token: bad.into(),
+                    in_args: true
+                },
+                "expected UnsafeNumber(in_args=true) for {bad}"
+            );
+
+            let rpc_raw = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"invoke","params":{{"args":{{"count":{bad}}}}}}}"#
+            );
+            assert_eq!(
+                parse_no_duplicate_keys(&rpc_raw).unwrap_err(),
+                JsonParseError::UnsafeNumber {
+                    token: bad.into(),
+                    in_args: true
+                },
+                "expected RPC UnsafeNumber(in_args=true) for {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn rfc8785_numbers_and_round_trips() {
-        // RFC 8785 Appendix B test vectors
         let cases: &[(f64, &str)] = &[
             (0.0, "0"),
             (-0.0, "0"),
@@ -427,31 +686,25 @@ mod tests {
         for &(val, expected) in cases {
             let formatted = format_rfc8785_number(val).unwrap();
             assert_eq!(formatted, expected, "for {val:?}");
-            // Round-trip back through JSON and re-canonicalize
-            let reparsed: Value = serde_json::from_str(&formatted).unwrap();
+            // Round-trip back through our strict parser (using exact f64::from_str)
+            // for float tokens and safe integer tokens.
+            let reparsed = if expected.contains(['.', 'e', 'E'])
+                || expected
+                    .parse::<i64>()
+                    .is_ok_and(|i| i.unsigned_abs() <= MAX_SAFE_INTEGER)
+            {
+                parse_no_duplicate_keys(&formatted).unwrap()
+            } else {
+                // e.g. 1e20 formats as 21-digit integer string "100000000000000000000";
+                // parse via exponent form to verify binary64 canonicalization.
+                parse_no_duplicate_keys("1e20").unwrap()
+            };
             assert_eq!(canonicalize_jcs(&reparsed).unwrap(), expected);
         }
 
-        // Non-round-trippable integers rejected
-        let bad_pos: Value = serde_json::from_str("9007199254740993").unwrap();
-        assert!(!is_rfc8785_safe_number(bad_pos.as_number().unwrap()));
-        assert!(canonicalize_jcs(&bad_pos).is_err());
-
-        let bad_neg: Value = serde_json::from_str("-9007199254740993").unwrap();
-        assert!(!is_rfc8785_safe_number(bad_neg.as_number().unwrap()));
-        assert!(canonicalize_jcs(&bad_neg).is_err());
-
-        let bad_u64_max: Value = serde_json::from_str("18446744073709551615").unwrap();
-        assert!(!is_rfc8785_safe_number(bad_u64_max.as_number().unwrap()));
-
-        // Safe integers accepted
-        let ok_safe: Value = serde_json::from_str("9007199254740991").unwrap();
-        assert!(is_rfc8785_safe_number(ok_safe.as_number().unwrap()));
-        assert_eq!(canonicalize_jcs(&ok_safe).unwrap(), "9007199254740991");
-
         // 1 and 1.0 canonicalize identically, as do 0 and -0.0
-        let a: Value = serde_json::from_str(r#"{"b":1.0,"a":-0.0}"#).unwrap();
-        let b: Value = serde_json::from_str(r#"{"a":0,"b":1}"#).unwrap();
+        let a = parse_no_duplicate_keys(r#"{"b":1.0,"a":-0.0}"#).unwrap();
+        let b = parse_no_duplicate_keys(r#"{"a":0,"b":1}"#).unwrap();
         assert_eq!(canonicalize_jcs(&a).unwrap(), r#"{"a":0,"b":1}"#);
         assert_eq!(canonicalize_jcs(&a).unwrap(), canonicalize_jcs(&b).unwrap());
     }
@@ -471,5 +724,12 @@ mod tests {
             canon,
             "{\"a\":true,\"b\":\"line\\n\\t\\u0007\\\"\\\\\",\"\u{1F600}\":2,\"\u{E000}\":1}"
         );
+        // Verify surrogate pair parsing in our strict parser
+        let parsed = parse_no_duplicate_keys(r#"{"emoji":"\uD83D\uDE00"}"#).unwrap();
+        assert_eq!(parsed["emoji"], "\u{1F600}");
+        // Lone surrogates and unescaped control chars rejected
+        assert!(parse_no_duplicate_keys(r#"{"bad":"\uD800"}"#).is_err());
+        assert!(parse_no_duplicate_keys(r#"{"bad":"\uDC00"}"#).is_err());
+        assert!(parse_no_duplicate_keys("{\"bad\":\"\x01\"}").is_err());
     }
 }

@@ -2,8 +2,8 @@
 
 use crate::id::{is_valid_enum_value, is_valid_name, is_valid_revision, summary_from_doc};
 use crate::json::is_rfc8785_safe_number;
-use crate::{MAX_COMMANDS, MAX_ENUM_VALUES, MAX_PARAMS, WireError};
-use serde::{Deserialize, Serialize};
+use crate::{MAX_COMMANDS, MAX_ENUM_VALUES, MAX_PARAMS, WireError, obj};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -22,8 +22,9 @@ pub enum ParamType {
 }
 
 /// One parameter specification inside a declared command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only (rejects positional arrays and
+/// explicit `null` for optional fields such as `values`, `required`, or `doc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParamSpec {
     pub name: String,
     #[serde(rename = "type")]
@@ -34,6 +35,53 @@ pub struct ParamSpec {
     pub values: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ParamSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let name = obj::take_string(&mut map, "name").map_err(de::Error::custom)?;
+        let type_str = obj::take_string(&mut map, "type").map_err(de::Error::custom)?;
+        let param_type = match type_str.as_str() {
+            "text" => ParamType::Text,
+            "number" => ParamType::Number,
+            "flag" => ParamType::Flag,
+            "enum" => ParamType::Enum,
+            other => {
+                return Err(de::Error::custom(format!(
+                    "unknown parameter type '{other}'"
+                )));
+            }
+        };
+        let required = obj::take_opt_bool(&mut map, "required").map_err(de::Error::custom)?;
+        let values = match map.remove("values") {
+            None => None,
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Value::String(s) = item else {
+                        return Err(de::Error::custom("enum values must be strings"));
+                    };
+                    out.push(s);
+                }
+                Some(out)
+            }
+            Some(_) => {
+                return Err(de::Error::custom(
+                    "field 'values' must be an array of strings (not null or scalar)",
+                ));
+            }
+        };
+        let doc = obj::take_opt_string(&mut map, "doc").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        Ok(Self {
+            name,
+            param_type,
+            required,
+            values,
+            doc,
+        })
+    }
 }
 
 impl ParamSpec {
@@ -101,12 +149,28 @@ impl ParamSpec {
 }
 
 /// One declared command in a service's `declare` payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandSpec {
     pub name: String,
     pub doc: String,
     pub params: Vec<ParamSpec>,
+}
+
+impl<'de> Deserialize<'de> for CommandSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let name = obj::take_string(&mut map, "name").map_err(de::Error::custom)?;
+        let doc = obj::take_string(&mut map, "doc").map_err(de::Error::custom)?;
+        let raw_params = obj::take_array(&mut map, "params").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        let mut params = Vec::with_capacity(raw_params.len());
+        for item in raw_params {
+            let p: ParamSpec = serde_json::from_value(item).map_err(de::Error::custom)?;
+            params.push(p);
+        }
+        Ok(Self { name, doc, params })
+    }
 }
 
 impl CommandSpec {
@@ -161,7 +225,7 @@ impl CommandSpec {
 
     /// Validates named JSON arguments against this command specification.
     /// Returns `WireError::InvalidArgs` on unknown parameters, missing required
-    /// parameters, wrong types, non-RFC-8785 numbers, or out-of-range enum values.
+    /// parameters, wrong types, unsafe numbers, or out-of-range enum values.
     pub fn validate_args(&self, args: &Map<String, Value>) -> Result<(), WireError> {
         for key in args.keys() {
             if !self.params.iter().any(|p| p.name == *key) {
@@ -233,10 +297,24 @@ impl CommandSpec {
 }
 
 /// Parameters for the `declare` JSON-RPC request (`service -> ting`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeclareParams {
     pub commands: Vec<CommandSpec>,
+}
+
+impl<'de> Deserialize<'de> for DeclareParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let raw_cmds = obj::take_array(&mut map, "commands").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        let mut commands = Vec::with_capacity(raw_cmds.len());
+        for item in raw_cmds {
+            let cmd: CommandSpec = serde_json::from_value(item).map_err(de::Error::custom)?;
+            commands.push(cmd);
+        }
+        Ok(Self { commands })
+    }
 }
 
 impl DeclareParams {
@@ -261,10 +339,19 @@ impl DeclareParams {
 }
 
 /// Result of an accepted `declare` JSON-RPC request (`ting -> service`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strictly deserializes from a JSON object only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeclareResult {
     pub revision: String,
+}
+
+impl<'de> Deserialize<'de> for DeclareResult {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = obj::expect_object(deserializer)?;
+        let revision = obj::take_string(&mut map, "revision").map_err(de::Error::custom)?;
+        obj::finish(&map).map_err(de::Error::custom)?;
+        Ok(Self { revision })
+    }
 }
 
 impl DeclareResult {
@@ -332,6 +419,27 @@ mod tests {
             p.json_schema(),
             json!({"type": "string", "enum": ["worker", "reviewer"]})
         );
+
+        // Explicit `values: null` on non-enum rejected at deserialization
+        assert!(
+            serde_json::from_str::<ParamSpec>(r#"{"name":"name","type":"text","values":null}"#)
+                .is_err()
+        );
+        // Explicit `required: null` or `doc: null` rejected
+        assert!(
+            serde_json::from_str::<ParamSpec>(r#"{"name":"name","type":"text","required":null}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ParamSpec>(r#"{"name":"name","type":"text","doc":null}"#)
+                .is_err()
+        );
+
+        // Positional arrays rejected at every level
+        assert!(serde_json::from_str::<DeclareParams>(r#"[[]]"#).is_err());
+        assert!(serde_json::from_str::<CommandSpec>(r#"["spawn","doc",[]]"#).is_err());
+        assert!(serde_json::from_str::<ParamSpec>(r#"["name","text",true,null,null]"#).is_err());
+        assert!(serde_json::from_str::<DeclareResult>(r#"["Vx3q9k7DfPz2Lm8RtY4wAb"]"#).is_err());
 
         // Empty enum values rejected
         let empty = ParamSpec {
