@@ -23,6 +23,25 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
+fn trial_inventory_tracks_the_tested_cli() {
+    use mock_provider::smoke::{analysis::DEFAULT_SUBCOMMANDS, config::Config};
+    let get = |key: &str| match key {
+        "SMOKE_HARNESSES" => Some("fake".into()),
+        "SMOKE_HARNESS_FAKE_CMD" => Some("fake".into()),
+        "SMOKE_TING_BIN" => Some(std::env::var("TING_BIN").expect("TING_BIN")),
+        _ => None,
+    };
+    let cfg = Config::from_lookup(&get).unwrap();
+    assert_eq!(cfg.subcommands, DEFAULT_SUBCOMMANDS);
+    let cfg = Config::from_lookup(&|key| match key {
+        "SMOKE_TING_SUBCOMMANDS" => Some("custom, other".into()),
+        _ => get(key),
+    })
+    .unwrap();
+    assert_eq!(cfg.subcommands, ["custom", "other"]);
+}
+
+#[test]
 fn dry_mode_passes_and_writes_its_files() {
     let dir = tempfile::tempdir().unwrap();
     let o = smoke(&["dry", "--out", dir.path().to_str().unwrap()], &[]);

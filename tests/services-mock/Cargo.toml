@@ -27,4 +27,3 @@ curve25519-dalek = "5.1"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 url = "2"
 tempfile = "3"
-

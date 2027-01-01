@@ -251,6 +251,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "max_calls": cfg.max_calls,
             "judge": judge.describe(),
             // What the agents actually had: the ting CLI and root skill, and the commit they came from.
+            "ting_subcommands": cfg.subcommands,
             "ting_sha256": sha256_file(&std::env::var("SMOKE_TING_BIN")?)?,
             "ting_commit": std::env::var("SMOKE_TING_COMMIT")
                 .context("SMOKE_TING_COMMIT (the commit SMOKE_TING_BIN was built from) is not set")?,

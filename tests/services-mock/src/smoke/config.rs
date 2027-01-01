@@ -7,7 +7,7 @@
 //! | `SMOKE_HARNESS_<NAME>_IDENTITY` | the identity the ting CLI uses inside the agent, with `{session}` (for example `claude:{session}`); `{session}` in the command is the same id |
 //! | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` (default) or `stream-json` |
 //! | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | per-trial bounds; default 600 and 40 |
-//! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default: built in) |
+//! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default from `SMOKE_TING_BIN --help`) |
 
 use anyhow::{Context, bail};
 
@@ -48,15 +48,49 @@ pub fn harness_var(name: &str, suffix: &str) -> String {
     format!("SMOKE_HARNESS_{n}_{suffix}")
 }
 
-fn list(v: Option<String>, default: &[&str]) -> Vec<String> {
-    match v {
-        Some(s) => s
+// Read the same CLI the harness mounts so new commands count as real.
+fn subcommands(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Vec<String>> {
+    if let Some(names) = get("SMOKE_TING_SUBCOMMANDS") {
+        let names: Vec<_> = names
             .split(',')
-            .map(|x| x.trim().to_lowercase())
-            .filter(|x| !x.is_empty())
-            .collect(),
-        None => default.iter().map(|s| s.to_string()).collect(),
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if names.is_empty() {
+            bail!("SMOKE_TING_SUBCOMMANDS is empty");
+        }
+        return Ok(names);
     }
+    let Some(bin) = get("SMOKE_TING_BIN") else {
+        return Ok(DEFAULT_SUBCOMMANDS.iter().map(|s| s.to_string()).collect());
+    };
+    let output = std::process::Command::new(bin)
+        .env_clear()
+        .arg("--help")
+        .output()
+        .context("running SMOKE_TING_BIN --help")?;
+    if !output.status.success() {
+        bail!("SMOKE_TING_BIN --help failed with {}", output.status);
+    }
+    let help = std::str::from_utf8(&output.stdout)?;
+    let names: Vec<_> = help
+        .lines()
+        .skip_while(|line| line.trim() != "Commands:")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect();
+    if !["commands", "run", "lookup"]
+        .iter()
+        .all(|cmd| names.iter().any(|s| s == cmd))
+    {
+        bail!(
+            "Cannot identify service commands in SMOKE_TING_BIN --help. Set SMOKE_TING_SUBCOMMANDS explicitly."
+        );
+    }
+    Ok(names)
 }
 
 impl Config {
@@ -104,7 +138,7 @@ impl Config {
             harnesses,
             max_seconds: num("SMOKE_MAX_SECONDS", 600)?,
             max_calls: num("SMOKE_MAX_CALLS", 40)? as usize,
-            subcommands: list(get("SMOKE_TING_SUBCOMMANDS"), DEFAULT_SUBCOMMANDS),
+            subcommands: subcommands(get)?,
         })
     }
 }

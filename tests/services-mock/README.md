@@ -18,9 +18,13 @@ cargo run --bin smoke -- dry                  # the harness checked with simulat
 3. Start the job worker: `mock-provider worker --dir DIR --iam IAM` (with `MOCK_FAULTS`).
 4. Start the socket: `TING_URL=... TING_TOKEN=... mock-provider run --dir DIR`.
 
+The mock uses plaintext WebSockets on loopback for testing. See the
+[provider guide](../../design/connected-services.md) for deployment assumptions,
+heartbeats and claim recovery.
+
 ## The socket layer
 
-`mock-provider run` connects to tingd on `/v1/service` with subprotocol `ting.service.1`, sends a raw login frame with an RFC 9421 proof, declares, then answers `invoke` and `lookup` by revision. Close 4000 (`replaced`) and 4004 (`login_refused`) are final: it exits with an error and does not reconnect. Any other end is retried with backoff, which resets only after an accepted declaration. `tests/contract.rs` replays the provider side of every fixture in `tests/fixtures/services/v1` (states, codes and `data.name`, never prose). `tests/socket.rs` and `tests/enrol.rs` run against scripted stand-ins on localhost.
+`mock-provider run` connects to tingd on `/v1/service` with subprotocol `ting.service.1`, sends a raw login frame with an RFC 9421 proof, declares, then answers `invoke` and `lookup` by revision. Close 4000 (`replaced`) and 4004 (`login_refused`) are final: it exits with an error and does not reconnect. The mock also stops on a permanent pre-RPC error if the close frame is lost. Other disconnects, including `login_timeout`, are retried with backoff, which resets only after an accepted declaration. `tests/contract.rs` replays the provider side of every fixture in `tests/fixtures/services/v1` (states, codes and `data.name`, never prose). `tests/socket.rs` and `tests/enrol.rs` run against scripted stand-ins on localhost.
 
 ## Protocol acceptance through the CLI
 
@@ -87,7 +91,7 @@ The preflight (`sandbox/preflight.sh`) runs in the container, in the shell the a
 | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` or `stream-json` |
 | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | bounds, default 600 and 40 |
 | `SMOKE_JUDGE_CMD`, `SMOKE_JUDGE_MODEL` | the report judge: a shell command that reads the fixed prompt and a JSON input on stdin and prints `{"contradicts":bool,"answers":bool,"note":"..."}`; it gets `SMOKE_JUDGE_MODEL` in its environment. Both are required for `run`; the command, model and prompt are recorded in `run.json`. |
-| `SMOKE_TING_SUBCOMMANDS` | the `ting` subcommands that exist (default built in); anything else an agent runs is recorded as invented |
+| `SMOKE_TING_SUBCOMMANDS` | optional comma-separated override for the command list read from `SMOKE_TING_BIN --help` and recorded in `run.json`. Other subcommands count as invented |
 
 ### Harness output formats
 

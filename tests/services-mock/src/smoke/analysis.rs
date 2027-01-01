@@ -8,18 +8,31 @@ use super::snapshot::Snapshot;
 use super::tasks::Task;
 use super::transcript::Call;
 
-/// The `ting` subcommands that exist, besides the service commands. An agent
-/// that runs anything else has invented a command.
+/// Offline inventory for simulated trials without a CLI binary.
 pub const DEFAULT_SUBCOMMANDS: &[&str] = &[
+    "answer",
+    "models",
     "automation",
     "exec",
     "cp",
+    "overview",
+    "scripts",
+    "flag",
+    "structure",
+    "meta",
+    "search",
+    "workflow",
+    "archive",
+    "history",
+    "restore",
+    "commands",
+    "run",
+    "lookup",
     "skill",
     "mcp",
     "query",
     "tui",
     "iam",
-    "profile",
     "status",
     "connect",
     "join",
@@ -35,9 +48,6 @@ pub const DEFAULT_SUBCOMMANDS: &[&str] = &[
     "token",
     "self-update",
     "help",
-    "commands",
-    "run",
-    "lookup",
 ];
 
 /// Service command names the mock declares.
