@@ -98,12 +98,14 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::tree) const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 pub(in crate::tree) fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
-        .timeout(Duration::from_secs(90))
+        .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|_| unavailable())
 }

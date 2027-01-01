@@ -369,7 +369,7 @@ fn tool(
     let tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let response = shell::execute(&fs, script, |t, first| {
+    let response = shell::execute(&fs, script, shell::Caller::Custodian, |t, first| {
         job.check(&t.db)?;
         job.authorize(&*app.db()?, ting)?;
         if first {
@@ -394,6 +394,9 @@ fn tool(
         }
         Err(e) => return Err(e),
     };
+    if let Some(block) = &t.async_shell {
+        result["decision"] = block.metrics.clone();
+    }
     let stale = t.staged.keys().find(|&p| {
         !virtual_path(p)
             && state

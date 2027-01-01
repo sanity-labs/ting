@@ -35,6 +35,8 @@ ting meta /design/review.md
 ting cp -r :/design ./snapshot
 ```
 
+Start with [`ting skill shell`](skills/topics/shell.md) for shell tools and checked edits. Inside `ting exec`, run `help --list` for enabled builtins, `ting --help` for Ting commands and `ting skill` for the shell guide. Custodians receive the same introduction. Use `set -e -o pipefail` when assembling multi-step edits. A final zero exit can publish earlier partial changes.
+
 Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
 
 Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
@@ -501,7 +503,9 @@ Inspect the report under `/reviews` and the tool receipts with `ting automation 
 
 Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. Custodian chat and summary requests are non-streaming. Set `chat_timeout_seconds` per chat model to allow for queueing and generation (positive integer, default 1800 seconds). Connection setup has a separate ten-second limit. Check the effective value with `ting models show PROVIDER MODEL`. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
 
-An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. Multiple `decide` commands in one `exec` share a budget of 64 scores and five seconds, including retries of individual scores. A failed pipeline returns an error to the custodian.
+An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. Multiple `decide` commands share 64 scores and five seconds of active shell execution. Provider waits pause that clock. Up to four scores run concurrently. Transient inference failures retry only the affected score. A failed tool returns control to the custodian.
+
+Manual scoring stops five seconds before the CLI exchange deadline, normally after 35 seconds. Up to four manual scans can wait at once. `ting answer` uses the remaining research time and keeps its reporting grace. Custodians allow 90 seconds per attempt with up to three quick retries. Their tool history records active time, provider wait, attempts and scores received. A concurrent tree change invalidates the scan. Inspect the new revision before trying again.
 
 ## Browse and build live views
 

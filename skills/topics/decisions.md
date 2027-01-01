@@ -16,7 +16,7 @@ Repeat `-s` to estimate each statement independently. Add `-q` to sort by useful
 
 `--tsv` emits headerless rows with relevance if requested, probabilities in statement order and the path if present. `--json` includes the question, statements, scores and available source revisions. Both preserve full precision. Read the evidence before acting.
 
-Each score retries transient API failures within the shell deadline. Use Monty for durable waits. Commands share five seconds and 64 scores per execution. Each accepts up to 32 files, 64 KiB per document and eight scores per file. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
+Transient failures retry only the affected score. Provider waits pause the five-second shell budget. Manual exec allows up to 35 seconds for scoring within the HTTP exchange. Answers use the remaining research budget. Custodians allow 90 seconds per attempt and up to three quick retries. Missing scores are unknown. Use Monty for durable waits. Commands share 64 scores per execution. Each accepts up to 32 files, 64 KiB per document and eight scores per file. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
 
 ## Choose a role
 

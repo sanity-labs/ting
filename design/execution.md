@@ -4,7 +4,7 @@
 
 **Run a script against one consistent view. Commit automatically if it has persistent effects.** An execution that only reads can finish against its snapshot even if every file it saw has since changed.
 
-See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon pins the [Sanity Labs Bashkit fork](https://github.com/sanity-labs/bashkit/tree/047276771fb4fc8af447a0f088dafc9e00c3293d) for segmented file reads. It allows five seconds and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
+See [the embedded guide](../skills/topics/resources.md) for runnable examples. The daemon pins the [Sanity Labs Bashkit fork](https://github.com/sanity-labs/bashkit/tree/047276771fb4fc8af447a0f088dafc9e00c3293d) for segmented file reads. It allows five seconds of active execution and 2,000 commands per script, with 1 MiB stdout and 128 KiB stderr limits.
 
 For [automation handlers](automation/execution.md), this transaction applies to one local step. A Decision or custodian call ends that step. Each tool invocation and resumed Python step gets a fresh view. Manual shell scripts remain synchronous.
 
@@ -81,12 +81,14 @@ Keep pipelines and redirected output free of display cutoffs and preview banners
 
 ### Allow only commands needed for ting work
 
+Use [`ting skill shell`](../skills/topics/shell.md) for an introduction and `help --list` for the configured registry. [Provider waits](decision-waits.md) suspend the active shell clock.
+
 Keep one explicit allowlist in Ting. A Bashkit upgrade must never silently expose a new command. Apply the same list to ordinary and read-only executions. A token or execution option can only reduce the available authority.
 
 | Purpose | Examples to enable |
 | --- | --- |
 | Inspect resources | `ls`, `tree`, `find`, `stat`, `cat`, `head`, `tail`, `wc` |
-| Process text and pipelines | `rg`, `sed`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
+| Process text and pipelines | `rg`, `awk`, `sed`, `xargs`, `jq`, `sort`, `uniq`, `cut`, `printf`, `read`, `test` |
 | Edit the virtual tree | `mkdir`, `cp`, `mv`, `rm` and redirection through the staged filesystem |
 | Python subset | `monty` for scripts, `python` and `python3` for guidance only |
 | Ting operations | Approved subcommands of `ting`, subject to the same commit rules |

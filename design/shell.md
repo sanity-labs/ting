@@ -2,6 +2,10 @@
 
 Proposal based on `main` at `944200b` · [Decision waits](decision-waits.md) · [Current custodian guide](../skills/topics/custodians.md)
 
+## Implementation
+
+The [embedded shell guide](../skills/topics/shell.md) is the source of the opening instructions. The [local help adapter](../server/src/tree/shell/help.rs) uses the configured registry and filters blocked names and Python hints. All 17 proposed additions use pinned Bashkit builtins. Awk file redirection and nested xargs use the existing virtual filesystem. Awk `system()` cannot invoke the disabled shell. Custodian observations include committed path and action counts and warn on stderr or empty replacements. Strict editing remains opt-in. The following sections record the original proposal.
+
 ## Start with the environment the agent has
 
 Make **`ting skill shell`** a public topic and use its opening as the front page inside the shell. Give every fresh custodian that opening automatically. Keep the reusable prompt focused on the job. Someone running `ting exec` from a terminal should be able to read exactly the same topic offline.

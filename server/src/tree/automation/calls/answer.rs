@@ -59,12 +59,23 @@ fn expired() -> Error {
     )
 }
 
-fn execute(tree: Tree, req: &Call, bash: &str) -> Result {
+fn execute(
+    tree: Tree,
+    req: &Call,
+    bash: &str,
+    deadline: Instant,
+    disconnect: &mut oneshot::Receiver<()>,
+) -> Result {
     let fs = vfs::Fs(Arc::new(Mutex::new(tree)));
-    let response = shell::execute(&fs, bash, |t, _| {
-        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-        Ok(())
-    });
+    let response = shell::execute(
+        &fs,
+        bash,
+        shell::Caller::Answer(deadline, disconnect),
+        |t, _| {
+            access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+            Ok(())
+        },
+    );
     let t = fs.0.lock().map_err(|_| unavailable())?;
     // Discard the entire overlay, including scratch files. Never call finish.
     policy::require(
@@ -226,7 +237,13 @@ pub(crate) fn run(
                         let bash = tool.function.arguments["bash"]
                             .as_str()
                             .ok_or_else(unavailable)?;
-                        execute(open()?, req, bash)?
+                        execute(
+                            open()?,
+                            req,
+                            bash,
+                            deadline - Duration::from_secs(15),
+                            &mut disconnect,
+                        )?
                     }
                 };
                 let elapsed = start.elapsed().as_secs() as i64;

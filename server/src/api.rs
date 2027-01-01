@@ -146,6 +146,7 @@ pub struct Call {
     pub if_none_match: Option<String>,
     pub digest: Option<String>,
     pub body: Value,
+    pub exec_wait: Option<(Instant, tokio::sync::watch::Receiver<()>)>,
     pub(crate) query: BTreeMap<String, String>,
 }
 impl Call {
@@ -166,6 +167,7 @@ impl Call {
             digest: None,
             body: json!({}),
             query: BTreeMap::new(),
+            exec_wait: None,
         }
     }
     pub fn param(&self, k: &str) -> Option<&str> {
@@ -236,7 +238,25 @@ pub async fn handle(
     bytes: Bytes,
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
+    let ms = headers
+        .get("x-ting-exec-timeout-ms")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(40_000)
+        .min(40_000);
     let mut req = parse(&app, method, uri, headers, query, &bytes)?;
+    // Start before admission. Older clients allow 40s for the whole exchange.
+    // A tighter caller timeout can shorten the wait. Leave room for the reply.
+    let _exec_caller = if req.method == "POST" && req.path.ends_with("/exec") {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        req.exec_wait = Some((
+            Instant::now() + Duration::from_millis(ms.saturating_sub(5_000)),
+            rx,
+        ));
+        Some(tx)
+    } else {
+        None
+    };
     // Queue manual shells and synchronous automation test runs before they can
     // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
     // alongside the dispatch permit so client cancellation cannot release it early.
@@ -459,6 +479,7 @@ fn parse_inner(
     }
     let mut call = Call {
         proof: None,
+        exec_wait: None,
         auth,
         identity,
         method: method.to_string(),

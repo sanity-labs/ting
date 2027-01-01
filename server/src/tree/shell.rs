@@ -7,7 +7,7 @@ use bashkit::{
 mod command;
 mod help;
 mod host;
-pub(super) use host::AsyncShell;
+pub(super) use host::{AsyncShell, Caller, Clock};
 use ting_skills::command::{Builtin as Command, Inside, Shared};
 use ting_skills::resources::Format;
 use vfs::Fs;
@@ -147,11 +147,14 @@ fn allowed(name: &str) -> bool {
             | "python3"
     )
 }
+#[cfg(test)]
 pub(super) fn interpreter(fs: &Fs) -> Bash {
     build(fs, monty::manual(fs.clone()))
 }
 pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
-    let timeout = Duration::from_secs(5);
+    with_timeout(fs, command, host::ACTIVE)
+}
+fn with_timeout(fs: &Fs, command: Box<dyn Builtin>, timeout: Duration) -> Bash {
     let memory = 32 * 1024 * 1024;
     let limits = ExecutionLimits::new()
         .timeout(timeout)
@@ -210,9 +213,14 @@ pub(super) fn execution_error(e: bashkit::Error) -> Error {
 }
 
 // The caller owns publication and any associated receipt.
-pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Result<()>) -> Result {
+pub(super) fn execute(
+    fs: &Fs,
+    script: &str,
+    caller: Caller<'_>,
+    verify: impl Fn(&Tree, bool) -> Result<()>,
+) -> Result {
     check_text(script, 128 * 1024, "Script")?;
-    let r = host::run(fs, script, verify)?;
+    let r = host::run(fs, script, caller, verify)?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",
@@ -238,10 +246,15 @@ pub(super) fn run(mut tree: Tree, req: &Call) -> Result {
         .as_str()
         .ok_or_else(|| invalid("Expected script"))?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut out = execute(&fs, script, |t, _| {
-        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-        Ok(())
-    })?;
+    let mut out = execute(
+        &fs,
+        script,
+        Caller::Manual(req.exec_wait.clone()),
+        |t, _| {
+            access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+            Ok(())
+        },
+    )?;
     let mut tree = fs.0.lock().map_err(|_| unavailable())?;
     if out["exit_code"] != 0 {
         // Failed scripts still return their output and bypass finish().

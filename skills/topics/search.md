@@ -76,4 +76,6 @@ For a complete invocation from the host, keep the pipe inside `ting exec`.
 ting exec 'ting search -l Acorn /docs | decide -p -q "How do I sign in?" --tsv | head -n 3'
 ```
 
+Count one score per file for each `-s` and each `-q`. Use at most 32 files per command and 64 scores per exec, including loops. For 29 files and three statements, run the same glob in two exec calls with two statements then one. Compare unique returned paths against the inventory before claiming coverage. Include the final short batch. To check for omissions within one call, save sorted expected paths under `/tmp/expected`, extract returned paths with `jq -r '.items[].path' /tmp/result.json | sort -u > /tmp/seen`, then run `comm -23 /tmp/expected /tmp/seen`.
+
 `-q` sorts by descending relevance. Each `-s` adds a probability in argument order. Scores range from 0 to 1. Use the labeled table for reading, `--tsv` for pipelines or `--json` for statements and source revisions. See `ting skill decisions` for model roles, limits and Monty examples. `rg` and `ting search` work without a model.

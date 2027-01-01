@@ -4,6 +4,17 @@ Proposal based on `main` at `944200b` · [File scoring contract](file-scoring.md
 
 **Keep five seconds for active shell execution. Account for time waiting on asynchronous operations separately.** Start with `decide`. Make the mechanism reusable by future read-only host calls.
 
+## Implementation and judgment calls
+
+The implementation keeps the pinned Bashkit and parks its interpreter on a private current-thread Tokio runtime during provider waits. No sibling pipeline stage can run there while it is parked. A server-side watchdog signals cooperative cancellation during active execution. The driver also checks the remaining cumulative budget at every boundary. Bashkit retains a finite wall-clock guard covering the caller's full allowance. Durable Monty handlers keep their existing limits.
+
+- Manual exec counts admission time against the exchange. The CLI sends its current timeout in `X-Ting-Exec-Timeout-Ms`. The server reserves five seconds for completion and caps the exchange at the existing 40 seconds. Older clients get the same default. A disconnect stops pending provider work.
+- Answers stop research at the original deadline and retain the reporting grace. Background scoring uses the existing 90-second HTTP attempt limit. The outer guard allows each of 64 sequential scores its four attempts and three backoffs. A longer requested backoff than one request timeout is surfaced to the agent.
+- Four manual scans can be pending. Admission is immediate or returns a tool error. This leaves capacity in the eight-shell pool for other work. The caller still owns a blocking task, connection and permit. Releasing and reacquiring permits would require a separate scheduler and is deferred. Background missions keep their existing independent worker limit.
+- A rolling window of four stores each answer at its original index. Retries recheck authority and run per score. A periodic recheck during slow calls detects revocation or stop. The custodian tool receipt records active and waiting milliseconds, planned and received scores and total attempts. Failed scans return no fabricated probabilities.
+
+The following diagnosis describes the original baseline and proposal.
+
 ## What times out
 
 In the historian replay, 106 of the 205 failed tool calls were Decision timeouts. A file and a statement are one binary request. Relevance adds another request per file. [The dispatcher](../server/src/tree/decide_shell.rs) sends groups of at most four. The slowest member of a group gates the next group. Retries and subsequent `decide` invocations spend the same five seconds.

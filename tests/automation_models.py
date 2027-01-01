@@ -60,7 +60,7 @@ def answer_tool(n, name, **args):
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
                       context_length=None, prompt_tokens=None, tool_batches=None,
-                      compact_after_tokens=None, faults=None, summary=None):
+                      compact_after_tokens=None, faults=None, summary=None, score_delay=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -89,7 +89,10 @@ class AutomationModels:
                     instruction = data["questions"]["q1"]["instructions"]
                     if instruction == "wait":
                         ready.set()
-                        resume.wait(timeout=6)
+                        if score_delay is None:
+                            resume.wait(timeout=6)
+                        else:
+                            time.sleep(score_delay)
                     if instruction == "too many tokens":
                         self.send_response(400)
                         self.end_headers()
@@ -547,6 +550,24 @@ END""")
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(self.shell("echo allowed >/doc")["exit_code"], 0)
 
+    def test_decide_nested_tools(self):
+        self.model_fixture()
+        self.shell("echo current >/doc; echo old >/other")
+        result = self.shell("printf '/doc\\n/other\\n' | xargs -P 2 -n 1 decide --tsv -s 'This is current.'")
+        self.assertEqual(sorted(result["stdout"].splitlines()), ["0.1\t/other", "0.9\t/doc"])
+        for effect in [
+            "echo /new | xargs -n 1 -P 2 touch",
+            """awk 'BEGIN {print "bad" > "/other"}'""",
+        ]:
+            failure = self.shell(f"decide -s test /doc; {effect}; true", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+        self.assertEqual(self.shell("cat /other")["stdout"], "old\n")
+        self.assertNotEqual(self.shell("cat /new")["exit_code"], 0)
+        denied = self.shell("echo test | xargs ting send --to /doc --tldr", read_only=True)
+        self.assertIn("writable execution", denied["stderr"])
+        limited = self.shell("seq 1 2010 | xargs -P 4 -n 1 true", code=422)
+        self.assertIn("maximum command count", limited["message"])
+
     def test_decide_multiple_commands(self):
         requests, _, _ = self.model_fixture()
         self.shell("mkdir /docs; echo current >/docs/a; echo old >/docs/b")
@@ -567,6 +588,100 @@ cat /tmp/scores""")
         failure = self.shell(f"{command}; decide -g '/batch*'" + " -s test" * 8, code=422)
         self.assertIn("64 scores", failure["message"])
         self.assertEqual(len(requests), 3)
+
+    def test_decide_custodian_slow_groups(self):
+        requests, _, resume = self.model_fixture(
+            scripts=["decide -g '/sample*' -s wait -s wait; echo last | decide -s after"], score_delay=2.6)
+        # Only delay scores, never the final chat turn. Two waves exceed 5s.
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("for i in 1 2 3; do echo current >/sample$i; done; echo notice >/notice")
+        self.assertEqual(self.terminal(timeout=20)["status"], "succeeded")
+        self.assertEqual(len([p for p, _ in requests if p == "/systemone"]), 8)
+        result = str(requests[-1][1]["messages"][-1])
+        self.assertIn("/sample3", result)
+        self.assertIn("after", result)
+        stats = json.loads(requests[-1][1]["messages"][-1]["content"])["decision"]
+        self.assertGreaterEqual(stats["wait_ms"], 5000)
+        self.assertLess(stats["active_ms"], 5000)
+        self.assertEqual([stats[k] for k in ("planned", "attempts", "received")], [7, 7, 7])
+
+    def test_decide_coverage_check(self):
+        self.model_fixture()
+        self.shell("mkdir /docs; for i in 1 2 3; do echo x >/docs/$i; done")
+        result = self.shell("""set -e -o pipefail
+find /docs -type f | sort > /tmp/expected
+head -2 /tmp/expected | decide --paths -s test --json > /tmp/result.json
+jq -r '.items[].path' /tmp/result.json | sort -u > /tmp/seen
+comm -23 /tmp/expected /tmp/seen""")
+        self.assertEqual(result["stdout"], "/docs/3\n")
+
+    def test_decide_rolling_window(self):
+        requests, ready, resume = self.model_fixture()
+        # Hold request one. The fifth must start before the first finishes.
+        cmd = "echo current | decide -s wait -s a -s b -s c -s 'This is current.'"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.shell, cmd)
+            try:
+                self.assertTrue(ready.wait(3))
+                until = time.monotonic() + 2
+                while len(requests) < 5 and time.monotonic() < until:
+                    time.sleep(0.02)
+                self.assertEqual(len(requests), 5)
+            finally:
+                resume.set()
+            result = pending.result()
+        self.assertEqual(result["stdout"].splitlines(), [
+            "0.200   wait", "0.200   a", "0.200   b", "0.200   c", "0.900   This is current."])
+
+    def test_decide_custodian_stop_during_wait(self):
+        requests, ready, resume = self.model_fixture(
+            scripts=["echo current | decide -s wait; echo late | decide -s after"])
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        try:
+            self.assertTrue(ready.wait(timeout=8))
+            self.automation("stop", because="Review")
+            self.assertEqual(self.terminal(timeout=3)["status"], "interrupted")
+        finally:
+            resume.set()
+        self.assertEqual(len(requests), 3)
+
+    def test_decide_manual_capacity_and_deadline(self):
+        requests, _, resume = self.model_fixture()
+        cmd = "echo current | decide -s wait"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = [pool.submit(self.shell, cmd) for _ in range(4)]
+            try:
+                start = time.monotonic()
+                while len(requests) < 4 and time.monotonic() - start < 3:
+                    time.sleep(0.02)
+                self.assertEqual(len(requests), 4)
+                self.assertIn("capacity", self.shell(cmd, code=422)["message"])
+                self.assertEqual(self.shell("echo alive")["stdout"], "alive\n")
+            finally:
+                resume.set()
+            for result in pending:
+                self.assertEqual(result.result()["exit_code"], 0)
+        resume.clear()
+        try:
+            value = self.http("POST", f"tings/{self.ting_id}/exec", {"script": cmd},
+                              identity="codex:a", code=422, **{"X-Ting-Exec-Timeout-Ms": "5500"})
+            self.assertIn("deadline", value["message"])
+        finally:
+            resume.set()
+        self.assertEqual(self.shell(cmd)["exit_code"], 0)
+
+    def test_answer_decide_respects_research_budget(self):
+        calls = [
+            [answer_tool(1, "exec", bash="echo current | decide -s wait")],
+            [answer_tool(2, "report", answer="Partial result")],
+        ]
+        requests, _, resume = self.model_fixture(batches=2, tool_batches=calls, score_delay=3)
+        resume.set()
+        result = self.call("answer", "--role", "review", "--time", "1s", "-p", "Check", actor="a")
+        self.assertEqual(result["answer"], "Partial result")
+        self.assertIn("deadline", str(requests[-1][1]["messages"][-1]))
 
     def test_decide_concurrent_edit(self):
         requests, ready, resume = self.model_fixture()
@@ -626,7 +741,10 @@ echo notice >/notice""")
             [p for p, _ in requests],
             ["/chat/completions"] + ["/systemone"] * 5 + ["/chat/completions"],
         )
-        self.assertIn(scan, str(requests[0][1]["messages"][0]["content"]))
+        system = requests[0][1]["messages"][0]["content"][0]["text"]
+        self.assertIn(scan, system)
+        self.assertIn("64 scores", system)
+        self.assertIn('{"script":"ls /"}', system)
         messages = requests[-1][1]["messages"]
         result = str(messages[-1]["content"])
         self.assertIn("0.100   0.900   /project/delivery/guide.md", result)
