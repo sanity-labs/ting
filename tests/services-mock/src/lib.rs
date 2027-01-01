@@ -12,6 +12,7 @@ pub mod error;
 pub mod faults;
 pub mod provider;
 pub mod service;
+pub mod smoke;
 pub mod states;
 pub mod trace;
 pub mod worker;

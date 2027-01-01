@@ -1,0 +1,83 @@
+# Mock session provider and smoke test
+
+This crate is outside the repository workspace and the release packages (it is its own workspace root). Run everything from this directory.
+
+- `mock-provider`: the mock session provider (stores, recovery rules, worker, faults). See `src/lib.rs`.
+- `smoke`: the agent discoverability smoke test. Agents get natural tasks that need the mock service, with nothing in the prompt about services or commands, and their results are scored.
+
+```
+cargo test --locked                           # unit and integration tests
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --bin smoke -- dry                  # the harness checked with simulated agents, no ting needed
+```
+
+## What a trial does
+
+1. Resets `provider.sqlite`, `controller.sqlite`, `trace.jsonl` and `faults.json` in the state directory from the task's fixture (seeded sessions, faults).
+2. Optionally runs `SMOKE_MOCK_RESTART_CMD`.
+3. Runs one agent in an empty working directory, at most 10 minutes and 40 tool calls. The agent never sees `SMOKE_*` variables.
+4. Reads both stores and the trace, judges them with the task's oracle, and writes `record.json`, `snapshot.json`, `transcript.jsonl` and `stderr.log` under `<out>/<harness>/task<N>-<trial>/`.
+
+The five tasks and their oracles are in `src/smoke/tasks.rs` and `src/smoke/oracle.rs`; `smoke tasks` prints the prompts.
+
+## Real trials
+
+Prerequisites, all outside this crate:
+
+- a running tingd, a joined test ting, and the mock connected to it as a general-token service IAM. It must serve from `$SMOKE_STATE_DIR` (its `--dir`), read faults from `$SMOKE_STATE_DIR/faults.json` (`MOCK_FAULTS`) and write `trace.jsonl` there, and its job worker must be running;
+- agent harnesses that can run the `ting` CLI against that server with a general token, and have ting's own installed skills. Nothing else may tell them about services.
+
+```
+cd tests/services-mock
+cargo build --release --bins
+mock-provider init --dir "$SMOKE_STATE_DIR" --iam "$SMOKE_IAM"     # once
+
+export TING_URL=...            # tingd URL, passed to the agents
+export TING_TOKEN=...          # a general token, passed to the agents
+export SMOKE_STATE_DIR=...     # the mock's directory
+export SMOKE_IAM=iam-...       # the mock's service IAM
+export SMOKE_HARNESSES=a,b     # harness names
+export SMOKE_HARNESS_A_CMD='<agent cli> ... {prompt}'
+export SMOKE_HARNESS_A_FORMAT=stream-json      # or events (default)
+export SMOKE_HARNESS_B_CMD='<wrapper script> {prompt} {workdir}'
+
+target/release/smoke run --out results/run1           # 5 tasks x harnesses x 5 trials
+target/release/smoke score --out results/run1         # exit 0 only when the run passes
+```
+
+`run` takes `--trials N`, `--tasks 1,3` and `--harnesses a` for partial runs. A results directory holds exactly one run. A passing run must be a fresh full run after the last tuning change, so use a new directory each time.
+
+| Variable | Meaning |
+|---|---|
+| `TING_URL`, `TING_TOKEN` | required for `run`; passed through to the agents |
+| `SMOKE_STATE_DIR`, `SMOKE_IAM` | the mock's directory and service IAM |
+| `SMOKE_HARNESSES` | comma-separated names |
+| `SMOKE_HARNESS_<NAME>_CMD` | shell template; `{prompt}` and `{workdir}` are substituted, shell-quoted (`<NAME>` is upper-cased, other characters become `_`) |
+| `SMOKE_HARNESS_<NAME>_FORMAT` | `events` or `stream-json` |
+| `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | bounds, default 600 and 40 |
+| `SMOKE_MOCK_RESTART_CMD` | run after every reset, for example to restart the mock so `lose_reply` fires on each trial |
+| `SMOKE_TING_SUBCOMMANDS` | the `ting` subcommands that exist (default built in); anything else an agent runs is recorded as invented |
+| `SMOKE_REFUSAL_PATTERNS` | lower-case substrings of output meaning ting refused a call before sending it |
+
+### Harness output formats
+
+A harness prints its progress on stdout, one JSON object per line.
+
+- `stream-json`: assistant `tool_use` blocks, user `tool_result` blocks and a closing `result` event.
+- `events`: for a harness with no such format, wrap it to print `{"type":"tool_call","id","command"}`, `{"type":"tool_result","id","output","is_error"}` and `{"type":"final","text"}`.
+
+The harness kills the whole process group when a bound is exceeded. Such a trial fails.
+
+## Pass criteria
+
+The run passes when every trial set is complete (each task on at least two harnesses, 5 trials each), all trials come from one run, and: at least 90% of trials pass their oracle (45 of 50), at least 80% make a correct first call (40 of 50), no trial creates a duplicate session, and no final report claims an outcome the stores contradict. `score.md` and `score.json` are written next to the records.
+
+A trial record also holds the discovery paths, every call, invented commands and the transcript. How these are found:
+
+- Discovery path: `ting --help`, `ting commands`, skills (a skill read or `ting skill`), or a hint in output that names `ting commands` (connect notice, error hint) before the agent ran it.
+- First call correct: the first `ting run` was not refused before sending (its output has none of the refusal patterns) and the trace shows a call reached the mock.
+- The final report is judged with plain phrase lists (`src/smoke/oracle.rs`, unit tested). Stores and trace are exact.
+
+## Dry mode
+
+`smoke dry` runs 19 simulated agent behaviours (good and bad) through the full trial path against the real mock core and checks each verdict, including the "guessed instead of using ting" case. It then scores a fabricated 50-trial run, which must pass, a run with six guessed answers, which must fail at 44 of 50, and a run with one duplicate session, which must fail. It writes its files under `--out` and exits non-zero on any mismatch. It does many small database writes, so point `--out` at a fast disk.
