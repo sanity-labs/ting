@@ -124,3 +124,16 @@ fn a_run_with_a_fake_harness_records_trials_and_scores_them() {
     assert!(st.contains("FAIL") && st.contains("complete run"), "{st}");
     assert!(out.join("score.md").exists() && out.join("score.json").exists());
 }
+
+#[test]
+fn the_standalone_preflight_starts_the_mock_and_passes() {
+    // Needs docker and the smoke-agent:local image; fails without them.
+    let ready = Command::new("docker")
+        .args(["image", "inspect", "smoke-agent:local"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(ready, "docker or the smoke-agent:local image is missing");
+    let o = run_with(&["preflight", "--harness", "fake"], &env_for());
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("SMOKE_PREFLIGHT_OK"), "{}", text(&o));
+}
