@@ -261,7 +261,7 @@ Each release also includes SHA-256 checksums (`sha256.sum` and `*.sha256`).
 
 ## Build
 
-Building `tingd` requires Rust 1.96 or newer for Monty and a C compiler for bundled SQLite. Build either package independently.
+Building `tingd` requires Rust 1.97.1 or newer for Rig and a C compiler for bundled SQLite. Build either package independently.
 
 ```sh
 cargo build --locked --release -p ting
