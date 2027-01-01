@@ -32,6 +32,10 @@ Reply with a feed ordinal or `t-12345.msg-123456789abc`. Replies retain
 the root thread and resource IDs through moves, reaching current subscribers, the previous sender
 and explicit recipients except yourself. See `ting skill messages` to browse history.
 
+Inside `ting exec`, use a qualified reference with `--reply` or `--reply-to`.
+Put `--in` and `--request-id` on the outer `ting exec`. The send is provisional
+until the whole script commits.
+
 `ting send` automatically retries transient daemon restarts and network or proxy
 faults for up to 95 seconds using the same `--request-id`, identical body and
 credentials, and a fresh signature each attempt, so a lost success response

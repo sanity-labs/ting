@@ -1227,11 +1227,19 @@ def test(event):
         self.assertEqual(self.wait_runs(2)[0]["status"], "succeeded")
 
     def test_mission_listing_cannot_refresh_stale_write(self):
+        self.check_mission_reread("cat /article")
+
+    def test_mission_query_content_refreshes_stale_write(self):
+        self.check_mission_reread(
+            """ting query '{"type":"resource","path":"/article","include":["content"]}'"""
+        )
+
+    def check_mission_reread(self, read):
         scripts = [
             "echo original > /article",
             "ls /",
             "echo stale > /article",
-            "cat /article",
+            read,
             "echo checked >> /article",
         ]
         requests, ready, resume = self.model_fixture(

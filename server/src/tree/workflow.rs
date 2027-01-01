@@ -173,7 +173,7 @@ pub(super) struct Reads {
     activity: Map<String, i64>,
 }
 impl Reads {
-    fn observe(&mut self, db: &Connection, resource: Option<&str>) -> Result<()> {
+    pub(super) fn observe(&mut self, db: &Connection, resource: Option<&str>) -> Result<()> {
         if self.head.is_none() {
             self.head = Some(db.query_row(
                 "SELECT coalesce(max(seq),0) FROM workflow_versions",
@@ -245,6 +245,18 @@ impl Tree {
             Effect::Workflow(r) => Some(r.as_ref()),
             _ => None,
         })
+    }
+    // Staged moves and new files are already covered by Tree::staged.
+    pub(super) fn pending_work_paths(&self) -> Result<Vec<String>> {
+        let ids: Set<_> = self.pending_work().map(|w| &w.resource).collect();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        strings(
+            &self.db,
+            "SELECT path FROM resources WHERE id IN (SELECT value FROM json_each(?))",
+            [json!(ids).to_string()],
+        )
     }
     pub(super) fn active_work(&mut self, rid: &str) -> Result<Option<Record>> {
         self.workflow_reads.observe(&self.db, Some(rid))?;

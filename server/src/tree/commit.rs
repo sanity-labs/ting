@@ -121,6 +121,11 @@ impl Tree {
     }
     pub(super) fn validate(&self, tx: &Connection) -> Result<()> {
         self.workflow_reads.validate(self, tx)?;
+        if let Some(head) = self.event_snapshot
+            && head != Self::event_head(tx)?
+        {
+            return Err(conflict("Events changed during execution. Retry"));
+        }
         if let Some(base) = self.subscription_snapshot.get()
             && base != Self::subscription_seq(tx)?
         {

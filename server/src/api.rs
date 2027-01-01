@@ -171,6 +171,29 @@ impl Call {
     pub fn param(&self, k: &str) -> Option<&str> {
         self.query.get(k).map(String::as_str)
     }
+    pub fn params(&self) -> Params<'_> {
+        Params {
+            path: &self.path,
+            query: &self.query,
+        }
+    }
+    pub fn limit(&self) -> Result<usize> {
+        self.params().limit()
+    }
+    pub fn page(&self, scope: &str, items: Vec<Value>) -> Result {
+        self.params().page(scope, items)
+    }
+}
+
+// Read options are also used by the virtual shell. They carry no credentials.
+pub(crate) struct Params<'a> {
+    pub path: &'a str,
+    pub query: &'a BTreeMap<String, String>,
+}
+impl Params<'_> {
+    pub fn param(&self, k: &str) -> Option<&str> {
+        self.query.get(k).map(String::as_str)
+    }
     pub fn limit(&self) -> Result<usize> {
         self.param("limit")
             .unwrap_or("100")

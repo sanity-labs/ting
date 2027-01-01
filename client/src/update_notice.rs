@@ -6,7 +6,7 @@
 //! Ting server, never changes stdout or the exit code, and bounds total added
 //! latency (including DNS) to at most one second.
 
-use crate::cli::{Cli, Cmd};
+use crate::cli::{Cli, Cmd, Shared};
 use crate::self_update;
 use axoupdater::Version;
 use std::env;
@@ -33,7 +33,12 @@ pub(crate) fn is_eligible(cli: &Cli) -> bool {
     }
     !matches!(
         cli.cmd,
-        Some(Cmd::Connect { .. } | Cmd::Mcp { .. } | Cmd::Skill { .. } | Cmd::SelfUpdate { .. })
+        Some(
+            Cmd::Connect { .. }
+                | Cmd::Mcp { .. }
+                | Cmd::Shared(Shared::Skill { .. })
+                | Cmd::SelfUpdate { .. }
+        )
     )
 }
 

@@ -2,6 +2,10 @@
 
 Join the ting first. Use `--in TING` if needed. Host setup is in `tingd skill providers`.
 
+Inside `ting exec`, use `ting models roles` and `ting models explain` to
+check role choices for `answer` and `decide`. These commands see staged
+edits to `/.config/models.toml`. Run `--refresh` on the host.
+
 ```sh
 ting models providers
 ting models --supports tools

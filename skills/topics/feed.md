@@ -4,6 +4,11 @@ One feed per actor spans all tings. Each delivery has a permanent ordinal.
 Leaving a ting preserves delivered copies. Use `connect` or `feed poll`
 to catch up. Listing offline searches saved deliveries.
 
+Inside `ting exec`, `ting feed` and `ting feed show` read only deliveries
+already saved for this ting. They leave the connector cursor alone. A send
+can appear later, after commit and routing. Run `feed poll` on the host.
+`ting feed subscriptions` includes changes made earlier in the script.
+
 ```sh
 ting --json feed --limit 10
 ting feed --in t-12345 --since 2h --search "release"

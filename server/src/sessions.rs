@@ -550,6 +550,16 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
         target(db, ting_id, false)?;
         policy.ting(ting_id)?;
     }
+    actor_page(db, &req.params(), ting, me.as_deref(), &policy)
+}
+
+pub(crate) fn actor_page(
+    db: &Connection,
+    req: &api::Params,
+    ting: Option<&str>,
+    me: Option<&str>,
+    policy: &policy::Policy,
+) -> Result {
     let t = now();
     let filter = req
         .param("filter")
@@ -580,7 +590,7 @@ pub fn actors(db: &Connection, req: &Call, ting: Option<&str>) -> Result {
             _ => active,
         } {
             let id: String = row.get(0)?;
-            if me.as_deref() != Some(&id) && !policy.users.allows(&id) {
+            if me != Some(&id) && !policy.users.allows(&id) {
                 continue;
             }
             rows.push(json!({

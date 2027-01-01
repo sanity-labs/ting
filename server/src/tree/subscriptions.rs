@@ -66,6 +66,71 @@ enum Selector<'a> {
 }
 
 impl Tree {
+    // Subscription intervals are published at commit. For an in-script
+    // listing apply starts and stops in order and resolve IDs after moves.
+    pub(super) fn shell_subscriptions(&mut self, params: &api::Params) -> Result {
+        self.subscription_snapshot
+            .set(Some(Self::subscription_seq(&self.db)?));
+        let matching = params
+            .param("matching")
+            .map(|s| self.resolve(s))
+            .transpose()?;
+        let mut live = Map::new();
+        {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT s.id,s.target,s.because,s.filters,e.created_ms FROM subscriptions s
+                 JOIN events e ON e.seq=s.start_seq WHERE s.actor=? AND s.end_seq IS NULL LIMIT 8193")?;
+            let mut rows = stmt.query([&self.actor])?;
+            while let Some(row) = rows.next()? {
+                let record = Record::row(row)?;
+                live.insert(record.id.clone(), (record, Some(row.get::<_, i64>(4)?)));
+            }
+        }
+        if live.len() > ITEMS {
+            return Err(invalid("Too many subscriptions for a shell listing"));
+        }
+        for action in &self.actions {
+            if let Effect::Subscription(r, on) = action {
+                if *on {
+                    live.insert(r.id.clone(), (r.clone(), None));
+                } else {
+                    live.remove(&r.id);
+                }
+            }
+        }
+        let mut items = vec![];
+        for (r, at) in live.into_values() {
+            let path = if r.target.starts_with('/') {
+                None
+            } else {
+                match self.resolve(&r.target) {
+                    Ok(p) => Some(p),
+                    Err(Error(404, ..)) => None,
+                    Err(e) => return Err(e),
+                }
+            };
+            if let Some(target) = &matching {
+                let matches = if r.target.starts_with('/') {
+                    self.db.query_row(
+                        "SELECT ting_match(?,?)",
+                        params![r.target, target],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                } else {
+                    path.as_ref() == Some(target)
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            let mut v = r.value(&self.ting);
+            v["path"] = json!(path);
+            v["created_ms"] = json!(at);
+            items.push(v);
+        }
+        items.sort_by(|a, b| a["target"].as_str().cmp(&b["target"].as_str()));
+        params.page(&self.actor, items)
+    }
     // Look through earlier actions in the same exec before consulting the snapshot.
     fn active_subscription(&self, selector: Selector<'_>) -> Result<Option<Record>> {
         for op in self.actions.iter().rev() {
