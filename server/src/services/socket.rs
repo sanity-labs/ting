@@ -36,7 +36,7 @@ struct Admitted {
     req: Box<api::Call>,
     token_id: String,
     iam: String,
-    admission_seq: u64,
+    admission: AdmissionGuard,
 }
 
 pub async fn upgrade(
@@ -68,7 +68,7 @@ pub async fn upgrade(
             BTreeMap::new(),
             &[],
         )?;
-        let (token_id, iam, admission_seq) = authenticate_service(&app, &req)?;
+        let (token_id, iam, admission) = authenticate_service(&app, &req)?;
         let guard = app
             .live_connections
             .acquire(token_id.clone(), live::Client::Actor(iam.clone()))?;
@@ -77,7 +77,7 @@ pub async fn upgrade(
                 req: Box::new(req),
                 token_id,
                 iam,
-                admission_seq,
+                admission,
             }),
             guard,
         )
@@ -96,7 +96,7 @@ pub async fn upgrade(
 }
 
 enum LoginOutcome {
-    Admitted(Admitted),
+    Admitted(Box<Admitted>),
     Shutdown,
 }
 
@@ -139,25 +139,26 @@ async fn recv_login(
         &login.proof,
     )?;
     let req = api::parse(app, Method::GET, uri, headers, BTreeMap::new(), &[])?;
-    let (token_id, iam, admission_seq) = authenticate_service(app, &req)?;
+    let (token_id, iam, admission) = authenticate_service(app, &req)?;
     guard.authenticate(token_id.clone(), live::Client::Actor(iam.clone()))?;
-    Ok(LoginOutcome::Admitted(Admitted {
+    Ok(LoginOutcome::Admitted(Box::new(Admitted {
         req: Box::new(req),
         token_id,
         iam,
-        admission_seq,
-    }))
+        admission,
+    })))
 }
 
 async fn register_revalidated(
     app: &App,
     req: Arc<api::Call>,
-    iam: String,
     token_id: String,
-    admission_seq: u64,
+    mut admission: AdmissionGuard,
 ) -> std::result::Result<Registration, CloseCode> {
     #[cfg(test)]
-    app.services.wait_before_register_hook(admission_seq).await;
+    app.services
+        .wait_before_register_hook(admission.seq())
+        .await;
 
     let permit = tokio::select! {
         biased;
@@ -170,7 +171,7 @@ async fn register_revalidated(
         let db = app_c.db().map_err(|_| CloseCode::GoingAway)?;
         app_c
             .services
-            .register_revalidated_locked(&db, iam, token_id, req, admission_seq)
+            .register_revalidated_locked(&db, token_id, req, &mut admission)
     })
     .await
     .map_err(|_| CloseCode::GoingAway)?
@@ -818,11 +819,11 @@ async fn run(
         req,
         token_id,
         iam,
-        admission_seq,
+        admission,
     } = match admitted {
         Some(v) => v,
         None => match recv_login(app, ws, guard, headers, uri).await {
-            Ok(LoginOutcome::Admitted(v)) => v,
+            Ok(LoginOutcome::Admitted(v)) => *v,
             Ok(LoginOutcome::Shutdown) => {
                 send_close(ws, Some(CloseCode::GoingAway)).await;
                 return;
@@ -837,6 +838,7 @@ async fn run(
     };
 
     if app.shutdown.requested() {
+        drop(admission);
         send_close(ws, Some(CloseCode::GoingAway)).await;
         return;
     }
@@ -847,7 +849,7 @@ async fn run(
         mut outbound_rx,
         slot,
         mut evict_rx,
-    } = match register_revalidated(app, req.clone(), iam.clone(), token_id, admission_seq).await {
+    } = match register_revalidated(app, req.clone(), token_id, admission).await {
         Ok(r) => r,
         Err(code) => {
             send_close(ws, Some(code)).await;
@@ -902,14 +904,6 @@ async fn run(
                 }
                 next_self_check = next_check_instant(app, &iam, generation);
             }
-            ev = wake_rx.recv() => {
-                if matches!(ev, Ok(None) | Err(broadcast::error::RecvError::Lagged(_))) {
-                    if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
-                        break code;
-                    }
-                    next_self_check = next_check_instant(app, &iam, generation);
-                }
-            }
             Some(OutboundFrame { text, _permit }) = outbound_rx.recv() => {
                 if let Err(code) = send_text_or_interrupt(app, ws, text, &mut evict_rx).await {
                     break code;
@@ -943,6 +937,31 @@ async fn run(
                 Some(Ok(Message::Binary(_))) => break Some(CloseCode::ProtocolError),
                 _ => break None,
             },
+            // Live broadcasts stay strictly below timers, outbound writer frames, and
+            // incoming service traffic so busy live feeds can never starve declarations
+            // or invokes; coalesce any queued wakes into at most one self-check.
+            ev = wake_rx.recv() => {
+                let mut needs_check =
+                    matches!(ev, Ok(None) | Err(broadcast::error::RecvError::Lagged(_)));
+                for _ in 0..512 {
+                    match wake_rx.try_recv() {
+                        Ok(None) | Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                            needs_check = true;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                }
+                if needs_check {
+                    if let Err(code) = self_check_blocking(app, &req, &iam, generation).await {
+                        break code;
+                    }
+                    next_self_check = next_check_instant(app, &iam, generation);
+                }
+            }
         }
     };
 

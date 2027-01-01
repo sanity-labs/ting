@@ -12,7 +12,6 @@ mod tests;
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use ting_services::{
     CloseCode, CommandSpec, FIRST_DECLARE_TIMEOUT_SECS, LOGIN_TIMEOUT_SECS, MAX_LIST_BYTES,
     MAX_LIST_COMMANDS, MAX_LIST_MEMBERS_SCANNED, SEND_TIMEOUT_SECS,
@@ -125,8 +124,67 @@ pub(crate) struct ActiveGeneration {
 #[derive(Default)]
 pub(crate) struct RegistryState {
     next_gen: u64,
+    next_admission: u64,
     highest_registered: BTreeMap<String, u64>,
+    in_flight_admissions: BTreeMap<String, usize>,
     pub active: BTreeMap<String, ActiveGeneration>,
+}
+
+fn maybe_prune_history(s: &mut RegistryState, iam: &str) {
+    if !s.active.contains_key(iam) && !s.in_flight_admissions.contains_key(iam) {
+        s.highest_registered.remove(iam);
+    }
+}
+
+/// RAII token tracking one authenticated service socket between admission and
+/// registry insertion so `highest_registered` is retained while any delayed
+/// admission for that IAM is still in flight, and pruned once idle.
+pub(crate) struct AdmissionGuard {
+    registry: Registry,
+    iam: String,
+    seq: u64,
+    settled: bool,
+}
+
+impl AdmissionGuard {
+    pub(crate) fn iam(&self) -> &str {
+        &self.iam
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn settle_locked(&mut self, s: &mut RegistryState) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if let Some(count) = s.in_flight_admissions.get_mut(&self.iam) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                s.in_flight_admissions.remove(&self.iam);
+            }
+        }
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            if let Ok(mut s) = self.registry.state.lock() {
+                if let Some(count) = s.in_flight_admissions.get_mut(&self.iam) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        s.in_flight_admissions.remove(&self.iam);
+                    }
+                }
+                maybe_prune_history(&mut s, &self.iam);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -146,7 +204,6 @@ pub(crate) struct TestHooks {
 #[derive(Clone)]
 pub struct Registry {
     pub(crate) state: Arc<Mutex<RegistryState>>,
-    next_admission: Arc<AtomicU64>,
     pub(crate) cursor_key: [u8; 32],
     pub(crate) config: ServiceConfig,
     #[cfg(test)]
@@ -163,7 +220,6 @@ impl Registry {
     pub fn with_config(config: ServiceConfig) -> Self {
         Self {
             state: Default::default(),
-            next_admission: Arc::new(AtomicU64::new(0)),
             cursor_key: OsRng.r#gen(),
             config,
             #[cfg(test)]
@@ -171,8 +227,17 @@ impl Registry {
         }
     }
 
-    pub(crate) fn next_admission_seq(&self) -> u64 {
-        self.next_admission.fetch_add(1, Ordering::SeqCst) + 1
+    pub(crate) fn begin_admission(&self, iam: &str) -> Result<AdmissionGuard> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        s.next_admission += 1;
+        let seq = s.next_admission;
+        *s.in_flight_admissions.entry(iam.to_owned()).or_insert(0) += 1;
+        Ok(AdmissionGuard {
+            registry: self.clone(),
+            iam: iam.to_owned(),
+            seq,
+            settled: false,
+        })
     }
 
     /// Revalidates `req` under an already-held `App.registry` lock (`db`), then
@@ -182,21 +247,19 @@ impl Registry {
     pub(crate) fn register_revalidated_locked(
         &self,
         db: &Connection,
-        iam: String,
         token_id: String,
         req: Arc<api::Call>,
-        admission_seq: u64,
+        admission: &mut AdmissionGuard,
     ) -> std::result::Result<Registration, CloseCode> {
-        check_service_auth(db, &req, &iam, req.auth.expires)?;
-        self.insert_ordered(iam, token_id, req, admission_seq)
+        check_service_auth(db, &req, admission.iam(), req.auth.expires)?;
+        self.insert_ordered(token_id, req, admission)
     }
 
     fn insert_ordered(
         &self,
-        iam: String,
         token_id: String,
         req: Arc<api::Call>,
-        admission_seq: u64,
+        admission: &mut AdmissionGuard,
     ) -> std::result::Result<Registration, CloseCode> {
         let slot = Arc::new(Semaphore::new(1));
         let (tx, rx) = mpsc::channel(1);
@@ -206,9 +269,13 @@ impl Registry {
             tx,
         };
         let expires = req.auth.expires;
+        let iam = admission.iam.clone();
+        let admission_seq = admission.seq;
         let generation = {
             let mut s = self.state.lock().map_err(|_| CloseCode::GoingAway)?;
+            admission.settle_locked(&mut s);
             if s.highest_registered.get(&iam).copied().unwrap_or(0) >= admission_seq {
+                maybe_prune_history(&mut s, &iam);
                 return Err(CloseCode::Replaced);
             }
             s.highest_registered.insert(iam.clone(), admission_seq);
@@ -254,8 +321,15 @@ impl Registry {
         token_id: String,
         req: Arc<api::Call>,
     ) -> std::result::Result<Registration, CloseCode> {
-        let seq = self.next_admission_seq();
-        self.insert_ordered(iam, token_id, req, seq)
+        let mut admission = self
+            .begin_admission(&iam)
+            .map_err(|_| CloseCode::GoingAway)?;
+        self.insert_ordered(token_id, req, &mut admission)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_len(&self) -> usize {
+        self.state.lock().unwrap().highest_registered.len()
     }
 
     #[cfg(test)]
@@ -367,12 +441,14 @@ impl GenerationGuard {
 
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.registry.state.lock()
-            && s.active
+        if let Ok(mut s) = self.registry.state.lock() {
+            if s.active
                 .get(&self.iam)
                 .is_some_and(|g| g.generation == self.generation)
-        {
-            s.active.remove(&self.iam);
+            {
+                s.active.remove(&self.iam);
+            }
+            maybe_prune_history(&mut s, &self.iam);
         }
     }
 }
@@ -404,7 +480,10 @@ pub fn gate_general_token(app: &App, req: &api::Call) -> Result<()> {
 ///
 /// Allocates a strictly ordered admission sequence number while holding `App.registry`
 /// so delayed upgrades cannot displace newer admitted connections.
-pub fn authenticate_service(app: &App, req: &api::Call) -> Result<(String, String, u64)> {
+pub(crate) fn authenticate_service(
+    app: &App,
+    req: &api::Call,
+) -> Result<(String, String, AdmissionGuard)> {
     let db = app.db()?;
     let token_id = auth::user(&db, req)?;
     policy::require(req.auth.parent.is_none())?;
@@ -421,8 +500,9 @@ pub fn authenticate_service(app: &App, req: &api::Call) -> Result<(String, Strin
     if saved.as_deref() != Some(proof.keys.as_str()) {
         return Err(identity::proof_error());
     }
-    let admission_seq = app.services.next_admission_seq();
-    Ok((token_id, iam, admission_seq))
+    // Lock order: `App.registry` (`db`) is held, now briefly acquire `services::Registry.state`.
+    let admission = app.services.begin_admission(&iam)?;
+    Ok((token_id, iam, admission))
 }
 
 /// Re-validates a previously admitted service socket request under an already-held
