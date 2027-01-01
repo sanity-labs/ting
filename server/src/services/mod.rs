@@ -405,6 +405,8 @@ pub struct Registry {
     pub(crate) config: ServiceConfig,
     #[cfg(test)]
     pub(crate) hooks: Arc<Mutex<TestHooks>>,
+    #[cfg(test)]
+    pub(crate) handoff_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Registry {
@@ -421,6 +423,8 @@ impl Registry {
             config,
             #[cfg(test)]
             hooks: Default::default(),
+            #[cfg(test)]
+            handoff_count: Default::default(),
         }
     }
 
@@ -666,6 +670,29 @@ impl Registry {
         if let Some(g) = s.active.get_mut(iam) {
             g.expires = Some(expires_ms);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_handoff_for_test(&self) {
+        self.handoff_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handoff_count_for_test(&self) -> u64 {
+        self.handoff_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_token_count_for_test(&self, token_id: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_counts
+            .by_token
+            .get(token_id)
+            .copied()
+            .unwrap_or(0)
     }
 }
 

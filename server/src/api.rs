@@ -369,13 +369,13 @@ fn parse_inner(
         .strip_prefix("/v1/")
         .ok_or_else(missing)?
         .to_owned();
-    let is_service_invoke = parse_json
-        && method == Method::POST
-        && matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            ["tings", _, "commands"]
-        );
-    let body: Value = if !parse_json || is_service_invoke || bytes.is_empty() {
+    let segs: Vec<&str> = path.split('/').collect();
+    let is_service_invoke =
+        parse_json && method == Method::POST && matches!(segs.as_slice(), ["tings", _, "commands"]);
+    let is_service_lookup = parse_json
+        && method == Method::GET
+        && matches!(segs.as_slice(), ["tings", _, "services", _, "calls", _]);
+    let body: Value = if !parse_json || is_service_invoke || is_service_lookup || bytes.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
