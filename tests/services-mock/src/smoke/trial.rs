@@ -74,8 +74,6 @@ pub fn trial_dir(out: &Path, harness: &str, task: u8, n: u32) -> PathBuf {
 
 pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRecord> {
     std::fs::create_dir_all(&spec.out_dir)?;
-    // The previous trial's job must be over before its stores go away.
-    fixture::wait_idle(spec.state_dir, spec.iam, spec.idle_timeout);
     fixture::reset(spec.state_dir, spec.task, spec.iam).context("resetting the fixture")?;
     let workdir = spec.out_dir.join("work");
     let _ = std::fs::remove_dir_all(&workdir);

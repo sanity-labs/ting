@@ -20,44 +20,11 @@ use std::time::{Duration, Instant};
 use mock_provider::controller::{Controller, CreateError};
 use mock_provider::enrol::fresh_ting;
 use mock_provider::provider::{Provider, job_alias};
-use ring::rand::{SecureRandom, SystemRandom};
+use mock_provider::smoke::stack::{Proc, Stack, rand_key};
 use serde_json::{Value, json};
 
 const MOCK: &str = env!("CARGO_BIN_EXE_mock-provider");
 const STATUS_TEXT_LIMIT: usize = 200;
-
-struct Proc(Option<Child>);
-impl Proc {
-    fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        self.0.as_mut().and_then(|c| c.try_wait().ok().flatten())
-    }
-    fn pid(&self) -> i32 {
-        self.0.as_ref().map(|c| c.id() as i32).unwrap_or(0)
-    }
-    fn signal(&self, sig: i32) {
-        unsafe { libc::kill(self.pid(), sig) };
-    }
-    fn kill(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-impl Drop for Proc {
-    fn drop(&mut self) {
-        // Continue a stopped child first so it can die cleanly.
-        self.signal(libc::SIGCONT);
-        self.kill();
-    }
-}
-
-fn rand_key() -> String {
-    let mut b = [0u8; 22];
-    SystemRandom::new().fill(&mut b).unwrap();
-    let chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-    b.iter().map(|x| chars[*x as usize % 64] as char).collect()
-}
 
 fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -325,58 +292,19 @@ impl World {
 }
 
 fn start(tingd_bin: &str, ting_bin: &str) -> World {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
+    let s = Stack::new(Path::new(tingd_bin), Path::new(MOCK)).unwrap();
+    let home = s.tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let base = format!("http://127.0.0.1:{port}");
-    let admin = rand_key() + &rand_key();
-    let child = Command::new(tingd_bin)
-        .args(["--listen", &format!("127.0.0.1:{port}"), "--data-dir"])
-        .arg(tmp.path().join("data"))
-        .env_clear()
-        .env("HOME", &home)
-        .env("TING_ADMIN_TOKEN", &admin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start tingd");
-    let tingd = Proc(Some(child));
-    wait_for("tingd to listen", 30, || {
-        std::net::TcpStream::connect(("127.0.0.1", port)).ok()
-    });
-    let minted: Value = ureq::post(&format!("{base}/v1/admin/tokens"))
-        .set("Authorization", &format!("Bearer {admin}"))
-        .send_json(json!({"label": "acceptance"}))
-        .unwrap()
-        .into_json()
-        .unwrap();
-    let token = minted["token"].as_str().unwrap().to_string();
-    let created: Value = ureq::post(&format!("{base}/v1/tings"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .send_json(json!({"title": "acceptance"}))
-        .unwrap()
-        .into_json()
-        .unwrap();
-    let ting = created["id"].as_str().unwrap().to_string();
-    let dir = tmp.path().join("mock");
-    let out = Command::new(MOCK)
-        .args(["enrol", "--dir", dir.to_str().unwrap(), "--join", &ting])
-        .env_clear()
-        .env("TING_URL", &base)
-        .env("TING_TOKEN", &token)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let iam = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let Stack {
+        base,
+        token,
+        ting,
+        dir,
+        iam,
+        tingd,
+        tmp,
+        ..
+    } = s;
     let mut w = World {
         base,
         token,

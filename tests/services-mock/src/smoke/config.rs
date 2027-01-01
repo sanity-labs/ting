@@ -2,16 +2,11 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `SMOKE_STATE_DIR` | directory the mock serves from: stores, `trace.jsonl`, `faults.json` |
-//! | `SMOKE_IAM` | the mock's service IAM, as given to `mock-provider init` |
 //! | `SMOKE_HARNESSES` | comma-separated harness names, for example `a,b` |
 //! | `SMOKE_HARNESS_<NAME>_CMD` | shell command template for a harness; `{prompt}` and `{workdir}` are substituted, shell-quoted |
 //! | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` (default) or `stream-json` |
 //! | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | per-trial bounds; default 600 and 40 |
 //! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default: built in) |
-
-use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 
@@ -27,14 +22,10 @@ pub struct Harness {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub state_dir: PathBuf,
-    pub iam: String,
     pub harnesses: Vec<Harness>,
     pub max_seconds: u64,
     pub max_calls: usize,
     pub subcommands: Vec<String>,
-    /// How long to wait for the previous trial's job before a reset.
-    pub idle_timeout: Duration,
 }
 
 /// `SMOKE_HARNESS_<NAME>_…` with the name upper-cased and non-alphanumerics
@@ -105,13 +96,10 @@ impl Config {
                 .unwrap_or(Ok(d))
         };
         Ok(Self {
-            state_dir: PathBuf::from(need("SMOKE_STATE_DIR")?),
-            iam: need("SMOKE_IAM")?,
             harnesses,
             max_seconds: num("SMOKE_MAX_SECONDS", 600)?,
             max_calls: num("SMOKE_MAX_CALLS", 40)? as usize,
             subcommands: list(get("SMOKE_TING_SUBCOMMANDS"), DEFAULT_SUBCOMMANDS),
-            idle_timeout: Duration::from_secs(40),
         })
     }
 }
@@ -132,8 +120,6 @@ mod tests {
     #[test]
     fn reads_harness_templates_and_defaults() {
         let get = env(&[
-            ("SMOKE_STATE_DIR", "/s"),
-            ("SMOKE_IAM", "iam-x"),
             ("SMOKE_HARNESSES", "a, b-2"),
             ("SMOKE_HARNESS_A_CMD", "agent --prompt {prompt}"),
             ("SMOKE_HARNESS_B_2_CMD", "other {workdir}"),
@@ -149,18 +135,12 @@ mod tests {
 
     #[test]
     fn reports_what_is_missing() {
-        let get = env(&[
-            ("SMOKE_STATE_DIR", "/s"),
-            ("SMOKE_IAM", "i"),
-            ("SMOKE_HARNESSES", "a"),
-        ]);
+        let get = env(&[("SMOKE_HARNESSES", "a")]);
         let e = Config::from_lookup(&get).unwrap_err().to_string();
         assert!(e.contains("SMOKE_HARNESS_A_CMD"), "{e}");
         let get = env(&[("SMOKE_HARNESSES", "a")]);
         assert!(Config::from_lookup(&get).is_err());
         let get = env(&[
-            ("SMOKE_STATE_DIR", "/s"),
-            ("SMOKE_IAM", "i"),
             ("SMOKE_HARNESSES", "a"),
             ("SMOKE_HARNESS_A_CMD", "x"),
             ("SMOKE_HARNESS_A_FORMAT", "xml"),

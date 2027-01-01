@@ -1,6 +1,7 @@
 //! The agent discoverability smoke test. See `README.md` in this crate.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use mock_provider::smoke::adapter::CommandAgent;
@@ -9,6 +10,7 @@ use mock_provider::smoke::dry;
 use mock_provider::smoke::judge::{CommandJudge, ReportJudge};
 use mock_provider::smoke::sandbox::Sandbox;
 use mock_provider::smoke::score::{self, Expect};
+use mock_provider::smoke::stack::Stack;
 use mock_provider::smoke::tasks::TASKS;
 use mock_provider::smoke::trial::{TrialSpec, new_run_id, run_trial, trial_dir};
 
@@ -18,7 +20,9 @@ const USAGE: &str = "usage:
   smoke run   --out DIR [--trials 5] [--tasks 1,2,3,4,5] [--harnesses a,b]
                                                real trials; reads the SMOKE_* and TING_* environment
   smoke score --out DIR [--trials 5]           score the records in DIR against the pass criteria
-  smoke preflight [--harness NAME]             run the isolation preflight in a container with a no-op agent";
+  smoke preflight [--harness NAME]             run the isolation preflight in a container with a no-op agent
+
+Each trial gets its own tingd (TINGD_BIN), token and mock (MOCK_BIN, default: next to this binary).";
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -62,7 +66,8 @@ fn main() -> anyhow::Result<()> {
                 &get,
                 &mock_provider::smoke::config::harness_var(&name, "AUTH"),
             )?;
-            let (code, out, err) = sb.run_preflight()?;
+            let stack = new_stack()?;
+            let (code, out, err) = sb.for_trial(&stack).run_preflight()?;
             print!("{out}{err}");
             if code == 0 {
                 Ok(())
@@ -88,12 +93,11 @@ fn main() -> anyhow::Result<()> {
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
-            let partial =
-                run["judge"]["kind"] != "command" || run["per_trial_ting"] == false || trials < 5;
+            let partial = run["judge"]["kind"] != "command" || trials < 5;
             let mut text = score::render(&s, &records);
             if partial {
                 text = format!(
-                    "**PARTIAL RUN: canned judge, shared ting or fewer than 5 trials per cell. Not a result.**\n\n{text}"
+                    "**PARTIAL RUN: canned judge or fewer than 5 trials per cell. Not a result.**\n\n{text}"
                 );
             }
             std::fs::write(out.join("score.md"), &text)?;
@@ -108,6 +112,15 @@ fn main() -> anyhow::Result<()> {
         "run" => run(rest),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn new_stack() -> anyhow::Result<Stack> {
+    let tingd = std::env::var("TINGD_BIN").context("TINGD_BIN is not set")?;
+    let mock = match std::env::var("MOCK_BIN") {
+        Ok(m) => PathBuf::from(m),
+        Err(_) => std::env::current_exe()?.with_file_name("mock-provider"),
+    };
+    Stack::new(PathBuf::from(tingd).as_path(), &mock)
 }
 
 fn run(rest: &[String]) -> anyhow::Result<()> {
@@ -149,7 +162,6 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "max_seconds": cfg.max_seconds,
             "max_calls": cfg.max_calls,
             "judge": judge.describe(),
-            "per_trial_ting": std::env::var("SMOKE_TRIAL_TING").as_deref() != Ok("none"),
         }))?,
     )?;
     for h in &cfg.harnesses {
@@ -159,30 +171,34 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
         {
             continue;
         }
-        let agent = CommandAgent {
-            harness: h.clone(),
-            sandbox: Some(Sandbox::from_lookup(
-                &get,
-                &mock_provider::smoke::config::harness_var(&h.name, "AUTH"),
-            )?),
-        };
+        let sandbox = Sandbox::from_lookup(
+            &get,
+            &mock_provider::smoke::config::harness_var(&h.name, "AUTH"),
+        )?;
         for t in &TASKS {
             if only_tasks.as_ref().is_some_and(|o| !o.contains(&t.id)) {
                 continue;
             }
             for n in 1..=trials {
+                // A private tingd, token and mock for this trial only.
+                let mut stack = new_stack()?;
+                stack.start_mock()?;
+                let agent = CommandAgent {
+                    harness: h.clone(),
+                    sandbox: Some(sandbox.for_trial(&stack)),
+                };
                 let spec = TrialSpec {
                     run_id: &run_id,
                     harness: &h.name,
                     task: t,
                     n,
                     out_dir: trial_dir(&out, &h.name, t.id, n),
-                    state_dir: &cfg.state_dir,
-                    iam: &cfg.iam,
+                    state_dir: &stack.dir,
+                    iam: &stack.iam,
                     max_calls: cfg.max_calls,
                     max_seconds: cfg.max_seconds,
                     subcommands: &cfg.subcommands,
-                    idle_timeout: cfg.idle_timeout,
+                    idle_timeout: Duration::from_secs(40),
                     judge: judge.as_ref(),
                 };
                 let r = run_trial(&spec, &agent)?;

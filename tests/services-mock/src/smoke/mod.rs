@@ -22,6 +22,7 @@ pub mod oracle;
 pub mod sandbox;
 pub mod score;
 pub mod snapshot;
+pub mod stack;
 pub mod tasks;
 pub mod transcript;
 pub mod trial;

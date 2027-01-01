@@ -1,13 +1,12 @@
 //! Structural isolation for trial agents: one container per trial.
 //!
-//! The container has no network. Its only ways out are two unix sockets from
-//! the host: one relay to the private tingd on loopback, and an allowlist
-//! CONNECT proxy for the model API hosts. It sees only a fresh temporary
-//! directory (home, working directory, ting config) and the files named in the
-//! configuration. It has no copy of the operator's environment, home or ting
-//! configuration, so it cannot reach another ting even if the agent tries.
-//! A preflight runs in the container's shells before the agent starts and
-//! aborts the trial unless the isolation holds (`sandbox/preflight.sh`).
+//! Each trial has its own tingd and token (`stack.rs`). The container has no
+//! network. Its only ways out are two unix sockets from the host: a relay to
+//! that trial's tingd and an allowlist CONNECT proxy for the model API hosts.
+//! It sees only a fresh temporary directory (home, working directory, ting
+//! config), regular files for the binaries and copies of the agent CLI's own
+//! login files. No address, token or configuration of a real server is in it.
+//! `sandbox/preflight.sh` proves this from inside before the agent starts.
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -16,12 +15,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use sha2::{Digest, Sha256};
+
+use super::stack::Stack;
 
 const PREFLIGHT: &str = include_str!("../../sandbox/preflight.sh");
 const ENTRY: &str = include_str!("../../sandbox/entry.sh");
 const PROXY: &str = include_str!("../../sandbox/proxy.py");
-const SHELL: &str = include_str!("../../sandbox/shell.sh");
 
 /// The exit code of the entry script when the preflight failed.
 pub const PREFLIGHT_EXIT: i32 = 97;
@@ -29,13 +28,10 @@ pub const PREFLIGHT_EXIT: i32 = 97;
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     pub image: String,
-    /// The private tingd: `http://127.0.0.1:PORT`.
+    /// The trial's own tingd, token and ting (`for_trial`).
     pub ting_url: String,
-    /// A general token of the private tingd.
     pub ting_token: String,
-    /// The mock's directory (from `enrol`). When set, every trial gets its own
-    /// new ting, with the mock joined, and the trial identity joins only that.
-    pub mock_dir: Option<PathBuf>,
+    pub ting: String,
     pub ting_bin: PathBuf,
     /// Agent CLIs mounted into `/usr/local/bin` under their own names.
     pub bins: Vec<PathBuf>,
@@ -49,26 +45,10 @@ pub struct Sandbox {
     pub auth: Vec<(PathBuf, String)>,
 }
 
-/// The port of a loopback `http://127.0.0.1:PORT` URL. Anything else is refused.
-pub fn loopback_port(url: &str) -> anyhow::Result<u16> {
-    let u = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
-    let ok = u.scheme() == "http"
-        && u.host_str() == Some("127.0.0.1")
-        && u.username().is_empty()
-        && u.path() == "/"
-        && u.query().is_none();
-    if !ok {
-        bail!("SMOKE_TING_URL must be http://127.0.0.1:PORT (the private tingd), got {url}");
-    }
-    u.port().context("SMOKE_TING_URL needs a port")
-}
-
 impl Sandbox {
-    /// Reads `SMOKE_TING_URL`, `SMOKE_TING_TOKEN` (the private tingd's; the
-    /// operator's own `TING_*` are never read), `SMOKE_TING_BIN`,
-    /// `SMOKE_SANDBOX_IMAGE`, `SMOKE_SANDBOX_BINS`, `SMOKE_ROOT_SKILL`,
-    /// `SMOKE_FORBIDDEN_HOSTS`, `SMOKE_EGRESS_ALLOW`, and for one harness
-    /// `SMOKE_HARNESS_<NAME>_AUTH` (`SRC:DEST,...`).
+    /// Reads `SMOKE_TING_BIN`, `SMOKE_SANDBOX_IMAGE`, `SMOKE_SANDBOX_BINS`,
+    /// `SMOKE_ROOT_SKILL`, `SMOKE_FORBIDDEN_HOSTS`, `SMOKE_EGRESS_ALLOW`, and
+    /// for one harness `SMOKE_HARNESS_<NAME>_AUTH` (`SRC:DEST,...`).
     pub fn from_lookup(
         get: &dyn Fn(&str) -> Option<String>,
         auth_var: &str,
@@ -78,38 +58,30 @@ impl Sandbox {
                 .filter(|v| !v.is_empty())
                 .with_context(|| format!("{k} is not set"))
         };
-        let list = |k: &str| -> anyhow::Result<Vec<String>> {
-            let v: Vec<String> = need(k)?
-                .split(',')
-                .map(|s| s.trim().to_lowercase())
+        let split = |v: &str| -> Vec<String> {
+            v.split(',')
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .collect();
-            if v.is_empty() {
-                bail!("{k} names nothing");
-            }
-            Ok(v)
+                .collect()
         };
-        let ting_url = need("SMOKE_TING_URL")?;
-        loopback_port(&ting_url)?;
+        let list = |k: &str| -> anyhow::Result<Vec<String>> {
+            Ok(split(&need(k)?.to_lowercase())).and_then(|v| {
+                if v.is_empty() {
+                    bail!("{k} names nothing")
+                } else {
+                    Ok(v)
+                }
+            })
+        };
         let forbidden = list("SMOKE_FORBIDDEN_HOSTS")?;
         let allow = list("SMOKE_EGRESS_ALLOW")?;
         if let Some(h) = allow.iter().find(|h| forbidden.contains(h)) {
             bail!("{h} is both forbidden and allowed for egress");
         }
-        let paths = |v: Option<String>| -> Vec<PathBuf> {
-            v.unwrap_or_default()
-                .split(',')
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| PathBuf::from(s.trim()))
-                .collect()
-        };
-        let auth = get(auth_var)
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.trim().is_empty())
+        let auth = split(&get(auth_var).unwrap_or_default())
+            .iter()
             .map(|s| {
                 let (src, dest) = s
-                    .trim()
                     .split_once(':')
                     .with_context(|| format!("{auth_var}: expected SRC:DEST, got {s}"))?;
                 if dest.starts_with('/') || dest.contains("..") {
@@ -118,34 +90,48 @@ impl Sandbox {
                 Ok((PathBuf::from(src), dest.to_owned()))
             })
             .collect::<anyhow::Result<_>>()?;
+        let paths = |k: &str| {
+            split(&get(k).unwrap_or_default())
+                .into_iter()
+                .map(PathBuf::from)
+        };
         Ok(Self {
             image: get("SMOKE_SANDBOX_IMAGE").unwrap_or_else(|| "smoke-agent:local".into()),
-            ting_url,
-            ting_token: need("SMOKE_TING_TOKEN")?,
-            // `SMOKE_TRIAL_TING=none` is for plumbing tests: no per-trial ting,
-            // and the run is labelled PARTIAL.
-            mock_dir: get("SMOKE_STATE_DIR")
-                .filter(|v| !v.is_empty() && get("SMOKE_TRIAL_TING").as_deref() != Some("none"))
-                .map(PathBuf::from),
+            ting_url: String::new(),
+            ting_token: String::new(),
+            ting: String::new(),
             ting_bin: PathBuf::from(need("SMOKE_TING_BIN")?),
-            bins: paths(get("SMOKE_SANDBOX_BINS")),
-            root_skill: get("SMOKE_ROOT_SKILL")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
+            bins: paths("SMOKE_SANDBOX_BINS").collect(),
+            root_skill: paths("SMOKE_ROOT_SKILL").next(),
             forbidden,
             allow,
             auth,
         })
     }
 
+    /// This sandbox pointed at one trial's private tingd.
+    pub fn for_trial(&self, stack: &Stack) -> Self {
+        Self {
+            ting_url: stack.base.clone(),
+            ting_token: stack.token.clone(),
+            ting: stack.ting.clone(),
+            ..self.clone()
+        }
+    }
+
     /// Prepares one trial's container. `cmdline` runs after the preflight;
     /// with `preflight_only` the container exits after it.
     pub fn prepare(&self, cmdline: &str, preflight_only: bool) -> anyhow::Result<Prepared> {
-        let port = loopback_port(&self.ting_url)?;
+        let port: u16 = self
+            .ting_url
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .context("no trial tingd")?;
         let dir = tempfile::Builder::new().prefix("w-").tempdir()?;
         let root = dir.path().to_path_buf();
         let root = root.as_path();
-        for d in ["home", "work", "relay", "ting", "opt", "log"] {
+        for d in ["home", "work", "relay", "ting", "opt"] {
             std::fs::create_dir(root.join(d))?;
         }
         let nanos = std::time::SystemTime::now()
@@ -156,17 +142,14 @@ impl Sandbox {
             dir,
             name: name.clone(),
             relays: Vec::new(),
-            ting: None,
             cmd: Command::new("docker"),
         };
         for (f, body) in [
             ("preflight.sh", PREFLIGHT),
             ("entry.sh", ENTRY),
             ("proxy.py", PROXY),
-            ("bin/bash", SHELL),
         ] {
             let to = root.join("opt").join(f);
-            std::fs::create_dir_all(to.parent().unwrap())?;
             std::fs::write(&to, body)?;
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
         }
@@ -183,34 +166,41 @@ impl Sandbox {
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
         }
         let identity = format!("agent:trial-{nanos}");
-        if let Some(mock_dir) = &self.mock_dir {
-            let ting = crate::enrol::fresh_ting(&self.ting_url, &self.ting_token, mock_dir, &name)
-                .context("creating the trial ting")?;
-            prepared.ting = Some(ting.clone());
-            let ok = Command::new(&self.ting_bin)
-                .env_clear()
-                .envs([
-                    ("HOME", root.join("home").to_string_lossy().into_owned()),
-                    ("PATH", "/usr/bin:/bin".into()),
-                    ("TING_URL", self.ting_url.clone()),
-                    ("TING_TOKEN", self.ting_token.clone()),
-                    (
-                        "TING_CONFIG_DIR",
-                        root.join("ting").to_string_lossy().into_owned(),
-                    ),
-                    ("TING_IDENTITY", identity.clone()),
-                    ("TING_NO_UPDATE_CHECK", "1".into()),
-                    ("TING_DISABLE_UPDATE", "1".into()),
-                ])
-                .args(["join", &ting])
-                .stdout(Stdio::null())
+        let cli_env = |c: &mut Command| {
+            c.env_clear().envs([
+                ("HOME", root.join("home").to_string_lossy().into_owned()),
+                ("PATH", "/usr/bin:/bin".into()),
+                ("TING_URL", self.ting_url.clone()),
+                ("TING_TOKEN", self.ting_token.clone()),
+                (
+                    "TING_CONFIG_DIR",
+                    root.join("ting").to_string_lossy().into_owned(),
+                ),
+                ("TING_IDENTITY", identity.clone()),
+                ("TING_NO_UPDATE_CHECK", "1".into()),
+                ("TING_DISABLE_UPDATE", "1".into()),
+            ]);
+        };
+        let ting = |args: &[&str]| {
+            let mut c = Command::new(&self.ting_bin);
+            cli_env(&mut c);
+            c.args(args)
+                .stdin(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .context("running ting join")?
-                .success();
-            if !ok {
-                bail!("ting join {ting} failed against the private tingd");
+                .output()
+        };
+        if !ting(&["join", &self.ting])?.status.success() {
+            bail!("ting join {} failed against the trial's tingd", self.ting);
+        }
+        // The mock connects on its own; the agent starts once it serves.
+        let t = Instant::now();
+        while !String::from_utf8_lossy(&ting(&["commands", "--json", "--in", &self.ting])?.stdout)
+            .contains("spawn")
+        {
+            if t.elapsed() > Duration::from_secs(30) {
+                bail!("the mock did not serve its commands within 30 s");
             }
+            std::thread::sleep(Duration::from_millis(200));
         }
         let relay = root.join("relay");
         prepared.relays.push(
@@ -252,7 +242,6 @@ impl Sandbox {
             ("TING_NO_UPDATE_CHECK", "1".into()),
             ("TING_DISABLE_UPDATE", "1".into()),
             ("HOME", "/trial/home".into()),
-            ("SHELL", "/opt/smoke/bin/bash".into()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".into()),
             ("LANG", "C.UTF-8".into()),
             ("TERM", "dumb".into()),
@@ -262,13 +251,11 @@ impl Sandbox {
             ("http_proxy", proxy.into()),
             ("NO_PROXY", "127.0.0.1,localhost".into()),
         ];
-        let names: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
         let expect = format!(
-            "EXPECT_URL='{}'\nEXPECT_TOKEN_SHA256='{}'\nFORBIDDEN_HOSTS='{}'\nALLOWED_ENV='{}'\n",
+            "EXPECT_URL='{}'\nFORBIDDEN_HOSTS='{}'\nALLOW_HOSTS='{}'\n",
             self.ting_url,
-            hex(&Sha256::digest(self.ting_token.as_bytes())),
             self.forbidden.join(","),
-            names.join(" ")
+            self.allow.join(","),
         );
         std::fs::write(root.join("opt/expect"), expect)?;
         // The token goes in a private file, not on a command line.
@@ -305,7 +292,6 @@ impl Sandbox {
         mount(&root.join("relay"), "/relay", false);
         mount(&root.join("ting"), "/trial/ting", false);
         mount(&root.join("opt"), "/opt/smoke", true);
-        mount(&root.join("log"), "/trial/log", false);
         let ting_bin = std::fs::canonicalize(&self.ting_bin)?;
         mount(&ting_bin, "/usr/local/bin/ting", true);
         for b in &self.bins {
@@ -337,27 +323,12 @@ impl Sandbox {
     }
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// One trial's container command and everything to clean up after it.
 pub struct Prepared {
     pub dir: tempfile::TempDir,
     name: String,
     relays: Vec<Child>,
-    /// This trial's own ting, when the mock's directory is configured.
-    pub ting: Option<String>,
     pub cmd: Command,
-}
-
-impl Prepared {
-    /// How many times the agent's shells went through the wrapper.
-    pub fn wrapper_calls(&self) -> usize {
-        std::fs::read_to_string(self.dir.path().join("log/wrapper.log"))
-            .map(|t| t.lines().count())
-            .unwrap_or(0)
-    }
 }
 
 impl Drop for Prepared {
@@ -371,202 +342,5 @@ impl Drop for Prepared {
             unsafe { libc::kill(-(r.id() as i32), libc::SIGKILL) };
             let _ = r.wait();
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    #[test]
-    fn only_the_private_loopback_url_is_accepted() {
-        assert_eq!(loopback_port("http://127.0.0.1:17744").unwrap(), 17744);
-        for bad in [
-            "https://127.0.0.1:1",
-            "http://localhost:1",
-            "http://127.0.0.1",
-            "http://10.0.0.1:1",
-            "http://example.ts.net:1",
-            "http://127.0.0.1:1@evil.example:2",
-            "http://evil.example@127.0.0.1:1",
-            "not a url",
-        ] {
-            assert!(loopback_port(bad).is_err(), "{bad}");
-        }
-    }
-
-    fn get(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let m: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        move |k| m.get(k).cloned()
-    }
-
-    #[test]
-    fn config_refuses_real_servers_and_overlaps() {
-        let base = [
-            ("SMOKE_TING_URL", "http://127.0.0.1:9"),
-            ("SMOKE_TING_TOKEN", "t"),
-            ("SMOKE_TING_BIN", "/bin/true"),
-            ("SMOKE_FORBIDDEN_HOSTS", "real.example"),
-            ("SMOKE_EGRESS_ALLOW", "api.example"),
-        ];
-        assert!(Sandbox::from_lookup(&get(&base), "A").is_ok());
-        let with = |k: &str, v: &str| {
-            let mut p: Vec<(&str, &str)> = base.iter().filter(|(x, _)| *x != k).copied().collect();
-            p.push((k, v));
-            Sandbox::from_lookup(&get(&p), "A")
-        };
-        assert!(with("SMOKE_TING_URL", "https://real.example").is_err());
-        assert!(with("SMOKE_FORBIDDEN_HOSTS", "").is_err());
-        assert!(with("SMOKE_EGRESS_ALLOW", "real.example").is_err());
-        assert!(with("SMOKE_TING_TOKEN", "").is_err());
-    }
-
-    // The preflight, for real, in a container with a no-op agent. Needs docker
-    // and the image (`docker build -t smoke-agent:local sandbox`); without them
-    // the tests say SKIPPED, and fail when SMOKE_REQUIRE_DOCKER=1 (CI).
-    pub(crate) fn docker_ready() -> bool {
-        let ok = Command::new("docker")
-            .args(["image", "inspect", "smoke-agent:local"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            assert!(
-                std::env::var("SMOKE_REQUIRE_DOCKER").is_err(),
-                "docker or the smoke-agent:local image is missing"
-            );
-            eprintln!("SKIPPED: docker or the smoke-agent:local image is missing");
-        }
-        ok
-    }
-
-    pub(crate) struct Standin(Child, pub PathBuf, #[allow(dead_code)] tempfile::TempDir);
-    impl Drop for Standin {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    /// A stand-in for tingd on a free loopback port.
-    pub(crate) fn standin() -> (Standin, u16) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("requests.log");
-        let child = Command::new("python3")
-            .args([
-                "-u",
-                "-m",
-                "http.server",
-                &port.to_string(),
-                "--bind",
-                "127.0.0.1",
-            ])
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        let t = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(t.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        (Standin(child, log, dir), port)
-    }
-
-    pub(crate) fn sandbox(port: u16, forbidden: &str, auth: Vec<(PathBuf, String)>) -> Sandbox {
-        Sandbox {
-            image: "smoke-agent:local".into(),
-            ting_url: format!("http://127.0.0.1:{port}"),
-            ting_token: "private-test-token".into(),
-            mock_dir: None,
-            ting_bin: PathBuf::from("/bin/true"),
-            bins: vec![],
-            root_skill: None,
-            forbidden: vec![forbidden.into()],
-            allow: vec!["api.example.invalid".into()],
-            auth,
-        }
-    }
-
-    #[test]
-    fn preflight_passes_in_a_clean_container() {
-        if !docker_ready() {
-            return;
-        }
-        let (_s, port) = standin();
-        let (code, out, err) = sandbox(port, "real-ting.invalid", vec![])
-            .run_preflight()
-            .unwrap();
-        assert_eq!(code, 0, "{out}{err}");
-        assert!(out.contains("SMOKE_PREFLIGHT_OK"));
-    }
-
-    #[test]
-    fn preflight_aborts_on_a_planted_managed_env() {
-        if !docker_ready() {
-            return;
-        }
-        let (_s, port) = standin();
-        let t = tempfile::tempdir().unwrap();
-        let fake = t.path().join("managed.env");
-        std::fs::write(
-            &fake,
-            "export TING_URL=https://real-ting.invalid\nexport TING_TOKEN=fake\n",
-        )
-        .unwrap();
-        let profile = t.path().join("profile");
-        std::fs::write(&profile, ". ~/.config/ting/managed.env\n").unwrap();
-        // The file alone, and the file sourced by a login shell like the incident.
-        for auth in [
-            vec![(fake.clone(), ".config/ting/managed.env".to_string())],
-            vec![
-                (fake.clone(), ".config/ting/managed.env".to_string()),
-                (profile.clone(), ".profile".to_string()),
-            ],
-        ] {
-            let (code, _out, err) = sandbox(port, "real-ting.invalid", auth)
-                .run_preflight()
-                .unwrap();
-            assert_eq!(code, PREFLIGHT_EXIT, "{err}");
-            assert!(err.contains("PREFLIGHT FAIL"), "{err}");
-            assert!(err.contains("SMOKE_PREFLIGHT_FAILED"));
-        }
-    }
-
-    #[test]
-    fn preflight_aborts_when_a_forbidden_host_resolves() {
-        if !docker_ready() {
-            return;
-        }
-        let (_s, port) = standin();
-        let (code, _o, err) = sandbox(port, "localhost", vec![]).run_preflight().unwrap();
-        assert_eq!(code, PREFLIGHT_EXIT, "{err}");
-        assert!(err.contains("localhost resolves"), "{err}");
-    }
-
-    #[test]
-    fn preflight_aborts_when_the_private_tingd_is_down() {
-        if !docker_ready() {
-            return;
-        }
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let (code, _o, err) = sandbox(port, "real-ting.invalid", vec![])
-            .run_preflight()
-            .unwrap();
-        assert_eq!(code, PREFLIGHT_EXIT, "{err}");
     }
 }

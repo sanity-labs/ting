@@ -45,24 +45,18 @@ The five tasks and their oracles are in `src/smoke/tasks.rs` and `src/smoke/orac
 
 Prerequisites, all outside this crate:
 
-- a running tingd, a joined test ting, and the mock connected to it as a general-token service IAM. It must serve from `$SMOKE_STATE_DIR` (its `--dir`), read faults from `$SMOKE_STATE_DIR/faults.json` (`MOCK_FAULTS`) and write `trace.jsonl` there, and its job worker must be running;
 - agent CLIs to mount into the container, and ting's own root skill (`SMOKE_ROOT_SKILL`, installed for both). Nothing else may tell the agents about services.
 
 ```
 cd tests/services-mock
 cargo build --release --bins
 docker build -t smoke-agent:local sandbox                          # once
-mock-provider init --dir "$SMOKE_STATE_DIR" --iam "$SMOKE_IAM"     # once
 
-export SMOKE_TING_URL=http://127.0.0.1:PORT   # the PRIVATE tingd; anything but loopback is refused
-export SMOKE_TING_TOKEN=...    # a general token of that tingd (never the operator's own TING_TOKEN)
 export SMOKE_TING_BIN=...      # the ting CLI to mount into the container
 export SMOKE_FORBIDDEN_HOSTS=real-ting.example   # real servers the preflight must find unreachable
 export SMOKE_EGRESS_ALLOW=api.anthropic.com,...  # model API hosts the proxy may reach on 443
 export SMOKE_SANDBOX_BINS=$HOME/.local/bin/claude,$HOME/.local/bin/codex
 export SMOKE_ROOT_SKILL=../../skills/root/ting.md
-export SMOKE_STATE_DIR=...     # the mock's directory
-export SMOKE_IAM=iam-...       # the mock's service IAM
 export SMOKE_HARNESSES=a,b     # harness names
 export SMOKE_HARNESS_A_CMD='claude -p {prompt} --output-format stream-json --verbose ...'   # runs in the container
 export SMOKE_HARNESS_A_FORMAT=stream-json      # or events (default)
@@ -75,19 +69,17 @@ target/release/smoke score --out ../../../smoke-results/run1    # exit 0 only fo
 
 ## Isolation
 
-Each trial agent runs in a container started for that trial: `--network none`, no capabilities, the host uid, no copy of the operator's environment, home or `~/.config/ting`. It sees only a fresh temporary directory (home, working directory, ting config, named `w-…`, outside this repository) plus the mounted CLIs. Its only ways out are two unix sockets from the host: a relay to the private tingd on loopback, and an allowlist CONNECT proxy for `SMOKE_EGRESS_ALLOW`. The environment is an explicit list (`TING_*` for the private tingd, the proxy, `HOME`, `PATH`). `TING_URL` must be `http://127.0.0.1:PORT`. Each trial gets its own new ting on the private tingd (the enrolled mock in `SMOKE_STATE_DIR` joins it), its own identity and its own `TING_CONFIG_DIR`, joined only to that ting. `SMOKE_TRIAL_TING=none` turns the per-trial ting off for plumbing tests; such a run is labelled PARTIAL. The process group and the container are killed after every trial.
+Each trial gets its own private tingd (`TINGD_BIN`), token, ting and mock (`MOCK_BIN`, default: next to the `smoke` binary), started by the harness and thrown away afterwards. The agent runs in a container started for that trial: `--network none`, no capabilities, the host uid, no copy of the operator's environment, home or `~/.config/ting`. It sees only a fresh temporary directory named `w-…` outside this repository, regular files for the mounted CLIs and copies of the CLI's own login files (mode 0600). Its only ways out are two unix sockets from the host: a relay to the trial's tingd and an allowlist CONNECT proxy for `SMOKE_EGRESS_ALLOW`. The environment is an explicit list. The container is killed after every trial.
 
-The preflight (`sandbox/preflight.sh`) runs before every trial in `bash -lc`, `bash -ic`, `sh -c` and the agent's own shell wrapper, and aborts the trial (exit 97, before the agent starts) unless: `TING_URL` is the private tingd and the token hashes to the trial's; the environment is exactly the variables the harness provided (an allowlist; anything else fails); no `~/.config/ting` or `managed.env` exists and no shell startup file sets ting variables; every `SMOKE_FORBIDDEN_HOSTS` name fails to resolve and fails directly and through the proxy; the private tingd answers.
+The preflight (`sandbox/preflight.sh`) runs in the container, in the shell the agent's tools use, before the agent starts, and aborts the trial (exit 97) unless: `TING_URL` is the trial's tingd and no other `TING_*` variable is set; no `~/.config/ting` or `managed.env` exists anywhere; the trial's tingd answers; every model host in `SMOKE_EGRESS_ALLOW` is reachable through the proxy; the proxy itself refuses (403) every `SMOKE_FORBIDDEN_HOSTS` name, a private address and the host; and direct connections to those and to an outside address fail. A dead proxy is a failure, not isolation. `tests/isolation.rs` proves it with docker: the trial reaches only its own tingd, and its token is refused by any other trial's tingd.
 
-`SHELL` in the container is `/opt/smoke/bin/bash`, a wrapper named bash because some CLIs honour `$SHELL` only when it names bash. Agent CLIs start their tool shells through `$SHELL`; the wrapper re-runs the preflight in a login shell (so startup files really run) before every tool call and exits 97 without running the command on a failure. The wrapper logs every call. A trial whose transcript has shell tool calls but whose log has none (the CLI ignored `$SHELL`) is aborted as a preflight failure. The managed-file scan covers the whole filesystem including the mounted home and work directories. `cargo test` proves this for real: planted `managed.env` files (alone, sourced from `.profile`, sourced from `.bashrc`) abort `CommandAgent::run` and `run_trial` before the agent command runs, and a startup file planted after the entry preflight makes `$SHELL -c` refuse to run. They need docker and the image; set `SMOKE_REQUIRE_DOCKER=1` to fail instead of skip.
 
 `run` takes `--trials N`, `--tasks 1,3` and `--harnesses a` for partial runs. A results directory holds exactly one run; keep it outside any directory the agents can see (they only see their container). A passing run must be a fresh full run after the last tuning change, so use a new directory each time.
 
 | Variable | Meaning |
 |---|---|
-| `SMOKE_TING_URL`, `SMOKE_TING_TOKEN`, `SMOKE_TING_BIN`, `SMOKE_FORBIDDEN_HOSTS`, `SMOKE_EGRESS_ALLOW` | required for `run`; see Isolation. The operator's `TING_*` are never read |
+| `SMOKE_TING_BIN`, `SMOKE_FORBIDDEN_HOSTS`, `SMOKE_EGRESS_ALLOW` | required for `run`; see Isolation. The operator's `TING_*` are never read; `TINGD_BIN` is also required |
 | `SMOKE_SANDBOX_IMAGE`, `SMOKE_SANDBOX_BINS`, `SMOKE_ROOT_SKILL`, `SMOKE_HARNESS_<NAME>_AUTH` | image (default `smoke-agent:local`), CLIs to mount, the root skill, and `SRC:DEST` login files copied into the container home |
-| `SMOKE_STATE_DIR`, `SMOKE_IAM` | the mock's directory and service IAM |
 | `SMOKE_HARNESSES` | comma-separated names |
 | `SMOKE_HARNESS_<NAME>_CMD` | shell template; `{prompt}` and `{workdir}` (`/work`) are substituted, shell-quoted (`<NAME>` is upper-cased, other characters become `_`) |
 | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` or `stream-json` |

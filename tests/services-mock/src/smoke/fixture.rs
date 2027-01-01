@@ -1,4 +1,4 @@
-//! Per-trial reset: stores, trace and faults come back from the task's fixture.
+//! Reset: stores, trace and faults come back from the task's fixture.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -55,22 +55,19 @@ pub fn reset(dir: &Path, task: &Task, iam: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits until no job is left, so the next reset never races a running job.
-/// A missing store counts as idle. Returns whether it went idle in time.
+/// Waits until no job is left. A store that does not exist yet counts as idle;
+/// a store that cannot be read does not. Returns whether it went idle in time.
 pub fn wait_idle(dir: &Path, iam: &str, timeout: Duration) -> bool {
     let provider = Provider::new(dir, iam);
     let start = Instant::now();
     loop {
-        match provider.open() {
-            Err(_) => return true,
-            Ok(conn) => {
-                let jobs: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
-                    .unwrap_or(0);
-                if jobs == 0 {
-                    return true;
-                }
-            }
+        let idle = !dir.join("provider.sqlite").exists()
+            || provider.open().is_ok_and(|c| {
+                c.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+                    .is_ok_and(|n| n == 0)
+            });
+        if idle {
+            return true;
         }
         if start.elapsed() >= timeout {
             return false;
