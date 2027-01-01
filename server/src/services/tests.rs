@@ -2678,4 +2678,125 @@ async fn live_broadcast_backlog_does_not_starve_declare_or_writer() {
     .await;
 }
 
+#[tokio::test]
+async fn status_and_connect_brief_report_command_counts_for_general_tokens_only() {
+    let (h, svc_kp, caller_kp) = start().await;
+
+    // Join caller to the second live ting (`t-23456`, slug `other`), which has no services,
+    // and remove the uninitialized archived ting join from the shared fixture.
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-34567'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO joined_tings(agent_id,ting_id,epoch) VALUES('iam-def23','t-23456','ep-other')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let get_status = |path: &str, token: &str| {
+        let addr = h.addr;
+        let hdrs = signed_headers(addr, "GET", path, token, "claude:caller-1", &caller_kp, b"");
+        let path = path.to_owned();
+        async move { http_raw(addr, "GET", &path, &hdrs, b"").await }
+    };
+
+    // 1. No services connected -> no commands field on either ting.
+    let (st, _, _, val) = get_status("/v1/status", TOK_2).await;
+    assert_eq!(st, 200);
+    for t in val["joined"].as_array().unwrap() {
+        assert!(t.get("commands").is_none(), "expected no commands: {t}");
+    }
+
+    // 2. Connect one service declaring 2 commands in t-12345 (slug: primary).
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws.send_text(&sample_declare_json(1)).await;
+    let _ = ws.recv_json().await;
+
+    let (st, _, _, val) = get_status("/v1/status", TOK_2).await;
+    assert_eq!(st, 200);
+    let joined = val["joined"].as_array().unwrap();
+    let primary = joined.iter().find(|t| t["id"] == "t-12345").unwrap();
+    let other = joined.iter().find(|t| t["id"] == "t-23456").unwrap();
+    assert_eq!(primary["commands"], json!({"count": 2, "services": 1}));
+    assert!(other.get("commands").is_none(), "{other}");
+
+    // 3. `?view=joins` skips counts.
+    let (st, _, _, val) = get_status("/v1/status?view=joins", TOK_2).await;
+    assert_eq!(st, 200);
+    for t in val["joined"].as_array().unwrap() {
+        assert!(t.get("commands").is_none(), "{t}");
+    }
+
+    // 4. Restricted token never sees service counts.
+    let rtok = issue_restricted_token(
+        h.addr,
+        TOK_2,
+        json!({"tings": "*", "actions": "*", "identity": "*"}),
+    )
+    .await;
+    let (st, _, _, val) = get_status("/v1/status", &rtok).await;
+    assert_eq!(st, 200);
+    for t in val["joined"].as_array().unwrap() {
+        assert!(t.get("commands").is_none(), "restricted saw commands: {t}");
+    }
+
+    // 5. Connect brief includes the one-line Commands summary for primary and not empty.
+    let connect_body = br#"{"instance":"test-1","route":"claude"}"#;
+    let hdrs = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/connect",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        connect_body,
+    );
+    let (st, _, _, conn) = http_raw(h.addr, "POST", "/v1/connect", &hdrs, connect_body).await;
+    assert_eq!(st, 200);
+    let lease = conn["lease"].as_str().unwrap().to_owned();
+    let brief_target = "/v1/connection/events?view=brief&wait=0";
+    let keys = ting_proof::public_keys(&caller_kp, [7u8; 32]);
+    let map = BTreeMap::from([
+        ("authorization", format!("Bearer {TOK_2}")),
+        ("x-ting-identity", "claude:caller-1".to_owned()),
+        ("x-ting-keys", keys),
+        ("x-ting-lease", lease),
+        ("content-digest", ting_proof::digest_header(b"")),
+    ]);
+    let req = ting_proof::Request {
+        method: "GET",
+        authority: &h.addr.to_string(),
+        target: brief_target,
+    };
+    let (input, sig) = req.sign(
+        |k| map.get(k).map(String::as_str),
+        &caller_kp,
+        now() as u64 / 1000,
+        &random_nonce(),
+    );
+    let mut brief_hdrs: Vec<(String, String)> =
+        map.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    brief_hdrs.push(("signature-input".into(), input));
+    brief_hdrs.push(("signature".into(), sig));
+    let (st, _, _, brief) = http_raw(h.addr, "GET", brief_target, &brief_hdrs, b"").await;
+    assert_eq!(st, 200, "brief response: {brief}");
+    let text = brief["text"].as_str().unwrap();
+    assert!(
+        text.contains("Commands  2 from 1 service · ting commands --in primary"),
+        "{text}"
+    );
+    assert!(!text.contains("ting commands --in other"), "{text}");
+
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+}
+
 include!("call_tests.rs");

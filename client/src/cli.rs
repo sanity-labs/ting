@@ -7,7 +7,7 @@ use ting_skills::resources::{Action, Subscription};
 #[command(
     version,
     mut_subcommands = scope_help,
-    about = "Coordinate work and exchange messages with other actors.",
+    about = "Coordinate work, exchange messages, and run commands offered by connected programs.\nWhat is possible in a ting depends on who is connected; run `ting commands` before concluding Ting cannot do something.",
     after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nRun `ting commands` to see commands offered by connected services in a ting.\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
@@ -368,7 +368,7 @@ pub enum Cmd {
     },
     #[command(subcommand, hide = true)]
     Profile(Edit),
-    /// Show the current actor, connection, welcomes and active assignments
+    /// Show the current actor, connection, welcomes, commands and active assignments
     Status,
     /// Resume delivery or replace saved tings with an explicit list
     #[command(
@@ -540,7 +540,7 @@ pub enum Cmd {
         /// Qualified event such as t-12345.msg-123456789abc or a ting slug or ID. For ordinals use feed show
         reference: String,
     },
-    /// Issue a restricted token or run a child with it
+    /// Issue a token with limited Ting permissions
     #[command(
         after_help = "Use --identity for a fixed actor or '*' for open selection. Omitted permissions grant nothing.\nSee ting skill restricted for examples."
     )]

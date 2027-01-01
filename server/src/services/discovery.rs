@@ -318,6 +318,63 @@ pub fn list(app: &App, req: &api::Call, ting_id: &str) -> Result {
     serde_json::to_value(&resp).map_err(|_| unavailable())
 }
 
+/// Counts live, callable commands and services for each requested ting under an
+/// already-held registry connection (`db`). Returns an empty map for restricted
+/// tokens or when no services are connected.
+pub fn counts_for_tings(
+    app: &App,
+    db: &Connection,
+    req: &api::Call,
+    ting_ids: &[&str],
+) -> BTreeMap<String, (usize, usize)> {
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    if req.auth.parent.is_some() || ting_ids.is_empty() {
+        return counts;
+    }
+    let Ok(svc) = app.services.state.lock() else {
+        return counts;
+    };
+    if svc.active.is_empty() {
+        return counts;
+    }
+    let live_tings: Vec<&str> = ting_ids
+        .iter()
+        .copied()
+        .filter(|id| sessions::target(db, id, true).is_ok())
+        .collect();
+    if live_tings.is_empty() {
+        return counts;
+    }
+    let max_members = app.services.config.max_list_members;
+    for (iam, active) in svc.active.iter().take(max_members) {
+        let Some(decl) = &active.declaration else {
+            continue;
+        };
+        let cmd_count = decl.commands.len();
+        if cmd_count == 0 {
+            continue;
+        }
+        let mut matched: Vec<&str> = Vec::new();
+        for &ting_id in &live_tings {
+            if is_member(db, iam, ting_id).unwrap_or(false) {
+                matched.push(ting_id);
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        if check_service_auth(db, &active.req, iam, active.expires).is_err() {
+            continue;
+        }
+        for ting_id in matched {
+            let entry = counts.entry(ting_id.to_owned()).or_insert((0, 0));
+            entry.0 += cmd_count;
+            entry.1 += 1;
+        }
+    }
+    counts
+}
+
 /// `GET /v1/tings/{ting}/commands/{service}/{name}`
 pub fn help(app: &App, req: &api::Call, ting_id: &str, service: &str, name: &str) -> Result {
     // Lock order: App.registry first, then services::Registry.state.

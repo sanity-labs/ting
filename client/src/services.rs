@@ -823,6 +823,21 @@ fn run_with_io(
 
     if json {
         writeln!(stdout, "{}", to_safe_json_string(&result)?)?;
+        match &result {
+            CallResult::Accepted { .. } => {
+                writeln!(
+                    stderr,
+                    "Accepted, not finished. Outcome is not known yet; before you report a result, check it: {lookup_cmd}"
+                )?;
+            }
+            CallResult::Started { .. } => {
+                writeln!(
+                    stderr,
+                    "Started, not finished (still running). Outcome is not known yet; before you report a result, check it: {lookup_cmd}"
+                )?;
+            }
+            _ => {}
+        }
         return Ok(());
     }
 
@@ -837,7 +852,10 @@ fn run_with_io(
                 writeln!(stdout, "Output from service {}:", cmd_ref.service)?;
                 write_service_block(stdout, text)?;
             }
-            writeln!(stderr, "Check progress with: {lookup_cmd}")?;
+            writeln!(
+                stderr,
+                "Accepted, not finished. Outcome is not known yet; before you report a result, check it: {lookup_cmd}"
+            )?;
         }
         CallResult::Started { command } => {
             writeln!(stdout, "State    started")?;
@@ -846,7 +864,7 @@ fn run_with_io(
             writeln!(stdout, "Key      {call_key}")?;
             writeln!(
                 stderr,
-                "Job from earlier claim is still running. Check progress with: {lookup_cmd}"
+                "Started, not finished (job from earlier claim is still running). Outcome is not known yet; before you report a result, check it: {lookup_cmd}"
             )?;
         }
         CallResult::Done { command, text } => {
@@ -1149,6 +1167,12 @@ fn lookup_with_io(
 
     if json {
         writeln!(stdout, "{}", to_safe_json_string(&result)?)?;
+        if matches!(result, LookupResult::Started { .. }) {
+            writeln!(
+                stderr,
+                "Still running, not finished. Outcome is not known yet; before you report a result, check it again: {lookup_cmd}"
+            )?;
+        }
         return Ok(());
     }
 
@@ -1160,7 +1184,7 @@ fn lookup_with_io(
             writeln!(stdout, "Key      {key}")?;
             writeln!(
                 stderr,
-                "Call is still in progress. Check again with: {lookup_cmd}"
+                "Still running, not finished. Outcome is not known yet; before you report a result, check it again: {lookup_cmd}"
             )?;
         }
         LookupResult::Done { command, text } => {
@@ -2446,5 +2470,113 @@ mod tests {
             let msg = e.to_string();
             assert!(msg.contains("Nothing was sent"), "{msg}");
         }
+    }
+
+    #[test]
+    fn accepted_and_started_warn_not_finished_with_lookup_cmd_and_keep_json_stdout_clean() {
+        let full = format!("{TING}/{SVC}/translate@{REV}");
+        let accepted_body = r#"{"state":"accepted","command":"translate","text":"queued"}"#;
+        let started_body = r#"{"state":"started","command":"translate"}"#;
+
+        let (base, _cap, handle) = spawn_scripted_stub(10, move |idx, _| match idx {
+            // 1. run plain -> accepted
+            0 => StubReply::Raw(status_ok()),
+            1 => StubReply::Raw(http_json("200 OK", accepted_body)),
+            // 2. run --json -> accepted
+            2 => StubReply::Raw(status_ok()),
+            3 => StubReply::Raw(http_json("200 OK", accepted_body)),
+            // 3. run plain -> started
+            4 => StubReply::Raw(status_ok()),
+            5 => StubReply::Raw(http_json("200 OK", started_body)),
+            // 4. run --json -> started
+            6 => StubReply::Raw(status_ok()),
+            7 => StubReply::Raw(http_json("200 OK", started_body)),
+            // 5. lookup plain -> started
+            8 => StubReply::Raw(http_json("200 OK", started_body)),
+            // 6. lookup --json -> started
+            9 => StubReply::Raw(http_json("200 OK", started_body)),
+            _ => unreachable!(),
+        });
+
+        let c = Client::test_for_services(&base, "claude:abc", "", fast_cfg());
+        let expected_lookup =
+            format!("TING_URL={base} ting --identity claude:abc lookup {TING} {SVC} {KEY}");
+
+        // 1. run plain -> accepted
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_with_io(&c, &full, "{}", Some(KEY), false, &mut out, &mut err).unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(out_s.contains("State    accepted"), "{out_s}");
+        assert!(err_s.contains("Accepted, not finished."), "{err_s}");
+        assert!(err_s.contains("before you report a result"), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it: {expected_lookup}")),
+            "{err_s}"
+        );
+
+        // 2. run --json -> accepted (pure JSON on stdout, warning on stderr)
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_with_io(&c, &full, "{}", Some(KEY), true, &mut out, &mut err).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v,
+            json!({"state": "accepted", "command": "translate", "text": "queued"})
+        );
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(err_s.contains("Accepted, not finished."), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it: {expected_lookup}")),
+            "{err_s}"
+        );
+
+        // 3. run plain -> started
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_with_io(&c, &full, "{}", Some(KEY), false, &mut out, &mut err).unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(out_s.contains("State    started"), "{out_s}");
+        assert!(err_s.contains("Started, not finished"), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it: {expected_lookup}")),
+            "{err_s}"
+        );
+
+        // 4. run --json -> started (pure JSON on stdout, warning on stderr)
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_with_io(&c, &full, "{}", Some(KEY), true, &mut out, &mut err).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, json!({"state": "started", "command": "translate"}));
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(err_s.contains("Started, not finished"), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it: {expected_lookup}")),
+            "{err_s}"
+        );
+
+        // 5. lookup plain -> started
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        lookup_with_io(&c, TING, SVC, KEY, false, &mut out, &mut err).unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(out_s.contains("State    started"), "{out_s}");
+        assert!(err_s.contains("Still running, not finished."), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it again: {expected_lookup}")),
+            "{err_s}"
+        );
+
+        // 6. lookup --json -> started (pure JSON on stdout, warning on stderr)
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        lookup_with_io(&c, TING, SVC, KEY, true, &mut out, &mut err).unwrap();
+        handle.join().unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, json!({"state": "started", "command": "translate"}));
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(err_s.contains("Still running, not finished."), "{err_s}");
+        assert!(
+            err_s.contains(&format!("check it again: {expected_lookup}")),
+            "{err_s}"
+        );
     }
 }
