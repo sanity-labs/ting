@@ -1387,6 +1387,8 @@ class ConnectRestarts(unittest.TestCase):
         _stop(p_nh2)
 
     def test_raw_stdout_bodies_restart_resilience(self):
+        # Part 1: short restart and inline body retries must stay silent on stderr, so keep
+        # the real default outage threshold rather than racing a short TING_TEST_OUTAGE_MS.
         iam, env = self.make_actor("raw", tings=[self.ting1])
         proc, err = self.start_connector(
             env,
@@ -1396,7 +1398,6 @@ class ConnectRestarts(unittest.TestCase):
             "--bodies",
             test_timings={
                 "TING_TEST_BACKOFF_MS": 50,
-                "TING_TEST_OUTAGE_MS": 450,
                 "TING_TEST_PROBATION_MS": 300,
                 "TING_TEST_RENEW_MS": 150,
             },
@@ -1480,17 +1481,37 @@ class ConnectRestarts(unittest.TestCase):
             msg="raw durable SQLite cursor did not advance past suffix",
         )
         self.assertEqual(err.text(), baseline_err)
+        _stop(proc)
 
-        # Long outage in stdout mode -> notice on stderr ONLY, nothing injected on stdout.
+        # Part 2: long outage on a separate connector with a short outage threshold ->
+        # exactly one notice on stderr ONLY, nothing injected on stdout.
+        iam2, env2 = self.make_actor("raw_outage", tings=[self.ting1])
+        proc2, err2 = self.start_connector(
+            env2,
+            "--json",
+            "--deliver",
+            "stdout",
+            "--bodies",
+            test_timings={
+                "TING_TEST_BACKOFF_MS": 50,
+                "TING_TEST_OUTAGE_MS": 450,
+                "TING_TEST_PROBATION_MS": 300,
+                "TING_TEST_RENEW_MS": 150,
+            },
+        )
+        _wait_until(lambda: '"connected":true' in err2.text() or '"connected": true' in err2.text())
         self.proxy.add_rule(lambda m, p, b: {"kind": "status", "code": 502, "body": b""})
-        _wait_until(lambda: "Ting unreachable for 2 minutes" in err.text(), timeout=5.0)
+        _wait_until(lambda: "Ting unreachable for 2 minutes" in err2.text(), timeout=5.0)
+        time.sleep(0.3)
+        self.assertEqual(err2.text().count("Ting unreachable for 2 minutes"), 1)
         self.proxy.clear_rules()
-        _wait_until(lambda: "Ting reconnected." in err.text(), timeout=5.0)
-        self.send_dm(self.ting1, iam, "raw-three", body="body 3")
-        row3 = json.loads(_read_line(proc.stdout, timeout=10.0))
+        _wait_until(lambda: "Ting reconnected." in err2.text(), timeout=5.0)
+        self.assertEqual(err2.text().count("Ting reconnected."), 1)
+        self.send_dm(self.ting1, iam2, "raw-three", body="body 3")
+        row3 = json.loads(_read_line(proc2.stdout, timeout=10.0))
         self.assertEqual(row3["tldr"], "raw-three")
         self.assertEqual(row3["body"], "body 3")
-        _stop(proc)
+        _stop(proc2)
 
     def test_private_opencode_restart_and_lost_ack(self):
         fake_bin = self.tmp / "fake_bin"
