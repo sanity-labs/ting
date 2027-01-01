@@ -1,6 +1,7 @@
 use super::*;
 pub(super) mod actor;
 pub(super) mod approval;
+pub(super) mod calls;
 mod parse;
 const DIR: &str = "/.config/scripts/automations";
 fn summary(doc: &str) -> &str {

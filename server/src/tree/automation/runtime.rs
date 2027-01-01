@@ -267,14 +267,7 @@ pub(super) fn execute(app: &App, ting: &str, job: &Job) -> Result<()> {
     Ok(())
 }
 // A dry run stops before the commit and reports what the handler staged.
-pub(super) fn handler(
-    app: &App,
-    ting: &str,
-    job: &Job,
-    dry: bool,
-    data: &mut Value,
-    base: &mut i64,
-) -> Result<()> {
+pub(super) fn snapshot(app: &App, ting: &str, job: &Job) -> Result<Tree> {
     job.authorize(&*app.db()?, ting)?;
     let policy = policy::Policy {
         actions: serde_json::from_value(job.grants["actions"].clone())
@@ -285,6 +278,17 @@ pub(super) fn handler(
     };
     let mut t = Tree::snapshot(app, ting, &job.iam(), false, policy)?;
     t.automation = Some(job.resource.clone());
+    Ok(t)
+}
+pub(super) fn handler(
+    app: &App,
+    ting: &str,
+    job: &Job,
+    dry: bool,
+    data: &mut Value,
+    base: &mut i64,
+) -> Result<()> {
+    let mut t = snapshot(app, ting, job)?;
     *base = t.base;
     if !dry {
         job.check(&t.db)?;

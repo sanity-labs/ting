@@ -589,7 +589,13 @@ impl Tree {
             self.effects(&tx, &reg, at)?;
             drop(reg);
             if let Some(job) = job {
-                job.complete(&tx, before.unwrap(), self.base, &out)?;
+                job.complete(
+                    &tx,
+                    before.unwrap(),
+                    self.base,
+                    &out,
+                    self.boundary.as_ref(),
+                )?;
             }
             let wake = match before {
                 Some(seq) => automation::index_events(&tx, seq)?,

@@ -27,6 +27,7 @@ impl Scheduler {
                 approval::invalidate(app,&tx,&ting,None)?;
                 if head(&tx)?>before { index_events(&tx,before)?; }
                 tx.execute("UPDATE runs SET status='pending' WHERE status='running'", [])?;
+                tx.execute("UPDATE runs SET status='waiting' WHERE status='calling'",[])?;
                 inspect::prune(&tx)?;
                 let active = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM definitions) OR EXISTS(SELECT 1 FROM runs WHERE status='pending')",
@@ -83,6 +84,10 @@ async fn dispatch_loop(app: App, ting: String) {
             Ok(Ok(Step::Run(job))) => {
                 tokio::spawn(run_job(app.clone(), ting.clone(), *job, permit, guard));
             }
+            Ok(Ok(Step::Operation(job))) => {
+                drop(permit);
+                tokio::spawn(calls::run(app.clone(), ting.clone(), *job, guard));
+            }
             Ok(Ok(Step::More)) => continue,
             Ok(Ok(Step::Idle)) => {
                 // Recheck while holding the same lock as wake so a notification
@@ -136,6 +141,7 @@ async fn run_job(
 #[derive(Debug)]
 pub(super) enum Step {
     Run(Box<Job>),
+    Operation(Box<Job>),
     More,
     Idle,
 }
@@ -215,14 +221,14 @@ fn dispatch(db: &Connection) -> Result<Step> {
     let job = db
         .query_row(
             "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
-                r.attempt,r.epoch,r.root,r.depth
+                r.attempt,r.epoch,r.root,r.depth,r.status
          FROM runs r JOIN definitions d ON d.seq=r.definition
-         WHERE r.status='pending' AND NOT EXISTS(
-           SELECT 1 FROM runs a WHERE a.status='running' AND a.resource=r.resource)
+         WHERE r.status IN ('pending','waiting','ready') AND NOT EXISTS(
+           SELECT 1 FROM runs a WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id)
          ORDER BY r.source LIMIT 1",
             [],
             |r| {
-                Ok(Job {
+                Ok((Job {
                     id: r.get(0)?,
                     source: r.get(1)?,
                     definition: r.get(2)?,
@@ -236,13 +242,16 @@ fn dispatch(db: &Connection) -> Result<Step> {
                     root: r.get(10)?,
                     depth: r.get(11)?,
                     test: false,
-                })
+                }, r.get::<_,String>(12)?))
             },
         )
         .optional()?;
-    let Some(job) = job else {
+    let Some((mut job, status)) = job else {
         return Ok(Step::Idle);
     };
+    if status == "waiting" {
+        job.attempt -= 1;
+    }
     if epoch != job.epoch || !job.current(db)? || job.attempt > ATTEMPTS {
         let why = if job.attempt > ATTEMPTS {
             "Retry limit reached"
@@ -255,6 +264,19 @@ fn dispatch(db: &Connection) -> Result<Step> {
         )?;
         inspect::log(db, &job.id, "finish", why)?;
         return Ok(Step::More);
+    }
+    if status == "waiting" {
+        db.execute("UPDATE runs SET status='calling' WHERE id=?", [&job.id])?;
+        return Ok(Step::Operation(Box::new(job)));
+    }
+    if status == "ready" {
+        db.execute(
+            "UPDATE runs SET status='running',attempt=1 WHERE id=?",
+            [&job.id],
+        )?;
+        job.attempt = 1;
+        inspect::log(db, &job.id, "resume", "Resuming from checkpoint")?;
+        return Ok(Step::Run(Box::new(job)));
     }
     let at = now();
     db.execute("DELETE FROM attempts WHERE at<?", [at - WINDOW])?;
@@ -381,6 +403,7 @@ impl Job {
         before: i64,
         base: i64,
         out: &Value,
+        boundary: Option<&calls::Boundary>,
     ) -> Result<()> {
         let ids = strings(
             db,
@@ -394,6 +417,10 @@ impl Job {
         };
         let mut data = out.clone();
         data["committed"] = json!(ids);
+        if let Some(boundary) = boundary {
+            self.link(db, before)?;
+            return boundary.save(db, self, &data);
+        }
         self.health(db, false)?;
         self.link(db, before)?;
         self.record(db, "succeeded", &outcome, base, &data)
@@ -408,8 +435,11 @@ impl Job {
     ) -> Result<()> {
         let at = now();
         let reason = &reason[..reason.floor_char_boundary(1024.min(reason.len()))];
-        if db.execute("UPDATE runs SET status=?,ended=?,outcome=?,snapshot=? WHERE id=? AND status='running' AND attempt=?",
+        if db.execute("UPDATE runs SET status=?,ended=?,outcome=?,snapshot=? WHERE id=? AND status IN ('running','calling') AND attempt=?",
             params![status,at,reason,base,self.id,self.attempt])?!=1{return Err(conflict("Run already finished"))}
+        if status != "pending" {
+            db.execute("DELETE FROM continuations WHERE run=?", [&self.id])?;
+        }
         inspect::details(db, &self.id, data)?;
         inspect::log(db, &self.id, "finish", reason)?;
         inspect::prune(db)
@@ -634,7 +664,7 @@ pub(super) fn test(
                 )));
             }
             if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status='running')",
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE resource=? AND status IN ('running','waiting','ready','calling'))",
                 [&job.resource],
                 |r| r.get::<_, bool>(0),
             )? {
@@ -668,7 +698,7 @@ pub(super) fn test(
     let outcome = runtime::handler(app, ting, &job, true, &mut data, &mut base);
     let mut v = json!({"name":name,"handler":job.handler,"event":event,"seq":job.source,
         "committed":false,"stdout":data["stdout"],"stderr":data["stderr"],
-        "effects":data["effects"],"warnings":data["warnings"]});
+        "operation":data["operation"],"effects":data["effects"],"warnings":data["warnings"]});
     if let Err(e) = outcome {
         v["error"] = json!(e.2);
     }
