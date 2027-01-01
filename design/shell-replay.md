@@ -18,3 +18,22 @@ Neither replay timed out, left a scratch article, introduced a broken internal M
 The final guidance asks for comparison of actual scored paths with the inventory. The [search guide](../skills/topics/search.md) includes a tested missing-path check. This remains advisory. A stronger guarantee would require the calling automation to compare returned paths with its input manifest before accepting a claim of complete coverage.
 
 See [the shell design](shell.md) and [wait accounting](decision-waits.md) for implementation choices and remaining limits.
+
+## First ten commits from an empty ting
+
+We replayed the first ten first-parent commits through `ed81679b25`, one raw `git show --format=fuller` patch and one fresh custodian per mission. The driver waited for each mission to finish before submitting the next patch. The historian could choose its own scan batches. We stopped after each group of five to inspect actual tool arguments, results and revisions.
+
+| Commits | Successful missions | Tool calls | Calls committing edits | Clipped previews | Tool errors | Scores received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1–5 | 5 | 73 | 17 | 3 | 0 | 20 / 20 |
+| 6–10 | 5 | 66 | 15 | 0 | 2 | 104 / 104 |
+
+Across both groups there were no provider retries, compactions or empty article revisions. Five calls to `decide` spent 28.519 s waiting and 34 ms executing. The agent chose local exploration on several other missions. Receiving every requested score does not establish coverage of every article.
+
+**After five.** Three 32 KiB previews stopped mid-line. Two follow-up reads overlapped prior ranges. On commit 3 the first read showed 254 complete lines of 399 and the next started at the last requested line. Paging can lose evidence. We added the budget to the tool description and byte and line counts to clipped results. The next five missions retained the 32 KiB default. Their largest result was only 22,910 bytes, so the absence of clipping says little about the effect of the guidance.
+
+**After ten.** Both errors came from commit 8. The agent tried to reuse a previous call's temporary file, then invoked the unavailable `install` command. It recovered using `cp`. The primer now shows that exact operation and the tool reports when scratch files disappear.
+
+We then changed the default to 64 KiB and added per-call `max_output_bytes` up to the shell's 1 MiB stdout limit. Replaying the three original read commands against the same patches with a scripted model returned all 61,848, 52,182 and 52,485 bytes respectively. An explicit request returned the entire 296,466-byte first patch byte for byte. This verifies the tool path.
+
+In a separate live check, we told a fresh Lunaroute DeepSeek 4.1 Flash custodian to read a roughly 100 KiB archive, preferably in one read, and report three verification codes. Only the tool definition named the optional argument. Its first call requested `max_output_bytes=120000` and read all 96,598 bytes. It verified the result with `wc` and `grep`, then returned all three codes in order. This checks discoverability when the task gives a size estimate. For future runs count clipped calls and explicit overrides from the paired tool results and arguments, then inspect the next read for overlap or gaps.

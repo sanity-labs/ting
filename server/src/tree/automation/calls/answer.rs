@@ -30,12 +30,9 @@ The following guide describes your search capabilities.";
 
 fn tools() -> Vec<Arc<ToolDefinition>> {
     vec![
-        Arc::new(ToolDefinition::new(
-            ToolName::new("exec").unwrap(),
-            chat::exec_description(
-                "Execute Bash commands in the current ting's read-only Bashkit shell.",
-            ),
-            json!({"type":"object","properties":{"bash":{"type":"string"}},"required":["bash"],"additionalProperties":false}),
+        Arc::new(chat::exec_definition(
+            "bash",
+            "Execute Bash commands in the current ting's read-only Bashkit shell.",
         )),
         Arc::new(ToolDefinition::new(
             ToolName::new("report").unwrap(),
@@ -216,6 +213,7 @@ pub(crate) fn run(
                 let ticket = calls.into_iter().next().ok_or_else(unavailable)?;
                 ctx.tools += 1;
                 let (id, input) = mission::tool_input(&ticket, &definitions)?;
+                let mut preview = chat::EXEC_PREVIEW_BYTES;
                 let mut result = match input {
                     Err(why) => json!({"error":why}),
                     Ok(tool) if tool.function.name.as_str() == "report" => {
@@ -236,6 +234,7 @@ pub(crate) fn run(
                         json!({"error":"Research time is up. Call report now."})
                     }
                     Ok(tool) => {
+                        preview = mission::preview_bytes(tool);
                         let bash = tool.function.arguments["bash"]
                             .as_str()
                             .ok_or_else(unavailable)?;
@@ -260,7 +259,7 @@ pub(crate) fn run(
                     });
                 }
                 let ok = result["exit_code"] == 0 && result["error"].is_null();
-                let output = mission::output(id, mission::observation(result, ok), ok);
+                let output = mission::output(id, mission::observation(result, ok, preview), ok);
                 mission::answer(&mut ctx, Some(ticket), &output)?;
             }
             AgentRunStep::Done(_) => return Err(unavailable()),

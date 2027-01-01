@@ -16,7 +16,7 @@ Suggested opening for the shared guide follows. Include the first two paragraphs
 >
 > Before edits, inspect the originals. Start multi-step edits with `set -e -o pipefail`. A final zero exit can commit earlier partial changes. Build replacements under `/tmp`, check them and install them in the same call. Check stderr and verify saved content. Run `decide` separately from edits and sends.
 
-This text assumes the corrected help described below. For the custodian's Rig tool description add **`exec` takes exactly one field, e.g. `{"script":"ls /"}`.** Keep the schema authoritative. Eight malformed calls supplied both `script` and `command`, with different text. Never guess which one to run. The answer agent currently receives `exec(bash)`. Keep JSON examples specific to their tool definitions until they use the same schema. Align new answer calls on `script` if the agent APIs converge. Preserve saved custodian transcripts.
+This text assumes the corrected help described below. Custodian `exec` requires `script`, e.g. `{"script":"ls /"}`. The only optional field is `max_output_bytes`. Keep the schema authoritative. Eight malformed calls supplied both `script` and `command`, with different text. Never guess which one to run. The answer agent currently receives `exec(bash)`. Keep JSON examples specific to their tool definitions until they use the same schema. Align new answer calls on `script` if the agent APIs converge. Preserve saved custodian transcripts.
 
 ### Suggested remainder of the public topic
 

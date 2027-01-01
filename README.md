@@ -478,6 +478,8 @@ The default `answer` role needs a model with `tools` support. The model receives
 
 Each `exec(bash)` gets a fresh read-only Bashkit shell with temporary scratch space. The agent cannot publish changes, send messages or change subscriptions. It sees the remaining time after each command. The default budget is 60 seconds. After that, the agent has 15 seconds to finish its report without starting new shell commands.
 
+Both answer agents and custodians see a 64 KiB preview per `exec`, shared across diagnostics and standard output. For a larger read the model can set `max_output_bytes` on that call, up to 1 MiB. For example, an answer agent can use `{"bash":"cat /manual.md","max_output_bytes":262144}`. Custodians use `script` in place of `bash`. The model still needs room for the result in its context.
+
 The first valid `report(answer)` ends the run. Plain output prints the answer. JSON includes `answer`, `role`, `elapsed_ms`, `turns`, `tools` (including the report), `compactions` and model `usage`. Each invocation starts fresh. Ting keeps no automation job or conversation history for it.
 
 ### Try the library automation
@@ -500,6 +502,8 @@ ting automation runs library
 ```
 
 Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Malformed calls and failed commands return errors to the same custodian. It decides whether to try again. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
+
+Clipping a preview leaves the command’s effects intact. A clipped tool receipt records bytes shown, complete lines shown and totals under `truncated` for each affected stream. To see more, issue a separate read. The shell itself rejects output over 1 MiB on stdout or 128 KiB on stderr and rolls the command back. These shell limits also apply to manual `ting exec`, which has no agent preview.
 
 Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. Custodian chat and summary requests are non-streaming. Set `chat_timeout_seconds` per chat model to allow for queueing and generation (positive integer, default 1800 seconds). Connection setup has a separate ten-second limit. Check the effective value with `ting models show PROVIDER MODEL`. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
 

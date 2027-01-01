@@ -280,6 +280,7 @@ END""")
         outputs = [json.loads(m["content"]) for m in last["messages"] if m["role"] == "tool"]
         self.assertIn("0.8", outputs[0]["stdout"])
         self.assertIn("current Acorn", outputs[1]["stdout"])
+        self.assertIn("/tmp was cleared", outputs[1]["scratch"])
         self.assertIn("Read-only", str(outputs[2]))
         for item in outputs[2:]:
             self.assertTrue(item.get("error") or item["exit_code"] != 0, item)
@@ -996,10 +997,65 @@ echo notice >/notice""")
         self.assertIn("401", run["details"]["error"])
         self.assertNotIn("private response", str(run))
 
+    def test_mission_preview_per_call(self):
+        calls = [
+            answer_tool(1, "exec", script="cat /evidence"),
+            answer_tool(2, "exec", script="cat /evidence /evidence", max_output_bytes=131072),
+            answer_tool(3, "exec", script="cat /evidence /evidence"),
+            answer_tool(4, "exec", script="echo draft >/tmp/new; cp /tmp/new /article"),
+        ]
+        requests, _, resume = self.model_fixture(
+            batches=len(calls), tool_batches=[[c] for c in calls], context_length=1_048_576)
+        evidence = "data" * 16384
+        self.call("cp", "-", ":/evidence", actor="a", data=evidence)
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        outputs = [json.loads(m["content"]) for m in requests[-1][1]["messages"]
+                   if m["role"] == "tool"]
+        self.assertEqual(outputs[0]["stdout"], evidence)
+        self.assertEqual(outputs[1]["stdout"], evidence * 2)
+        self.assertNotIn("truncated", outputs[1])
+        self.assertEqual(outputs[2]["truncated"]["stdout"], {
+            "shown_bytes": 65536, "total_bytes": 131072, "complete_lines": 0, "total_lines": 1})
+        self.assertIn("/tmp was cleared", outputs[3]["scratch"])
+        self.assertEqual(self.shell("cat /article")["stdout"], "draft\n")
+
+    def test_mission_invalid_preview_never_executes(self):
+        calls = [[answer_tool(i, "exec", script="echo bad >>/article", max_output_bytes=size)]
+                 for i, size in enumerate([0, 1_048_577, "big", 1.5])]
+        calls.append([answer_tool(4, "exec", script="echo corrected >>/article")])
+        requests, _, resume = self.model_fixture(batches=len(calls), tool_batches=calls)
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        results = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), 5)
+        for error in results[:-1]:
+            self.assertIn("max_output_bytes", error)
+        self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
+
+    def test_answer_preview_override(self):
+        calls = [[answer_tool(1, "exec", bash="cat /evidence", max_output_bytes=1_048_576)],
+                 [answer_tool(2, "report", answer="Checked")]]
+        requests, _, resume = self.model_fixture(
+            batches=len(calls), tool_batches=calls, context_length=1_048_576)
+        evidence = "data" * 20000
+        self.call("cp", "-", ":/evidence", actor="a", data=evidence)
+        resume.set()
+        self.call("answer", "--role", "review", "-p", "Check", actor="a")
+        self.assertIn("64 KiB", str(requests[0][1]["tools"]))
+        result = json.loads(requests[-1][1]["messages"][-1]["content"])
+        self.assertEqual(result["stdout"], evidence)
+
     def test_mission_stderr_survives_large_stdout(self):
         requests, _, resume = self.model_fixture(
             batches=2, scripts=[
-                "cat /evidence; echo diagnose >&2; echo bad >>/article; false",
+                "cat /evidence /evidence; echo diagnose >&2; echo bad >>/article; false",
                 "echo corrected >>/article"])
         self.shell("echo " + "data" * 10000 + " >/evidence")
         resume.set()
@@ -1012,11 +1068,11 @@ echo notice >/notice""")
         self.assertTrue(observation["rolled_back"])
         self.assertIn("diagnose", observation["stderr"])
         self.assertIn("truncated", observation["stdout"])
-        self.assertIn("32 KiB", str(requests[1][1]["tools"]))
+        self.assertIn("64 KiB", str(requests[1][1]["tools"]))
         clip = observation["truncated"]["stdout"]
-        self.assertEqual(clip["total_bytes"], 40001)
-        self.assertEqual(clip["shown_bytes"], 32768 - len("diagnose\n"))
-        self.assertEqual((clip["complete_lines"], clip["total_lines"]), (0, 1))
+        self.assertEqual(clip["total_bytes"], 80002)
+        self.assertEqual(clip["shown_bytes"], 65536 - len("diagnose\n"))
+        self.assertEqual((clip["complete_lines"], clip["total_lines"]), (1, 2))
         self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
 
     def test_mission_stop_prevents_replay(self):

@@ -12,6 +12,7 @@ use ting_skills::command::{Builtin as Command, Inside, Shared};
 use ting_skills::resources::Format;
 use vfs::Fs;
 
+pub(super) const MAX_STDOUT: usize = 1024 * 1024;
 pub(super) const COMMAND_DIR: &str = "/.config/scripts/bin";
 
 #[async_trait::async_trait]
@@ -162,7 +163,7 @@ fn with_timeout(fs: &Fs, command: Box<dyn Builtin>, timeout: Duration) -> Bash {
         .max_total_loop_iterations(10000)
         .max_aggregate_input_bytes(READ_BUDGET as u64)
         .max_live_intermediate_bytes(memory as u64)
-        .max_stdout_bytes(1024 * 1024)
+        .max_stdout_bytes(MAX_STDOUT)
         .max_stderr_bytes(128 * 1024);
     let help = help::Help::default();
     let bash = Bash::builder()
@@ -220,6 +221,7 @@ pub(super) fn execute(
     verify: impl Fn(&Tree, bool) -> Result<()>,
 ) -> Result {
     check_text(script, 128 * 1024, "Script")?;
+    let agent = !matches!(caller, Caller::Manual(_));
     let r = host::run(fs, script, caller, verify)?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
@@ -236,7 +238,17 @@ pub(super) fn execute(
     for warning in tree.warnings.borrow().iter() {
         stderr.push_str(&format!("Warning: {warning}\n"));
     }
-    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    let mut out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    if agent
+        && tree
+            .staged
+            .iter()
+            .any(|(path, node)| below(path, "/tmp") && node.is_some())
+    {
+        out["scratch"] = json!(
+            "/tmp was cleared when this call ended. Create and use temporary files in the same exec."
+        );
+    }
     Ok(out)
 }
 
