@@ -642,7 +642,7 @@ fn validate_all_v1_contract_fixtures() {
             "missing fixture coverage for JSON-RPC error code {code}"
         );
     }
-    for close in [1001, 4000, 4001, 4002, 4003] {
+    for close in [1001, 4000, 4001, 4002, 4003, 4004] {
         assert!(
             seen_close_codes.contains(&close),
             "missing fixture coverage for WS close code {close}"

@@ -480,6 +480,14 @@ impl WsClient {
         .expect("timed out waiting for WS frame")
     }
 
+    async fn recv_close(&mut self) -> Option<(u16, String)> {
+        match self.recv_event().await {
+            WsEvent::Close(c) => c,
+            WsEvent::Eof => None,
+            other => panic!("expected WS close frame, got {other:?}"),
+        }
+    }
+
     async fn recv_json(&mut self) -> Value {
         match self.recv_event().await {
             WsEvent::Text(t) => serde_json::from_str(&t).unwrap(),
@@ -819,7 +827,11 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     })
     .await;
 
-    // 06: disallowed proof header in login frame -> exact unauthorized frame + close
+    assert!(!CloseCode::LoginRefused.should_reconnect());
+    assert_eq!(CloseCode::from_code(4004), Some(CloseCode::LoginRefused));
+    assert_eq!(CloseCode::LoginRefused.reason(), "login_refused");
+
+    // 06: disallowed proof header in login frame -> unauthorized frame + close 4004 login_refused
     let f06 = fixture("06_ws_login_frame_invalid.json");
     let f06_in = f06["exchange"][0]["raw"].as_str().unwrap();
     let f06_out: Value = serde_json::from_str(f06["exchange"][1]["raw"].as_str().unwrap()).unwrap();
@@ -832,13 +844,53 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     assert_eq!(st, 101);
     ws.send_text(f06_in).await;
     assert_http_error_shape(&ws.recv_json().await, &f06_out);
-    assert!(matches!(
-        ws.recv_event().await,
-        WsEvent::Close(_) | WsEvent::Eof
-    ));
+    assert_eq!(
+        ws.recv_close().await,
+        Some((4004, "login_refused".to_owned()))
+    );
     drop(ws);
 
-    // Restricted token in login frame -> forbidden frame + close
+    // 61: wrong proof in login frame -> identity_proof frame + close 4004 login_refused
+    let f61 = fixture("61_ws_login_frame_wrong_proof.json");
+    let f61_out: Value = serde_json::from_str(f61["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    let (wrong_kp, _) = new_keypair();
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    let wrong_proof = proof_map_for_login(h.addr, TOK_1, "service:example-1", &wrong_kp);
+    ws.send_text(
+        &json!({"token": TOK_1, "identity": "service:example-1", "proof": wrong_proof}).to_string(),
+    )
+    .await;
+    assert_http_error_shape(&ws.recv_json().await, &f61_out);
+    assert_eq!(
+        ws.recv_close().await,
+        Some((4004, "login_refused".to_owned()))
+    );
+    drop(ws);
+
+    // Missing keys (legacy unkeyed IAM) in login frame -> identity_proof + close 4004 login_refused
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    ws.send_text(&json!({"token": TOK_1, "identity": "legacy:unkeyed", "proof": {}}).to_string())
+        .await;
+    assert_eq!(ws.recv_json().await["error"], "identity_proof");
+    assert_eq!(
+        ws.recv_close().await,
+        Some((4004, "login_refused".to_owned()))
+    );
+    drop(ws);
+
+    // Restricted token in login frame -> forbidden frame + close 4004 login_refused
     let rtok = issue_restricted_token(
         h.addr,
         TOK_1,
@@ -858,13 +910,13 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     )
     .await;
     assert_eq!(ws.recv_json().await["error"], "forbidden");
-    assert!(matches!(
-        ws.recv_event().await,
-        WsEvent::Close(_) | WsEvent::Eof
-    ));
+    assert_eq!(
+        ws.recv_close().await,
+        Some((4004, "login_refused".to_owned()))
+    );
     drop(ws);
 
-    // Login timeout releases pending count
+    // Temporary refusal #1: login timeout -> unauthorized frame + close WITHOUT 4004 (retry with backoff)
     let (st, _, _, mut ws) = ws_open_path(
         h.addr,
         "/v1/service",
@@ -873,11 +925,84 @@ async fn ws_login_frame_ok_invalid_and_timeout() {
     .await;
     assert_eq!(st, 101);
     assert_eq!(ws.recv_json().await["error"], "unauthorized");
-    assert!(matches!(
-        ws.recv_event().await,
-        WsEvent::Close(_) | WsEvent::Eof
-    ));
+    assert_eq!(ws.recv_close().await, None);
     drop(ws);
+
+    // Temporary refusal #2: busy connection limit on login frame -> busy frame + close WITHOUT 4004
+    let (hb, svc_kp_b, _) = start_with(TestConfig {
+        live: live::LiveLimits {
+            per_client: 1,
+            per_token: 1,
+            global: 2,
+            pending: 2,
+        },
+        ..Default::default()
+    })
+    .await;
+    let mut active_ws = open_signed_service(hb.addr, TOK_1, "service:example-1", &svc_kp_b).await;
+    active_ws.send_text(&sample_declare_json(1)).await;
+    let _ = active_ws.recv_json().await;
+    let (st, _, _, mut busy_ws) = ws_open_path(
+        hb.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    let busy_proof = proof_map_for_login(hb.addr, TOK_1, "service:example-1", &svc_kp_b);
+    busy_ws
+        .send_text(
+            &json!({"token": TOK_1, "identity": "service:example-1", "proof": busy_proof})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(busy_ws.recv_json().await["error"], "busy");
+    assert_eq!(busy_ws.recv_close().await, None);
+    drop((busy_ws, active_ws));
+    wait_for(Duration::from_secs(2), || {
+        hb.app.live_connections.counts() == (0, 0) && hb.app.services.active_count() == 0
+    })
+    .await;
+
+    // 4003 during an active session keeps its meaning; reconnecting with login frame then gets 4004
+    let mut rev_ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    rev_ws.send_text(&sample_declare_json(1)).await;
+    let _ = rev_ws.recv_json().await;
+    let (st, _, _, _) = http_raw(
+        h.addr,
+        "DELETE",
+        &format!("/v1/admin/tokens/{TOK_1_ID}"),
+        &[("Authorization".into(), format!("Bearer {ADMIN_TOKEN}"))],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        rev_ws.recv_close().await,
+        Some((4003, "revoked".to_owned()))
+    );
+    drop(rev_ws);
+
+    let (st, _, _, mut reconn_ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    let reconn_proof = proof_map_for_login(h.addr, TOK_1, "service:example-1", &svc_kp);
+    reconn_ws
+        .send_text(
+            &json!({"token": TOK_1, "identity": "service:example-1", "proof": reconn_proof})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(reconn_ws.recv_json().await["error"], "unauthorized");
+    assert_eq!(
+        reconn_ws.recv_close().await,
+        Some((4004, "login_refused".to_owned()))
+    );
+    drop(reconn_ws);
 
     wait_for(Duration::from_secs(2), || {
         h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0

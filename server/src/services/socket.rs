@@ -98,6 +98,21 @@ pub async fn upgrade(
 enum LoginOutcome {
     Admitted(Box<Admitted>),
     Shutdown,
+    Refused {
+        error: Error,
+        close: Option<CloseCode>,
+    },
+}
+
+/// Permanent login-frame refusals close with `4004 login_refused` so the service
+/// stops reconnecting; temporary refusals (`429`, `5xx`) close without `4004` so
+/// it retries with backoff.
+fn login_refusal_close(err: &Error) -> Option<CloseCode> {
+    if err.0 == 429 || err.0 >= 500 {
+        None
+    } else {
+        Some(CloseCode::LoginRefused)
+    }
 }
 
 async fn recv_login(
@@ -106,47 +121,95 @@ async fn recv_login(
     guard: &mut live::Guard,
     mut headers: HeaderMap,
     uri: Uri,
-) -> Result<LoginOutcome> {
+) -> LoginOutcome {
     let deadline = Instant::now() + app.services.config.login_timeout;
     let text = loop {
         if app.shutdown.requested() {
-            return Ok(LoginOutcome::Shutdown);
+            return LoginOutcome::Shutdown;
         }
         if Instant::now() >= deadline {
-            return Err(auth::denied());
+            return LoginOutcome::Refused {
+                error: auth::denied(),
+                close: None,
+            };
         }
         tokio::select! {
             biased;
-            _ = app.shutdown.wait() => return Ok(LoginOutcome::Shutdown),
-            _ = sleep_until(deadline) => return Err(auth::denied()),
+            _ = app.shutdown.wait() => return LoginOutcome::Shutdown,
+            _ = sleep_until(deadline) => {
+                return LoginOutcome::Refused {
+                    error: auth::denied(),
+                    close: None,
+                };
+            }
             msg = ws.recv() => match msg {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Text(text))) => {
                     if Instant::now() >= deadline {
-                        return Err(auth::denied());
+                        return LoginOutcome::Refused {
+                            error: auth::denied(),
+                            close: None,
+                        };
                     }
                     break text;
                 }
-                _ => return Err(auth::denied()),
+                Some(Ok(Message::Binary(_))) => {
+                    return LoginOutcome::Refused {
+                        error: auth::denied(),
+                        close: Some(CloseCode::LoginRefused),
+                    };
+                }
+                _ => {
+                    return LoginOutcome::Refused {
+                        error: auth::denied(),
+                        close: None,
+                    };
+                }
             },
         }
     };
-    let login = LoginFrame::parse_frame(&text).map_err(|_| auth::denied())?;
-    live::apply_login_headers(
+    let login = match LoginFrame::parse_frame(&text) {
+        Ok(login) => login,
+        Err(_) => {
+            return LoginOutcome::Refused {
+                error: auth::denied(),
+                close: Some(CloseCode::LoginRefused),
+            };
+        }
+    };
+    if let Err(error) = live::apply_login_headers(
         &mut headers,
         &login.token,
         login.identity.as_deref(),
         &login.proof,
-    )?;
-    let req = api::parse(app, Method::GET, uri, headers, BTreeMap::new(), &[])?;
-    let (token_id, iam, admission) = authenticate_service(app, &req)?;
-    guard.authenticate(token_id.clone(), live::Client::Actor(iam.clone()))?;
-    Ok(LoginOutcome::Admitted(Box::new(Admitted {
+    ) {
+        let close = login_refusal_close(&error);
+        return LoginOutcome::Refused { error, close };
+    }
+    let req = match api::parse(app, Method::GET, uri, headers, BTreeMap::new(), &[]) {
+        Ok(req) => req,
+        Err(error) => {
+            let close = login_refusal_close(&error);
+            return LoginOutcome::Refused { error, close };
+        }
+    };
+    let (token_id, iam, admission) = match authenticate_service(app, &req) {
+        Ok(v) => v,
+        Err(error) => {
+            let close = login_refusal_close(&error);
+            return LoginOutcome::Refused { error, close };
+        }
+    };
+    if let Err(error) = guard.authenticate(token_id.clone(), live::Client::Actor(iam.clone())) {
+        let close = login_refusal_close(&error);
+        return LoginOutcome::Refused { error, close };
+    }
+    LoginOutcome::Admitted(Box::new(Admitted {
         req: Box::new(req),
         token_id,
         iam,
         admission,
-    })))
+    }))
 }
 
 async fn register_revalidated(
@@ -823,15 +886,15 @@ async fn run(
     } = match admitted {
         Some(v) => v,
         None => match recv_login(app, ws, guard, headers, uri).await {
-            Ok(LoginOutcome::Admitted(v)) => *v,
-            Ok(LoginOutcome::Shutdown) => {
+            LoginOutcome::Admitted(v) => *v,
+            LoginOutcome::Shutdown => {
                 send_close(ws, Some(CloseCode::GoingAway)).await;
                 return;
             }
-            Err(e) => {
-                let body = json!({"error": e.1, "message": e.2}).to_string();
+            LoginOutcome::Refused { error, close } => {
+                let body = json!({"error": error.1, "message": error.2}).to_string();
                 let _ = send_text_timed(ws, body, Duration::from_secs(1)).await;
-                send_close(ws, None).await;
+                send_close(ws, close).await;
                 return;
             }
         },

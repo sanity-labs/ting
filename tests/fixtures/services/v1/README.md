@@ -54,8 +54,8 @@ Every step has `step` (1-based integer), `transport` (`"http"` or `"ws"`),
   - `method`: method of the request being answered (`"declare"`, `"invoke"`, `"lookup"`, or `null` for parse/invalid-request errors)
   - `raw`: exact UTF-8 JSON-RPC 2.0 response text frame (max 131,072 bytes)
 - **`ws_close`**:
-  - `code`: integer WebSocket close status code (`1001`, `4000`, `4001`, `4002`, `4003`)
-  - `reason`: UTF-8 close reason string (`"going away"`, `"replaced"`, `"protocol_error"`, `"expired"`, `"revoked"`)
+  - `code`: integer WebSocket close status code (`1001`, `4000`, `4001`, `4002`, `4003`, `4004`)
+  - `reason`: UTF-8 close reason string (`"going away"`, `"replaced"`, `"protocol_error"`, `"expired"`, `"revoked"`, `"login_refused"`)
 
 ### Transport-Managed Headers
 
@@ -142,5 +142,5 @@ Rules for applying substitutions:
   - `lookup` (`LookupResult`):
     - `started`, `done`, `failed`, `stranded` with the exact same fields as above, or `{"state":"none"}` (no other fields). `accepted` is never valid for `lookup`.
 - **JSON-RPC error codes**: `-32700`, `-32600`, `-32601`, `-32602` (standard); `1001` (`claims_unavailable`), `1002` (`key_reused`), `1003` (`claims_full`); `2000..=2999` (`data.name` matches `[a-z_]{1,32}`). `message` must be a non-empty string.
-- **Close codes**: `4000` `replaced` (do **not** reconnect automatically); `4001` `protocol_error`, `4002` `expired`, `4003` `revoked`, `1001` `going away` (reconnect with backoff).
+- **Close codes**: `4000` `replaced` and `4004` `login_refused` (do **not** reconnect automatically); `4001` `protocol_error`, `4002` `expired`, `4003` `revoked`, `1001` `going away` (reconnect with backoff). Permanent login-frame refusals (invalid/expired/revoked token, restricted token, missing keys, wrong/invalid proof, malformed login) send the JSON error frame then close with `4004 login_refused`; temporary login-frame refusals (login timeout, `429 busy`, `5xx` internal error) send the error frame and close without `4004` (retry with backoff). Refused signed upgrades stay plain HTTP (`401`/`403` stop; `429`/`5xx` retry with backoff). `4003` during a session keeps its meaning; reconnecting after it gets `4004` and stops the loop.
 - **Crossed redeclarations**: `tingd` serializes `declare` responses and `invoke` requests on the generation's single writer. No `invoke` for revision B precedes the successful `declare` response minting B. Providers bind responses to declarations by request ID and dispatch by `revision`, keeping old handlers until earlier frames are dispatched or refusing unavailable revisions with `-32602` without acting. On `tingd`, before releasing *any* reply (result or error) to the HTTP caller, `tingd` rechecks the pinned revision; if a newer revision became active while the call was in flight (cases `15` and `16`), `tingd` withholds the service payload and answers HTTP `504 outcome_unknown`. When the pinned revision is still current (case `60`), `tingd` releases HTTP `502 service_error`.
