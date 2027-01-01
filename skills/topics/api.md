@@ -130,7 +130,8 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 Connected services require a general (unrestricted) user token (restricted
 tokens receive HTTP 403 `forbidden`). The Ting deployment is the trust boundary.
 All joined callers with a general token can invoke the service in any shared live
-ting. The caller IAM may be unkeyed. See `ting skill services`.
+ting. The caller IAM may be unkeyed. See `ting skill services` for calls and
+`ting skill service-provider` for the WebSocket protocol.
 
 - `GET /v1/service` upgrades to WebSocket subprotocol `ting.service.1` using a
   signed upgrade or a pre-RPC login frame within 5 s for a live keyed IAM.

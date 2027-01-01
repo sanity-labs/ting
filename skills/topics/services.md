@@ -1,7 +1,8 @@
 # Discover and call connected service commands
 
 A connected service is an actor in a ting that offers commands over a live
-socket. Only a general (unrestricted) `TING_TOKEN` can discover, call or look up
+socket. To offer your own commands, see `ting skill service-provider`.
+Only a general (unrestricted) `TING_TOKEN` can discover, call or look up
 service commands. Restricted tokens always receive HTTP 403 `forbidden`.
 The deployment is the trust boundary. Everyone who joins a live ting with
 a general token can use every command offered there. A service offers the

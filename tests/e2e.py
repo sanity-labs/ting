@@ -74,6 +74,9 @@ class Guides(unittest.TestCase):
             short = local(binary, "skill")
             help_text = local(binary, "skill", "--help")
             self.assertIn(index["intro"], short)
+            for topic in ("services", "service-provider"):
+                self.assertIn(f"{binary} skill {topic}", index["intro"])
+                self.assertIn(f"ting://skills/{topic}", [item["uri"] for item in index["items"]])
             for item in index["items"]:
                 shown.add(item["topic"])
                 self.assertIn(item["title"], short)
@@ -5681,6 +5684,10 @@ echo text >'/docs/[draft].md'
         for binary in ("ting", "tingd"):
             self.assertIn("services", local(binary, "skill"))
             svc_doc = local(binary, "skill", "services")
+            self.assertIn("ting skill service-provider", svc_doc)
+            provider_doc = local(binary, "skill", "service-provider")
+            self.assertIn("ting.service.1", provider_doc)
+            self.assertIn("ting skill services", provider_doc)
             self.assertIn("ting commands", svc_doc)
             self.assertIn("ting lookup", svc_doc)
             mcp_req = (
@@ -5701,6 +5708,9 @@ echo text >'/docs/[draft].md'
             )
             mcp_resp = json.loads(local(binary, "mcp", data=mcp_req).splitlines()[0])
             self.assertEqual(mcp_resp["result"]["contents"][0]["text"], svc_doc)
+            provider_req = mcp_req.replace("ting://skills/services", "ting://skills/service-provider")
+            provider_resp = json.loads(local(binary, "mcp", data=provider_req).splitlines()[0])
+            self.assertEqual(provider_resp["result"]["contents"][0]["text"], provider_doc)
 
         # 2. Register two services and a caller in self.ting_id.
         u = self.ting_id
