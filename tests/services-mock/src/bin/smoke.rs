@@ -67,7 +67,9 @@ fn main() -> anyhow::Result<()> {
                 &get,
                 &mock_provider::smoke::config::harness_var(&name, "AUTH"),
             )?;
-            let stack = new_stack()?;
+            let mut stack = new_stack()?;
+            // The preflight waits for the mock's commands, so the mock must be running.
+            stack.start_mock()?;
             let (code, out, err) = sb.for_trial(&stack).run_preflight()?;
             print!("{out}{err}");
             if code == 0 {
