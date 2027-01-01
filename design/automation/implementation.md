@@ -1,6 +1,6 @@
 # Implementation plan for Ting automations
 
-Draft for review · 1 January 2027 · [Design overview](README.md) · No implementation changes yet
+Plan · 1 January 2027 · [Design overview](README.md) · [Branch status and decisions](implementation-notes.md)
 
 **First deliverable: explore configured providers and models from a ting.** Someone setting up a librarian should be able to see which models support tools, why a role would use one of them, and which evidence an eventual model call would send. Listing and resolving models must work before we give a script the ability to spend money or publish model-driven changes.
 
