@@ -9,8 +9,50 @@ def schedule(cron, tz="UTC", missed="latest", because=None):
         return handler
     return identity
 
-def resource(path):
-    return _ting_resource(str(path))
+def _query(args):
+    import json
+    return _ting_query(json.dumps(args))
+
+class Resources:
+    def __call__(self, path):
+        return _ting_resource(str(path))
+
+    def history(self, ref, *, limit=128):
+        rows = _query({"op": "resource_history", "target": str(ref)})
+        return _RecordPage(rows, limit=limit)
+
+    def read(self, ref, *, revision=None):
+        return _query({"op": "read", "target": str(ref), "revision": revision})
+
+    def list(self, pattern="/**", *, limit=128):
+        rows = _query({"op": "resources", "pattern": str(pattern)})
+        return _RecordPage(rows, limit=limit)
+
+resource = Resources()
+
+def search(text, scope=None, *, limit=128):
+    rows = _query({"op": "search", "text": text, "scope": scope})
+    return _RecordPage(rows, limit=limit)
+
+class _EventPage:
+    def __init__(self, args):
+        page = _query(args)
+        self.items = page.items
+        self.complete = page.cursor is None
+        self.through = page.through
+        self.args = args
+        self.cursor = page.cursor
+
+    def next(self):
+        if self.complete:
+            raise ValueError("No further events")
+        args = self.args.copy()
+        args["cursor"] = self.cursor
+        return _EventPage(args)
+
+def history(*, after=0, through=None, limit=128):
+    return _EventPage({"op": "stream", "messages": False, "after": after,
+                       "through": through, "limit": limit})
 
 class _RecordPage:
     def __init__(self, rows, offset=0, limit=128):
@@ -37,6 +79,18 @@ class Actors:
 actor = Actors()
 
 class Messages:
+    def get(self, ref):
+        return _query({"op": "message", "target": str(ref)})
+
+    def thread(self, ref, *, after=0, through=None, limit=128):
+        return _EventPage({"op": "stream", "messages": True, "thread": str(ref),
+                           "after": after, "through": through, "limit": limit})
+
+    def list(self, *, to=None, sender=None, after=0, through=None, limit=128):
+        return _EventPage({"op": "stream", "messages": True, "to": to,
+                           "sender": sender, "after": after, "through": through,
+                           "limit": limit})
+
     def reply(self, ref, tldr, body=""):
         return _ting_reply(ref, tldr, body)
     def send(self, to, tldr, body="", *, once=None):

@@ -22,6 +22,7 @@ const PRELUDE: &str = include_str!("automation/prelude.py");
 const BINDINGS: &[&str] = &[
     "_ting_event",
     "_ting_resource",
+    "_ting_query",
     "_ting_send",
     "_ting_reply",
     "_ting_task",
@@ -200,6 +201,7 @@ impl Driver {
                             && tree.policy.actions.allows("resource.read"),
                     )?;
                 }
+                "_ting_query" => (),
                 _ => return Err(invalid("This operation requires an automation")),
             }
             ""

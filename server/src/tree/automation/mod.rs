@@ -4,6 +4,7 @@ pub(super) mod approval;
 pub(super) mod calls;
 mod cron;
 mod parse;
+mod queries;
 mod timers;
 const DIR: &str = "/.config/scripts/automations";
 fn summary(doc: &str) -> &str {

@@ -110,6 +110,8 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                                 a.name.as_str(),
                                 "subscribe"
                                     | "resource"
+                                    | "search"
+                                    | "history"
                                     | "workflow"
                                     | "send"
                                     | "signal"

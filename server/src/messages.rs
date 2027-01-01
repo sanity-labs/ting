@@ -164,7 +164,10 @@ pub fn attribute(reg: &Connection, v: &mut Value) -> Result<()> {
 }
 
 pub fn recipients(req: &Call, a: &str, rows: &mut [Value]) {
-    let users = &req.auth.policy.users;
+    filter_recipients(&req.auth.policy.users, a, rows);
+}
+
+pub(crate) fn filter_recipients(users: &policy::Selector, a: &str, rows: &mut [Value]) {
     if *users != policy::Selector::All {
         for row in rows {
             if let Some(to) = row["to"].as_array_mut() {

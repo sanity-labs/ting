@@ -47,6 +47,7 @@ pub(in crate::tree) fn binding(
         "_ting_message" => {
             reminders::message(tree, string(0)?, string(1)?, string(2)?, optional(3)?)
         }
+        "_ting_query" => queries::run(tree, string(0)?),
         "_ting_resource" => {
             let path = tree.resolve(string(0)?)?;
             let Some(n) = tree.get(&path)? else {

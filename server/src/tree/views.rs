@@ -22,7 +22,7 @@ pub(crate) fn read(
             if bytes >= 32 * 1024 * 1024 {
                 return Err(invalid("Batch exceeds 32 MiB. Narrow the views"));
             }
-            let p = tree.view(req, q, *after, head)?;
+            let p = tree.view(q, *after, head)?;
             for item in &p.items {
                 bytes += item.to_string().len();
             }
@@ -57,11 +57,11 @@ fn time(s: &str, now: i64) -> Result<i64> {
 }
 
 impl Tree {
-    fn view(&mut self, req: &Call, q: &Query, after: Option<i64>, head: i64) -> Result<Page> {
+    fn view(&mut self, q: &Query, after: Option<i64>, head: i64) -> Result<Page> {
         let limit = q.limit();
         let mut results = match q {
             Query::Messages(s) | Query::Events(s) => {
-                return self.ledger(req, s, after, head, matches!(q, Query::Messages(_)));
+                return self.ledger(s, after, head, matches!(q, Query::Messages(_)));
             }
             Query::History(s) => return self.versions_window(s, after),
             Query::Resource {
@@ -247,9 +247,8 @@ impl Tree {
         Page::stream(items, more, after, self.base, "version")
     }
 
-    fn ledger(
+    pub(super) fn ledger(
         &self,
-        req: &Call,
         s: &Stream,
         after: Option<i64>,
         head: i64,
@@ -422,7 +421,7 @@ impl Tree {
             bytes += size;
             items.push(v);
         }
-        messages::recipients(req, &self.actor, &mut items);
+        messages::filter_recipients(&self.policy.users, &self.actor, &mut items);
         {
             let reg = self.app.db()?;
             for v in &mut items {
