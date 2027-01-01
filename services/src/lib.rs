@@ -18,9 +18,93 @@ pub use id::{
     is_valid_name, is_valid_revision, is_valid_ting_id, summary_from_doc,
 };
 pub use json::{
-    JsonParseError, canonicalize_jcs, format_rfc8785_number, is_rfc8785_safe_number,
-    parse_no_duplicate_keys, parse_slice_no_duplicate_keys,
+    JsonParseError, MAX_SAFE_INTEGER, canonicalize_jcs, format_rfc8785_number,
+    is_rfc8785_safe_number, parse_no_duplicate_keys, parse_slice_no_duplicate_keys,
 };
+
+pub(crate) mod obj {
+    use serde::de;
+    use serde_json::{Map, Value};
+
+    pub(crate) fn expect_object<'de, D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Map<String, Value>, D::Error> {
+        let val = Value::deserialize(deserializer)?;
+        match val {
+            Value::Object(map) => Ok(map),
+            _ => Err(de::Error::custom("expected a JSON object")),
+        }
+    }
+
+    pub(crate) fn take_string(map: &mut Map<String, Value>, field: &str) -> Result<String, String> {
+        match map.remove(field) {
+            Some(Value::String(s)) => Ok(s),
+            Some(_) => Err(format!("field '{field}' must be a string")),
+            None => Err(format!("missing required field '{field}'")),
+        }
+    }
+
+    pub(crate) fn take_opt_string(
+        map: &mut Map<String, Value>,
+        field: &str,
+    ) -> Result<Option<String>, String> {
+        match map.remove(field) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(format!("field '{field}' must be a string")),
+        }
+    }
+
+    pub(crate) fn take_nullable_string(
+        map: &mut Map<String, Value>,
+        field: &str,
+    ) -> Result<Option<String>, String> {
+        match map.remove(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(format!("field '{field}' must be a string or null")),
+        }
+    }
+
+    pub(crate) fn take_opt_bool(map: &mut Map<String, Value>, field: &str) -> Result<bool, String> {
+        match map.remove(field) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(b),
+            Some(_) => Err(format!("field '{field}' must be a boolean")),
+        }
+    }
+
+    pub(crate) fn take_object(
+        map: &mut Map<String, Value>,
+        field: &str,
+    ) -> Result<Map<String, Value>, String> {
+        match map.remove(field) {
+            Some(Value::Object(m)) => Ok(m),
+            Some(_) => Err(format!("field '{field}' must be a JSON object")),
+            None => Err(format!("missing required field '{field}'")),
+        }
+    }
+
+    pub(crate) fn take_array(
+        map: &mut Map<String, Value>,
+        field: &str,
+    ) -> Result<Vec<Value>, String> {
+        match map.remove(field) {
+            Some(Value::Array(a)) => Ok(a),
+            Some(_) => Err(format!("field '{field}' must be a JSON array")),
+            None => Err(format!("missing required field '{field}'")),
+        }
+    }
+
+    pub(crate) fn finish(map: &Map<String, Value>) -> Result<(), String> {
+        if let Some(extra) = map.keys().next() {
+            return Err(format!("unknown field '{extra}'"));
+        }
+        Ok(())
+    }
+
+    use serde::Deserialize as _;
+}
 pub use rpc::{
     CallResult, DirectionIdTrackers, InvokeParams, LookupParams, LookupResult, RpcError,
     RpcIdTracker, RpcRequest, RpcResponse, encode_checked_frame,

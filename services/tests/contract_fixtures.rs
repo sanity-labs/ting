@@ -70,6 +70,8 @@ struct Expected {
     #[serde(default)]
     state: Option<String>,
     #[serde(default)]
+    provider_state: Option<String>,
+    #[serde(default)]
     close_code: Option<u16>,
     #[serde(default)]
     close_reason: Option<String>,
@@ -347,6 +349,11 @@ fn validate_all_v1_contract_fixtures() {
                                         seen_call_states.insert(call_res.state().to_owned());
                                         if let Some(exp_state) = &case.expected.state {
                                             assert_eq!(call_res.state(), exp_state);
+                                        }
+                                        if let Some(exp_provider_state) =
+                                            &case.expected.provider_state
+                                        {
+                                            assert_eq!(call_res.state(), exp_provider_state);
                                         }
                                     }
                                     Err(rpc_err) => {
@@ -707,5 +714,179 @@ fn derived_schema_matches_spec_for_all_param_types() {
     assert_eq!(
         canonicalize_jcs(&Value::Object(a)).unwrap(),
         canonicalize_jcs(&Value::Object(b)).unwrap()
+    );
+}
+
+fn json_string_inner(s: &str) -> String {
+    let encoded = serde_json::to_string(s).unwrap();
+    encoded[1..encoded.len() - 1].to_owned()
+}
+
+fn substitute_in_raw_json(raw: &str, replacements: &BTreeMap<String, String>) -> String {
+    let mut out = raw.to_owned();
+    for (placeholder, concrete) in replacements {
+        let escaped_from = json_string_inner(placeholder);
+        let escaped_to = json_string_inner(concrete);
+        out = out.replace(&escaped_from, &escaped_to);
+    }
+    out
+}
+
+#[test]
+fn replay_substitution_handles_escaped_login_proof_in_case_05() {
+    let path = fixture_dir().join("05_ws_login_frame_ok.json");
+    let case: CaseFile = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let login_step = case
+        .exchange
+        .iter()
+        .find(|s| s.kind == "ws_login")
+        .expect("case 05 must contain ws_login");
+    let raw = login_step.raw.as_deref().unwrap();
+
+    // Build concrete replacements for every harness-generated placeholder in case 05,
+    // including a freshly signed signature-input containing embedded quotes.
+    let new_token = "tok-fedcba9876543210.replayedservice".to_owned();
+    let new_identity = "service:replayed-9".to_owned();
+    let new_keys =
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD="
+            .to_owned();
+    let new_sig_input = "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689999;nonce=\"fedcba9876543210fedcba9876543210\";alg=\"ed25519\";tag=\"ting-v1\"".to_owned();
+    let new_sig = "ting=:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==:".to_owned();
+
+    let mut replacements = BTreeMap::new();
+    for (placeholder, meta) in &case.substitutions {
+        let role = meta.get("role").and_then(Value::as_str).unwrap();
+        match role {
+            "service_token" => {
+                replacements.insert(placeholder.clone(), new_token.clone());
+            }
+            "service_identity" => {
+                replacements.insert(placeholder.clone(), new_identity.clone());
+            }
+            "proof_keys" => {
+                replacements.insert(placeholder.clone(), new_keys.clone());
+            }
+            "proof_signature_input" => {
+                replacements.insert(placeholder.clone(), new_sig_input.clone());
+            }
+            "proof_signature" => {
+                replacements.insert(placeholder.clone(), new_sig.clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        replacements.len(),
+        5,
+        "all 5 harness placeholders in case 05 must be mapped"
+    );
+
+    let substituted = substitute_in_raw_json(raw, &replacements);
+    let parsed = LoginFrame::parse_frame(&substituted)
+        .expect("substituted case 05 ws_login frame must remain valid LoginFrame JSON");
+    assert_eq!(parsed.token, new_token);
+    assert_eq!(parsed.identity.as_deref(), Some(new_identity.as_str()));
+    assert_eq!(
+        parsed.proof.get("x-ting-keys").map(String::as_str),
+        Some(new_keys.as_str())
+    );
+    assert_eq!(
+        parsed.proof.get("signature-input").map(String::as_str),
+        Some(new_sig_input.as_str())
+    );
+    assert_eq!(
+        parsed.proof.get("signature").map(String::as_str),
+        Some(new_sig.as_str())
+    );
+}
+
+#[test]
+fn crossed_redeclaration_vs_current_pin_and_unparseable_and_pagination_invariants() {
+    let dir = fixture_dir();
+
+    // Case 15: provider returns `accepted` on WS, caller receives payload-free 504 outcome_unknown
+    let c15: CaseFile = serde_json::from_str(
+        &fs::read_to_string(dir.join("15_ws_declare_crossed_call_dispatched.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c15.expected.provider_state.as_deref(), Some("accepted"));
+    assert_eq!(c15.expected.http_status, Some(504));
+    assert_eq!(c15.expected.http_error.as_deref(), Some("outcome_unknown"));
+    let c15_ws = c15.exchange[3].raw.as_deref().unwrap();
+    assert!(matches!(
+        RpcResponse::parse_invoke(c15_ws, "spawn").unwrap().1,
+        Ok(CallResult::Accepted { .. })
+    ));
+    let c15_http: ErrorEnvelope =
+        serde_json::from_str(c15.exchange[4].raw_body.as_deref().unwrap()).unwrap();
+    assert_eq!(c15_http.error, "outcome_unknown");
+
+    // Case 16: provider returns -32602 on WS AFTER step 3 minted rev B -> caller receives payload-free 504
+    let c16: CaseFile = serde_json::from_str(
+        &fs::read_to_string(dir.join("16_ws_declare_crossed_call_refused.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c16.expected.rpc_error_code, Some(-32602));
+    assert_eq!(c16.expected.http_status, Some(504));
+    assert_eq!(c16.expected.http_error.as_deref(), Some("outcome_unknown"));
+    let c16_ws = c16.exchange[3].raw.as_deref().unwrap();
+    assert!(matches!(
+        RpcResponse::parse_invoke(c16_ws, "spawn").unwrap().1,
+        Err(ref e) if e.code == -32602
+    ));
+    let c16_http: ErrorEnvelope =
+        serde_json::from_str(c16.exchange[4].raw_body.as_deref().unwrap()).unwrap();
+    assert_eq!(c16_http.error, "outcome_unknown");
+
+    // Case 60: provider returns -32602 on WS while original pin is still current -> caller receives 502 service_error
+    let c60: CaseFile = serde_json::from_str(
+        &fs::read_to_string(dir.join("60_error_32602_invoke_current_pin.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c60.expected.rpc_error_code, Some(-32602));
+    assert_eq!(c60.expected.http_status, Some(502));
+    assert_eq!(c60.expected.http_error.as_deref(), Some("service_error"));
+    let c60_http: ServiceErrorEnvelope =
+        serde_json::from_str(c60.exchange[3].raw_body.as_deref().unwrap()).unwrap();
+    assert_eq!(c60_http.service.code, -32602);
+
+    // Cases 08 and 36: aligned deterministic output (-32700 id:null then close 4001 protocol_error)
+    for name in [
+        "08_ws_close_4001_protocol_error.json",
+        "36_rpc_error_32700_parse_error.json",
+    ] {
+        let c: CaseFile =
+            serde_json::from_str(&fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(c.exchange.len(), 3, "{name} must have 3 steps");
+        assert_eq!(c.exchange[0].kind, "ws_raw");
+        assert_eq!(c.exchange[1].kind, "jsonrpc_response");
+        let resp = RpcResponse::parse_frame(c.exchange[1].raw.as_deref().unwrap()).unwrap();
+        assert!(matches!(
+            resp,
+            RpcResponse::Error { id: None, ref error } if error.code == -32700
+        ));
+        assert_eq!(c.exchange[2].kind, "ws_close");
+        assert_eq!(c.exchange[2].code, Some(4001));
+        assert_eq!(c.exchange[2].reason.as_deref(), Some("protocol_error"));
+    }
+
+    // Case 18: paginated list returns `next`, followed by `?cursor=<next>` returning `next: null`
+    let c18: CaseFile = serde_json::from_str(
+        &fs::read_to_string(dir.join("18_http_list_commands_paginated.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c18.exchange.len(), 4);
+    let page1: ListCommandsResponse =
+        serde_json::from_str(c18.exchange[1].raw_body.as_deref().unwrap()).unwrap();
+    let cursor = page1.next.expect("page 1 must return next cursor");
+    assert_eq!(
+        c18.exchange[2].path.as_deref(),
+        Some(format!("/v1/tings/t-12345/commands?cursor={cursor}").as_str())
+    );
+    let page2: ListCommandsResponse =
+        serde_json::from_str(c18.exchange[3].raw_body.as_deref().unwrap()).unwrap();
+    assert!(
+        page2.next.is_none(),
+        "page 2 must terminate with next: null"
     );
 }
