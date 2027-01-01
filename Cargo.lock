@@ -4367,6 +4367,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ting-services"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ting-skills"
 version = "0.2.0"
 dependencies = [
