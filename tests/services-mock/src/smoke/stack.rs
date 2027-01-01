@@ -44,6 +44,23 @@ pub fn rand_key() -> String {
     b.iter().map(|x| chars[*x as usize % 64] as char).collect()
 }
 
+/// A random version-4 UUID, for the session id the agent CLI runs under.
+pub fn session_uuid() -> String {
+    let mut b = [0u8; 16];
+    SystemRandom::new().fill(&mut b).expect("random");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
 pub struct Stack {
     /// `http://127.0.0.1:PORT`
     pub base: String,
@@ -150,5 +167,18 @@ impl Stack {
         self.mock.push(Proc(Some(w.spawn()?)));
         self.mock.push(Proc(Some(self.mock_cmd("run").spawn()?)));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_session_uuid_is_a_version_4_uuid() {
+        let u = super::session_uuid();
+        let p: Vec<_> = u.split('-').map(str::len).collect();
+        assert_eq!(p, [8, 4, 4, 4, 12], "{u}");
+        assert_eq!(&u[14..15], "4");
+        assert!("89ab".contains(&u[19..20]));
+        assert_ne!(u, super::session_uuid());
     }
 }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs in the trial container, in the shell the agent's tools use, before the agent
-# starts. Any failure aborts the trial. /opt/smoke/expect (read-only) holds EXPECT_URL,
+# starts. Any failure aborts the trial. /opt/smoke/expect (read-only) holds EXPECT_URL, EXPECT_TING,
 # ALLOW_HOSTS. A check that fails because something is down counts as a failure.
 . /opt/smoke/expect
 fail=0
@@ -13,6 +13,12 @@ for n in $(compgen -e | grep '^TING_'); do
 done
 hit=$(find / \( -path /proc -o -path /sys \) -prune -o \( -name managed.env -o -path '*/.config/ting' \) -print 2>/dev/null | head -3)
 [[ -z "$hit" ]] || bad "ting configuration visible: $hit"
+
+# The identity the ting CLI really uses in this shell is the one joined to the trial ting.
+out=$(ting commands --in "$EXPECT_TING" 2>&1) && [[ "$out" == *spawn* ]] || bad "ting commands does not list the trial ting's commands for this identity: ${out:0:200}"
+# The CLI is the trial commit's: its help names the service commands.
+ting run --help >/dev/null 2>&1 || bad "ting run --help does not work"
+ting --help 2>&1 | grep -q 'ting commands' || bad "ting --help does not mention ting commands"
 
 # The trial's tingd answers.
 curl -sS -o /dev/null --max-time 6 --noproxy '*' "$TING_URL/" 2>/dev/null || bad "the trial's tingd does not answer"
