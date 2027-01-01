@@ -257,7 +257,7 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
         let alarm = if idle && running {
             // A due retry that could not claim a slot wakes on worker completion.
             let retry: Option<i64> = tx.query_row(
-                "SELECT min(retry_at) FROM continuations WHERE retry_at>?",
+                "SELECT min(retry_at) FROM inference_retries WHERE retry_at>?",
                 [at],
                 |r| r.get(0),
             )?;
@@ -304,7 +304,7 @@ fn dispatch(db: &Connection, at: i64) -> Result<Step> {
          FROM runs r JOIN definitions d ON d.seq=r.definition
          WHERE r.status IN ('pending','waiting','ready')
            AND (r.status<>'waiting' OR d.end_seq IS NOT NULL OR NOT EXISTS(
-             SELECT 1 FROM continuations c WHERE c.run=r.id AND c.retry_at>?))
+             SELECT 1 FROM inference_retries c WHERE c.run=r.id AND c.retry_at>?))
            AND NOT EXISTS(
            SELECT 1 FROM runs a WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id)
          ORDER BY r.source LIMIT 1",

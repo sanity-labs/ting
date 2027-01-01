@@ -231,7 +231,8 @@ impl Boundary {
 }
 fn advance(db: &Connection, job: &Job, call: &str, turn: i64, context: &Context) -> Result<()> {
     let raw = serde_json::to_string(context).map_err(|_| unavailable())?;
-    policy::require(db.execute("UPDATE continuations SET context=?,turn=turn+1,inflight=0,retries=0,retry_at=NULL WHERE call=? AND turn=? AND run=?",
+    db.execute("DELETE FROM inference_retries WHERE run=?", [&job.id])?;
+    policy::require(db.execute("UPDATE continuations SET context=?,turn=turn+1,inflight=0 WHERE call=? AND turn=? AND run=?",
         params![raw,call,turn,job.id])?==1)?;
     policy::require(
         db.execute(
@@ -259,7 +260,8 @@ fn prepare(app: &App, ting: &str, job: &Job) -> Result<CallState> {
     let tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
     let (call, raw, ctx, turn, inflight, retries) = tree.db.query_row(
-        "SELECT call,request,context,turn,inflight,retries FROM continuations WHERE run=?",
+        "SELECT call,request,context,turn,inflight,coalesce(retries,0)
+         FROM continuations LEFT JOIN inference_retries USING(run) WHERE run=?",
         [&job.id],
         |r| {
             Ok((
@@ -307,7 +309,7 @@ fn infer<T>(
         job.check(&tx)?;
         job.authorize(&*app.db()?, ting)?;
         let marked = tx.execute(
-            "UPDATE continuations SET inflight=1,retry_at=NULL
+            "UPDATE continuations SET inflight=1
              WHERE run=? AND call=? AND turn=? AND inflight=?",
             params![job.id, state.call, state.turn, state.inflight],
         )?;
@@ -341,11 +343,13 @@ fn infer<T>(
         job.check(&tx)?;
         job.authorize(&*app.db()?, ting)?;
         let saved = tx.execute(
-            "UPDATE continuations SET inflight=0,retries=?,retry_at=?
+            "UPDATE continuations SET inflight=0
              WHERE run=? AND call=? AND turn=? AND inflight=1",
-            params![retry, due, job.id, state.call, state.turn],
+            params![job.id, state.call, state.turn],
         )?;
         policy::require(saved == 1)?;
+        tx.execute("INSERT OR REPLACE INTO inference_retries(run,retries,retry_at) VALUES(?,?,?)",
+                   params![job.id,retry,due])?;
         let waiting = tx.execute(
             "UPDATE runs SET status='waiting',outcome=? WHERE id=? AND status='calling'",
             params![outcome, job.id],
@@ -370,6 +374,7 @@ fn finish(app: &App, ting: &str, job: &Job, call: &CallState, mut result: Value)
         job.authorize(&reg,ting)?;
         policy::require(tx.execute("UPDATE continuations SET response=?,inflight=0 WHERE run=? AND call=? AND turn=?",
             params![json!({"result":result}).to_string(),job.id,call.call,call.turn])?==1)?;
+        tx.execute("DELETE FROM inference_retries WHERE run=?", [&job.id])?;
         record(&tx,&job.id,&call.call,"result",&result)?;
         policy::require(tx.execute("UPDATE runs SET status='ready',outcome='Operation complete' WHERE id=? AND status='calling'",[&job.id])?==1)?;
         tx.commit()?;
