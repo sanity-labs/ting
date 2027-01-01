@@ -5637,7 +5637,7 @@ echo text >'/docs/[draft].md'
             _, _ = ws1.recv_event()
             stale = cli_run("run", ref1, '{"name":"nova"}')
             self.assertNotEqual(stale.returncode, 0)
-            self.assertIn("Declaration changed", stale.stderr)
+            self.assertIn("Declaration changed (HTTP 409 declaration_changed)", stale.stderr)
             self.assertIn("Nothing was sent", stale.stderr)
             self.assertIn(f"ting commands {svc1_iam}/spawn --in {u}", stale.stderr)
             ws1.assert_no_frame(0.1)
