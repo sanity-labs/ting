@@ -203,6 +203,16 @@ pub(in crate::tree) struct Job {
 
 pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
     app.workers.run(ting, |db| {
+        // Archival takes this same writer. A previously armed alarm must
+        // retire without advancing the journal or scheduling another run.
+        if !app
+            .db()?
+            .prepare_cached("SELECT 1 FROM tings WHERE id=? AND state='live'")?
+            .exists([ting])?
+        {
+            app.automations.alarm(app, ting, None);
+            return Ok(Step::Idle);
+        }
         let tx = db.transaction()?;
         let before = head(&tx)?;
         let (epoch, running) = engine(&tx)?;

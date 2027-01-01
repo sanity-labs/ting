@@ -551,3 +551,81 @@ def notify(event):
         assert_eq!(v["effects"], json!([]));
     }
 }
+
+#[test]
+fn direct_hooks_ignore_implicit_owner_delivery() {
+    let (_dir, app, mut req) = setup();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.mkdir(DIR, true).unwrap();
+    t.put(
+        &child(DIR, "inbox.py"),
+        b"@subscribe('me', events='message')\ndef answer(event): pass",
+    )
+    .unwrap();
+    t.put("/note", b"owned").unwrap();
+    commit(&mut t, &req).unwrap();
+    req.body = json!({"op":"enable","name":"inbox"});
+    let v = request(&app, &req, TING_ID, A).unwrap();
+    let iam = v["iam"].as_str().unwrap();
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.action(Action::Meta {
+        target: "/note".into(),
+        owner: Some(iam.into()),
+        set: vec![],
+    })
+    .unwrap();
+    t.post(vec!["/note".into()], "resource".into(), None, None)
+        .unwrap();
+    t.post(vec![iam.into()], "direct".into(), None, None)
+        .unwrap();
+    commit(&mut t, &req).unwrap();
+    assert!(matches!(
+        worker::claim(&app, TING_ID).unwrap(),
+        worker::Step::Run(_)
+    ));
+    app.workers
+        .run(TING_ID, |db| {
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM event_recipients WHERE actor_id=? AND rule='owner:/note'"
+                )?
+                .exists([iam])?
+            );
+            assert_eq!(
+                strings(db, "SELECT tldr FROM runs JOIN events ON source=seq", [])?,
+                vec!["direct"]
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_due_timer_cannot_append_events_after_archival() {
+    let (_dir, app, req) = scheduled("latest", true);
+    let due = now() - 3_600_000;
+    let before = app
+        .workers
+        .run(TING_ID, |db| {
+            db.execute(
+                "UPDATE schedules SET next_ms=? WHERE next_ms IS NOT NULL",
+                [due],
+            )?;
+            assert_eq!(timers::next(db)?, Some(due));
+            head(db)
+        })
+        .unwrap();
+    crate::catalog::archive(&app, &req, TING_ID).unwrap();
+    assert!(matches!(
+        worker::claim(&app, TING_ID).unwrap(),
+        worker::Step::Idle
+    ));
+    app.workers
+        .run(TING_ID, |db| {
+            assert_eq!(head(db)?, before);
+            assert_eq!(timers::next(db)?, Some(due));
+            assert!(!db.prepare("SELECT 1 FROM runs")?.exists([])?);
+            Ok(())
+        })
+        .unwrap();
+}

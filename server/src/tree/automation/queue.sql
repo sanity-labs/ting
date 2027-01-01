@@ -10,7 +10,7 @@ FROM (
     SELECT seq,resource,path,NULL AS recipient FROM event_targets WHERE seq>?1 AND seq<=?2
     UNION ALL
     SELECT event_seq,NULL,NULL,r.actor_id FROM event_recipients r JOIN automation_actors a ON a.agent_id=r.actor_id
-    WHERE event_seq>?1 AND event_seq<=?2
+    WHERE r.rule IS NULL AND event_seq>?1 AND event_seq<=?2
 ) t CROSS JOIN events v ON v.seq=t.seq
 JOIN engine e ON e.seq=(SELECT max(seq) FROM engine WHERE seq<t.seq)
 JOIN definitions d ON d.seq<t.seq AND (d.end_seq IS NULL OR t.seq<d.end_seq) AND d.enabled
