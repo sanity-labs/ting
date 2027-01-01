@@ -169,6 +169,7 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
     }
     verify(db, id)?;
     db.execute_batch(include_str!("tree/automation/timers.sql"))?;
+    db.execute_batch(include_str!("tree/automation/retries.sql"))?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS old_path_history ON changes(old_path,commit_seq) WHERE old_path IS NOT NULL;",
     )?;

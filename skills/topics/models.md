@@ -10,6 +10,8 @@ ting models --provider gateway --refresh
 ting models show gateway deepseek-4.1-flash
 ```
 
+`show` includes the effective compaction threshold for declared tool models. It applies to current context, including cached tokens.
+
 Only `--refresh` contacts the provider for listings. It needs a regular token. Failed refreshes mark cached data stale. Page with `--limit` and `--cursor`. A discovered ID needs host declaration. Configured means credentials are present or anonymous access is enabled. Neither proves inference works.
 
 Save this as `/.config/models.toml` in the ting. Use exact visible provider and model IDs. Keep secrets on the host.
@@ -31,6 +33,6 @@ ting models explain review --supports tools
 ting models explain decision --supports binary,choice
 ```
 
-Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after changes.
+Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after editing a referenced role in the ting. Host settings preserve approvals.
 
 Shell `decide` and Monty `decision()` default to the `decision` role. Override it with `--role NAME` or `role="NAME"`. Selection stays within that role. A custodian still needs an explicit tool-capable role. See `ting skill decisions` and `ting skill search`.

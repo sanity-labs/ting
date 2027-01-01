@@ -349,6 +349,8 @@ tings = ["t-12345"]
 [providers.gateway.models."deepseek-4.1-flash"]
 protocol = "openai-chat"
 capabilities = ["tools"]
+context_length = 1048576
+compact_after_tokens = 400000
 
 [providers.gateway.models.djev]
 protocol = "systemone"
@@ -371,7 +373,19 @@ tingd --data-dir ./data --models-file /etc/ting/providers.toml
 - **Omitting `tings` exposes the provider to every ting on this daemon.** Use stable IDs to restrict it. An empty list disables access.
 - Choose `credential_env` or explicit `anonymous = true`. Only loopback permits plain HTTP. Never put credentials in a ting.
 - Set `list_models = false` for a static catalogue. Set `expose_discovered = true` to list undeclared IDs after refresh. Only explicitly configured models can be used.
-- Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. Optional model fields `context_length` and `max_output_tokens` take positive token counts.
+- Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. The optional `context_length`, `compact_after_tokens` and `max_output_tokens` fields take positive token counts.
+
+Set `context_length` to the window your provider actually serves. The example assumes a 1,048,576-token window. Custodians use the host declaration (32,000 tokens if omitted). Refreshing the catalogue does not change it. Set `compact_after_tokens` independently for each tool model. If omitted, models with windows of at least 1,000,000 tokens compact above 400,000 current tokens. Smaller models use the full window minus reply space. Set it to 1,000,000 on the example model to use nearly the entire window.
+
+The window minus reply space caps any explicit threshold. Rig normally reserves 16,384 tokens, reduced to a quarter of the window on small models. A larger `max_output_tokens` increases the reserve when it fits. For example, a 128,000-token model with the default reserve compacts above 111,616 tokens. Check the effective threshold with `ting models show PROVIDER MODEL`.
+
+Service maintainers control provider endpoints, credentials and model settings. Restart tingd to apply changes. Enabled automations keep their grants. Each operation stays with its named provider and model, subject to current access and capabilities. Editing a referenced role inside the ting requires fresh review and re-enabling.
+
+Rig compares the estimated next request with the last measured turn plus new tool results and uses the larger value. Cached tokens count toward the window. Cumulative usage across turns does not trigger compaction.
+
+Rig summarizes older turns separately, preserving the approved instructions, mission and roughly 20,000 recent tokens when space allows. It keeps tool calls with their results and rolls prior summaries forward. Compaction changes the working context only. Tool receipts and committed edits survive.
+
+Custodian prompt caching follows the provider. Ting uses a stable key per mission on OpenAI, ephemeral caching on Anthropic and a stable session ID with Rig’s upstream caching policy on OpenRouter. Custom OpenAI-compatible endpoints keep their native defaults. Inspect `ting automation show RUN_ID` for `usage.cached_input_tokens` and `usage.cache_creation_input_tokens` on model turns and the final report. A missing counter means unreported. Hits depend on the provider, model, prefix length and timing.
 
 ### Per-ting roles
 
@@ -422,7 +436,11 @@ ting exec 'echo "Acorn is now Oak. Preserve historical uses." > /changes/name.md
 ting automation runs library
 ```
 
-Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
+Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Malformed calls and failed commands return errors to the same custodian. It decides whether to try again. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
+
+Monty Decisions, custodian turns and summaries retry transient failures on the same provider and model. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
+
+An asynchronous command such as `decide` makes the entire `exec` read-only. Mixing shared writes or sends with an async command rejects the block and names the command. Use a separate `exec` for changes. Private `/tmp` files remain available. The shell retries individual scores within its five-second deadline. A failed pipeline returns an error to the custodian.
 
 ## Browse and build live views
 

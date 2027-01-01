@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod chat;
 mod discovery;
+pub(crate) mod inference;
 mod inspect;
 use discovery::Discovery;
 pub(crate) use inspect::request;
@@ -52,7 +53,7 @@ struct Config {
     models: Map<String, Model>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
     protocol: String,
@@ -60,6 +61,34 @@ struct Model {
     capabilities: Set<String>,
     context_length: Option<u64>,
     max_output_tokens: Option<u64>,
+    compact_after_tokens: Option<u64>,
+}
+
+pub(crate) const DEFAULT_CONTEXT_LENGTH: u64 = 32_000;
+
+// Return the usable threshold, independent of cumulative usage. The host
+// may request earlier compaction but cannot spend the model's reply budget.
+pub(crate) fn compact_after_tokens(
+    window: u64,
+    output: Option<u64>,
+    requested: Option<u64>,
+) -> u64 {
+    let reserve = rig_memory::CompactionSettings::default()
+        .reserve_tokens
+        .min(window / 4)
+        .max(output.filter(|&n| n < window).unwrap_or(0));
+    let default = if window >= 1_000_000 { 400_000 } else { window };
+    requested.unwrap_or(default).min(window - reserve)
+}
+
+impl Model {
+    fn compact_after_tokens(&self) -> u64 {
+        compact_after_tokens(
+            self.context_length.unwrap_or(DEFAULT_CONTEXT_LENGTH),
+            self.max_output_tokens,
+            self.compact_after_tokens,
+        )
+    }
 }
 
 struct Provider {
@@ -162,7 +191,9 @@ impl Config {
                 "Unsupported capability for this protocol"
             );
             ensure!(
-                m.context_length != Some(0) && m.max_output_tokens != Some(0),
+                m.context_length != Some(0)
+                    && m.max_output_tokens != Some(0)
+                    && m.compact_after_tokens != Some(0),
                 "Expected positive token limits"
             );
         }
@@ -333,37 +364,16 @@ pub(crate) struct Route {
     pub key: Option<String>,
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
-    pub fingerprint: String,
-}
-fn route_id(c: &Candidate, p: &Provider, m: &Model) -> String {
-    hex(&hash(&json!([c, p.config.family, p.url, m]).to_string()))
+    pub compact_after_tokens: u64,
 }
 
-pub(super) fn destinations(db: &Connection, names: &Value) -> Result {
+pub(super) fn destinations<'a>(db: &Connection, names: impl Iterator<Item = &'a String>) -> Result {
     let mut out = json!({});
-    if let Some(names) = names.as_object() {
-        let (_, roles) = roles(db)?;
-        for name in names.keys() {
-            out[name] = json!(roles.get(name).ok_or_else(missing)?);
-        }
+    let (_, roles) = roles(db)?;
+    for name in names {
+        out[name] = json!(roles.get(name).ok_or_else(|| unknown_role(name))?);
     }
     Ok(out)
-}
-
-pub(crate) fn fingerprint(app: &App, db: &Connection, ting: &str, role: &str) -> Result<String> {
-    let (_, roles) = roles(db)?;
-    let role = roles.get(role).ok_or_else(|| unknown_role(role))?;
-    let ids = role
-        .routes
-        .iter()
-        .map(|c| {
-            let (p, m) = c
-                .lookup(&app.models, ting)
-                .ok_or_else(|| invalid("Unknown or inaccessible model"))?;
-            Ok(route_id(c, p, m))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(hex(&hash(&json!([role, ids]).to_string())))
 }
 
 fn unknown_role(role: &str) -> Error {
@@ -399,7 +409,7 @@ pub(crate) fn resolve(
                 key: p.key.clone(),
                 context_length: m.context_length,
                 max_output_tokens: m.max_output_tokens,
-                fingerprint: route_id(c, p, m),
+                compact_after_tokens: m.compact_after_tokens(),
             });
         }
     }

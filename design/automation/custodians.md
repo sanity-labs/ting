@@ -52,7 +52,11 @@ Each invocation inherits the caller's IAM, ting and authority. The script may in
 
 ## Inside tingd
 
-Embed a small Rig agent loop in the existing executable. Model inference is a host service. Give the agent a Bashkit command tool operating on the same virtual filesystem and Ting operations available to the caller. Keep the shell sandbox, resource validation, command limits and attribution. No agent-controlled host shell, external credentials, arbitrary network access or ambient access to other tings. Initially keep orchestration in the parent script and prevent recursive custodian launches from tools.
+Use Rig’s [AgentRun](https://docs.rs/rig-agent/0.48.0/rig_agent/run/struct.AgentRun.html) stepper. Rig prepares requests, pairs calls with results and decides the next step. Ting supplies the approved model and the same Bashkit execution path as `ting exec`. No database transaction spans a model request.
+
+Save the Rig checkpoint, tool receipt and any edits in one commit. For example, a crash after appending a paragraph must leave both the paragraph and the result available on restart, or neither. A tool failure commits only the error and checkpoint. The custodian decides whether to issue a new call. An interrupted inference resumes from the last saved result on the same provider and model. A lost reply can incur another inference charge. Transient failures save a retry time and release the worker. Check Rig’s checkpoint format before upgrading the pinned runtime.
+
+Model inference is a host service. Give the agent a Bashkit command tool operating on the same virtual filesystem and Ting operations available to the caller. Keep the shell sandbox, resource validation, command limits and attribution. No agent-controlled host shell, external credentials, arbitrary network access or ambient access to other tings. Initially keep orchestration in the parent script and prevent recursive custodian launches from tools.
 
 ```text
 Load prompt revision, resolved model, mission and caller
@@ -88,6 +92,12 @@ A suspended Monty checkpoint holds the caller's place. The agent needs a separat
 - Before compaction, persist a checkpoint of the mission, exact source IDs, coverage, pending changes, conflicts and next steps. Keep authoritative tool receipts outside the summary. Persist compaction inputs and outputs according to the history policy. Recovery uses the last complete checkpoint and any later recorded turns.
 - Release worker capacity between turns and while waiting for inference. Schedule work fairly across tings. Show progress, costs, throttling and the reason for any pause. Support intervention. A short command deadline applies to that command. Avoid a fixed small turn count for the whole mission.
 - Recheck authorization before model dispatch, tool execution and publication. After cancellation, reject stale results and further effects. Preserve committed work and show where execution stopped.
+
+### Context and prompt reuse
+
+Before each model turn, Rig estimates the prepared request including tools. Compare that with the last measured context plus new tool results. Use the host’s declared window. The per-model `compact_after_tokens` threshold defaults to 400,000 current tokens for windows of at least 1,000,000 tokens. Smaller models use the whole available window. Always leave room for a reply. Keep the approved prompt and mission pinned and project the remaining settled turns into a temporary Rig conversation. Tag the earlier summary from the trusted checkpoint so Rig can roll it forward. Rig chooses a cut that keeps tool calls paired, builds a separate bounded summary request, validates the response and applies it only to the unchanged prefix. Retain recent exchanges verbatim when space allows. Resume from that history under the same mission ID and keep the existing receipt log, edit guards and usage totals.
+
+Keep the model, tool declaration and message order stable. Scope OpenAI cache keys and OpenRouter session IDs to the opaque mission ID. Use Rig’s short cache setting on Anthropic and OpenRouter, letting Rig omit markers on automatic upstreams. Leave custom gateways on their native settings. Summary requests have a different prefix and receive no mission cache hints. A cache miss just after compaction is expected. Inspect per-turn cache reads and writes when reported.
 
 ## How to substantiate “every relevant article”
 

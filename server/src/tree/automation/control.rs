@@ -1,14 +1,14 @@
 use super::*;
 use ting_skills::automation::Automation::*;
 
-fn describe_review(app: &App, db: &Connection, ting: &str, v: &mut Value) -> Result<()> {
+fn describe_review(db: &Connection, v: &mut Value) -> Result<()> {
     if v["enabled"].is_boolean()
         && let Some(name) = v["name"].as_str().map(str::to_owned)
     {
-        match approval::collect(app, db, ting, &name) {
+        match approval::collect(db, &name) {
             Ok(deps) => {
                 v["review_id"] = json!(approval::review_id(db, &name, &deps)?);
-                v["destinations"] = models::destinations(db, &deps["roles"])?;
+                v["destinations"] = deps["roles"].clone();
                 v["dependencies"] = deps;
             }
             Err(error) => v["review_error"] = json!(error.2),
@@ -42,7 +42,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
         let mut v = inspect::read(&db, op)?;
-        describe_review(app, &db, ting, &mut v)?;
+        describe_review(&db, &mut v)?;
         if let Some(actor) = v["actor"].as_str()
             && !grant.users.allows(actor)
         {
@@ -119,7 +119,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                     params![actor, ting],
                     |r| r.get(0),
                 )?;
-                let approval=approval::collect(app,&tx,ting,&name)?;
+                let approval=approval::collect(&tx,&name)?;
                 if let Some(expected)=review && approval::review_id(&tx,&name,&approval)? != expected {
                     return Err(conflict("Definition or dependencies changed. Review the automation again."));
                 }
@@ -133,7 +133,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
             Reconcile { apply, .. } => worker::reconcile(&tx, actor, plan.unwrap(), apply)?,
             _ => unreachable!(),
         };
-        describe_review(app, &tx, ting, &mut result)?;
+        describe_review(&tx, &mut result)?;
         let listeners = index_events(&tx, before)?;
         let reg = app.db()?;
         access(&reg, req, ting, actor)?;

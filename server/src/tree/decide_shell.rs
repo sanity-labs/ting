@@ -1,7 +1,7 @@
 //! Bridge one Bashkit pipeline to the configured Decision role. Only the host
 //! owns provider endpoints and credentials. The caller selects a role.
 use super::*;
-use bashkit::{ExecResult, ExecutionEvent, HostCallRequest};
+use bashkit::{ExecResult, HostCallRequest};
 use decide::{Document, Files};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::time::{Instant, timeout_at};
@@ -68,9 +68,6 @@ impl Files for Inputs<'_> {
 }
 
 fn plan(t: &mut Tree, command: decide::Command, call: &HostCallRequest) -> Result<decide::Plan> {
-    if !t.actions.is_empty() || t.staged.keys().any(|p| !virtual_path(p)) || t.failed.is_some() {
-        return Err(invalid("Run decide separately from writes and sends"));
-    }
     let stdin = call
         .stdin()
         .map(|s| s.text())
@@ -93,111 +90,76 @@ async fn ask(
     route: &models::Route,
     body: &str,
     instruction: &str,
+    recheck: &impl Fn() -> Result<()>,
 ) -> Result<f64> {
     let req = json!({"state":body,"questions":{"q1":{"type":"binary","instructions":instruction}}});
-    let value = automation::calls::decision::send(client, route, &req).await?;
+    // Retry only this score within the shared shell deadline. Neither
+    // the pipeline nor successful answers in this group are repeated.
+    let mut retries = 0;
+    let value = loop {
+        match automation::calls::decision::send(client, route, &req, retries).await {
+            Ok(value) => break value,
+            Err(failure) => {
+                let Some(delay) = failure
+                    .delay
+                    .filter(|_| retries < models::inference::QUICK_RETRIES)
+                else {
+                    return Err(invalid(failure.error.2));
+                };
+                tokio::time::sleep(delay).await;
+                recheck()?;
+                retries += 1;
+            }
+        }
+    };
     value["answers"]["q1"]["probability"]
         .as_f64()
         .ok_or_else(unavailable)
 }
 
-pub(super) fn run(
-    fs: &Fs,
-    script: &str,
-    verify: impl Fn(&Tree, bool) -> Result<()>,
-) -> Result<ExecResult> {
-    let task = execute(fs, script, verify);
-    let handle = tokio::runtime::Handle::current();
-    // Bashkit spawns a driver. Handle::block_on alone cannot poll spawned
-    // tasks on a current-thread runtime when its owner is outside block_on.
-    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-        return tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| unavailable())?
-            .block_on(task);
-    }
-    handle.block_on(task)
-}
-
-async fn execute(
-    fs: &Fs,
-    script: &str,
-    verify: impl Fn(&Tree, bool) -> Result<()>,
-) -> Result<ExecResult> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut driver = shell::interpreter(fs).start_execution(script);
-    let mut used = false;
-    loop {
-        let call = match driver.next_event().await.map_err(shell::execution_error)? {
-            ExecutionEvent::Complete(out) => return Ok(out),
-            ExecutionEvent::HostCall(call) => call,
-        };
-        if used || call.command() != "decide" {
-            return Err(invalid("Use one decide command per execution"));
-        }
-        used = true;
-        let command = decide::Command::try_parse_from(
-            std::iter::once("decide").chain(call.args().iter().map(String::as_str)),
-        );
-        let response = match command {
-            Err(err) if !err.use_stderr() => ExecResult::ok(err.to_string()),
-            Err(err) => ExecResult::err(err.to_string(), 2),
-            Ok(command) => {
-                let selection = {
-                    let t = fs.0.lock().map_err(|_| unavailable())?;
-                    models::resolve(&t.app, &t.db, &t.ting, &command.role, &["binary"])
-                };
-                match selection {
-                    Ok(routes) => {
-                        dispatch(fs, command, &call, &routes[0], &verify, deadline).await?
-                    }
-                    Err(e) => ExecResult::err(format!("decide: {}\n", e.2), 1),
-                }
-            }
-        };
-        driver
-            .resume(call.id(), response)
-            .map_err(|e| invalid(e.to_string()))?;
-    }
-}
-
-async fn dispatch(
+pub(super) async fn dispatch(
     fs: &Fs,
     command: decide::Command,
     call: &HostCallRequest,
-    route: &models::Route,
     verify: &impl Fn(&Tree, bool) -> Result<()>,
     deadline: Instant,
 ) -> Result<ExecResult> {
     let role = command.role.clone();
-    let (plan, fingerprint) = {
+    let (plan, approved, routes) = {
         let mut t = fs.0.lock().map_err(|_| unavailable())?;
+        let routes = match models::resolve(&t.app, &t.db, &t.ting, &role, &["binary"]) {
+            Ok(routes) => routes,
+            Err(e) => return Ok(ExecResult::err(format!("decide: {}\n", e.2), 1)),
+        };
         let plan = plan(&mut t, command, call)?;
-        let fingerprint = models::fingerprint(&t.app, &t.db, &t.ting, &role)?;
-        t.readonly = true;
-        // Scoring is not evidence that the custodian read this revision.
-        t.content_reads.clear();
-        t.db.execute_batch("ROLLBACK")?;
-        (plan, fingerprint)
+        let approved = models::destinations(&t.db, std::iter::once(&role))?;
+        t.begin_async_shell()?;
+        (plan, approved, routes)
     };
+    let route = &routes[0];
     let client = automation::calls::decision::client()?;
     let mut values = vec![];
     let tasks: Vec<_> = plan.requests().collect();
-    for group in tasks.chunks(4) {
-        {
-            let t = fs.0.lock().map_err(|_| unavailable())?;
-            if Instant::now() >= deadline {
-                return Err(invalid("Decision deadline reached. Narrow the input."));
-            }
-            verify(&t, values.is_empty())?;
-            policy::require(models::fingerprint(&t.app, &t.db, &t.ting, &role)? == fingerprint)?;
+    let check = |first| {
+        let t = fs.0.lock().map_err(|_| unavailable())?;
+        if Instant::now() >= deadline {
+            return Err(invalid("Decision deadline reached. Narrow the input."));
         }
+        verify(&t, first)?;
+        policy::require(models::destinations(&t.db, std::iter::once(&role))? == approved)
+    };
+    let recheck = || check(false);
+    for group in tasks.chunks(4) {
+        check(values.is_empty())?;
         let answers = timeout_at(
             deadline,
-            stream::iter(group.iter().map(|&(body, q)| ask(&client, route, body, q)))
-                .buffered(4)
-                .try_collect::<Vec<_>>(),
+            stream::iter(
+                group
+                    .iter()
+                    .map(|&(body, q)| ask(&client, route, body, q, &recheck)),
+            )
+            .buffered(4)
+            .try_collect::<Vec<_>>(),
         )
         .await
         .map_err(|_| {
@@ -207,17 +169,8 @@ async fn dispatch(
     }
     {
         let t = fs.0.lock().map_err(|_| unavailable())?;
-        t.db.execute_batch("BEGIN")?;
+        t.resume_async_shell()?;
         verify(&t, false)?;
-        let head: i64 =
-            t.db.query_row("SELECT coalesce(max(commit_seq),0) FROM changes", [], |r| {
-                r.get(0)
-            })?;
-        if head != t.base {
-            return Err(conflict(
-                "Tree changed while deciding. Inspect the new revision.",
-            ));
-        }
     }
     Ok(ExecResult::ok(
         plan.render(&values).map_err(|e| invalid(e.to_string()))?,

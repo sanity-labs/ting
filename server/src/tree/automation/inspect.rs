@@ -77,6 +77,7 @@ pub(super) fn status(db: &Connection) -> Result {
             "disabled": r.get::<_,i64>(8)?
         })))?;
     v["head"] = json!(head(db)?);
+    v["inference_retries"] = db.query_row("SELECT count(*),min(c.retry_at) FROM inference_retries c JOIN runs r ON c.run=r.id WHERE r.status='waiting'",[],|r| Ok(json!({"waiting":r.get::<_,i64>(0)?,"next_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["next_schedule_ms"] = json!(timers::next(db)?);
     v["backlog"] = db.query_row("SELECT count(*),min(e.created_ms) FROM runs r JOIN events e ON r.source=e.seq WHERE r.status='pending'",[],|r| Ok(json!({"pending":r.get::<_,i64>(0)?,"oldest_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["invalid"] = json!(strings(

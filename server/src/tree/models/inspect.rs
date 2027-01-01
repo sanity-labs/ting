@@ -155,6 +155,9 @@ fn inspect(
               "availability":if declared.is_none() {"discovered"} else if p.ready() {"configured"} else {"credential missing"},
               "reported":reported,"updated_ms":listing.updated_ms,"stale":stale
             });
+            if let Some(model) = declared.filter(|_| caps.contains("tools")) {
+                item["compact_after_tokens"] = json!(model.compact_after_tokens());
+            }
             if show.is_some() {
                 let (_, roles) = config?;
                 item["roles"] = json!(

@@ -4,6 +4,8 @@ use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
     LimitExceeded, ShellFeatures,
 };
+mod host;
+pub(super) use host::AsyncShell;
 use ting_skills::resources::render;
 use vfs::Fs;
 
@@ -256,16 +258,10 @@ pub(super) fn execution_error(e: bashkit::Error) -> Error {
     }
 }
 
-pub(super) fn run(tree: Tree, req: &Call) -> Result {
-    let script = req.body["script"]
-        .as_str()
-        .ok_or_else(|| invalid("Expected script"))?;
+// The caller owns publication and any associated receipt.
+pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Result<()>) -> Result {
     check_text(script, 128 * 1024, "Script")?;
-    let fs = Fs(Arc::new(Mutex::new(tree)));
-    let r = decide_shell::run(&fs, script, |t, _| {
-        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-        Ok(())
-    })?;
+    let r = host::run(fs, script, verify)?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",
@@ -277,12 +273,25 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
     {
         stderr = format!("{reason} No changes committed.\n");
     }
-    let mut tree = fs.0.lock().map_err(|_| unavailable())?;
+    let tree = fs.0.lock().map_err(|_| unavailable())?;
     for warning in tree.warnings.borrow().iter() {
         stderr.push_str(&format!("Warning: {warning}\n"));
     }
-    let mut out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
-    if r.exit_code != 0 {
+    let out = json!({"stdout":r.stdout.to_string(),"stderr":stderr,"exit_code":r.exit_code});
+    Ok(out)
+}
+
+pub(super) fn run(tree: Tree, req: &Call) -> Result {
+    let script = req.body["script"]
+        .as_str()
+        .ok_or_else(|| invalid("Expected script"))?;
+    let fs = Fs(Arc::new(Mutex::new(tree)));
+    let mut out = execute(&fs, script, |t, _| {
+        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+        Ok(())
+    })?;
+    let mut tree = fs.0.lock().map_err(|_| unavailable())?;
+    if out["exit_code"] != 0 {
         if !tree.actions.is_empty() || tree.staged.keys().any(|p| !virtual_path(p)) {
             out["committed"] = json!(false);
         }

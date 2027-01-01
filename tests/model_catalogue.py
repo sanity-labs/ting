@@ -60,9 +60,12 @@ expose_discovered = {str(name != "openai").lower()}
 [providers.openai.models.chat]
 protocol = "openai-responses"
 capabilities = ["tools"]
+context_length = 1048576
+compact_after_tokens = 750000
 [providers.openai-compatible.models.basic]
 protocol = "openai-chat"
 capabilities = ["tools"]
+context_length = 524288
 [providers.unavailable]
 family = "openai"
 credential_env = "MISSING"
@@ -102,6 +105,9 @@ tings = []
         chat = models("show", "openrouter", "vendor/model:variant")
         self.assertEqual(chat["availability"], "discovered")
         self.assertTrue(chat["reported"]["tools"])
+        self.assertNotIn("compact_after_tokens", chat)
+        self.assertEqual(models("show", "openai", "chat")["compact_after_tokens"], 750000)
+        self.assertEqual(models("show", "openai-compatible", "basic")["compact_after_tokens"], 507904)
         self.assertEqual(len(models("--supports", "decision")["items"]), 2)
 
         roles = """version = 1

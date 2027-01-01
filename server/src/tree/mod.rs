@@ -144,6 +144,7 @@ struct Tree {
     automation: Option<String>,
     boundary: Option<automation::calls::Boundary>,
     readonly: bool,
+    async_shell: Option<shell::AsyncShell>,
     write: bool,
     send: bool,
     subscribe: bool,
@@ -223,6 +224,7 @@ impl Tree {
             automation: None,
             boundary: None,
             readonly,
+            async_shell: None,
             write: policy.actions.allows("resource.write"),
             send: policy.actions.allows("message.send"),
             subscribe: policy.manage.subscriptions,
@@ -457,6 +459,9 @@ impl Tree {
         Ok(paths.into_iter().collect())
     }
     fn writable(&mut self, p: &str) -> Result<()> {
+        if !below(p, "/tmp") {
+            self.check_shared_effect()?;
+        }
         if self.automation.is_some() && below(p, "/.config") {
             return self.fail("Automations cannot write configuration");
         }
@@ -651,6 +656,7 @@ impl Tree {
         body: Option<String>,
         mut reply: Option<String>,
     ) -> Result {
+        self.check_shared_effect()?;
         if !self.send || self.readonly {
             return self.fail("Sending requires message.send and writable execution");
         }

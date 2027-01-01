@@ -3,12 +3,12 @@
 use super::*;
 use rig_core::{
     completion::{
-        AssistantContent, AssistantMessage, CompletionRequest, CompletionResponse, FinishReason,
-        Message, ToolDefinition,
+        AssistantContent, AssistantMessage, CacheRetention, CompletionRequest, CompletionResponse,
+        FinishReason, Message, ToolDefinition,
     },
     driver::Limits,
     message::{ToolCall, ToolName, ToolResultContent},
-    providers::{anthropic, openai},
+    providers::{anthropic, openai, openrouter},
 };
 use rig_reqwest::ReqwestClient;
 
@@ -70,7 +70,7 @@ fn assistant(row: &Value) -> Result<AssistantMessage> {
     Ok(AssistantMessage::new(items))
 }
 
-fn request(history: &[Value], max_tokens: Option<u64>) -> Result<CompletionRequest> {
+pub(crate) fn legacy_history(history: &[Value]) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     let mut pending = Map::<String, ToolCall>::new();
     let mut results = vec![];
@@ -114,61 +114,63 @@ fn request(history: &[Value], max_tokens: Option<u64>) -> Result<CompletionReque
     if !pending.is_empty() {
         return Err(invalid("Missing custodian tool result"));
     }
-    let prompt = messages
-        .pop()
-        .ok_or_else(|| invalid("Empty model history"))?;
-    let tool = ToolDefinition::new(
+    Ok(messages)
+}
+
+pub(crate) fn exec() -> ToolDefinition {
+    ToolDefinition::new(
         tool_name(),
         "Run a script in Ting's virtual Bashkit shell. Each call gets a fresh view. Persistent effects of a successful command commit together. No host files or network. Run ting --help for available commands.",
         json!({"type":"object","properties":{"script":{"type":"string"}},"additionalProperties":false,"required":["script"]}),
-    );
-    Ok(CompletionRequest::new(prompt)
-        .messages(messages)
-        .tool(tool)
-        .max_tokens(max_tokens))
+    )
 }
 
-fn normalize(response: CompletionResponse) -> Result {
-    if response.error.is_some()
-        || response.aborted.is_some()
-        || response.cut_off_calls().next().is_some()
-        || response
-            .finish_reason()
-            .is_some_and(|s| !matches!(s, FinishReason::Stop | FinishReason::ToolCalls))
-    {
-        return Err(provider_error("Incomplete or refused custodian turn"));
-    }
-    let mut calls = vec![];
-    let mut ids = Set::new();
-    for call in response.tool_calls() {
-        let id = call.id.to_string();
-        let function = &call.function;
-        let valid = ids.insert(id.clone())
-            && function.name.as_str() == "exec"
-            && function.invalid_arguments.is_none()
-            && function.arguments.len() == 1
-            && function
-                .arguments
-                .get("script")
-                .is_some_and(Value::is_string);
-        if !valid {
-            return Err(provider_error("Invalid custodian tool request"));
-        }
-        calls.push(json!({"type":"function","id":id,"function":{"name":"exec","arguments":json!(function.arguments).to_string()}}));
-    }
-    let text = response.text();
-    let mut message = json!({"role":"assistant","content":text});
+// Public run history is a projection only. Rig retains typed history, provider
+// metadata and the original tool arguments in the private mission checkpoint.
+pub(crate) fn visible(response: &CompletionResponse) -> Value {
+    let mut message = json!({"role":"assistant","content":response.text()});
+    let calls: Vec<_> = response
+        .tool_calls()
+        .map(|call| {
+            json!({"type":"function","id":call.id.to_string(),"function":{
+            "name": call.function.name.as_str(),"arguments":call.function.raw_arguments()}})
+        })
+        .collect();
     if !calls.is_empty() {
         message["tool_calls"] = json!(calls);
-        message["_rig"] = json!(response.head().with_content(response.choice));
-    } else if text.trim().is_empty() || response.finish_reason() == Some(FinishReason::ToolCalls) {
-        return Err(provider_error("Missing custodian answer"));
     }
-    Ok(json!({"message":message,"usage":response.usage}))
+    message
 }
 
-pub(crate) async fn turn(route: &Route, history: &[Value]) -> Result {
-    let req = request(history, route.max_output_tokens)?;
+// Use an opaque mission ID, stable across turns and restarts. No prompt,
+// tenant name, IAM or credential goes into a cache key. Arbitrary compatible
+// servers may reject extra fields, so leave their native caching alone.
+pub(crate) fn cached(route: &Route, mut req: CompletionRequest, call: &str) -> CompletionRequest {
+    match (route.family.as_str(), route.protocol.as_str()) {
+        ("anthropic", "anthropic") => req.cache(CacheRetention::Short),
+        ("openrouter", "openai-chat" | "openai-responses") => req
+            .cache(CacheRetention::Short)
+            .opt(openrouter::extension::SESSION_ID, call.to_owned()),
+        ("openai", "openai-chat" | "openai-responses") => {
+            req.options = req.options.cache_key(call);
+            req
+        }
+        _ => req,
+    }
+}
+
+pub(crate) async fn turn(
+    route: &Route,
+    req: CompletionRequest,
+    retries: u32,
+) -> inference::Reply<CompletionResponse> {
+    // A bounded Rig summary may have a tighter output cap than the route.
+    let limit = req
+        .max_tokens
+        .into_iter()
+        .chain(route.max_output_tokens)
+        .min();
+    let req = req.max_tokens(limit);
     let key = route.key.clone().unwrap_or_default();
     let http = http()?;
     let limit = Limits::max_response_bytes(MAX_RESPONSE);
@@ -197,24 +199,22 @@ pub(crate) async fn turn(route: &Route, history: &[Value]) -> Result {
             }
         }
         _ => {
-            return Err(invalid(
-                "The model protocol does not support custodian tools",
-            ));
+            return Err(invalid("The model protocol does not support custodian tools").into());
         }
     };
-    let response = model.call(req).await.map_err(|e| {
-        match e.provider_response_status().map(|s| s.as_u16()) {
-            Some(429) => Error(
-                429,
-                "model_rate",
-                "Provider rate limited the model request".into(),
-            ),
-            Some(401 | 403) => provider_error("Provider denied the model request"),
-            Some(_) => provider_error("Provider rejected the model request"),
-            None => provider_error("Model request failed or returned an invalid response"),
-        }
-    })?;
-    normalize(response)
+    let response = model
+        .call(req)
+        .await
+        .map_err(|e| inference::classify(e, retries))?;
+    let complete = match response.finish_reason() {
+        None | Some(FinishReason::Stop | FinishReason::ToolCalls) => true,
+        Some(FinishReason::Length) => response.cut_off_calls().next().is_some(),
+        _ => false,
+    };
+    if !complete || response.error.is_some() || response.aborted.is_some() {
+        return Err(provider_error("Incomplete or refused custodian turn").into());
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -232,7 +232,7 @@ mod tests {
             key: Some("test-server-secret".into()),
             context_length: Some(32000),
             max_output_tokens: Some(2000),
-            fingerprint: String::new(),
+            compact_after_tokens: compact_after_tokens(32_000, Some(2000), None),
         }
     }
 
@@ -249,7 +249,7 @@ mod tests {
                 json!({
                     "id":"msg_123","type":"message","role":"assistant","model":"fixture-model",
                     "stop_reason":if complete {"end_turn"} else {"tool_use"},
-                    "content":content,"usage":{"input_tokens":30,"output_tokens":25}
+                    "content":content,"usage":{"input_tokens":15,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":25}
                 })
             }
             "/v1/responses" => {
@@ -263,7 +263,7 @@ mod tests {
                 json!({
                     "id":"resp_1","object":"response","created_at":100,"status":"completed",
                     "model":"fixture-model","output":output,
-                    "usage":{"input_tokens":30,"output_tokens":25,"total_tokens":55}
+                    "usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":10},"output_tokens":25,"total_tokens":55}
                 })
             }
             "/v1/chat/completions" => {
@@ -277,7 +277,7 @@ mod tests {
                     "id":"chatcmpl_1","object":"chat.completion","created":100,"model":"fixture-model",
                     "choices":[{"index":0,"finish_reason":if complete {"stop"} else {"tool_calls"},
                         "message":message}],
-                    "usage":{"prompt_tokens":30,"completion_tokens":25,"total_tokens":55}
+                    "usage":{"prompt_tokens":30,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens":25,"total_tokens":55}
                 })
             }
             _ => panic!("Unexpected model endpoint"),
@@ -298,25 +298,55 @@ mod tests {
             },
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for (family, protocol, path) in [
-            ("anthropic", "anthropic", "/v1/messages"),
-            ("openai", "openai-responses", "/v1/responses"),
-            ("openai-compatible", "openai-chat", "/v1/chat/completions"),
-            ("openrouter", "openai-chat", "/v1/chat/completions"),
+        for (family, protocol, path, model) in [
+            (
+                "anthropic",
+                "anthropic",
+                "/v1/messages",
+                "claude-sonnet-4-6",
+            ),
+            ("openai", "openai-responses", "/v1/responses", "gpt-5.4"),
+            ("openai", "openai-chat", "/v1/chat/completions", "gpt-4.1"),
+            (
+                "openai-compatible",
+                "openai-chat",
+                "/v1/chat/completions",
+                "deepseek-4.1-flash",
+            ),
+            (
+                "openrouter",
+                "openai-chat",
+                "/v1/chat/completions",
+                "anthropic/claude-sonnet-4.6",
+            ),
+            (
+                "openrouter",
+                "openai-responses",
+                "/v1/responses",
+                "openai/gpt-5.4",
+            ),
+            (
+                "openrouter",
+                "openai-chat",
+                "/v1/chat/completions",
+                "deepseek/deepseek-chat",
+            ),
         ] {
-            let route = route(family, protocol, &base);
-            let mut history = vec![
-                json!({"role":"system","content":"Inspect the file."}),
-                json!({"role":"user","content":"Check /note."}),
-            ];
-            let first = turn(&route, &history)
+            let mut route = route(family, protocol, &base);
+            route.model = model.into();
+            let system = Message::system("Inspect the file.");
+            let user = Message::user("Check /note.");
+            let req = CompletionRequest::new(user.clone())
+                .message(system.clone())
+                .tool(exec());
+            let first = turn(&route, cached(&route, req, "call-123"), 0)
                 .await
                 .unwrap_or_else(|e| panic!("{family} first turn {e:?}"));
-            let msg = &first["message"];
+            let msg = visible(&first);
             let call = &msg["tool_calls"][0];
             assert_eq!(call["id"], "call_123");
             assert_eq!(call["function"]["arguments"], r#"{"script":"cat /note"}"#);
-            assert!(!first.to_string().contains("test-server-secret"));
+            assert!(!msg.to_string().contains("test-server-secret"));
             let (uri, headers, body) = rx.try_recv().unwrap();
             assert_eq!(uri.path(), path);
             if family == "anthropic" {
@@ -325,17 +355,61 @@ mod tests {
                 assert_eq!(headers["authorization"], "Bearer test-server-secret")
             }
             assert!(body["tools"].to_string().contains("exec"));
-            history.push(msg.clone());
-            history.push(
-                json!({"role":"tool","tool_call_id":"call_123","content":"article from tool"}),
-            );
-            let second = turn(&route, &history)
+            let first_body = body;
+            let result = first
+                .tool_calls()
+                .next()
+                .unwrap()
+                .result(vec![ToolResultContent::text("article from tool")]);
+            let assistant = Message::Assistant(first.head().with_content(first.choice));
+            let req = CompletionRequest::new(Message::tool_results(vec![result]))
+                .messages([system, user, assistant])
+                .tool(exec());
+            let second = turn(&route, cached(&route, req, "call-123"), 0)
                 .await
                 .unwrap_or_else(|e| panic!("{family} reply {e:?}"));
-            assert_eq!(second["message"]["content"], "ok");
-            assert_eq!(second["usage"]["input_tokens"], 30);
+            assert_eq!(second.text(), "ok");
+            assert_eq!(json!(second.usage)["input_tokens"], 30);
             let (uri, _, body) = rx.try_recv().unwrap();
             assert_eq!(uri.path(), path);
+            assert_eq!(second.usage.cached_input_tokens, Some(10), "{family}");
+            if family == "anthropic" {
+                assert_eq!(second.usage.cache_creation_input_tokens, Some(5));
+            }
+            for field in [
+                "system",
+                "instructions",
+                "tools",
+                "cache_control",
+                "session_id",
+                "prompt_cache_key",
+            ] {
+                assert_eq!(first_body[field], body[field], "{family} {field}");
+            }
+            let messages = if path.ends_with("responses") {
+                "input"
+            } else {
+                "messages"
+            };
+            let prefix = first_body[messages].as_array().unwrap();
+            assert!(
+                body[messages].as_array().unwrap().starts_with(prefix),
+                "{family} {body}"
+            );
+            assert_eq!(
+                body["session_id"].as_str(),
+                (family == "openrouter").then_some("call-123")
+            );
+            assert_eq!(
+                body["prompt_cache_key"].as_str(),
+                (family == "openai").then_some("call-123")
+            );
+            let markers = family == "anthropic" || model.starts_with("anthropic/");
+            assert_eq!(
+                body["cache_control"]["type"].as_str(),
+                markers.then_some("ephemeral"),
+                "{family} {body}"
+            );
             assert!(body.to_string().matches("call_123").count() >= 2, "{body}");
             assert!(body.to_string().contains("cat /note"));
             assert!(!body.to_string().contains("_rig"));
@@ -344,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuse_invalid_history_and_do_not_retry() {
+    async fn refuse_invalid_history_and_classify_rate_limits() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let route = route(
             "openai",
@@ -363,19 +437,16 @@ mod tests {
         });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert!(
-            turn(
-                &route,
-                &[json!({"role":"tool","tool_call_id":"unknown","content":"no"})]
-            )
-            .await
-            .is_err()
+            legacy_history(&[json!({"role":"tool","tool_call_id":"unknown","content":"no"})])
+                .is_err()
         );
         assert!(rx.try_recv().is_err());
-        let e = turn(&route, &[json!({"role":"user","content":"test"})])
+        let e = turn(&route, CompletionRequest::new("test"), 0)
             .await
             .unwrap_err();
-        assert!(!e.2.contains("test-server-secret"));
-        assert_eq!(e.0, 429);
+        assert!(!e.error.2.contains("test-server-secret"));
+        assert_eq!(e.error.0, 429);
+        assert!(e.delay.is_some());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         server.abort();

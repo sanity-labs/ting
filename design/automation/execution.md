@@ -40,7 +40,9 @@ The script's ordinary Python locals survive. An earlier read describes the old w
 | --- | --- |
 | Before the boundary commits | No operation exists. Reattempt only the current step under the caller's retry policy |
 | After commit, before dispatch | Claim the recorded pending operation |
-| Provider might have accepted a request | Resolve by request ID or provider receipt where possible. Otherwise show an uncertain outcome and require an explicit retry decision for irreversible effects |
+| Inference failed transiently | Persist the next attempt time and yield the worker. Recheck authorization and eligibility before every attempt |
+| Inference reply lost during restart | Repeat inference from the checkpoint. A provider may bill twice. Only a saved reply can issue tools |
+| Provider might have accepted an irreversible request | Resolve by request ID or provider receipt where possible. Otherwise show an uncertain outcome and require an explicit retry decision for irreversible effects |
 | After recording a result, before the next commit | Replay local execution from the checkpoint with that same result |
 | A concurrent edit invalidates a resumed step | Discard that step. Retry from its starting checkpoint if allowed. Earlier missions do not run again |
 | Authorization changes or the engine stops | Block further dispatch and commits, record interrupted work and leave earlier effects visible |
@@ -56,7 +58,7 @@ Keep today's automatic conflict retries for local automation work, scoped to eac
 
 [Monty's dump format](https://github.com/sanity-labs/bashkit/blob/047276771fb4fc8af447a0f088dafc9e00c3293d/crates/bashkit-monty/src/dump_format.rs) can store suspended interpreter state. [Bashkit's current adapter](https://github.com/sanity-labs/bashkit/blob/047276771fb4fc8af447a0f088dafc9e00c3293d/crates/bashkit/src/builtins/python.rs#L691) waits inline under the Python deadline. Expose the suspension to Ting. Store versioned checkpoints in protected internal storage and load only server-produced state. Include upgrade compatibility and restore tests in release planning.
 
-Monty's dump alone cannot resume an enclosing Bashkit pipeline. For a first implementation, support handlers and standalone manual Monty calls. Reject async calls inside unsupported command compositions before the first boundary, with a specific error. Keep designing toward resumable enclosing scripts. A local shell command remains atomic. Read-only runs reject real async operations. Dry runs use fixtures or stop at the pending call and describe it.
+Monty's dump alone cannot resume an enclosing Bashkit pipeline. For a first implementation, support handlers and standalone manual Monty calls. Reject async calls inside unsupported command compositions before the first boundary, with a specific error. Keep designing toward resumable enclosing scripts. A local shell command remains atomic. An async shell command such as `decide` requires the entire invocation to be read-only with respect to shared state. Reject staged changes and recognizable literal writes before dispatch. For dynamic commands, cancel Bashkit on the first attempted shared effect. Report the name of the async command and tell the caller to use a separate exec for changes. Release the snapshot during the wait and check for intervening edits before resuming. Keep shared writes disabled for the rest of the invocation. Private scratch space remains available. A read-only custodian invocation records only the observation and checkpoint. Dry runs use fixtures or stop at the pending call and describe it.
 
 For manual execution, we propose returning a stable run reference at the first suspension. A CLI can follow until completion or reconnect later. Use an initial request ID so a lost reply never requires blind resubmission. Disconnecting a viewer does not cancel work.
 

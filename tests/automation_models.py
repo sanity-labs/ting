@@ -53,7 +53,9 @@ def tool_request(index):
 
 
 class AutomationModels:
-    def model_fixture(self, batches=1, width=1, bulk=False, scripts=None):
+    def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
+                      context_length=None, prompt_tokens=None, tool_batches=None,
+                      compact_after_tokens=None, faults=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -67,6 +69,17 @@ class AutomationModels:
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, data))
+                if faults and len(requests) in faults:
+                    code, delay = faults[len(requests)]
+                    if code == 0:
+                        self.close_connection = True
+                        return
+                    self.send_response(code)
+                    if delay:
+                        self.send_header("Retry-After", str(delay))
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"private response"}}')
+                    return
                 if self.path == "/systemone" and "q1" in data["questions"]:
                     instruction = data["questions"]["q1"]["instructions"]
                     if instruction == "wait":
@@ -96,9 +109,7 @@ class AutomationModels:
                     }
                 else:
                     nonlocal batch
-                    compact = "Checkpoint this unfinished mission" in str(
-                        data["messages"][-1]
-                    )
+                    compact = not data.get("tools")
                     n = batch
                     if not compact:
                         batch += 1
@@ -112,6 +123,8 @@ class AutomationModels:
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
+                        if tool_batches:
+                            calls = tool_batches[n]
                         if scripts:
                             calls[0]["function"]["arguments"] = json.dumps(
                                 {"script": scripts[n]}
@@ -142,6 +155,10 @@ class AutomationModels:
                             "content": None,
                             "tool_calls": calls,
                         }
+                    # The scale fixture grows the transcript over 400 turns.
+                    tokens = len(json.dumps(data["messages"])) // 4 if bulk else 30
+                    if prompt_tokens is not None:
+                        tokens = prompt_tokens[n]
                     response = {
                         "id": f"reply-{n}",
                         "object": "chat.completion",
@@ -151,9 +168,13 @@ class AutomationModels:
                             {"index": 0, "finish_reason": reason, "message": msg}
                         ],
                         "usage": {
-                            "prompt_tokens": 30,
+                            "prompt_tokens": tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": 0 if compact or n == 0 else 10,
+                                "cache_write_tokens": 0 if compact else 5,
+                            },
                             "completion_tokens": 25,
-                            "total_tokens": 55,
+                            "total_tokens": tokens + 25,
                         },
                     }
                 self.send_response(200)
@@ -180,6 +201,8 @@ capabilities=["binary","box","image"]
 [providers.fixture.models.writer]
 protocol="openai-chat"
 capabilities=["tools"]
+{f"context_length={context_length}" if context_length is not None else ""}
+{f"compact_after_tokens={compact_after_tokens}" if compact_after_tokens is not None else ""}
 """)
         self.env["TING_MODELS_FILE"] = str(path)
         self.restart_automation()
@@ -349,6 +372,30 @@ END""")
         self.assertNotIn("private detail", str(failure))
         self.assertEqual(len(requests), 3)
 
+    def test_decide_requires_read_only_execution(self):
+        requests, _, _ = self.model_fixture()
+        self.shell("echo current >/doc")
+        score = "decide -s test /doc"
+        for effect in ["echo forbidden > /doc", "ting send --to /doc --tldr forbidden"]:
+            failure = self.shell(f"{effect}; {score}", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+            self.assertIn("separate exec", failure["message"])
+        self.assertEqual(len(requests), 0)
+        for effect in ["echo forbidden > /doc", "ting send --to /doc --tldr forbidden"]:
+            failure = self.shell(f"{score}; {effect}; true", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+            self.assertIn("separate exec", failure["message"])
+        self.assertEqual(requests, [])
+        # A destination computed at runtime is caught on the first write.
+        failure = self.shell(f'out=/doc; {score}; echo bad >"$out" || true; echo masked', code=422)
+        self.assertIn("decide is asynchronous", failure["message"])
+        self.assertIn("separate exec", failure["message"])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(self.shell("cat /doc")["stdout"], "current\n")
+        result = self.shell("echo current >/tmp/x; decide -s test /tmp/x")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(self.shell("echo allowed >/doc")["exit_code"], 0)
+
     def test_decide_concurrent_edit(self):
         requests, ready, resume = self.model_fixture()
         self.shell("echo old >/article")
@@ -387,6 +434,34 @@ def review(event):
         self.assertIn("0.800   Relevance: test", str(requests[-1][1]["messages"][-1]))
         self.assertEqual(requests[1][1]["state"], "current\n")
 
+    def test_decide_custodian_retries_only_the_score(self):
+        requests, _, resume = self.model_fixture(
+            scripts=["echo current | decide -q test"], faults={3: (503, 0)})
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(requests[2], requests[3])
+        self.assertIn("0.800", str(requests[-1][1]["messages"][-1]))
+        self.assertEqual(run["operations"]["items"][-1]["detail"]["tools"], 1)
+
+    def test_decide_custodian_interrupted_pipeline(self):
+        requests, ready, resume = self.model_fixture(scripts=["echo current | decide -s wait"])
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        self.assertTrue(ready.wait(timeout=8))
+        self.restart_automation(crash=True)
+        resume.set()
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(len(requests), 4)
+        self.assertIn("Decision interrupted", str(requests[-1][1]["messages"][-1]))
+        tools = [i for i in run["operations"]["items"] if i["kind"] == "tool"]
+        self.assertEqual(len(tools), 1)
+        self.assertTrue(tools[0]["detail"]["output"]["is_error"])
+
     def test_decide_custodian_separates_writes(self):
         scripts = [
             "echo secret >/unpublished; decide -s test /unpublished",
@@ -400,8 +475,11 @@ def review(event):
         self.assertEqual(self.terminal()["status"], "succeeded")
         self.assertEqual(
             [data["state"] for path, data in requests if path == "/systemone"],
-            [{"notice": "Preserve historic uses"}, "current\n"],
+            [{"notice": "Preserve historic uses"}],
         )
+        for _, turn in requests[2:4]:
+            self.assertIn("decide is asynchronous", turn["messages"][-1]["content"])
+            self.assertIn("separate exec", turn["messages"][-1]["content"])
         self.assertNotEqual(self.shell("cat /unpublished")["exit_code"], 0)
         self.assertNotEqual(self.shell("cat /forbidden")["exit_code"], 0)
         self.assertEqual(self.shell("cat /done")["stdout"], "done\n")
@@ -446,6 +524,8 @@ def review(event):
             (report["turns"], report["tools"], report["usage"]["input_tokens"]),
             (2, 1, 60),
         )
+        self.assertEqual(report["usage"]["cached_input_tokens"], 10)
+        self.assertEqual(report["usage"]["cache_creation_input_tokens"], 10)
         older = self.automation(
             "show", name=run["id"], before=run["operations"]["items"][2]["seq"]
         )
@@ -456,6 +536,53 @@ def review(event):
         self.shell(f"echo changed >{DIR}/prompts/editor.md")
         self.assertFalse(self.automation("show", name="edit")["enabled"])
 
+    def test_mission_tool_feedback(self):
+        def call(i, raw):
+            item = tool_request(i)
+            item["function"]["arguments"] = raw
+            return item
+
+        unknown = tool_request(1)
+        unknown["function"]["name"] = "external"
+        batches = [
+            [tool_request(0)],
+            [unknown],
+            [
+                call(2, '{"script":42}'),
+                call(3, '{"script":"echo broken >> /article",'),
+                call(4, '{"script":"echo extra >> /article","extra":true}'),
+                call(5, '{"script":"   "}'),
+                call(6, '{"script":"echo rollback >> /article; false"}'),
+                tool_request(7),
+            ],
+            [tool_request(8)],
+        ]
+        requests, _, resume = self.model_fixture(
+            batches=len(batches), tool_batches=batches
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run["details"])[:500])
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        self.assertEqual(len(requests), 6)
+        # Same mission and full history, one correlated result for each call.
+        results = [m for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results],
+                         [f"tool-{n}" for n in range(9)])
+        for n, expected in enumerate(
+            ["external", "script", "JSON object", "extra", "nonblank", "exit_code"], 1
+        ):
+            self.assertIn(expected, results[n]["content"])
+        items = run["operations"]["items"]
+        receipts = [i["detail"] for i in items if i["kind"] == "tool"]
+        self.assertEqual([r["output"]["is_error"] for r in receipts],
+                         [False] + [True] * 6 + [False, False])
+        self.assertTrue(all(not r["committed"] for r in receipts[1:7]))
+        self.assertEqual(items[-1]["detail"]["tools"], 9)
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\nedit-7\nedit-8\n")
+
     def test_mission_interrupted_inference(self):
         requests, ready, resume = self.model_fixture()
         self.call("automation", "enable", "edit", actor="a")
@@ -464,11 +591,105 @@ def review(event):
         self.restart_automation(crash=True)
         resume.set()
         run = self.terminal()
-        self.assertEqual(run["status"], "failed", run)
-        self.assertIn("unknown", run["details"]["error"])
-        self.assertEqual(len(requests), 3)
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[-1], requests[-2])
+        self.assertEqual([i["kind"] for i in run["operations"]["items"]][-3:],
+                         ["tool", "recovery", "result"])
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
-        self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
+        self.assertEqual(self.shell("cat /report")["stdout"], "Completed article")
+
+    def test_mission_transient_inference(self):
+        # Decision, tool turn, summary and final turn each fail once.
+        requests, _, resume = self.model_fixture(
+            context_length=1_048_576, prompt_tokens=[410_000, 100],
+            scripts=["echo edit-0 >> /article; cat /evidence"],
+            faults={1: (503, 0), 3: (0, 0), 5: (429, 1), 7: (502, 0)})
+        self.shell("echo " + "data" * 500 + " >/evidence")
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 8)
+        self.assertEqual(requests[::2], requests[1::2])
+        items = run["operations"]["items"]
+        retries = [i for i in items if i["kind"] == "retry"]
+        self.assertEqual([i["detail"]["operation"] for i in retries],
+                         ["decision", "model", "compaction", "model"])
+        self.assertTrue(all(i["detail"]["retry"] == 1 for i in retries))
+        self.assertGreaterEqual(retries[2]["detail"]["retry_at"] - retries[2]["at"], 950)
+        self.assertNotIn("private response", str(run))
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
+
+    def test_mission_outage_survives_restart(self):
+        requests, _, resume = self.model_fixture(
+            faults={n: (503, 0) for n in range(3, 7)})
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            waiting = self.automation("status")["inference_retries"]
+            if len(requests) == 6 and waiting["waiting"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(len(requests), 6)
+        self.assertEqual(waiting["waiting"], 1)
+        self.restart_automation(crash=True)
+        self.assertEqual(self.automation("status")["inference_retries"], waiting)
+        self.assertEqual(len(requests), 6)
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertGreaterEqual(run["ended"], waiting["next_ms"])
+        self.assertEqual(requests[2:], [requests[2]] * 5)
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 0)
+
+    def test_mission_disable_during_backoff(self):
+        requests, _, _ = self.model_fixture(faults={1: (429, 60)})
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.automation("status")["inference_retries"]["waiting"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 1)
+        self.automation("disable", name="edit")
+        self.assertEqual(self.terminal(timeout=3)["status"], "interrupted")
+        self.restart_automation()
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 0)
+        self.assertEqual(len(requests), 1)
+
+    def test_mission_permanent_inference_error(self):
+        requests, _, _ = self.model_fixture(faults={2: (401, 0)})
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("401", run["details"]["error"])
+        self.assertNotIn("private response", str(run))
+
+    def test_mission_stderr_survives_large_stdout(self):
+        requests, _, resume = self.model_fixture(
+            batches=2, scripts=[
+                "cat /evidence; echo diagnose >&2; echo bad >>/article; false",
+                "echo corrected >>/article"])
+        self.shell("echo " + "data" * 10000 + " >/evidence")
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        observation = json.loads(requests[2][1]["messages"][-1]["content"])
+        self.assertEqual(observation["exit_code"], 1)
+        self.assertTrue(observation["rolled_back"])
+        self.assertIn("diagnose", observation["stderr"])
+        self.assertIn("truncated", observation["stdout"])
+        self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
 
     def test_mission_stop_prevents_replay(self):
         requests, ready, resume = self.model_fixture()
@@ -486,6 +707,99 @@ def review(event):
         self.assertEqual(replay["submitted"], 0)
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
         self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
+
+    def test_mission_oversized_summary_keeps_history(self):
+        requests, _, resume = self.model_fixture(
+            context_length=1_048_576, prompt_tokens=[410_000, 100])
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[-1][1]["messages"][-1]["tool_call_id"], "tool-0")
+        self.assertEqual(run["operations"]["items"][-2]["kind"], "compaction_skipped")
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
+
+    def test_mission_default_compaction(self):
+        # Cumulative input exceeds 400k on turn two. Only the current
+        # context crosses the threshold on turn three.
+        requests, _, resume = self.model_fixture(
+            batches=3, context_length=1_048_576,
+            prompt_tokens=[250_000, 300_000, 410_000, 411_000]
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        calls = [data for path, data in requests if path == "/chat/completions"]
+        self.assertEqual([bool(data.get("tools")) for data in calls],
+                         [True, True, True, False, True])
+        self.assertIn("Finished batch 3", str(calls[-1]["messages"]))
+
+    def test_mission_full_context(self):
+        # 950,000 input tokens still fit. A second turn crosses
+        # the threshold. The summary request itself must not trigger another.
+        requests, _, resume = self.model_fixture(
+            batches=2, context_length=1_048_576, compact_after_tokens=1_000_000,
+            prompt_tokens=[950_000, 1_010_000, 1_011_000]
+        )
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(
+            [op["kind"] for op in run["operations"]["items"]],
+            ["request", "result", "request", "model", "tool", "model", "tool",
+             "compaction", "result"],
+        )
+        summary = requests[-2][1]
+        self.assertIn("<conversation>", str(summary["messages"]))
+        self.assertNotIn("tools", summary)
+        self.assertIn("Finished batch 2", str(requests[-1][1]["messages"]))
+        # Rig combines adjacent user messages on the Chat wire.
+        before = requests[1][1]["messages"]
+        after = requests[-1][1]["messages"]
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(before[1]["content"], after[1]["content"][0]["text"])
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\nedit-1\n")
+
+    def test_mission_rolling_summary(self):
+        # Six large tool results grow the history despite under-reported usage.
+        # A paired recent suffix has to survive both summary calls.
+        requests, _, resume = self.model_fixture(
+            batches=6, context_length=32_000, scripts=["cat /evidence"] * 6
+        )
+        resume.set()
+        self.shell("echo " + "a" * 26000 + " > /evidence")
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal(timeout=30)
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        calls = [data for path, data in requests if path == "/chat/completions"]
+        summaries = [n for n, data in enumerate(calls) if not data.get("tools")]
+        self.assertEqual(len(summaries), 2)
+        first, second = summaries
+        previous = "Finished batch " + str(first)
+        self.assertIn("<previous-summary>", str(calls[second]["messages"]))
+        self.assertIn(previous, str(calls[second]["messages"]))
+        for n in summaries:
+            next_turn = calls[n + 1]["messages"]
+            self.assertEqual(next_turn[0], calls[0]["messages"][0])
+            self.assertEqual(next_turn[-1]["role"], "tool")
+            self.assertEqual(next_turn[-2]["tool_calls"][0]["id"],
+                             next_turn[-1]["tool_call_id"])
+            self.assertIn("a" * 26000, next_turn[-1]["content"])
+            self.assertNotIn("a" * 26000, str(calls[n]["messages"]))
+            self.assertNotIn("tool-0", str(next_turn))
+        prefix = calls[first + 1]["messages"]
+        self.assertEqual(calls[first + 2]["messages"][:len(prefix)], prefix)
+        report = run["operations"]["items"][-1]["detail"]
+        self.assertEqual(report["tools"], 6)
+        self.assertEqual(report["usage"]["cached_input_tokens"], 60)
+        self.assertEqual(report["usage"]["cache_creation_input_tokens"], 35)
 
     def test_mission_concurrent_correction(self):
         requests, ready, resume = self.model_fixture(batches=2)
@@ -567,6 +881,27 @@ def review(event):
         )
         self.assertFalse(self.automation("show", name="edit")["enabled"])
         self.assertEqual(requests, [])
+
+    def test_mission_trusted_host_settings(self):
+        requests, _, resume = self.model_fixture(context_length=1_048_576)
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        review = self.automation("show", name="edit")["review_id"]
+        path = Path(self.tmp) / "providers.toml"
+        path.write_text(path.read_text() + "\ncompact_after_tokens=850000\n")
+        self.restart_automation()
+        changed = self.automation("show", name="edit")
+        self.assertEqual(changed["review_id"], review)
+        self.assertTrue(changed["enabled"])
+        self.shell("echo notice >/notice")
+        self.assertEqual(self.terminal()["status"], "succeeded")
+        self.assertEqual(len(requests), 3)
+        path.write_text(path.read_text().replace("anonymous=true", "anonymous=true\ntings=[]"))
+        self.restart_automation()
+        self.assertTrue(self.automation("show", name="edit")["enabled"])
+        self.shell("echo second >/notice")
+        self.assertEqual(self.terminal()["status"], "failed")
+        self.assertEqual(len(requests), 3)
 
     def test_mission_denied_write(self):
         requests, _, _ = self.model_fixture()
@@ -677,6 +1012,7 @@ def test(event):
                 DROP TABLE occurrences;
                 DROP TABLE schedules;
                 DROP TABLE sent_once;
+                DROP TABLE inference_retries;
                 DROP TABLE continuations;
                 DROP TABLE operation_history;
                 DROP INDEX active_operations;

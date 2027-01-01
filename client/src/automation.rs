@@ -184,6 +184,16 @@ fn state(v: &Value) {
     {
         println!("Pending {n}  oldest {}", v["backlog"]["oldest_ms"]);
     }
+    if let Some(time) = v["inference_retries"]["next_ms"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        println!(
+            "Waiting for inference retry {}  next {}",
+            v["inference_retries"]["waiting"],
+            time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        );
+    }
     if let Some(time) = v["next_schedule_ms"]
         .as_i64()
         .and_then(chrono::DateTime::from_timestamp_millis)

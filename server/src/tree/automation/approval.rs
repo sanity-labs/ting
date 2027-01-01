@@ -83,7 +83,7 @@ pub(super) fn review_id(db: &Connection, name: &str, deps: &Value) -> Result<Str
     )))
 }
 
-pub(super) fn collect(app: &App, db: &Connection, ting: &str, name: &str) -> Result {
+pub(super) fn collect(db: &Connection, name: &str) -> Result {
     let path_str = child(DIR, &format!("{name}.py"));
     let n = Tree::lookup(db, &path_str)?.ok_or_else(missing)?;
     let file = Tree::file_at(db, &n)?;
@@ -104,24 +104,31 @@ pub(super) fn collect(app: &App, db: &Connection, ting: &str, name: &str) -> Res
             "Too many automation dependencies (maximum 64 roles and 64 prompts)",
         ));
     }
-    let mut approval = json!({"prompts":{},"roles":{}});
-    for role in &deps.roles {
-        approval["roles"][role] = json!(models::fingerprint(app, db, ting, role)?);
-    }
+    let mut approval = json!({"prompts":{},"roles":models::destinations(db,deps.roles.iter())?});
     for raw in deps.prompts {
         let p = path(&raw)?;
         approval["prompts"][&p] = prompt(db, &p)?;
     }
     Ok(approval)
 }
-pub(super) fn check(app: &App, db: &Connection, ting: &str, approval: &Value) -> Result<()> {
+fn check(db: &Connection, approval: &mut Value, startup: bool) -> Result<bool> {
+    let mut upgraded = false;
     if let Some(roles) = approval["roles"].as_object() {
-        for (role, digest) in roles {
-            if models::fingerprint(app, db, ting, role)?.as_str()
-                != digest.as_str().unwrap_or_default()
-            {
-                return Err(conflict("Approved model route changed"));
-            }
+        let current = models::destinations(db, roles.keys())?;
+        // Older releases hashed each role together with host settings. They
+        // invalidated role edits in the same commit, so an enabled definition
+        // still binds these exact in-ting roles. Never upgrade on an edit.
+        if startup
+            && !roles.is_empty()
+            && roles.values().all(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        {
+            approval["roles"] = current;
+            upgraded = true;
+        } else if current != approval["roles"] {
+            return Err(conflict("Approved model role changed"));
         }
     }
     if let Some(prompts) = approval["prompts"].as_object() {
@@ -131,21 +138,19 @@ pub(super) fn check(app: &App, db: &Connection, ting: &str, approval: &Value) ->
             }
         }
     }
-    Ok(())
+    Ok(upgraded)
 }
 
 // Only inspect definitions with an approval, and only for edits which can
 // affect them. Changes unrelated to model use leave them untouched.
 pub(in crate::tree) fn invalidate(
-    app: &App,
     db: &Connection,
-    ting: &str,
     changed: Option<&Map<String, Option<Node>>>,
 ) -> Result<()> {
     let defs = db.prepare_cached("SELECT name,json_extract(grants,'$.approval') FROM definitions WHERE enabled AND end_seq IS NULL AND json_extract(grants,'$.approval') IS NOT NULL")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, raw) in defs {
-        let binding: Value = serde_json::from_str(&raw).map_err(|_| unavailable())?;
+        let mut binding: Value = serde_json::from_str(&raw).map_err(|_| unavailable())?;
         if changed.is_some_and(|c| {
             !c.contains_key("/.config/models.toml")
                 && !binding["prompts"]
@@ -154,15 +159,20 @@ pub(in crate::tree) fn invalidate(
         }) {
             continue;
         }
-        if check(app, db, ting, &binding).is_err() {
-            control::switch(
+        match check(db, &mut binding, changed.is_none()) {
+            Ok(false) => (),
+            Ok(true) => {
+                db.execute("UPDATE definitions SET grants=json_set(grants,'$.approval',json(?)) WHERE name=? AND enabled AND end_seq IS NULL", params![binding.to_string(),name])?;
+            }
+            Err(_) => control::switch(
                 db,
                 "system",
                 &name,
                 None,
                 Some("Prompt or model role changed. Review and re-enable.".into()),
                 None,
-            )?;
+            )
+            .map(|_| ())?,
         }
     }
     Ok(())
