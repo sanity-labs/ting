@@ -193,8 +193,8 @@ impl Tree {
                         return Err(conflict(&format!("Finish {wf} before removing {p}")));
                     }
                     tx.execute(
-                        "INSERT INTO deleted VALUES(?,?,?,?,?)",
-                        params![n.id, seq, at, p, n.meta.to_string()],
+                        "INSERT INTO deleted VALUES(?,?,?,?,?,?)",
+                        params![n.id, seq, at, p, n.meta.to_string(), n.created],
                     )?;
                     expire(tx, &n.id, expiry)?;
                     change(tx, a, at, &n, p, "resource.deleted", None)?;
@@ -238,7 +238,7 @@ impl Tree {
                 }
             }
             tx.execute(
-                "INSERT INTO resources VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO resources VALUES(?,?,?,?,?,?,?,?,?)",
                 params![
                     n.id,
                     p,
@@ -247,7 +247,12 @@ impl Tree {
                     at,
                     a,
                     n.meta.to_string(),
-                    revision
+                    revision,
+                    if before.is_none() && !restored {
+                        at
+                    } else {
+                        n.created
+                    }
                 ],
             )?;
             tx.execute(
@@ -564,6 +569,9 @@ impl Tree {
                 out["version"] = json!(seq);
                 if out.get("revision").is_some() {
                     out["revision"] = json!(seq);
+                    if out.get("updated_ms").is_some() {
+                        out["updated_ms"] = json!(at);
+                    }
                 }
                 if let Some(files) = out.get_mut("files").and_then(Value::as_array_mut) {
                     for file in files {

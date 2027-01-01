@@ -263,15 +263,21 @@ END""")
         import re
 
         self.model_fixture()
+        self.shell("echo start >/marker")
         self.shell("mkdir /docs /guides; echo 'Acorn login sign in' >/docs/login.md; echo current >/notice")
         guide = self.shell("ting skill search")["stdout"]
         blocks = re.findall(r"```sh\n(.*?)```", guide, re.S)
-        self.assertEqual(len(blocks), 4)
+        self.assertEqual(len(blocks), 6)
         for block in blocks[:-1]:
             for script in block.replace("\\\n", "").splitlines():
                 result = self.shell(script)
                 self.assertEqual(result["exit_code"], 0, (script, result))
-                self.assertIn("0.200" if script.startswith("cat") else "/docs/login.md", result["stdout"])
+                expected = "login.md" if script.startswith("ls ") else "/docs/login.md"
+                self.assertIn("0.200" if script.startswith("cat") else expected, result["stdout"])
+                if script.startswith("ting meta"):
+                    dates = json.loads(result["stdout"])
+                    self.assertGreater(dates["created_ms"], 0)
+                    self.assertEqual(dates["created_ms"], dates["updated_ms"])
         self.assertEqual(
             self.text("exec", 'ting search -l Acorn /docs | decide -p -q "How do I sign in?" --tsv | head -n 3', actor="a").stdout,
             "0.2\t/docs/login.md\n",
@@ -1010,6 +1016,8 @@ def test(event):
                 DROP TABLE continuations;
                 DROP TABLE operation_history;
                 DROP INDEX active_operations;
+                ALTER TABLE resources DROP COLUMN created;
+                ALTER TABLE deleted DROP COLUMN created;
                 PRAGMA user_version=13;
             """)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:

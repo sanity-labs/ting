@@ -39,6 +39,8 @@ Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exe
 
 Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
+Find newly created files with `ting search -l --sort created /docs` or recent edits with `ting search -l --updated-since 24h /docs`. Run `ting meta /docs/guide.md` to see both dates.
+
 Use [`decide`](design/file-scoring.md) inside the virtual shell to rank evidence with `-q` and estimate statements with repeated `-s`. For example, `ting exec 'ting search -l review /design | decide --paths -q "What is blocking release?"'` sends the matching file bodies and question to the configured binary model role. Run `ting skill search` for examples and `ting exec 'decide --help'` for all options.
 
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
@@ -569,7 +571,7 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon upgrades registry schemas 10–13 to 14 and per-ting schemas 11–14 to 15. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schemas 10–13 to 14 and per-ting schemas 11–15 to 16. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

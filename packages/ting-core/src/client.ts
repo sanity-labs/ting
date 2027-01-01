@@ -1072,6 +1072,9 @@ export function createClient(options: CreateClientOptions): TingClient {
             assigned_to: params.assigned_to,
             subscribed_by: params.subscribed_by,
             state: params.state,
+            sort: params.sort,
+            reverse: params.reverse,
+            created_since: params.created_since,
             updated_since: params.updated_since,
             all: params.all,
           });

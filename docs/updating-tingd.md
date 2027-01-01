@@ -33,7 +33,10 @@ A complete backup must include the entire `--data-dir` tree, not just
 - `registry.sqlite` (and any `registry.sqlite-wal` / `registry.sqlite-shm` side
   files) — current schema **14** (upgrades schemas 10–13 on startup). Protect the private automation keys in this file.
 - `tings/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema
-  **15** (upgrades schemas 11–14 on startup/open).
+  **16** (upgrades schemas 11–15 on startup/open). The upgrade recovers creation
+  times from the first commit for each live or deleted resource. For the root
+  folder it uses the earliest recorded change or the stored update time if
+  there is no change history.
 - `tings/<id>/blobs/` — per-ting immutable content-addressed blobs for binary
   and large files.
 - `actors/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema

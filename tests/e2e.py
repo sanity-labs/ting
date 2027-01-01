@@ -1606,6 +1606,103 @@ echo after >>/docs/a.md
         self.assertEqual(run("exec", "cat /saved")["stdout"], "draft text\n")
         self.assertEqual(run("exec", "cat /design/a.md")["stdout"], "other\n")
 
+    def test_resource_dates(self):
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        def shell(script):
+            result = run("exec", script)
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            return result["stdout"].splitlines()
+
+        run("join", self.ting_id)
+        shell("mkdir /docs && echo hello >/docs/a")
+        first = run("meta", "/docs/a")
+        born = first["created_ms"]
+        self.assertEqual(first["updated_ms"], born)
+        self.assertEqual(run("meta", "/docs")["created_ms"], born)
+        shell("cp /docs/a /docs/b")
+        second = run("meta", "/docs/b")
+        self.assertGreater(second["created_ms"], born)
+        self.assertEqual(second["updated_ms"], second["created_ms"])
+        shell("echo hello again >/docs/a")
+        edited = run("meta", "/docs/a")
+        self.assertEqual(edited["created_ms"], born)
+        self.assertGreater(edited["updated_ms"], second["updated_ms"])
+        shell("echo hello again >/docs/a")
+        self.assertEqual(run("meta", "/docs/a")["updated_ms"], edited["updated_ms"])
+
+        by_update = ["/docs/a", "/docs/b"]
+        by_birth = by_update[::-1]
+        for args, expected in [
+            ([], by_update),
+            (["--sort", "created"], by_birth),
+            (["--sort", "created", "--reverse"], by_update),
+            (["hello", "--sort", "updated"], by_update),
+            (["hello", "--sort", "created", "--created-since", "7d"], by_birth),
+        ]:
+            hits = run("search", *args, "--kind", "file", "/docs")["items"]
+            self.assertEqual([hit["path"] for hit in hits], expected)
+            hit = next(h for h in hits if h["id"] == first["id"])
+            self.assertEqual(hit["created_ms"], born)
+            self.assertEqual(hit["updated_ms"], edited["updated_ms"])
+        run("search", "--created-since", "bad", error="422")
+        self.assertEqual(shell("ting search -l --sort created /docs"), by_birth)
+        self.assertEqual(shell("rg --files --sortr created /docs"), by_birth)
+        self.assertEqual(shell("rg --files --sort created /docs"), by_update)
+        self.assertEqual(shell("rg --files --sortr modified /docs"), by_update)
+        self.assertEqual([s.split()[-1] for s in shell("ls -lt /docs")], ["a", "b"])
+        self.assertEqual([s.split()[-1] for s in shell("ls -ltr /docs")], ["b", "a"])
+        self.assertEqual(sorted(shell("find /docs -type f -mtime -7")), by_update)
+        self.assertEqual(shell("find /docs -type f -newerBm /docs/b"), [])
+        self.assertEqual(shell("find /docs -type f -newer /docs/b"), ["/docs/a"])
+
+        changed = run("meta", "/docs/a", "--set", "title=Guide")
+        self.assertEqual(changed["created_ms"], born)
+        self.assertGreater(changed["updated_ms"], edited["updated_ms"])
+        self.assertEqual(changed["updated_ms"], run("meta", "/docs/a")["updated_ms"])
+        shell("mv /docs /guides")
+        moved = run("meta", "/guides/a")
+        self.assertEqual(moved["created_ms"], born)
+        self.assertGreater(moved["updated_ms"], changed["updated_ms"])
+        self.assertEqual(run("meta", "/guides")["created_ms"], born)
+        shell("cp /guides/a /guides/b")
+        self.assertEqual(run("meta", "/guides/b")["created_ms"], second["created_ms"])
+        shell("rm /guides/a")
+        restored = run("restore", first["id"], "--revision", str(first["revision"]))
+        self.assertEqual(restored["created_ms"], born)
+        self.assertGreater(restored["updated_ms"], moved["updated_ms"])
+        self.assertEqual(run("meta", "/guides/a")["created_ms"], born)
+
+    def test_resource_date_upgrade(self):
+        def run(*args):
+            return self.call(*args, actor="a")
+
+        run("join", self.ting_id)
+        run("exec", "mkdir /d && echo old >/d/a && echo saved >/d/b")
+        original = run("meta", "/d/b")
+        run("exec", "mv /d /moved && echo updated >/moved/a && rm /moved/b")
+        latest = run("meta", "/moved/a")
+        stop(self.server)
+        # Recreate schema 15 with an old first commit and a recent mutation.
+        with sqlite3.connect(Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")) as db:
+            db.executescript("""
+                ALTER TABLE resources DROP COLUMN created;
+                ALTER TABLE deleted DROP COLUMN created;
+                UPDATE commits SET created=1000 WHERE seq=(SELECT min(commit_seq) FROM changes);
+                PRAGMA user_version=15;
+            """)
+        self.start_server()
+        self.assertEqual(run("meta", "/moved")["created_ms"], 1000)
+        upgraded = run("meta", "/moved/a")
+        self.assertEqual(upgraded["created_ms"], 1000)
+        self.assertEqual(upgraded["updated_ms"], latest["updated_ms"])
+        self.assertEqual(run("search", "--created-since", "7d", "/moved")["items"], [])
+        self.assertEqual(len(run("search", "--updated-since", "7d", "/moved")["items"]), 2)
+        restored = run("restore", original["id"], "--revision", str(original["revision"]),
+                       "--dest", "/moved/b")
+        self.assertEqual(restored["created_ms"], 1000)
+
     def test_history_checkpoint(self):
         def run(*args, **kw):
             return self.call(*args, actor="curator", **kw)

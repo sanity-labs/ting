@@ -115,6 +115,10 @@ ting send --to iam-def23 --tldr "Can you review the rotation procedure?"
 
 The profile and the address refer to the same actor. A message addressed only to that actor is visible in the [ting ledger](live.md). A subscription to `/**` delivers only posts with resource targets.
 
+## Resource dates
+
+Creation time is the first commit time for a resource ID. Update time tracks the last committed change to its content, metadata or path. A restore keeps the original creation time and counts as an update. The shell exposes these as birth and modification time. Within a script, staged changes use the snapshot time until the writer assigns the final commit time. No-op writes leave the stored dates unchanged.
+
 ## Indexed search
 
 Use `ting search -l` for one file path per line. Pipe it or `rg -l` to [`decide --paths`](file-scoring.md) in the virtual shell to score statements or rank evidence for a question.
@@ -130,11 +134,11 @@ ting search --assigned-to me --state pending '/projects/**/*.task'
 
 In `ting search [TEXT] [SCOPE]`, a path, path pattern or recognized ID selects scope, including a [ting-qualified reference](#one-reference-grammar). Use `--text` for a query that looks like a reference or `--scope` to make the scope explicit. A file selects itself. A folder selects its subtree. Default to the ting root. Quote patterns so the shell passes them intact. A single `*` matches within one path component. A `**` component matches zero or more levels. Search and [subscriptions](#subscriptions-and-replay) share these pattern rules. Unix commands keep their own glob and traversal semantics.
 
-Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state` or `--updated-since`. Evaluate assignment and state filters against the active workflow. Evaluate relationship filters against Ting records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other tings. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
+Filter by `--ext`, `--kind`, `--owner`, `--assigned-to`, `--subscribed-by`, `--state`, `--created-since` or `--updated-since`. Evaluate assignment and state filters against the active workflow. Evaluate relationship filters against Ting records independently of any matching words in the file. Resolve `me` to the caller. Combine fields with AND and repeated choices within one field with OR. Missing fields fail their predicates. Include hidden entries with `-a` or by naming them explicitly. Apply visibility before deriving counts, matches and excerpts. Never follow links into other tings. Inside a script, include [staged changes](execution.md#from-snapshot-to-commit).
 
 Maintain a SQLite FTS5 index per ting over names, titles, descriptions and current inline text. Exclude previous versions, messages, attached discussions and feed copies. Require all query terms in any order. Double quotes group an exact phrase. Parse the expression, report malformed input and bind values in the database query.
 
-Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
+Rank with weighted BM25, favoring names and titles over descriptions and body text. For filter-only queries, show most recently changed first. Either kind of query can request `--sort created` or `--sort updated` for newest first. Reverse the full order with `--reverse`. Break ties by path and stable ID. Return one row per resource with its path and a short matching excerpt when available. Include the canonical global reference, ID, path, kind, revision, `created_ms`, `updated_ms` and any excerpt in JSON. Use [pipelines and local redirection](execution.md#output-and-redirection) to work with large results.
 
 ## One message, many destinations, one ting
 
@@ -256,7 +260,7 @@ File history lists revision, author and commit message. JSON also includes time 
 
 An **archive** keeps the resource and its current content under the existing archival rules. **Deletion** removes the live path and the current search entry, starts the final content revision's retention clock, and records a **headstone** under the original ID. Archiving a directory freezes writes and posts throughout its subtree. Catalog archives are separate operations.
 
-A headstone is a small, permanent record of the ting, resource ID, last revision and deletion time. It reserves the ID while releasing the path. It contains no text or searchable excerpt. A caller authorized to inspect the deleted resource can distinguish a deleted target from an expired version. Other callers get the usual missing-or-inaccessible result. Ordinary listings and searches omit headstones.
+A headstone is a small, permanent record of the ting, resource ID, last revision, creation time and deletion time. It reserves the ID while releasing the path. It contains no text or searchable excerpt. A caller authorized to inspect the deleted resource can distinguish a deleted target from an expired version. Other callers get the usual missing-or-inaccessible result. Ordinary listings and searches omit headstones.
 
 Suppose revision 14 is replaced on day 0 and revision 15 is deleted on day 10. With a 30-day window, revision 14 expires on day 30 and revision 15 on day 40. Deletion never extends an older revision's deadline.
 
