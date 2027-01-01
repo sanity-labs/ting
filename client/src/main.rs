@@ -1,4 +1,5 @@
 mod automation;
+mod channel;
 mod cli;
 mod copy;
 mod delivery;
@@ -456,7 +457,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     };
     match cmd_ref {
         Cmd::Skill { topic } => return Ok(Audience::Client.show(*topic, cli.json)?),
-        Cmd::Mcp { queries: false } => return Ok(ting_skills::serve(Audience::Client)?),
+        Cmd::Mcp { queries } => return channel::serve(&cli, *queries),
         Cmd::SelfUpdate { check } => return self_update::run(*check),
         _ => {}
     }
@@ -590,17 +591,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
         }
         Cmd::Skill { .. } => unreachable!(),
-        Cmd::Mcp { queries: true } => {
-            return Ok(ting_skills::serve_queries(
-                Audience::Client,
-                Some(&|q| {
-                    client
-                        .call("POST", "query", q)
-                        .map_err(|e| format!("{e:#}"))
-                }),
-            )?);
-        }
-        Cmd::Mcp { queries: false } | Cmd::SelfUpdate { .. } => unreachable!(),
+        Cmd::Mcp { .. } | Cmd::SelfUpdate { .. } => unreachable!(),
         Cmd::Query { query } => {
             let body = if query == "-" {
                 serde_json::from_reader(io::stdin().lock())?
