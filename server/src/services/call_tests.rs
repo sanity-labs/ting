@@ -277,9 +277,89 @@ async fn invoke_and_lookup_happy_paths_errors_refusals_slugs_and_privacy() {
             &json!({"jsonrpc": "2.0", "id": expected_rpc_id, "result": reply_val}).to_string(),
         )
         .await;
-        let (st, _, _, resp) = req_task.await.unwrap();
+        let (st, head, _, resp) = req_task.await.unwrap();
         assert_eq!(st, 200);
+        assert!(
+            head.to_ascii_lowercase().contains("cache-control: no-store"),
+            "lookup response must set Cache-Control: no-store, got:\n{head}"
+        );
         assert_eq!(resp, *reply_val);
+    }
+
+    // 2b. Signed non-empty lookup body is refused with 422 invalid_input before handoff
+    // (without deserializing into Call.body), restricted tokens still get 403, and ordinary
+    // empty-body lookup continues working.
+    {
+        let handoffs_before = h.app.services.handoff_count_for_test();
+        let lookup_path = format!("/v1/tings/t-12345/services/iam-k2p9x/calls/{KEY_1}");
+        for payload in [
+            br#"{"huge":[1,2,3,4,5]}"#.as_slice(),
+            b"not-even-json".as_slice(),
+        ] {
+            let hdrs = signed_headers(
+                h.addr,
+                "GET",
+                &lookup_path,
+                TOK_2,
+                "claude:caller-1",
+                &caller_kp,
+                payload,
+            );
+            let (st, head, _, resp) = http_raw(h.addr, "GET", &lookup_path, &hdrs, payload).await;
+            assert_eq!(st, 422, "non-empty lookup body must be 422: {resp}");
+            assert_eq!(resp["error"], "invalid_input");
+            assert!(
+                head.to_ascii_lowercase().contains("cache-control: no-store"),
+                "lookup error response must also set Cache-Control: no-store, got:\n{head}"
+            );
+        }
+        // Restricted token with signed non-empty lookup body must still get 403 forbidden.
+        let rtok_body = issue_restricted_token(
+            h.addr,
+            TOK_2,
+            json!({"tings": ["t-12345"], "identity": "claude:caller-1"}),
+        )
+        .await;
+        let payload = br#"{"nested":{"a":1}}"#;
+        let rhdrs = signed_headers(
+            h.addr,
+            "GET",
+            &lookup_path,
+            &rtok_body,
+            "claude:caller-1",
+            &caller_kp,
+            payload,
+        );
+        let (st_r, _, _, resp_r) = http_raw(h.addr, "GET", &lookup_path, &rhdrs, payload).await;
+        assert_eq!(st_r, 403, "restricted lookup with body must stay 403: {resp_r}");
+        assert_eq!(resp_r["error"], "forbidden");
+        assert_eq!(
+            h.app.services.handoff_count_for_test(),
+            handoffs_before,
+            "non-empty lookup bodies must never reach writer handoff"
+        );
+        ws.assert_no_frame(Duration::from_millis(60)).await;
+
+        // Ordinary empty-body lookup continues working normally afterward.
+        expected_rpc_id += 1;
+        let addr = h.addr;
+        let kp_seed = caller_kp.clone();
+        let ok_task = tokio::spawn(async move {
+            get_lookup_signed(addr, "t-12345", "iam-k2p9x", KEY_1, TOK_2, "claude:caller-1", &kp_seed)
+                .await
+        });
+        let rpc = ws.recv_json().await;
+        assert_eq!(rpc["id"], expected_rpc_id);
+        assert_eq!(rpc["method"], "lookup");
+        ws.send_text(
+            &json!({"jsonrpc": "2.0", "id": expected_rpc_id, "result": {"state": "none"}})
+                .to_string(),
+        )
+        .await;
+        let (st_ok, head_ok, _, resp_ok) = ok_task.await.unwrap();
+        assert_eq!(st_ok, 200);
+        assert!(head_ok.to_ascii_lowercase().contains("cache-control: no-store"));
+        assert_eq!(resp_ok, json!({"state": "none"}));
     }
 
     // 3. Service errors (1001, 1002, 1003, 2001, and -32602 with current pin) -> HTTP 502 service_error
@@ -871,7 +951,7 @@ async fn crossed_redeclaration_serializes_wire_and_withholds_result_and_error() 
     let rpc3 = ws.recv_json().await;
     assert_eq!(rpc3["method"], "lookup");
     let id3 = rpc3["id"].as_u64().unwrap();
-    let _rev_d = declare_default(&mut ws, 4).await;
+    let rev_d = declare_default(&mut ws, 4).await;
     ws.send_text(
         &json!({"jsonrpc":"2.0","id":id3,"result":{"state":"started","command":"spawn"}}).to_string(),
     )
@@ -879,6 +959,44 @@ async fn crossed_redeclaration_serializes_wire_and_withholds_result_and_error() 
     let (st3, _, _, resp3) = t_lookup.await.unwrap();
     assert_eq!(st3, 200);
     assert_eq!(resp3, json!({"state": "started", "command": "spawn"}));
+
+    // Concurrent crossed-in-flight race: hand off invoke for rev_d without reading from ws,
+    // immediately send `declare` id=5 on ws, and verify the wire strictly delivers the
+    // invoke frame BEFORE the declare ack, while withholding the reply as payload-free 504.
+    let handoffs_before = h.app.services.handoff_count_for_test();
+    let body_d = invoke_body(
+        "t-12345",
+        "iam-k2p9x",
+        "spawn",
+        &rev_d,
+        json!({"name": "nova", "brief": "Crossed in flight"}),
+    );
+    let kp_seed4 = caller_kp.clone();
+    let t4 = tokio::spawn(async move {
+        post_invoke_signed(addr, "t-12345", TOK_2, "claude:caller-1", &kp_seed4, KEY_2, &body_d).await
+    });
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.handoff_count_for_test() == handoffs_before + 1
+    })
+    .await;
+    // Send redeclaration while invoke frame is still sitting unread in the writer/socket path.
+    ws.send_text(&spawn_command_declare_json(5)).await;
+    let frame1 = ws.recv_json().await;
+    let frame2 = ws.recv_json().await;
+    assert_eq!(
+        frame1["method"], "invoke",
+        "handed-off invoke must precede subsequent declare ack on the wire: frame1={frame1}, frame2={frame2}"
+    );
+    assert_eq!(frame1["params"]["revision"], rev_d);
+    assert_eq!(frame2["id"], 5);
+    assert_ne!(frame2["result"]["revision"], rev_d);
+    let id4 = frame1["id"].as_u64().unwrap();
+    ws.send_text(
+        &json!({"jsonrpc":"2.0","id":id4,"result":{"state":"accepted","command":"spawn","text":"Started"}}).to_string(),
+    )
+    .await;
+    let (st4, _, _, resp4) = t4.await.unwrap();
+    assert_payload_free_504(st4, &resp4);
 
     drop(ws);
 }
@@ -1107,7 +1225,13 @@ async fn barrier_before_handoff_blocks_every_invalidation_with_zero_frames() {
                     );
                     assert_eq!(resp["error"], "not_found");
                 }
-                // Assert ZERO invoke/lookup frames were handed off to the service!
+                // Assert ZERO invoke/lookup frames were handed off across ALL cases
+                // (including RevokeServiceToken, RevokeAll, and ReplaceServiceSocket)!
+                assert_eq!(
+                    h.app.services.handoff_count_for_test(),
+                    0,
+                    "expected zero handoffs for is_lookup={is_lookup} + {kind:?}"
+                );
                 if let Some(ref mut replacement) = ws2 {
                     replacement.assert_no_frame(Duration::from_millis(60)).await;
                 } else if !matches!(
@@ -1216,7 +1340,8 @@ async fn barrier_before_release_withholds_results_and_service_errors_as_payload_
 
 #[tokio::test]
 async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_progress() {
-    // 1. Every tier limit (per_caller=2, per_service=3, per_token=4, global=5) + cancellation reclamation
+    // 1. Every tier limit isolated (per_caller=2, per_service=3, caller-side & service-side
+    //    per_token=4, same-token deduplication, global=6) + cancellation reclamation.
     {
         let (h, svc1_kp, caller1_kp) = start_with(TestConfig {
             service: ServiceConfig {
@@ -1224,7 +1349,7 @@ async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_
                     per_caller: 2,
                     per_service: 3,
                     per_token: 4,
-                    global: 5,
+                    global: 6,
                 },
                 ..ServiceConfig::default()
             },
@@ -1233,22 +1358,35 @@ async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_
         .await;
 
         let caller1_kp = Arc::new(caller1_kp);
-        // Add caller2 (on TOK_2), caller3 (on TOK_3), service2 (on TOK_3), and TOK_3.
         let caller2_kp = Arc::new(new_keypair().0);
         let caller3_kp = Arc::new(new_keypair().0);
+        let caller4_kp = Arc::new(new_keypair().0);
+        let caller5_kp = Arc::new(new_keypair().0);
         let (svc2_kp, _) = new_keypair();
+        let (svc3_kp, _) = new_keypair();
+        let tok3_id = "tok-3333333333333333";
         let tok3 = "tok-3333333333333333.secret3";
+        let tok4_id = "tok-4444444444444444";
+        let tok4 = "tok-4444444444444444.secret4";
         {
             let db = h.app.db().unwrap();
             db.execute(
-                "INSERT INTO tokens VALUES('tok-3333333333333333',?,'t3',0,0,NULL)",
-                [hash("secret3").as_slice()],
+                "INSERT INTO tokens VALUES(?1,?2,'t3',0,0,NULL)",
+                params![tok3_id, hash("secret3").as_slice()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO tokens VALUES(?1,?2,'t4',0,0,NULL)",
+                params![tok4_id, hash("secret4").as_slice()],
             )
             .unwrap();
             for (sid, aid, id_str, kp) in [
                 ("s-c2", "iam-cal02", "claude:caller-2", caller2_kp.as_ref()),
                 ("s-c3", "iam-cal03", "claude:caller-3", caller3_kp.as_ref()),
+                ("s-c4", "iam-cal04", "claude:caller-4", caller4_kp.as_ref()),
+                ("s-c5", "iam-cal05", "claude:caller-5", caller5_kp.as_ref()),
                 ("s-s2", "iam-svc02", "service:example-2", &svc2_kp),
+                ("s-s3", "iam-svc03", "service:example-3", &svc3_kp),
             ] {
                 let keys = ting_proof::public_keys(kp, [7u8; 32]);
                 db.execute(
@@ -1269,6 +1407,8 @@ async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_
         let rev1 = declare_default(&mut ws1, 1).await;
         let mut ws2 = open_signed_service(h.addr, tok3, "service:example-2", &svc2_kp).await;
         let rev2 = declare_default(&mut ws2, 1).await;
+        let mut ws3 = open_signed_service(h.addr, tok3, "service:example-3", &svc3_kp).await;
+        let rev3 = declare_default(&mut ws3, 1).await;
 
         let launch_call = |addr: SocketAddr,
                            tok: &'static str,
@@ -1283,56 +1423,100 @@ async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_
             })
         };
 
-        // Fill per_caller (2) for caller1 -> svc1 (TOK_2 -> TOK_1)
+        // (a) Isolate per_caller=2: caller1 (TOK_2) -> svc1 (TOK_1) x2; 3rd fails ONLY per_caller=2
+        //     while svc1 (2<3), TOK_2 (2<4), TOK_1 (2<4), global (2<6) all have room.
         let c1 = launch_call(h.addr, TOK_2, "claude:caller-1", &caller1_kp, "iam-k2p9x", rev1.clone());
         let r1 = ws1.recv_json().await;
         let c2 = launch_call(h.addr, TOK_2, "claude:caller-1", &caller1_kp, "iam-k2p9x", rev1.clone());
         let r2 = ws1.recv_json().await;
-
-        // 3rd call from caller1 hits per_caller=2 -> 429 busy!
         let (st, _, _, resp) = launch_call(h.addr, TOK_2, "claude:caller-1", &caller1_kp, "iam-k2p9x", rev1.clone())
             .await
             .unwrap();
         assert_eq!(st, 429);
         assert_eq!(resp["error"], "busy");
 
-        // caller2 (still on TOK_2) -> svc1 fills per_service=3!
+        // (b) Isolate per_service=3: caller2 (TOK_2) -> svc1 fills svc1=3; next call from
+        //     caller2 (1<2) -> svc1 fails ONLY per_service=3 (TOK_2=3<4, TOK_1=3<4, global=3<6).
         let c3 = launch_call(h.addr, TOK_2, "claude:caller-2", &caller2_kp, "iam-k2p9x", rev1.clone());
         let r3 = ws1.recv_json().await;
-
-        // Another call from caller2 -> svc1 hits per_service=3 -> 429 busy!
         let (st, _, _, resp) = launch_call(h.addr, TOK_2, "claude:caller-2", &caller2_kp, "iam-k2p9x", rev1.clone())
             .await
             .unwrap();
         assert_eq!(st, 429);
         assert_eq!(resp["error"], "busy");
 
-        // caller2 (on TOK_2) -> svc2 (on TOK_3) fills TOK_2 per_token=4!
+        // (c) Isolate CALLER-SIDE per_token=4: caller2 (TOK_2) -> svc2 (TOK_3) brings TOK_2 to 4.
+        //     Now caller4 (0<2) on TOK_2 -> svc2 (1<3, TOK_3=1<4, global=4<6) has room on EVERY
+        //     other tier and fails ONLY because caller-side TOK_2 == 4.
         let c4 = launch_call(h.addr, TOK_2, "claude:caller-2", &caller2_kp, "iam-svc02", rev2.clone());
         let r4 = ws2.recv_json().await;
-
-        // caller1 (on TOK_2) -> svc2 hits TOK_2 per_token=4 -> 429 busy!
-        let (st, _, _, resp) = launch_call(h.addr, TOK_2, "claude:caller-1", &caller1_kp, "iam-svc02", rev2.clone())
+        assert_eq!(h.app.services.pending_token_count_for_test(TOK_2_ID), 4);
+        assert_eq!(h.app.services.pending_token_count_for_test(tok3_id), 1);
+        let (st, _, _, resp) = launch_call(h.addr, TOK_2, "claude:caller-4", &caller4_kp, "iam-svc02", rev2.clone())
             .await
             .unwrap();
         assert_eq!(st, 429);
         assert_eq!(resp["error"], "busy");
 
-        // caller3 (on TOK_3) -> svc2 (SAME token TOK_3: must NOT double-count TOK_3!) fills global=5!
+        // (d) Same-token deduplication + isolate SERVICE-SIDE per_token=4:
+        //     Complete c1 and c2 so global=2 (keeping c3 on svc1, c4 on svc2/TOK_3=1).
+        for r in [r1, r2] {
+            ws1.send_text(&json!({"jsonrpc":"2.0","id":r["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
+                .await;
+        }
+        assert_eq!(c1.await.unwrap().0, 200);
+        assert_eq!(c2.await.unwrap().0, 200);
+
+        // caller3 (TOK_3) -> svc2 (TOK_3) x2 must charge TOK_3 by +1 each (not +2).
         let c5 = launch_call(h.addr, tok3, "claude:caller-3", &caller3_kp, "iam-svc02", rev2.clone());
         let r5 = ws2.recv_json().await;
+        assert_eq!(
+            h.app.services.pending_token_count_for_test(tok3_id),
+            2,
+            "same-token call (TOK_3 -> TOK_3) must increment TOK_3 once, not twice"
+        );
+        let c6 = launch_call(h.addr, tok3, "claude:caller-3", &caller3_kp, "iam-svc02", rev2.clone());
+        let r6 = ws2.recv_json().await;
+        assert_eq!(h.app.services.pending_token_count_for_test(tok3_id), 3);
 
-        // Next call from caller3 (TOK_3) -> svc2 hits global=5 -> 429 busy!
-        let (st, _, _, resp) = launch_call(h.addr, tok3, "claude:caller-3", &caller3_kp, "iam-svc02", rev2.clone())
+        // caller4 (TOK_4) -> svc3 (TOK_3) brings TOK_3 to 4 (global=5<6, svc3=1<3, caller4=1<2).
+        let c7 = launch_call(h.addr, tok4, "claude:caller-4", &caller4_kp, "iam-svc03", rev3.clone());
+        let r7 = ws3.recv_json().await;
+        assert_eq!(h.app.services.pending_counts_for_test().0, 5);
+        assert_eq!(h.app.services.pending_token_count_for_test(tok3_id), 4);
+        assert_eq!(h.app.services.pending_token_count_for_test(tok4_id), 1);
+
+        // caller5 (0<2) on TOK_4 (1<4) -> svc3 (1<3) has room on caller, service, caller-token,
+        // and global (5<6); it fails ONLY because SERVICE-SIDE TOK_3 == 4.
+        let (st, _, _, resp) = launch_call(h.addr, tok4, "claude:caller-5", &caller5_kp, "iam-svc03", rev3.clone())
             .await
             .unwrap();
         assert_eq!(st, 429);
         assert_eq!(resp["error"], "busy");
 
-        // Client cancellation mid-wait (aborting TCP connection) immediately reclaims counts!
+        // (e) Isolate global=6: complete c4 (global 5->4, TOK_3 4->3, TOK_2 2->1, svc2 3->2),
+        //     then add c8 (caller1/TOK_2 -> svc1) and c9 (caller5/TOK_4 -> svc1) => global=6.
+        //     Now caller2 (1<2), svc3 (1<3), TOK_2 (2<4), and TOK_3 (3<4) all have room!
+        ws2.send_text(&json!({"jsonrpc":"2.0","id":r4["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
+            .await;
+        assert_eq!(c4.await.unwrap().0, 200);
+        let c8 = launch_call(h.addr, TOK_2, "claude:caller-1", &caller1_kp, "iam-k2p9x", rev1.clone());
+        let r8 = ws1.recv_json().await;
+        let c9 = launch_call(h.addr, tok4, "claude:caller-5", &caller5_kp, "iam-k2p9x", rev1.clone());
+        let r9 = ws1.recv_json().await;
+        assert_eq!(h.app.services.pending_counts_for_test().0, 6);
+        assert_eq!(h.app.services.pending_token_count_for_test(TOK_2_ID), 2);
+        assert_eq!(h.app.services.pending_token_count_for_test(tok3_id), 3);
+        let (st, _, _, resp) = launch_call(h.addr, TOK_2, "claude:caller-2", &caller2_kp, "iam-svc03", rev3.clone())
+            .await
+            .unwrap();
+        assert_eq!(st, 429);
+        assert_eq!(resp["error"], "busy");
+
+        // (f) Client cancellation mid-wait (aborting TCP connection) immediately reclaims counts.
         {
             let body = invoke_body("t-12345", "iam-svc02", "status", &rev2, json!({"name": "abort"}));
-            // Finish c5 first so global has 1 free slot.
+            // Finish c5 first so global drops 6 -> 5.
             ws2.send_text(&json!({"jsonrpc":"2.0","id":r5["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string()).await;
             assert_eq!(c5.await.unwrap().0, 200);
 
@@ -1347,32 +1531,35 @@ async fn pending_tier_limits_reclamation_cancellation_writer_stall_and_dispatch_
             stream.write_all(wire.as_bytes()).await.unwrap();
             stream.write_all(&body).await.unwrap();
             let _rpc_aborted = ws2.recv_json().await;
-            assert_eq!(h.app.services.pending_counts_for_test().0, 5);
-            // Abruptly close client TCP socket -> handler future drops -> PendingGuard reclaims!
+            assert_eq!(h.app.services.pending_counts_for_test().0, 6);
+            // Abruptly close client TCP socket -> handler future drops -> PendingGuard reclaims.
             drop(stream);
             wait_for(Duration::from_secs(2), || {
-                h.app.services.pending_counts_for_test().0 == 4
+                h.app.services.pending_counts_for_test().0 == 5
             })
             .await;
         }
 
-        // Complete remaining 4 calls and verify full reclamation to (0, 0, 0, 0).
-        for r in [r1, r2, r3] {
+        // Complete remaining 5 calls (c3, c8, c9 on ws1; c6 on ws2; c7 on ws3) and verify full reclamation.
+        for r in [r3, r8, r9] {
             ws1.send_text(&json!({"jsonrpc":"2.0","id":r["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
                 .await;
         }
-        ws2.send_text(&json!({"jsonrpc":"2.0","id":r4["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
+        ws2.send_text(&json!({"jsonrpc":"2.0","id":r6["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
             .await;
-        for c in [c1, c2, c3, c4] {
+        ws3.send_text(&json!({"jsonrpc":"2.0","id":r7["id"],"result":{"state":"done","command":"status","text":"ok"}}).to_string())
+            .await;
+        for c in [c3, c6, c7, c8, c9] {
             assert_eq!(c.await.unwrap().0, 200);
         }
         wait_for(Duration::from_secs(2), || {
             h.app.services.pending_counts_for_test() == (0, 0, 0, 0)
                 && h.app.services.active_pending_len("iam-k2p9x") == 0
                 && h.app.services.active_pending_len("iam-svc02") == 0
+                && h.app.services.active_pending_len("iam-svc03") == 0
         })
         .await;
-        drop((ws1, ws2));
+        drop((ws1, ws2, ws3));
     }
 
     // 2. Writer stall + send_timeout closes generation, gives stalled call 504, concurrent call 429 busy.

@@ -25,7 +25,7 @@ use super::*;
 use axum::{
     Json,
     body::Bytes,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use ting_services::{
@@ -103,6 +103,21 @@ struct Handoff {
 /// Handles both `POST /v1/tings/{ting}/commands` (invoke) and
 /// `GET /v1/tings/{ting}/services/{iam}/calls/{key}` (lookup).
 pub async fn handle(app: App, req: api::Call, raw_body: Bytes) -> Result<Response> {
+    let is_lookup = req.method == "GET";
+    let mut response = match handle_inner(app, req, raw_body).await {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    };
+    if is_lookup {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    Ok(response)
+}
+
+async fn handle_inner(app: App, req: api::Call, raw_body: Bytes) -> Result<Response> {
     let mut no_shell = None;
 
     // -------------------------------------------------------------------------
@@ -183,10 +198,12 @@ pub async fn handle(app: App, req: api::Call, raw_body: Bytes) -> Result<Respons
     let mut response = match outcome {
         PendingOutcome::CallResult(res) => Json(res).into_response(),
         PendingOutcome::LookupResult(res) => Json(res).into_response(),
-        PendingOutcome::ServiceError(err) => return Ok(service_error_response(err)),
+        PendingOutcome::ServiceError(err) => service_error_response(err),
         PendingOutcome::InvalidReply => return Err(outcome_unknown()),
     };
-    slugs.headers(&mut response);
+    if response.status().is_success() {
+        slugs.headers(&mut response);
+    }
     Ok(response)
 }
 
@@ -207,7 +224,7 @@ fn resolve_step1(
     match (req.method.as_str(), segs.as_slice()) {
         ("POST", ["tings", ting_id, "commands"]) => resolve_invoke(app, req, ting_id, raw_body),
         ("GET", ["tings", ting_id, "services", service_iam, "calls", key]) => {
-            resolve_lookup(app, req, ting_id, service_iam, key)
+            resolve_lookup(app, req, ting_id, service_iam, key, raw_body)
         }
         _ => Err(missing()),
     }
@@ -346,11 +363,15 @@ fn resolve_lookup(
     ting_id: &str,
     service_iam: &str,
     key: &str,
+    raw_body: &[u8],
 ) -> Result<ResolvedCall> {
     // Lock order: App.registry first, then services::Registry.state.
-    // Authenticate and authorize caller + live ting membership before key validation.
+    // Authenticate and authorize caller + live ting membership before input validation.
     let db = app.db()?;
     let (caller_token_id, caller_iam, caller_epoch) = resolve_caller_in_ting(&db, req, ting_id)?;
+    if !raw_body.is_empty() {
+        return Err(invalid("Lookup request must have an empty body"));
+    }
     if !is_valid_key(key) {
         return Err(invalid("Invalid call lookup key"));
     }
@@ -567,6 +588,8 @@ fn check_and_handoff_step3(app: &App, resolved: &ResolvedCall) -> Result<Handoff
     if reservation.handoff(frame).is_err() {
         return Err(missing());
     }
+    #[cfg(test)]
+    app.services.record_handoff_for_test();
 
     let active = svc
         .active
