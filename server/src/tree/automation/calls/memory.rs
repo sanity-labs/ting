@@ -25,7 +25,7 @@ pub(super) fn plan(ctx: &Context, route: &Route, req: &CompletionRequest) -> Res
     let [system, mission, tail @ ..] = req.chat_history.as_slice() else {
         return Err(unavailable());
     };
-    if tail.is_empty() {
+    if ctx.skip_compaction || tail.is_empty() {
         return Ok(None);
     }
     let window = window(route);
@@ -119,7 +119,7 @@ impl Plan {
         .map_err(|_| invalid("Cannot prepare custodian summary"))
     }
 
-    pub(super) fn apply(mut self, response: &CompletionResponse) -> Result<Vec<Message>> {
+    pub(super) fn apply(mut self, response: &CompletionResponse) -> Result<Option<Vec<Message>>> {
         let text =
             memory::extract_summary(response).map_err(|_| invalid("Invalid custodian summary"))?;
         memory::apply_summary(&mut self.conversation, &self.cut.replaces, &text)
@@ -136,14 +136,15 @@ impl Plan {
             .first()
             .ok_or_else(unavailable)?;
         if memory::message_estimate(after) >= before {
-            return Err(invalid("Summary did not reduce context size"));
+            return Ok(None);
         }
-        Ok(self
-            .pinned
-            .iter()
-            .chain(self.conversation.messages())
-            .map(|m| (**m).clone())
-            .collect())
+        Ok(Some(
+            self.pinned
+                .iter()
+                .chain(self.conversation.messages())
+                .map(|m| (**m).clone())
+                .collect(),
+        ))
     }
 }
 

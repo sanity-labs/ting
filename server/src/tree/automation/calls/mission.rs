@@ -110,8 +110,22 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         Some(plan) => plan.request(&state.route)?,
         None => chat::cached(&state.route, prepared.request, &state.call),
     };
-    mark_inflight(app, ting, job, &state)?;
-    let response = tokio::runtime::Handle::current().block_on(chat::turn(&state.route, req))?;
+    let mut kind = if plan.is_some() {
+        "compaction"
+    } else {
+        "model"
+    };
+    let Some(response) = infer(
+        app,
+        ting,
+        job,
+        &state,
+        kind,
+        chat::turn(&state.route, req, state.retries),
+    )?
+    else {
+        return Ok(());
+    };
     let ctx = &mut state.context;
     ctx.turns += 1;
     let usage = json!(response.usage);
@@ -125,12 +139,19 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
     }
     let msg = chat::visible(&response);
     let mut skipped = Vec::new();
-    let compact = plan.is_some();
     if let Some(plan) = plan {
-        ctx.agent = Some(resume(plan.apply(&response)?)?);
-        ctx.last_turn_tokens = None;
-        ctx.compacted += 1;
+        if let Some(messages) = plan.apply(&response)? {
+            ctx.agent = Some(resume(messages)?);
+            ctx.last_turn_tokens = None;
+            ctx.compacted += 1;
+        } else {
+            // Rig can reissue the pending step. Keep the more compact
+            // original transcript and reassess after the next model turn.
+            kind = "compaction_skipped";
+            ctx.skip_compaction = true;
+        }
     } else {
+        ctx.skip_compaction = false;
         ctx.last_turn_tokens = response.usage.context_tokens().filter(|n| *n > 0);
         let agent = ctx.agent.as_mut().ok_or_else(unavailable)?;
         // Rig may already have answered calls cut off by the output limit.
@@ -194,7 +215,6 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         let reg = app.db()?;
         job.authorize(&reg, ting)?;
         advance(&tx, job, &state.call, state.turn, ctx)?;
-        let kind = if compact { "compaction" } else { "model" };
         record(
             &tx,
             &job.id,
@@ -248,6 +268,26 @@ pub(super) fn answer(
     agent.answer(answer).map_err(agent_error)
 }
 
+// Bound individual streams before serializing. A noisy stdout must not hide
+// stderr, the exit status or the reason a successful command rolled back.
+fn observation(mut result: Value, ok: bool) -> String {
+    if !ok {
+        result["rolled_back"] = json!(true);
+    }
+    let mut budget = 32768;
+    for key in ["error", "stderr", "stdout"] {
+        if let Some(Value::String(text)) = result.get_mut(key) {
+            let limit = if key == "stdout" { budget } else { budget / 2 };
+            if text.len() > limit {
+                text.truncate(text.floor_char_boundary(limit));
+                text.push_str("\n[truncated, request smaller portions]");
+            }
+            budget = budget.saturating_sub(text.len());
+        }
+    }
+    result.to_string()
+}
+
 fn tool(
     app: &App,
     ting: &str,
@@ -281,15 +321,15 @@ fn tool(
     let response = shell::execute(&fs, script);
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
     let mut ok = false;
-    let output = match response {
+    let mut result = match response {
         Ok(r) => {
             ok = r["exit_code"] == 0 && t.failed.is_none();
-            r.to_string()
+            r
         }
-        Err(e) if e.1 == "invalid_input" => e.2,
+        Err(e) if e.1 == "invalid_input" => json!({"error":e.2}),
         Err(e) => return Err(e),
     };
-    let stale = t.staged.keys().any(|p| {
+    let stale = t.staged.keys().find(|&p| {
         !virtual_path(p)
             && state
                 .context
@@ -297,12 +337,12 @@ fn tool(
                 .get(p)
                 .is_some_and(|old| Some(old) != t.observed.get(p))
     });
-    let output = if stale {
+    if let Some(path) = stale {
         ok = false;
-        "Article changed since last observation. Read it again before editing.".into()
-    } else {
-        output
-    };
+        result["error"] = json!(format!(
+            "Article changed since last observation at {path}. Read it again before editing."
+        ));
+    }
     // Context and edits publish together. For a failed command, discard its
     // overlay and record the failure as a model observation instead.
     let prior = state.context.reads.clone();
@@ -320,12 +360,7 @@ fn tool(
             state.context.reads.remove(p);
         }
     }
-    let mut body = output;
-    if body.len() > 32768 {
-        body.truncate(body.floor_char_boundary(32768));
-        body.push_str("\n[truncated, request smaller portions]");
-    }
-    let msg = self::output(id.clone(), body, ok);
+    let msg = output(id.clone(), observation(result.clone(), ok), ok);
     let boundary = Boundary::Tool {
         call: state.call,
         turn: state.turn,
@@ -338,7 +373,7 @@ fn tool(
         let attempted = json!({"attempted":t.staged.keys().collect::<Vec<_>>()});
         match t.commit(commit::Origin::Automation(job), attempted) {
             Ok(_) => return Ok(()),
-            Err(e) if matches!(e.0, 400 | 403 | 409 | 422) && e.1 != "stale_run" => {
+            Err(e) if matches!(e.0, 400 | 403 | 404 | 409 | 413 | 422) && e.1 != "stale_run" => {
                 let Some(Boundary::Tool {
                     call,
                     turn,
@@ -349,7 +384,8 @@ fn tool(
                 else {
                     return Err(unavailable());
                 };
-                let msg = json!({"role":"tool","tool_call_id":id,"content":"Edit rejected. Check current files, permissions and structure before retrying.","is_error":true});
+                result["error"] = json!(format!("Edit rejected ({}): {}", e.1, e.2));
+                let msg = output(id, observation(result, false), false);
                 context.reads = prior;
                 return reject(
                     app,

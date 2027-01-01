@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod chat;
 mod discovery;
+pub(crate) mod inference;
 mod inspect;
 use discovery::Discovery;
 pub(crate) use inspect::request;

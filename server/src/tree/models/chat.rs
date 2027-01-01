@@ -159,7 +159,11 @@ pub(crate) fn cached(route: &Route, mut req: CompletionRequest, call: &str) -> C
     }
 }
 
-pub(crate) async fn turn(route: &Route, req: CompletionRequest) -> Result<CompletionResponse> {
+pub(crate) async fn turn(
+    route: &Route,
+    req: CompletionRequest,
+    retries: u32,
+) -> inference::Reply<CompletionResponse> {
     // A bounded Rig summary may have a tighter output cap than the route.
     let limit = req
         .max_tokens
@@ -195,30 +199,20 @@ pub(crate) async fn turn(route: &Route, req: CompletionRequest) -> Result<Comple
             }
         }
         _ => {
-            return Err(invalid(
-                "The model protocol does not support custodian tools",
-            ));
+            return Err(invalid("The model protocol does not support custodian tools").into());
         }
     };
-    let response = model.call(req).await.map_err(|e| {
-        match e.provider_response_status().map(|s| s.as_u16()) {
-            Some(429) => Error(
-                429,
-                "model_rate",
-                "Provider rate limited the model request".into(),
-            ),
-            Some(401 | 403) => provider_error("Provider denied the model request"),
-            Some(_) => provider_error("Provider rejected the model request"),
-            None => provider_error("Model request failed or returned an invalid response"),
-        }
-    })?;
+    let response = model
+        .call(req)
+        .await
+        .map_err(|e| inference::classify(e, retries))?;
     let complete = match response.finish_reason() {
         None | Some(FinishReason::Stop | FinishReason::ToolCalls) => true,
         Some(FinishReason::Length) => response.cut_off_calls().next().is_some(),
         _ => false,
     };
     if !complete || response.error.is_some() || response.aborted.is_some() {
-        return Err(provider_error("Incomplete or refused custodian turn"));
+        return Err(provider_error("Incomplete or refused custodian turn").into());
     }
     Ok(response)
 }
@@ -345,7 +339,7 @@ mod tests {
             let req = CompletionRequest::new(user.clone())
                 .message(system.clone())
                 .tool(exec());
-            let first = turn(&route, cached(&route, req, "call-123"))
+            let first = turn(&route, cached(&route, req, "call-123"), 0)
                 .await
                 .unwrap_or_else(|e| panic!("{family} first turn {e:?}"));
             let msg = visible(&first);
@@ -371,7 +365,7 @@ mod tests {
             let req = CompletionRequest::new(Message::tool_results(vec![result]))
                 .messages([system, user, assistant])
                 .tool(exec());
-            let second = turn(&route, cached(&route, req, "call-123"))
+            let second = turn(&route, cached(&route, req, "call-123"), 0)
                 .await
                 .unwrap_or_else(|e| panic!("{family} reply {e:?}"));
             assert_eq!(second.text(), "ok");
@@ -424,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuse_invalid_history_and_do_not_retry() {
+    async fn refuse_invalid_history_and_classify_rate_limits() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let route = route(
             "openai",
@@ -447,11 +441,12 @@ mod tests {
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
-        let e = turn(&route, CompletionRequest::new("test"))
+        let e = turn(&route, CompletionRequest::new("test"), 0)
             .await
             .unwrap_err();
-        assert!(!e.2.contains("test-server-secret"));
-        assert_eq!(e.0, 429);
+        assert!(!e.error.2.contains("test-server-secret"));
+        assert_eq!(e.error.0, 429);
+        assert!(e.delay.is_some());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         server.abort();

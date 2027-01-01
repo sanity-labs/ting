@@ -247,10 +247,21 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
                 app.automations.1.get().copied().unwrap_or(0),
             )?;
         }
-        let step = if running { dispatch(&tx)? } else { Step::Idle };
+        let at = now();
+        let step = if running {
+            dispatch(&tx, at)?
+        } else {
+            Step::Idle
+        };
         let idle = matches!(step, Step::Idle);
         let alarm = if idle && running {
-            timers::next(&tx)?
+            // A due retry that could not claim a slot wakes on worker completion.
+            let retry: Option<i64> = tx.query_row(
+                "SELECT min(retry_at) FROM continuations WHERE retry_at>?",
+                [at],
+                |r| r.get(0),
+            )?;
+            timers::next(&tx)?.into_iter().chain(retry).min()
         } else {
             None
         };
@@ -276,7 +287,7 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
         )
     })
 }
-fn dispatch(db: &Connection) -> Result<Step> {
+fn dispatch(db: &Connection, at: i64) -> Result<Step> {
     let (epoch, _) = engine(db)?;
     let running: i64 = db.query_row(
         "SELECT count(*) FROM runs WHERE status='running'",
@@ -291,10 +302,13 @@ fn dispatch(db: &Connection) -> Result<Step> {
             "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
                 r.attempt,r.epoch,r.root,r.depth,r.status
          FROM runs r JOIN definitions d ON d.seq=r.definition
-         WHERE r.status IN ('pending','waiting','ready') AND NOT EXISTS(
+         WHERE r.status IN ('pending','waiting','ready')
+           AND (r.status<>'waiting' OR d.end_seq IS NOT NULL OR NOT EXISTS(
+             SELECT 1 FROM continuations c WHERE c.run=r.id AND c.retry_at>?))
+           AND NOT EXISTS(
            SELECT 1 FROM runs a WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id)
          ORDER BY r.source LIMIT 1",
-            [],
+            [at],
             |r| {
                 Ok((Job {
                     id: r.get(0)?,

@@ -41,7 +41,9 @@ The script's ordinary Python locals survive. An earlier read describes the old w
 | --- | --- |
 | Before the boundary commits | No operation exists. Reattempt only the current step under the caller's retry policy |
 | After commit, before dispatch | Claim the recorded pending operation |
-| Provider might have accepted a request | Resolve by request ID or provider receipt where possible. Otherwise show an uncertain outcome and require an explicit retry decision for irreversible effects |
+| Inference failed transiently | Persist the next attempt time and yield the worker. Recheck authorization and eligibility before every attempt |
+| Inference reply lost during restart | Repeat inference from the checkpoint. A provider may bill twice. Only a saved reply can issue tools |
+| Provider might have accepted an irreversible request | Resolve by request ID or provider receipt where possible. Otherwise show an uncertain outcome and require an explicit retry decision for irreversible effects |
 | After recording a result, before the next commit | Replay local execution from the checkpoint with that same result |
 | A concurrent edit invalidates a resumed step | Discard that step. Retry from its starting checkpoint if allowed. Earlier missions do not run again |
 | Authorization changes or the engine stops | Block further dispatch and commits, record interrupted work and leave earlier effects visible |

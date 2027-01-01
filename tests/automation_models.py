@@ -51,7 +51,7 @@ def tool_request(index):
 class AutomationModels:
     def model_fixture(self, batches=1, width=1, bulk=False, scripts=None,
                       context_length=None, prompt_tokens=None, tool_batches=None,
-                      compact_after_tokens=None):
+                      compact_after_tokens=None, faults=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -65,6 +65,17 @@ class AutomationModels:
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, data))
+                if faults and len(requests) in faults:
+                    code, delay = faults[len(requests)]
+                    if code == 0:
+                        self.close_connection = True
+                        return
+                    self.send_response(code)
+                    if delay:
+                        self.send_header("Retry-After", str(delay))
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"private response"}}')
+                    return
                 if self.path == "/systemone":
                     response = {
                         "model": "check",
@@ -301,11 +312,105 @@ END""")
         self.restart_automation(crash=True)
         resume.set()
         run = self.terminal()
-        self.assertEqual(run["status"], "failed", run)
-        self.assertIn("unknown", run["details"]["error"])
-        self.assertEqual(len(requests), 3)
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[-1], requests[-2])
+        self.assertEqual([i["kind"] for i in run["operations"]["items"]][-3:],
+                         ["tool", "recovery", "result"])
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
-        self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
+        self.assertEqual(self.shell("cat /report")["stdout"], "Completed article")
+
+    def test_mission_transient_inference(self):
+        # Decision, tool turn, summary and final turn each fail once.
+        requests, _, resume = self.model_fixture(
+            context_length=1_048_576, prompt_tokens=[410_000, 100],
+            scripts=["echo edit-0 >> /article; cat /evidence"],
+            faults={1: (503, 0), 3: (0, 0), 5: (429, 1), 7: (502, 0)})
+        self.shell("echo " + "data" * 500 + " >/evidence")
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 8)
+        self.assertEqual(requests[::2], requests[1::2])
+        items = run["operations"]["items"]
+        retries = [i for i in items if i["kind"] == "retry"]
+        self.assertEqual([i["detail"]["operation"] for i in retries],
+                         ["decision", "model", "compaction", "model"])
+        self.assertTrue(all(i["detail"]["retry"] == 1 for i in retries))
+        self.assertGreaterEqual(retries[2]["detail"]["retry_at"] - retries[2]["at"], 950)
+        self.assertNotIn("private response", str(run))
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
+
+    def test_mission_outage_survives_restart(self):
+        requests, _, resume = self.model_fixture(
+            faults={n: (503, 0) for n in range(3, 7)})
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            waiting = self.automation("status")["inference_retries"]
+            if len(requests) == 6 and waiting["waiting"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(len(requests), 6)
+        self.assertEqual(waiting["waiting"], 1)
+        self.restart_automation(crash=True)
+        self.assertEqual(self.automation("status")["inference_retries"], waiting)
+        self.assertEqual(len(requests), 6)
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertGreaterEqual(run["ended"], waiting["next_ms"])
+        self.assertEqual(requests[2:], [requests[2]] * 5)
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 0)
+
+    def test_mission_disable_during_backoff(self):
+        requests, _, _ = self.model_fixture(faults={1: (429, 60)})
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.automation("status")["inference_retries"]["waiting"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 1)
+        self.automation("disable", name="edit")
+        self.assertEqual(self.terminal(timeout=3)["status"], "interrupted")
+        self.restart_automation()
+        self.assertEqual(self.automation("status")["inference_retries"]["waiting"], 0)
+        self.assertEqual(len(requests), 1)
+
+    def test_mission_permanent_inference_error(self):
+        requests, _, _ = self.model_fixture(faults={2: (401, 0)})
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("401", run["details"]["error"])
+        self.assertNotIn("private response", str(run))
+
+    def test_mission_stderr_survives_large_stdout(self):
+        requests, _, resume = self.model_fixture(
+            batches=2, scripts=[
+                "cat /evidence; echo diagnose >&2; echo bad >>/article; false",
+                "echo corrected >>/article"])
+        self.shell("echo " + "data" * 10000 + " >/evidence")
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        observation = json.loads(requests[2][1]["messages"][-1]["content"])
+        self.assertEqual(observation["exit_code"], 1)
+        self.assertTrue(observation["rolled_back"])
+        self.assertIn("diagnose", observation["stderr"])
+        self.assertIn("truncated", observation["stdout"])
+        self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
 
     def test_mission_stop_prevents_replay(self):
         requests, ready, resume = self.model_fixture()
@@ -323,6 +428,19 @@ END""")
         self.assertEqual(replay["submitted"], 0)
         self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
         self.assertNotEqual(self.shell("cat /report")["exit_code"], 0)
+
+    def test_mission_oversized_summary_keeps_history(self):
+        requests, _, resume = self.model_fixture(
+            context_length=1_048_576, prompt_tokens=[410_000, 100])
+        resume.set()
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[-1][1]["messages"][-1]["tool_call_id"], "tool-0")
+        self.assertEqual(run["operations"]["items"][-2]["kind"], "compaction_skipped")
+        self.assertEqual(self.shell("cat /article")["stdout"], "edit-0\n")
 
     def test_mission_default_compaction(self):
         # Cumulative input exceeds 400k on turn two. Only the current

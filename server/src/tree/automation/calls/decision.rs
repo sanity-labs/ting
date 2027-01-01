@@ -1,6 +1,8 @@
 //! Translate the portable question set to the Decisions / System One protocol.
 //! Never turn missing evidence or malformed answers into false judgements.
 use super::*;
+use models::inference;
+use rig_core::error::ProviderError;
 
 pub(super) fn validate(req: &Value) -> Result<Vec<&str>> {
     let questions = req["questions"]
@@ -96,11 +98,15 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
+pub(super) async fn send(
+    route: &models::Route,
+    req: &Value,
+    retries: u32,
+) -> inference::Reply<Value> {
     let path = match route.protocol.as_str() {
         "decisions" => "decisions",
         "systemone" => "systemone",
-        _ => return Err(invalid("Expected a Decision route")),
+        _ => return Err(invalid("Expected a Decision route").into()),
     };
     let mut questions = req["questions"].clone();
     for q in questions
@@ -125,30 +131,35 @@ pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
     if let Some(key) = &route.key {
         post = post.bearer_auth(key);
     }
-    let mut r = post
-        .send()
-        .await
-        .map_err(|_| invalid("Decision transport failed. Provider outcome unknown."))?;
-    if !r.status().is_success() {
-        return Err(invalid(format!(
-            "Decision failed with HTTP {}",
-            r.status().as_u16()
-        )));
-    }
+    let transport = |err| {
+        inference::classify(
+            ProviderError::Http(Arc::new(rig_reqwest::from_reqwest(err))),
+            retries,
+        )
+    };
+    let mut r = post.send().await.map_err(transport)?;
+    let status = r.status();
     let mut bytes = vec![];
-    while let Some(chunk) = r
-        .chunk()
-        .await
-        .map_err(|_| invalid("Incomplete decision response"))?
-    {
+    while let Some(chunk) = r.chunk().await.map_err(transport)? {
         if bytes.len() + chunk.len() > 2 << 20 {
-            return Err(invalid("Decision response exceeds 2 MiB"));
+            if !status.is_success() {
+                break;
+            }
+            return Err(invalid("Decision response exceeds 2 MiB").into());
         }
         bytes.extend_from_slice(&chunk);
     }
+    if !status.is_success() {
+        let failure = rig_core::ProviderResponseError::new(status, String::from_utf8_lossy(&bytes))
+            .with_headers(Some(r.headers().clone()));
+        return Err(inference::classify(
+            ProviderError::ProviderResponse(failure),
+            retries,
+        ));
+    }
     let raw: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("Expected a decision response"))?;
-    decode(req, &raw)
+    Ok(decode(req, &raw)?)
 }
 
 fn malformed() -> Error {

@@ -432,6 +432,8 @@ ting automation runs library
 
 Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Malformed calls and failed commands return errors to the same custodian. It decides whether to try again. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
 
+Decisions, custodian turns and summaries retry transient failures on the same provider and model. After three quick retries, Ting waits progressively longer between attempts. It saves each retry time and releases the worker. Later runs of the same automation wait their turn. Inspect pending retries with `ting automation status` and the history with `ting automation show RUN_ID`. Restarting tingd resumes an unanswered inference from the last checkpoint. The provider may bill another request. Committed tool effects stay recorded. Permanent errors such as rejected credentials end the run. Disable the automation to cancel a prolonged wait.
+
 ## Browse and build live views
 
 **Direct messages are visible to joined ting readers.** Addressing selects
