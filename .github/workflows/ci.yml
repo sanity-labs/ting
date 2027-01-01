@@ -80,6 +80,7 @@ jobs:
           workspaces: |
             .
             tests/services-mock
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends socat
       - run: cargo build --locked --bin ting --bin tingd
       # The isolation tests run agents' tools in this image. No model is called.
       - run: docker build -t smoke-agent:local sandbox
