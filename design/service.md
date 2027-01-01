@@ -118,7 +118,7 @@ Use qualified references in notifications and reads. They route straight to one 
 | `ting feed show 421 [--subscriptions]` | Read a delivered copy or inspect only its [routing explanation](feed.md). |
 | `ting feed poll --after 421 [--in t-12345] [--wait 30]` | Return later events oldest first without moving the connector cursor. |
 | `ting commands [NAME] [--in t-12345]` | List commands offered by connected services in a ting, or show full help for one command. General tokens only. |
-| `ting run REF ARGS [--request-id KEY]` | Call a service command by its full `TING/SERVICE-IAM/COMMAND@REVISION` reference. Prints a `lookup:` command to stderr before sending. |
+| `ting run REF ARGS [--request-id KEY]` | Call a service command by its full `TING/SERVICE-IAM/COMMAND@REVISION` reference. Prints a pasteable `ting lookup` command to stderr before sending. |
 | `ting lookup t-12345 iam-k2p9x KEY` | Check the status of an earlier `ting run` call without starting work. |
 
 A ting has a nonblank title, an optional description and an optional [local slug](ting.md#local-slugs). Follow the [scope rules](ting.md#scope) for `--in`, qualified references and `TING_IN`. There is no directory-wide current ting. Expose structured output with `--json`. Keep diagnostics on stderr. Use a nonzero status for a rejected operation.
