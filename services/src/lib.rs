@@ -175,6 +175,8 @@ pub enum CloseCode {
     Expired,
     /// Credential revoked or IAM closed (4003); reconnect with backoff.
     Revoked,
+    /// Permanent login-frame refusal (4004); must NOT reconnect automatically.
+    LoginRefused,
 }
 
 impl CloseCode {
@@ -185,6 +187,7 @@ impl CloseCode {
             Self::ProtocolError => 4001,
             Self::Expired => 4002,
             Self::Revoked => 4003,
+            Self::LoginRefused => 4004,
         }
     }
 
@@ -195,12 +198,13 @@ impl CloseCode {
             Self::ProtocolError => "protocol_error",
             Self::Expired => "expired",
             Self::Revoked => "revoked",
+            Self::LoginRefused => "login_refused",
         }
     }
 
     /// Whether a service client should automatically reconnect with backoff after this close.
     pub const fn should_reconnect(self) -> bool {
-        !matches!(self, Self::Replaced)
+        !matches!(self, Self::Replaced | Self::LoginRefused)
     }
 
     pub const fn from_code(code: u16) -> Option<Self> {
@@ -210,6 +214,7 @@ impl CloseCode {
             4001 => Some(Self::ProtocolError),
             4002 => Some(Self::Expired),
             4003 => Some(Self::Revoked),
+            4004 => Some(Self::LoginRefused),
             _ => None,
         }
     }

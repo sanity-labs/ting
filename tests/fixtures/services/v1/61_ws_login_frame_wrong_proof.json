@@ -1,0 +1,74 @@
+{
+  "id": "61_ws_login_frame_wrong_proof",
+  "version": "ting.service.1",
+  "transport": "ws",
+  "direction": "service_to_ting",
+  "method": "login",
+  "description": "Pre-RPC login frame with a syntactically valid envelope but invalid or mismatched RFC 9421 proof is rejected with an identity_proof error frame and closed with 4004 login_refused (do not reconnect automatically).",
+  "preconditions": {
+    "token_kind": "general",
+    "service_iam_live": true,
+    "service_iam_has_keys": true,
+    "proof_matches_stored_keys": false
+  },
+  "substitutions": {
+    "tok-0123456789abcdef.exampleservice": {
+      "role": "service_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "service:example-1": {
+      "role": "service_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    },
+    "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=": {
+      "role": "wrong_proof_keys",
+      "pattern": "^[A-Za-z0-9+/=]+ [A-Za-z0-9+/=]+$",
+      "generated_by": "harness"
+    },
+    "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689600;nonce=\"fedcba9876543210fedcba9876543210\";alg=\"ed25519\";tag=\"ting-v1\"": {
+      "role": "wrong_proof_signature_input",
+      "pattern": "^ting=\\(.+\\);created=[0-9]+;nonce=\"[0-9a-f]{32}\";alg=\"ed25519\";tag=\"ting-v1\"$",
+      "generated_by": "harness"
+    },
+    "ting=:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==:": {
+      "role": "wrong_proof_signature",
+      "pattern": "^ting=:[A-Za-z0-9+/=]+:$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "ws",
+      "direction": "service_to_ting",
+      "kind": "ws_login",
+      "raw": "{\"token\":\"tok-0123456789abcdef.exampleservice\",\"identity\":\"service:example-1\",\"proof\":{\"x-ting-keys\":\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=\",\"content-digest\":\"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\",\"signature-input\":\"ting=(\\\"@method\\\" \\\"@authority\\\" \\\"@request-target\\\" \\\"authorization\\\" \\\"x-ting-identity\\\" \\\"x-ting-keys\\\" \\\"content-digest\\\");created=1735689600;nonce=\\\"fedcba9876543210fedcba9876543210\\\";alg=\\\"ed25519\\\";tag=\\\"ting-v1\\\"\",\"signature\":\"ting=:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==:\"}}"
+    },
+    {
+      "step": 2,
+      "transport": "ws",
+      "direction": "ting_to_service",
+      "kind": "ws_error",
+      "raw": "{\"error\":\"identity_proof\",\"message\":\"Identity proof required or invalid. Restore the original Ting identity keys.\"}"
+    },
+    {
+      "step": 3,
+      "transport": "ws",
+      "direction": "ting_to_service",
+      "kind": "ws_close",
+      "code": 4004,
+      "reason": "login_refused"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_error": "identity_proof",
+    "close_code": 4004,
+    "close_reason": "login_refused",
+    "reconnect": false,
+    "wire_valid": true,
+    "notes": "Wrong or invalid proof on a login frame sends the existing identity_proof error frame and closes with 4004 login_refused; service must not reconnect automatically."
+  }
+}
