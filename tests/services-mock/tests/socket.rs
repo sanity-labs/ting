@@ -17,6 +17,27 @@ use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, accept_hdr};
 
+/// The close code and reason of the `ws_close` step of fixture `NN_*`.
+fn fixture_close(n: &str) -> (u16, String) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/services/v1");
+    let path = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(n))
+        .unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let step = v["exchange"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "ws_close")
+        .unwrap();
+    (
+        step["code"].as_u64().unwrap() as u16,
+        step["reason"].as_str().unwrap().to_string(),
+    )
+}
+
 const REV: &str = "Vx3q9k7DfPz2Lm8RtY4wAb";
 
 #[derive(Default)]
@@ -125,6 +146,8 @@ fn login_then_declare_then_calls_then_replaced_ends_it_for_good() {
     let r2 = replies.clone();
     let order = Arc::new(Mutex::new(Vec::<Value>::new()));
     let o2 = order.clone();
+    let (rc, rr) = fixture_close("07_");
+    assert_eq!(rc, 4000);
     let (addr, seen) = tingd(true, move |_, ws| {
         let login = recv(ws);
         let declare = recv(ws);
@@ -139,7 +162,7 @@ fn login_then_declare_then_calls_then_replaced_ends_it_for_good() {
         let lookup = json!({"jsonrpc":"2.0","id":18,"method":"lookup","params":{"ting":TING,"caller":CALLER,"key":K1}});
         ws.send(Message::text(lookup.to_string())).unwrap();
         r2.lock().unwrap().push(recv(ws));
-        close_with(ws, 4000, "replaced");
+        close_with(ws, rc, &rr);
     });
     let w = wire(&e);
     let stop = AtomicBool::new(false);
@@ -211,20 +234,17 @@ fn login_then_declare_then_calls_then_replaced_ends_it_for_good() {
 
 #[test]
 fn other_closes_reconnect_with_backoff() {
-    for (code, reason) in [
-        (4001, "protocol_error"),
-        (4002, "expired"),
-        (4003, "revoked"),
-        (1001, "going away"),
-    ] {
+    for n in ["08_", "09_", "10_", "11_"] {
+        let (code, reason) = fixture_close(n);
+        let (rc, rr) = fixture_close("07_");
         let e = Env::new();
         let (addr, seen) = tingd(true, move |n, ws| {
             let _ = recv(ws);
             let _ = recv(ws);
             if n == 0 {
-                close_with(ws, code, reason);
+                close_with(ws, code, &reason);
             } else {
-                close_with(ws, 4000, "replaced");
+                close_with(ws, rc, &rr);
             }
         });
         let w = wire(&e);
@@ -238,13 +258,15 @@ fn other_closes_reconnect_with_backoff() {
 #[test]
 fn a_close_code_is_reported() {
     let e = Env::new();
-    let (addr, _seen) = tingd(true, |_, ws| {
+    let (ec0, er0) = fixture_close("09_");
+    let (ec, er) = (ec0, er0.clone());
+    let (addr, _seen) = tingd(true, move |_, ws| {
         let _ = recv(ws);
         let _ = recv(ws);
-        close_with(ws, 4002, "expired");
+        close_with(ws, ec, &er);
     });
     let closed = wire::run_once(&config(&addr), &wire(&e)).unwrap();
-    assert_eq!(closed, Closed::Code(4002, "expired".into()));
+    assert_eq!(closed, Closed::Code(ec0, er0));
 }
 
 #[test]
@@ -276,12 +298,10 @@ fn an_unparseable_frame_closes_with_protocol_error() {
         }
     });
     let closed = wire::run_once(&config(&addr), &wire(&e)).unwrap();
-    assert_eq!(closed, Closed::Code(4001, "protocol_error".into()));
+    let (pc, pr) = fixture_close("08_");
+    assert_eq!(closed, Closed::Code(pc, pr.clone()));
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        *got.lock().unwrap(),
-        Some((4001, "protocol_error".to_string()))
-    );
+    assert_eq!(*got.lock().unwrap(), Some((pc, pr)));
 }
 
 #[test]
@@ -320,13 +340,15 @@ fn login_refused_4004_is_final_and_never_reconnects() {
 #[test]
 fn a_persistently_bad_login_keeps_backing_off() {
     // Closed with 4002 before any declare response: the wait grows instead of resetting.
+    let (xc, xr) = fixture_close("09_");
+    let (lc, lr) = fixture_close("61_");
     let e = Env::new();
-    let (addr, seen) = tingd(true, |n, ws| {
+    let (addr, seen) = tingd(true, move |n, ws| {
         let _ = recv(ws);
         if n < 3 {
-            close_with(ws, 4002, "expired");
+            close_with(ws, xc, &xr);
         } else {
-            close_with(ws, 4004, "login_refused");
+            close_with(ws, lc, &lr);
         }
     });
     let stop = AtomicBool::new(false);
