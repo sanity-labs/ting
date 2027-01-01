@@ -100,8 +100,14 @@ fn main() -> anyhow::Result<()> {
                     "**PARTIAL RUN: canned judge or fewer than 5 trials per cell. Not a result.**\n\n{text}"
                 );
             }
+            let mut json = serde_json::to_value(&s)?;
+            if partial {
+                text = text.replacen("# Smoke test: PASS", "# Smoke test: PARTIAL", 1);
+                json["pass"] = false.into();
+                json["partial"] = true.into();
+            }
             std::fs::write(out.join("score.md"), &text)?;
-            std::fs::write(out.join("score.json"), serde_json::to_string_pretty(&s)?)?;
+            std::fs::write(out.join("score.json"), serde_json::to_string_pretty(&json)?)?;
             println!("{text}");
             if s.pass && !partial {
                 Ok(())
@@ -150,9 +156,9 @@ fn cli_preflight(
     let run = agent.run(&ctx)?;
     let ok = run.transcript.calls.iter().any(|c| {
         c.command.contains("preflight.sh")
-            && c.result
-                .as_deref()
-                .is_some_and(|r| r.contains("SMOKE_PREFLIGHT_OK"))
+            && c.result.as_deref().is_some_and(|r| {
+                r.lines().any(|l| l == "SMOKE_PREFLIGHT_OK") && !r.contains("PREFLIGHT FAIL")
+            })
     });
     if !ok {
         bail!(

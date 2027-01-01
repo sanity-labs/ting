@@ -295,6 +295,9 @@ impl Sandbox {
         mount(&ting_bin, "/usr/local/bin/ting", true);
         for b in &self.bins {
             let real = std::fs::canonicalize(b)?;
+            if !real.is_file() {
+                bail!("{} is not a regular file", b.display());
+            }
             let file = b.file_name().context("a bin has no file name")?;
             mount(
                 &real,

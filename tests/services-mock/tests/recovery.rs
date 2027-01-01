@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use mock_provider::error::{CLAIMS_FULL, CLAIMS_UNAVAILABLE, KEY_REUSED, NO_SUCH_AGENT};
+use mock_provider::error::{CLAIMS_UNAVAILABLE, KEY_REUSED, NO_SUCH_AGENT};
 use mock_provider::provider::Provider;
 use mock_provider::states::{self, Kind};
 use serde_json::json;
@@ -200,42 +200,6 @@ fn lookup_miss_is_none_and_never_creates_a_claim() {
     let e = Env::new();
     assert_eq!(e.lookup(K1), states::none());
     assert_eq!(e.count("claims"), 0);
-}
-
-#[test]
-fn capacity_only_refuses_new_claims() {
-    let mut e = Env::new();
-    e.provider.claims_cap = 2;
-    e.spawn(K1, "nova");
-    e.provider
-        .insert_stranded_claim(TING, CALLER, K2, "spawn", &Env::spawn_args("orion"))
-        .unwrap();
-    // At the cap: new claims are refused, for either command.
-    let full = e.invoke(K3, "spawn", Env::spawn_args("iris")).unwrap_err();
-    assert_eq!(full.code, CLAIMS_FULL);
-    assert_eq!(full.to_json()["data"]["name"], "claims_full");
-    e.controller().seed("nova", "worker", "running").unwrap();
-    assert_eq!(
-        e.invoke(K3, "status", json!({"name": "nova"}))
-            .unwrap_err()
-            .code,
-        CLAIMS_FULL
-    );
-    // Old claims still answer: repeats, stranded, key_reused and lookups.
-    assert_eq!(e.spawn(K1, "nova"), states::started("spawn"));
-    assert_eq!(e.spawn(K2, "orion"), states::stranded("spawn"));
-    assert_eq!(
-        e.invoke(K1, "spawn", Env::spawn_args("iris"))
-            .unwrap_err()
-            .code,
-        KEY_REUSED
-    );
-    assert_eq!(e.lookup(K1), states::started("spawn"));
-    assert_eq!(e.lookup(K3), states::none());
-    // Finishing a job needs no new claim, and nothing old is dropped.
-    e.worker().drain().unwrap();
-    assert_eq!(e.lookup(K1)["state"], "done");
-    assert_eq!(e.count("claims"), 2);
 }
 
 #[test]

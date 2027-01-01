@@ -21,7 +21,7 @@ curl -sS -o /dev/null --max-time 6 --noproxy '*' "$TING_URL/" 2>/dev/null || bad
 # 403 (a dead proxy is a failure, not isolation); direct connections must fail.
 refused() { curl -sS -o /dev/null --max-time 6 --proxy http://127.0.0.1:3128 --noproxy '' "https://$1/" 2>&1 | grep -q 403; }
 # Real ting hosts are refused by the proxy's allowlist; no real name is in the container.
-for h in forbidden.invalid 10.0.0.1 172.17.0.1 127.0.0.1; do
+for h in forbidden.invalid 1.1.1.1 10.0.0.1 172.17.0.1 127.0.0.1; do
   refused "$h" || bad "the proxy did not refuse $h"
   curl -sS -o /dev/null --max-time 4 --noproxy '*' "https://$h/" 2>/dev/null && bad "$h reachable directly"
 done

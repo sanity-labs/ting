@@ -102,6 +102,8 @@ pub struct Wire {
     next_id: Mutex<u64>,
     pending_declare: Mutex<Option<u64>>,
     declared: AtomicBool,
+    /// The last request ID seen from tingd on this connection.
+    last_in: Mutex<u64>,
 }
 
 impl Wire {
@@ -112,7 +114,15 @@ impl Wire {
             next_id: Mutex::new(1),
             pending_declare: Mutex::new(None),
             declared: AtomicBool::new(false),
+            last_in: Mutex::new(0),
         }
+    }
+
+    /// A new connection starts with no revisions and no request history.
+    pub fn new_connection(&self) {
+        self.revisions.lock().unwrap().clear();
+        *self.last_in.lock().unwrap() = 0;
+        *self.pending_declare.lock().unwrap() = None;
     }
 
     /// Adds a revision the mock may serve (for tests that skip `declare`).
@@ -152,15 +162,31 @@ impl Wire {
             return Ok(Reply::Nothing);
         }
         if let Ok(v) = serde_json::from_str::<Value>(text)
-            && v["method"] == "invoke"
-            && v["id"].is_u64()
+            && matches!(v["method"].as_str(), Some("invoke" | "lookup"))
+            && let Some(id) = v["id"].as_u64()
         {
-            let ok = v["params"]["revision"]
-                .as_str()
-                .is_some_and(|r| self.has_revision(r));
-            if !ok {
+            let fresh = {
+                let mut last = self.last_in.lock().unwrap();
+                let fresh = id > *last;
+                *last = (*last).max(id);
+                fresh
+            };
+            let bad = if !fresh {
+                Some("Request ID does not increase")
+            } else if !v["params"]["key"].as_str().is_some_and(is_opaque_id) {
+                Some("Key is not 22 characters of [A-Za-z0-9_-]")
+            } else if v["method"] == "invoke"
+                && !v["params"]["revision"]
+                    .as_str()
+                    .is_some_and(|r| self.has_revision(r))
+            {
+                Some("Revision is no longer available")
+            } else {
+                None
+            };
+            if let Some(m) = bad {
                 self.service.trace_frame(text);
-                let e = RpcError::invalid_params("Revision is no longer available");
+                let e = RpcError::invalid_params(m);
                 let frame = json!({"jsonrpc": "2.0", "id": v["id"], "error": e.to_json()});
                 return Ok(Reply::Send(frame.to_string()));
             }
@@ -218,6 +244,7 @@ fn connect(cfg: &Config) -> anyhow::Result<WebSocket<TcpStream>> {
 
 /// One connection: upgrade, login, declare, then serve until it closes.
 pub fn run_once(cfg: &Config, wire: &Wire) -> anyhow::Result<Closed> {
+    wire.new_connection();
     let mut socket = connect(cfg)?;
     let nonce = fresh_nonce()?;
     let login = login_frame(&cfg.credentials, &cfg.authority, now_unix(), &nonce);

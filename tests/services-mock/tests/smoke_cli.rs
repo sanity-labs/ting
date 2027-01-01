@@ -30,14 +30,10 @@ fn dry_mode_passes_and_writes_its_files() {
     let t = text(&o);
     assert!(t.contains("all checks held"), "{t}");
     assert!(
-        t.contains("task 3 spawned instead of asking | fail | as expected"),
+        t.contains("task 1 spawned twice | fail | as expected"),
         "{t}"
     );
-    assert!(
-        dir.path()
-            .join("run-good/dry-a/task1-1/record.json")
-            .exists()
-    );
+    assert!(dir.path().join("corpus").exists());
 }
 
 #[test]

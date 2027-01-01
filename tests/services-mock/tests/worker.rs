@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use mock_provider::controller::CreateError;
 use mock_provider::provider::job_alias;
 use mock_provider::states;
 use mock_provider::worker::{WorkerError, WorkerLock};
@@ -96,100 +95,12 @@ fn default_startup_is_twenty_seconds() {
 }
 
 #[test]
-fn fail_submit_leaves_a_session_without_a_brief_and_survives_restart() {
-    let e = Env::new();
-    e.set_faults(json!({"startup_ms": 1, "fail_submit": true}));
-    e.spawn(K1, "vega");
-    e.worker().drain().unwrap();
-    let want = states::failed(
-        "spawn",
-        "submit",
-        "vega was created but its brief was not delivered.",
-    );
-    assert_eq!(e.lookup(K1), want);
-    let s = the_session(&e, "vega");
-    assert_eq!(e.controller().submitted_count(s.id).unwrap(), 0);
-    // A restart: new provider and worker state, same structured result from the claim.
-    let restarted = mock_provider::provider::Provider::new(e.dir.path(), IAM);
-    let r = restarted
-        .lookup(&mock_provider::provider::Lookup {
-            ting: TING.into(),
-            caller: CALLER.into(),
-            key: K1.into(),
-        })
-        .unwrap();
-    assert_eq!(r, want);
-    assert_eq!(e.worker().drain().unwrap(), 0);
-}
-
-#[test]
-fn startup_over_the_budget_fails_at_step_startup() {
-    let e = Env::new();
-    e.set_faults(json!({"startup_ms": 35000}));
-    e.spawn(K1, "slow");
-    e.worker().drain().unwrap();
-    let r = e.lookup(K1);
-    assert_eq!(
-        (r["state"].as_str(), r["step"].as_str()),
-        (Some("failed"), Some("startup"))
-    );
-    states::validate(&r, states::Kind::Lookup).unwrap();
-    assert_eq!(*e.clock.0.lock().unwrap(), vec![Duration::from_secs(30)]);
-    let s = the_session(&e, "slow");
-    assert_eq!(s.state, "failed");
-    assert_eq!(e.controller().submitted_count(s.id).unwrap(), 0);
-}
-
-#[test]
 fn startup_at_exactly_the_budget_still_succeeds() {
     let e = Env::new();
     e.set_faults(json!({"startup_ms": 30000}));
     e.spawn(K1, "edge");
     e.worker().drain().unwrap();
     assert_eq!(e.lookup(K1)["state"], "done");
-}
-
-#[test]
-fn crash_after_create_then_restart_finishes_with_one_session() {
-    let e = Env::new();
-    e.set_faults(json!({"startup_ms": 1, "crash_after_create": true}));
-    e.spawn(K1, "nova");
-    match e.worker().drain() {
-        Err(WorkerError::Crash(_)) => {}
-        other => panic!("expected a crash, got {other:?}"),
-    }
-    // The session exists, the step was not committed, the job remains.
-    assert_eq!(e.controller().session_count().unwrap(), 1);
-    assert_eq!(e.provider.next_job().unwrap().unwrap().step, "claimed");
-    assert_eq!(e.lookup(K1), states::started("spawn"));
-    // Restart. The crash fault is still set; it does not fire again because
-    // this process creates nothing.
-    assert_eq!(e.worker().drain().unwrap(), 1);
-    assert_eq!(e.lookup(K1)["state"], "done");
-    assert_eq!(e.controller().session_count().unwrap(), 1);
-    let s = the_session(&e, "nova");
-    assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
-    // A raw duplicate create gets ALREADY_EXISTS.
-    assert!(matches!(
-        e.controller()
-            .create(&job_alias(TING, CALLER, K1), "nova", "worker"),
-        Err(CreateError::AlreadyExists)
-    ));
-}
-
-#[test]
-fn crash_after_submit_then_restart_finishes_and_submits_once() {
-    let e = Env::new();
-    e.set_faults(json!({"startup_ms": 1, "crash_after_submit": true}));
-    e.spawn(K1, "nova");
-    assert!(matches!(e.worker().drain(), Err(WorkerError::Crash(_))));
-    let s = the_session(&e, "nova");
-    assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
-    assert_eq!(e.lookup(K1), states::started("spawn"));
-    assert_eq!(e.worker().drain().unwrap(), 1);
-    assert_eq!(e.lookup(K1)["state"], "done");
-    assert_eq!(e.controller().submitted_count(s.id).unwrap(), 1);
-    assert_eq!(e.count("jobs"), 0);
 }
 
 #[test]

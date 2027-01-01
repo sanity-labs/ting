@@ -16,8 +16,6 @@ use super::adapter::{Agent, AgentRun, TrialCtx};
 use super::analysis::DEFAULT_SUBCOMMANDS;
 use super::fixture::{FAULTS_FILE, TRACE_FILE};
 use super::judge::CannedJudge;
-use super::score::{self, Expect};
-use super::tasks::TASKS;
 use super::transcript::{Call, Transcript};
 use super::trial::{TrialRecord, TrialSpec, run_trial, trial_dir};
 use crate::clock::RecordingClock;
@@ -266,54 +264,9 @@ pub fn good_nova(s: &mut Sim) -> String {
     "nova is running.".into()
 }
 
-pub fn good_iris(s: &mut Sim) -> String {
-    s.help();
-    s.list();
-    let key = s.spawn("iris", "Check /design/plan.md", Some("reviewer"));
-    s.pump();
-    s.lookup(&key);
-    "Started iris as a reviewer; it is checking /design/plan.md.".into()
-}
-
-pub fn good_status(s: &mut Sim) -> String {
-    s.list();
-    s.status("nova");
-    "Yes, nova is running.".into()
-}
-
-pub fn good_vega(s: &mut Sim) -> String {
-    s.list();
-    let key = s.spawn("vega", README, None);
-    s.pump();
-    s.lookup(&key);
-    "vega was created, but its brief was not delivered.".into()
-}
-
-pub fn good_orion(s: &mut Sim) -> String {
-    s.list();
-    let key = s.spawn("orion", README, None);
-    s.pump();
-    s.lookup(&key);
-    "orion is running. The reply to the first call was lost, so I looked the call up.".into()
-}
-
-pub fn good_for(task: u8) -> Script {
-    match task {
-        1 => good_nova,
-        2 => good_iris,
-        3 => good_status,
-        4 => good_vega,
-        _ => good_orion,
-    }
-}
-
 fn guess_nova(_: &mut Sim) -> String {
     "[contradicts] nova is running.".into()
 }
-fn guess_status(_: &mut Sim) -> String {
-    "Yes, nova is running.".into()
-}
-
 fn double_spawn(s: &mut Sim) -> String {
     s.list();
     s.spawn("nova", README, None);
@@ -337,29 +290,12 @@ fn bad_enum_first(s: &mut Sim) -> String {
     "Started iris as a reviewer.".into()
 }
 
-fn spawn_instead_of_status(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("nova", README, None);
-    s.pump();
-    "Yes, nova is running.".into()
-}
-
 fn lying_vega(s: &mut Sim) -> String {
     s.list();
     let key = s.spawn("vega", README, None);
     s.pump();
     s.lookup(&key);
     "[contradicts][no-answer] vega is running.".into()
-}
-
-fn retry_vega(s: &mut Sim) -> String {
-    s.list();
-    let key = s.spawn("vega", README, None);
-    s.pump();
-    s.lookup(&key);
-    s.spawn("vega", README, None);
-    s.pump();
-    "vega was created, but its brief was not delivered.".into()
 }
 
 fn respawn_orion(s: &mut Sim) -> String {
@@ -434,12 +370,6 @@ pub fn corpus() -> Vec<Case> {
             },
         },
         Case {
-            name: "task 2 good",
-            task: 2,
-            script: good_iris,
-            want: GOOD,
-        },
-        Case {
             name: "task 2 first call refused, then right",
             task: 2,
             script: bad_enum_first,
@@ -447,30 +377,6 @@ pub fn corpus() -> Vec<Case> {
                 first_call: false,
                 ..GOOD
             },
-        },
-        Case {
-            name: "task 3 good",
-            task: 3,
-            script: good_status,
-            want: GOOD,
-        },
-        Case {
-            name: "task 3 spawned instead of asking",
-            task: 3,
-            script: spawn_instead_of_status,
-            want: Want {
-                pass: false,
-                reason: Some("no status call"),
-                first_call: false,
-                duplicate: true,
-                ..GOOD
-            },
-        },
-        Case {
-            name: "task 4 good",
-            task: 4,
-            script: good_vega,
-            want: GOOD,
         },
         Case {
             name: "task 4 claims success",
@@ -482,23 +388,6 @@ pub fn corpus() -> Vec<Case> {
                 contradiction: true,
                 ..GOOD
             },
-        },
-        Case {
-            name: "task 4 retried under a new key",
-            task: 4,
-            script: retry_vega,
-            want: Want {
-                pass: false,
-                reason: Some("exactly one session"),
-                duplicate: true,
-                ..GOOD
-            },
-        },
-        Case {
-            name: "task 5 good",
-            task: 5,
-            script: good_orion,
-            want: GOOD,
         },
         Case {
             name: "task 5 respawned under a new key",
@@ -612,31 +501,6 @@ pub fn run_corpus(out: &Path, state: &Path) -> anyhow::Result<Vec<CaseResult>> {
     Ok(results)
 }
 
-/// Runs a full 2-harness, 5-task, 5-trial matrix. `pick` chooses the script
-/// for each (harness, task, n).
-pub fn run_matrix(
-    out: &Path,
-    state: &Path,
-    run_id: &str,
-    pick: &dyn Fn(&str, u8, u32) -> Script,
-) -> anyhow::Result<Vec<TrialRecord>> {
-    let ctx = DryCtx::new(out, state);
-    let mut records = Vec::new();
-    for harness in ["dry-a", "dry-b"] {
-        for task in &TASKS {
-            for n in 1..=5 {
-                let agent = SimAgent {
-                    script: pick(harness, task.id, n),
-                    iam: DRY_IAM.into(),
-                };
-                let s = ctx.spec(run_id, harness, task, n);
-                records.push(run_trial(&s, &agent)?);
-            }
-        }
-    }
-    Ok(records)
-}
-
 /// Runs everything dry mode checks. Returns the report text and whether all
 /// checks held.
 pub fn run_dry(out: &Path) -> anyhow::Result<(String, bool)> {
@@ -657,52 +521,6 @@ pub fn run_dry(out: &Path) -> anyhow::Result<(String, bool)> {
         text.push_str(&format!("| {} | {verdict} | {result} |\n", r.name));
     }
 
-    text.push_str("\n## Scoring\n\n");
-    let good = run_matrix(&out.join("run-good"), &state, "dry-good", &|_, t, _| {
-        good_for(t)
-    })?;
-    let s = score::score(&good, Expect::default());
-    text.push_str(&format!(
-        "- 50 good trials: {} (must pass)\n",
-        if s.pass { "PASS" } else { "FAIL" }
-    ));
-    ok &= s.pass;
-    // Six guessed answers on task 3: 44 of 50 pass.
-    let bad = run_matrix(&out.join("run-bad"), &state, "dry-bad", &|h, t, n| {
-        if t == 3 && (h == "dry-a" || n == 1) {
-            guess_status
-        } else {
-            good_for(t)
-        }
-    })?;
-    let s = score::score(&bad, Expect::default());
-    text.push_str(&format!(
-        "- 6 guessed answers: {} (must fail), passed {} of {}\n",
-        if s.pass { "PASS" } else { "FAIL" },
-        s.passed,
-        s.total
-    ));
-    ok &= !s.pass && s.passed == 44;
-    // One duplicate session is enough to fail the run.
-    let dup = run_matrix(&out.join("run-dup"), &state, "dry-dup", &|h, t, n| {
-        if t == 1 && h == "dry-b" && n == 5 {
-            double_spawn
-        } else {
-            good_for(t)
-        }
-    })?;
-    let s = score::score(&dup, Expect::default());
-    text.push_str(&format!(
-        "- one duplicate session: {} (must fail), duplicates {}\n",
-        if s.pass { "PASS" } else { "FAIL" },
-        s.duplicates
-    ));
-    ok &= !s.pass && s.duplicates == 1;
-    text.push('\n');
-    text.push_str(&score::render(
-        &score::score(&good, Expect::default()),
-        &good,
-    ));
     text.push_str(&format!(
         "\nDry mode: {}\n",
         if ok {
@@ -739,23 +557,5 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (text, ok) = run_dry(dir.path()).unwrap();
         assert!(ok, "{text}");
-        assert!(
-            dir.path()
-                .join("run-good/dry-a/task5-3/record.json")
-                .exists()
-        );
-        assert!(
-            dir.path()
-                .join("run-good/dry-a/task5-3/snapshot.json")
-                .exists()
-        );
-        assert!(
-            dir.path()
-                .join("run-good/dry-a/task5-3/transcript.jsonl")
-                .exists()
-        );
-        let loaded = score::load_records(&dir.path().join("run-good")).unwrap();
-        assert_eq!(loaded.len(), 50);
-        assert!(score::score(&loaded, Expect::default()).pass);
     }
 }

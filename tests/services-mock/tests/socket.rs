@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
+use mock_provider::service::Reply;
 use mock_provider::service::Service;
 use mock_provider::wire::{self, Closed, Config, Credentials, Wire};
 use ring::signature::Ed25519KeyPair;
@@ -362,4 +363,31 @@ fn a_persistently_bad_login_keeps_backing_off() {
         "{:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn the_wire_refuses_bad_ids_bad_keys_and_old_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = mock_provider::provider::Provider::new(dir.path(), "iam-k2p9x");
+    mock_provider::provider::Provider::init(&p.provider_path, "iam-k2p9x").unwrap();
+    let wire = Wire::new(Service::new(p, None, None));
+    let rev = "r".repeat(22);
+    wire.add_revision(&rev);
+    let call = |id: u64, key: &str, rev: &str| {
+        let f = json!({"jsonrpc": "2.0", "id": id, "method": "lookup",
+            "params": {"ting": "t-1", "caller": "iam-def23", "key": key, "revision": rev}});
+        match wire.handle_text(&f.to_string()).unwrap() {
+            Reply::Send(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let key = "k".repeat(22);
+    assert!(call(5, &key, &rev)["result"].is_object());
+    assert_eq!(call(5, &key, &rev)["error"]["code"], -32602, "id repeats");
+    assert_eq!(call(4, &key, &rev)["error"]["code"], -32602, "id goes back");
+    assert_eq!(call(6, "short", &rev)["error"]["code"], -32602, "bad key");
+    // A new connection forgets the revisions and the request history.
+    wire.new_connection();
+    assert!(!wire.has_revision(&rev));
+    assert!(call(1, &key, &rev)["result"].is_object());
 }

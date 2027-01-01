@@ -16,15 +16,8 @@ fn write_value(value: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
-            } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
-            } else {
-                out.push_str(&es6_number(n.as_f64().unwrap_or(0.0)));
-            }
-        }
+        // Command arguments are text and enums; other numbers are written as serde prints them.
+        Value::Number(n) => out.push_str(&n.to_string()),
         Value::String(s) => write_string(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -71,41 +64,6 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// ECMAScript `Number::toString(10)` for a finite double.
-fn es6_number(f: f64) -> String {
-    if f == 0.0 {
-        return "0".into();
-    }
-    let sign = if f < 0.0 { "-" } else { "" };
-    // Shortest round-trip digits: `d.ddde±x`.
-    let sci = format!("{:e}", f.abs());
-    let (mantissa, exp) = sci.split_once('e').expect("exponent form");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    // n: position of the decimal point relative to the digits.
-    let n = exp.parse::<i32>().expect("exponent") + 1;
-    let body = if k <= n && n <= 21 {
-        format!("{digits}{}", "0".repeat((n - k) as usize))
-    } else if 0 < n && n <= 21 {
-        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
-    } else if -6 < n && n <= 0 {
-        format!("0.{}{digits}", "0".repeat((-n) as usize))
-    } else {
-        let e = n - 1;
-        let e = if e < 0 {
-            format!("-{}", -e)
-        } else {
-            format!("+{e}")
-        };
-        if k == 1 {
-            format!("{digits}e{e}")
-        } else {
-            format!("{}.{}e{e}", &digits[..1], &digits[1..])
-        }
-    };
-    format!("{sign}{body}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,21 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_follow_ecmascript() {
-        let cases = [
-            (1.0, "1"),
-            (-0.0, "0"),
-            (0.5, "0.5"),
-            (1e21, "1e+21"),
-            (1e-7, "1e-7"),
-            (123456789012345680000.0, "123456789012345680000"),
-            (0.000001, "0.000001"),
-            (1.5e300, "1.5e+300"),
-            (4.5, "4.5"),
-        ];
-        for (f, want) in cases {
-            assert_eq!(es6_number(f), want, "{f}");
-        }
+    fn integers_are_plain() {
         assert_eq!(canonicalize(&json!(7)), "7");
     }
 }
