@@ -26,7 +26,7 @@ impl Scheduler {
                 let tx = db.transaction()?;
                 let before=head(&tx)?;
                 rebuild(&tx)?;
-                approval::invalidate(app,&tx,&ting,None)?;
+                approval::invalidate(&tx,None)?;
                 if head(&tx)?>before { index_events(&tx,before)?; }
                 tx.execute("UPDATE runs SET status='pending' WHERE status='running'", [])?;
                 tx.execute("UPDATE runs SET status='waiting' WHERE status='calling'",[])?;

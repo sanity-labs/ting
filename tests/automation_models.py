@@ -485,17 +485,26 @@ END""")
         self.assertFalse(self.automation("show", name="edit")["enabled"])
         self.assertEqual(requests, [])
 
-    def test_mission_compaction_setting_review(self):
-        requests, _, _ = self.model_fixture(context_length=1_048_576)
+    def test_mission_trusted_host_settings(self):
+        requests, _, resume = self.model_fixture(context_length=1_048_576)
+        resume.set()
         self.call("automation", "enable", "edit", actor="a")
         review = self.automation("show", name="edit")["review_id"]
         path = Path(self.tmp) / "providers.toml"
         path.write_text(path.read_text() + "\ncompact_after_tokens=850000\n")
         self.restart_automation()
         changed = self.automation("show", name="edit")
-        self.assertNotEqual(changed["review_id"], review)
-        self.assertFalse(changed["enabled"])
-        self.assertEqual(requests, [])
+        self.assertEqual(changed["review_id"], review)
+        self.assertTrue(changed["enabled"])
+        self.shell("echo notice >/notice")
+        self.assertEqual(self.terminal()["status"], "succeeded")
+        self.assertEqual(len(requests), 3)
+        path.write_text(path.read_text().replace("anonymous=true", "anonymous=true\ntings=[]"))
+        self.restart_automation()
+        self.assertTrue(self.automation("show", name="edit")["enabled"])
+        self.shell("echo second >/notice")
+        self.assertEqual(self.terminal()["status"], "failed")
+        self.assertEqual(len(requests), 3)
 
     def test_mission_denied_write(self):
         requests, _, _ = self.model_fixture()

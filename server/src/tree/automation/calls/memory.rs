@@ -166,7 +166,6 @@ mod tests {
                 None,
                 None,
             ),
-            fingerprint: String::new(),
         }
     }
     fn request(size: usize) -> CompletionRequest {

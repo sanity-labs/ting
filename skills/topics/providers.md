@@ -25,7 +25,7 @@ capabilities = ["binary", "choice", "score"]
 tingd --data-dir ./data --models-file /etc/ting/providers.toml
 ```
 
-The flag overrides `TING_MODELS_FILE`. Restart after edits. No file disables model access. Omitting `tings` allows **all tings**. Use `[]` to allow none.
+The flag overrides `TING_MODELS_FILE`. Restart after edits. Service settings preserve automation approvals. No file disables model access. Omitting `tings` allows **all tings**. Use `[]` to allow none.
 
 Families `openai`, `anthropic` and `openrouter` have default URLs. Use protocols `openai-responses`, `anthropic` or `openai-chat` for tools. Decisions need `systemone` or `decisions` and declared question types. Add `image` for images and `box` for localization.
 

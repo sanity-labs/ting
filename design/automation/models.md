@@ -129,7 +129,7 @@ Resolve before committing the async boundary when possible. If no route is usabl
 
 ## Edits and inspection
 
-The review covers the referenced role definitions and their data destinations. A proposed default is to compare those definitions individually so changes to an unused role have no effect. Changed routes or destinations require renewed approval for dependent automations. Rotating credentials for an unchanged route does not. Revocations take effect immediately. Never restore an obsolete destination just because a checkpoint mentions it.
+Review covers referenced role definitions in the ting, including ordered provider and model names. Editing a referenced role requires re-enabling affected automations. Trusted service maintainers can change endpoints, credentials and model settings without reapproval. Recheck eligibility on each dispatch, including when resuming a pinned operation.
 
 Preview a call without contacting any provider. Show its requested role, applicable capabilities, ordered candidates, exclusions and likely selection. Validate edits atomically. Reject unknown host references, malformed or empty lists and duplicate routes. Distinguish an unavailable configured service from an unknown model.
 

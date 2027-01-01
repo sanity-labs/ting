@@ -24,7 +24,6 @@ pub(in crate::tree) enum Boundary {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(in crate::tree) struct Context {
-    route: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<Box<rig_agent::run::AgentRun>>,
     // Older checkpoints store messages and a partially executed tool batch.
@@ -109,7 +108,7 @@ fn role(req: &Value) -> Result<&str> {
 
 fn routes(t: &Tree, job: &Job, req: &Value) -> Result<Vec<Route>> {
     let role = role(req)?;
-    policy::require(job.grants["approval"]["roles"][role].is_string())?;
+    policy::require(job.grants["approval"]["roles"][role].is_object())?;
     let needs = match req["kind"].as_str() {
         Some("custodian") => vec!["tools"],
         Some("decision") => decision::validate(req)?,
@@ -124,7 +123,6 @@ pub(super) fn suspend(t: &mut Tree, job: &Job, pending: monty::Pending) -> Resul
         .into_iter()
         .next()
         .ok_or_else(unavailable)?;
-    ctx.route = route.fingerprint;
     if req["kind"] == "custodian" {
         let path = approval::path(
             req["prompt"]
@@ -255,7 +253,9 @@ fn prepare(app: &App, ting: &str, job: &Job) -> Result<CallState> {
     let context: Context = serde_json::from_str(&ctx).map_err(|_| unavailable())?;
     let route = routes(&tree, job, &request)?
         .into_iter()
-        .find(|r| r.fingerprint == context.route)
+        .find(|r| {
+            request["route"]["provider"] == r.provider && request["route"]["model"] == r.model
+        })
         .ok_or_else(|| invalid("Pinned model no longer available"))?;
     drop(tree);
     Ok(CallState {

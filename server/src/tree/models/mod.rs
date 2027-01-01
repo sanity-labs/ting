@@ -52,7 +52,7 @@ struct Config {
     models: Map<String, Model>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
     protocol: String,
@@ -60,8 +60,6 @@ struct Model {
     capabilities: Set<String>,
     context_length: Option<u64>,
     max_output_tokens: Option<u64>,
-    // Omission must preserve existing route fingerprints and approvals.
-    #[serde(skip_serializing_if = "Option::is_none")]
     compact_after_tokens: Option<u64>,
 }
 
@@ -366,39 +364,19 @@ pub(crate) struct Route {
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub compact_after_tokens: u64,
-    pub fingerprint: String,
-}
-fn route_id(c: &Candidate, p: &Provider, m: &Model) -> String {
-    hex(&hash(&json!([c, p.config.family, p.url, m]).to_string()))
 }
 
-pub(super) fn destinations(db: &Connection, names: &Value) -> Result {
+pub(super) fn destinations<'a>(db: &Connection, names: impl Iterator<Item = &'a String>) -> Result {
     let mut out = json!({});
-    if let Some(names) = names.as_object() {
-        let (_, roles) = roles(db)?;
-        for name in names.keys() {
-            out[name] = json!(roles.get(name).ok_or_else(missing)?);
-        }
+    let (_, roles) = roles(db)?;
+    for name in names {
+        out[name] = json!(
+            roles
+                .get(name)
+                .ok_or_else(|| invalid("Unknown model role"))?
+        );
     }
     Ok(out)
-}
-
-pub(crate) fn fingerprint(app: &App, db: &Connection, ting: &str, role: &str) -> Result<String> {
-    let (_, roles) = roles(db)?;
-    let role = roles
-        .get(role)
-        .ok_or_else(|| invalid("Unknown model role"))?;
-    let ids = role
-        .routes
-        .iter()
-        .map(|c| {
-            let (p, m) = c
-                .lookup(&app.models, ting)
-                .ok_or_else(|| invalid("Unknown or inaccessible model"))?;
-            Ok(route_id(c, p, m))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(hex(&hash(&json!([role, ids]).to_string())))
 }
 
 pub(crate) fn resolve(
@@ -425,7 +403,6 @@ pub(crate) fn resolve(
                 context_length: m.context_length,
                 max_output_tokens: m.max_output_tokens,
                 compact_after_tokens: m.compact_after_tokens(),
-                fingerprint: route_id(c, p, m),
             });
         }
     }

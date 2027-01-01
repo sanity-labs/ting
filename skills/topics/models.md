@@ -33,4 +33,4 @@ ting models explain review --supports tools
 ting models explain judgement --supports binary,choice
 ```
 
-Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after changes.
+Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after editing a referenced role in the ting. Host settings preserve approvals.

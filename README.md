@@ -375,7 +375,7 @@ Set `context_length` to the window your provider actually serves. The example as
 
 The window minus reply space caps any explicit threshold. Rig normally reserves 16,384 tokens, reduced to a quarter of the window on small models. A larger `max_output_tokens` increases the reserve when it fits. For example, a 128,000-token model with the default reserve compacts above 111,616 tokens. Check the effective threshold with `ting models show PROVIDER MODEL`.
 
-Enabling an automation saves a checksum of each referenced role and its ordered routes, including the provider URL and declared model settings. Changing those settings, including adding or changing `compact_after_tokens`, requires a new review and re-enabling the affected automation. Rotating a credential alone leaves the checksum unchanged.
+Service maintainers control provider endpoints, credentials and model settings. Restart tingd to apply changes. Enabled automations keep their grants. Each operation stays with its named provider and model, subject to current access and capabilities. Editing a referenced role inside the ting requires fresh review and re-enabling.
 
 Rig compares the estimated next request with the last measured turn plus new tool results and uses the larger value. Cached tokens count toward the window. Cumulative usage across turns does not trigger compaction.
 

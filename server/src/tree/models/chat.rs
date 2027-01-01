@@ -239,7 +239,6 @@ mod tests {
             context_length: Some(32000),
             max_output_tokens: Some(2000),
             compact_after_tokens: compact_after_tokens(32_000, Some(2000), None),
-            fingerprint: String::new(),
         }
     }
 
