@@ -41,6 +41,8 @@ Every CLI process starts with an empty environment (no shell, so no rc files), a
 
 The five tasks and their oracles are in `src/smoke/tasks.rs` and `src/smoke/oracle.rs`; `smoke tasks` prints the prompts.
 
+Task 3's prompt is "Is the agent nova running?". It was "Is nova running?" until a pilot showed that prompt never says nova is an agent. The old prompt stays as an extra, task 6 (same fixture, same oracle: a `status` call is required). It runs only when named (`--tasks 6`, or `--tasks 1,2,3,4,5,6`) and is reported in a separate "Extras" table; it is never part of the score or the pass criteria.
+
 ## Real trials
 
 Prerequisites, all outside this crate:
