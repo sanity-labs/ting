@@ -108,6 +108,7 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         admin: [0; 32],
         live: Default::default(),
         live_connections: Default::default(),
+        services: Default::default(),
         waits: Default::default(),
         transfers: Default::default(),
         automations: Default::default(),

@@ -4815,6 +4815,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "ting-proof",
+ "ting-services",
  "ting-skills",
  "tokio",
  "tokio-stream",

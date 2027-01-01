@@ -1,0 +1,1832 @@
+use super::*;
+use ring::signature::Ed25519KeyPair;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use ting_services::{
+    CloseCode, HelpCommandResponse, ListCommandsResponse, MAX_FRAME_BYTES, SUBPROTOCOL,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::Instant,
+};
+
+const ADMIN_TOKEN: &str = "admin-services-test-token";
+const TOK_1_ID: &str = "tok-0123456789abcdef";
+const TOK_1: &str = "tok-0123456789abcdef.secret1";
+const TOK_2_ID: &str = "tok-fedcba9876543210";
+const TOK_2: &str = "tok-fedcba9876543210.secret2";
+
+struct Harness {
+    addr: SocketAddr,
+    app: App,
+    _dir: tempfile::TempDir,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[derive(Default)]
+struct TestConfig {
+    live: live::LiveLimits,
+    service: ServiceConfig,
+}
+
+fn new_keypair() -> (Ed25519KeyPair, String) {
+    let seed: [u8; 32] = OsRng.r#gen();
+    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let keys = ting_proof::public_keys(&kp, [7u8; 32]);
+    (kp, keys)
+}
+
+fn random_nonce() -> String {
+    hex(&OsRng.r#gen::<[u8; 16]>())
+}
+
+async fn start_with(cfg: TestConfig) -> (Harness, Ed25519KeyPair, Ed25519KeyPair) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = Connection::open_in_memory().unwrap();
+    init_registry(&mut reg).unwrap();
+    reg.execute(
+        "INSERT INTO tokens VALUES(?1,?2,'team-1',0,0,NULL)",
+        params![TOK_1_ID, hash("secret1").as_slice()],
+    )
+    .unwrap();
+    reg.execute(
+        "INSERT INTO tokens VALUES(?1,?2,'team-2',0,0,NULL)",
+        params![TOK_2_ID, hash("secret2").as_slice()],
+    )
+    .unwrap();
+    let (svc_kp, svc_keys) = new_keypair();
+    let (caller_kp, caller_keys) = new_keypair();
+    reg.execute_batch(
+        "
+        INSERT INTO tings(id,title,description,state,slug) VALUES
+            ('t-12345','Primary','','live','primary'),
+            ('t-23456','Other','','live','other'),
+            ('t-34567','Archived','','archived','archived-ting');
+        INSERT INTO ting_slugs(slug,ting_id,created_ms) VALUES
+            ('primary','t-12345',1),
+            ('other','t-23456',1),
+            ('archived-ting','t-34567',1);
+        ",
+    )
+    .unwrap();
+    reg.execute(
+        "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+         VALUES ('s-svc','iam-k2p9x','default','identity','service:example-1','Service','','agent',?1)",
+        [svc_keys],
+    )
+    .unwrap();
+    reg.execute(
+        "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+         VALUES ('s-caller','iam-def23','default','identity','claude:caller-1','Caller','','agent',?1)",
+        [caller_keys],
+    )
+    .unwrap();
+    reg.execute(
+        "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+         VALUES ('s-legacy','iam-legac','default','identity','legacy:unkeyed','Legacy','','agent',NULL)",
+        [],
+    )
+    .unwrap();
+    reg.execute(
+        "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys,closed_ms,reason)
+         VALUES ('s-closed','iam-close','default','identity','service:closed-1','Closed','','agent',?1,1,'bye')",
+        [ting_proof::public_keys(&svc_kp, [7u8; 32])],
+    )
+    .unwrap();
+    reg.execute_batch(
+        "
+        INSERT INTO joined_tings VALUES
+            ('iam-k2p9x','t-12345','e1'),
+            ('iam-def23','t-12345','e2'),
+            ('iam-def23','t-34567','e3');
+        ",
+    )
+    .unwrap();
+
+    let workers = workers::Pool::new(dir.path().into(), Duration::from_secs(60));
+    workers.initialize("t-12345", None).unwrap();
+    workers.initialize("t-23456", None).unwrap();
+    let app = App {
+        structures: Default::default(),
+        nonces: Default::default(),
+        registry: Arc::new(Mutex::new(reg)),
+        admin: hash(ADMIN_TOKEN),
+        retention: 86_400_000,
+        workers,
+        routers: workers::Pool::actors(dir.path().into(), Duration::from_secs(60)),
+        live: Default::default(),
+        live_connections: live::Connections::with_limits(cfg.live),
+        services: Registry::with_config(cfg.service),
+        waits: Default::default(),
+        transfers: Default::default(),
+        automations: Default::default(),
+        shells: Arc::new(Semaphore::new(8)),
+        dispatch: Arc::new(Semaphore::new(32)),
+        shutdown: Default::default(),
+    };
+    let router = http_router(app.clone(), 32 * 1024 * 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (
+        Harness {
+            addr,
+            app,
+            _dir: dir,
+            server,
+        },
+        svc_kp,
+        caller_kp,
+    )
+}
+
+async fn start() -> (Harness, Ed25519KeyPair, Ed25519KeyPair) {
+    start_with(TestConfig::default()).await
+}
+
+fn signed_headers(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    token: &str,
+    identity: &str,
+    key: &Ed25519KeyPair,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    let keys = ting_proof::public_keys(key, [7u8; 32]);
+    let auth = format!("Bearer {token}");
+    let created = now() as u64 / 1000;
+    let nonce = random_nonce();
+    let map = BTreeMap::from([
+        ("authorization", auth),
+        ("x-ting-identity", identity.to_owned()),
+        ("x-ting-keys", keys),
+        ("content-digest", ting_proof::digest_header(body)),
+    ]);
+    let req = ting_proof::Request {
+        method,
+        authority: &addr.to_string(),
+        target,
+    };
+    let (input, sig) = req.sign(|k| map.get(k).map(String::as_str), key, created, &nonce);
+    let mut headers: Vec<(String, String)> =
+        map.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    headers.push(("signature-input".into(), input));
+    headers.push(("signature".into(), sig));
+    headers
+}
+
+fn proof_map_for_login(
+    addr: SocketAddr,
+    token: &str,
+    identity: &str,
+    key: &Ed25519KeyPair,
+) -> BTreeMap<String, String> {
+    let headers = signed_headers(addr, "GET", "/v1/service", token, identity, key, b"");
+    headers
+        .into_iter()
+        .filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "x-ting-keys" | "content-digest" | "signature-input" | "signature"
+            )
+        })
+        .collect()
+}
+
+fn decode_chunked(mut bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") {
+        let len = usize::from_str_radix(
+            std::str::from_utf8(&bytes[..pos])
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim(),
+            16,
+        )
+        .unwrap();
+        bytes = &bytes[pos + 2..];
+        if len == 0 {
+            break;
+        }
+        out.extend_from_slice(&bytes[..len]);
+        bytes = &bytes[len + 2..];
+    }
+    out
+}
+
+async fn http_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>, Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&resp[..split]).unwrap().to_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_bytes = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(&resp[split + 4..])
+    } else {
+        resp[split + 4..].to_vec()
+    };
+    let json = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body_bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body_bytes).into_owned()))
+    };
+    (status, head, body_bytes, json)
+}
+
+async fn issue_restricted_token(addr: SocketAddr, parent_token: &str, policy: Value) -> String {
+    let body = policy.to_string();
+    let headers = vec![("Authorization".into(), format!("Bearer {parent_token}"))];
+    let (st, _, _, json) = http_raw(
+        addr,
+        "POST",
+        "/v1/tokens/restrict",
+        &headers,
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200, "restrict failed: {json}");
+    json["token"].as_str().unwrap().to_owned()
+}
+
+struct WsClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsEvent {
+    Text(String),
+    Close(Option<(u16, String)>),
+    Eof,
+}
+
+async fn ws_open_path(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(String, String)],
+) -> (u16, String, Vec<u8>, WsClient) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut wire = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    for (k, v) in headers {
+        wire.push_str(&format!("{k}: {v}\r\n"));
+    }
+    wire.push_str("\r\n");
+    stream.write_all(wire.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let split = loop {
+        let mut chunk = [0u8; 1024];
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "unexpected EOF before WS headers");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..split]).unwrap().to_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut rest = buf[split + 4..].to_vec();
+    if status != 101 {
+        let content_len = head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        });
+        if let Some(len) = content_len {
+            while rest.len() < len {
+                let mut chunk = [0u8; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                rest.extend_from_slice(&chunk[..n]);
+            }
+            rest.truncate(len);
+        } else if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            while !rest.windows(5).any(|w| w == b"0\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                rest.extend_from_slice(&chunk[..n]);
+            }
+            rest = decode_chunked(&rest);
+        }
+    }
+    let client = WsClient {
+        stream,
+        buf: if status == 101 {
+            rest.clone()
+        } else {
+            Vec::new()
+        },
+    };
+    (status, head, rest, client)
+}
+
+impl WsClient {
+    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+        let mut frame = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn send_text(&mut self, text: &str) {
+        self.send_frame(0x1, text.as_bytes()).await;
+    }
+
+    async fn send_binary(&mut self, bytes: &[u8]) {
+        self.send_frame(0x2, bytes).await;
+    }
+
+    async fn recv_event(&mut self) -> WsEvent {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if self.buf.len() >= 2 {
+                    let opcode = self.buf[0] & 0x0f;
+                    let len_byte = self.buf[1] & 0x7f;
+                    let (header_len, payload_len) = if len_byte < 126 {
+                        (2usize, len_byte as usize)
+                    } else if len_byte == 126 && self.buf.len() >= 4 {
+                        (4, u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize)
+                    } else if len_byte == 127 && self.buf.len() >= 10 {
+                        (
+                            10,
+                            u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize,
+                        )
+                    } else {
+                        (usize::MAX, 0)
+                    };
+                    if header_len != usize::MAX && self.buf.len() >= header_len + payload_len {
+                        let payload = self.buf[header_len..header_len + payload_len].to_vec();
+                        self.buf.drain(..header_len + payload_len);
+                        match opcode {
+                            0x1 => {
+                                return WsEvent::Text(String::from_utf8(payload).unwrap());
+                            }
+                            0x8 => {
+                                let parsed = if payload.len() >= 2 {
+                                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                                    let reason =
+                                        String::from_utf8_lossy(&payload[2..]).into_owned();
+                                    Some((code, reason))
+                                } else {
+                                    None
+                                };
+                                return WsEvent::Close(parsed);
+                            }
+                            0x9 => {
+                                // Respond to Ping with Pong
+                                let _ = self.send_frame(0xA, &payload).await;
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    }
+                }
+                let mut chunk = [0u8; 4096];
+                let n = self.stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return WsEvent::Eof;
+                }
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("timed out waiting for WS frame")
+    }
+
+    async fn recv_json(&mut self) -> Value {
+        match self.recv_event().await {
+            WsEvent::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+}
+
+async fn open_signed_service(
+    addr: SocketAddr,
+    token: &str,
+    identity: &str,
+    key: &Ed25519KeyPair,
+) -> WsClient {
+    let mut headers = signed_headers(addr, "GET", "/v1/service", token, identity, key, b"");
+    headers.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, head, body, ws) = ws_open_path(addr, "/v1/service", &headers).await;
+    assert_eq!(
+        st,
+        101,
+        "expected 101, got {st}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("sec-websocket-protocol: ting.service.1"),
+        "missing negotiated subprotocol in headers:\n{head}"
+    );
+    ws
+}
+
+async fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pred(), "condition not met within {timeout:?}");
+}
+
+fn sample_declare_json(id: u64) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "declare",
+        "params": {
+            "commands": [
+                {
+                    "name": "spawn",
+                    "doc": "Start an agent with a brief.\n\nReplies at once; check progress with ting lookup.",
+                    "params": [
+                        {"name": "name", "type": "text", "required": true, "doc": "Agent name"},
+                        {"name": "brief", "type": "text", "required": true, "doc": "First message"},
+                        {"name": "role", "type": "enum", "values": ["worker", "reviewer"], "doc": "Agent role (default worker)"}
+                    ]
+                },
+                {
+                    "name": "status",
+                    "doc": "Show whether an agent is running.",
+                    "params": [
+                        {"name": "name", "type": "text", "required": true, "doc": "Agent name"}
+                    ]
+                }
+            ]
+        }
+    })
+    .to_string()
+}
+
+fn fixture(name: &str) -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/services/v1")
+        .join(name);
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn ws_upgrade_auth_subprotocol_query_replay_legacy_restricted() {
+    let (h, svc_kp, _caller_kp) = start().await;
+
+    // 02: wrong subprotocol & missing subprotocol
+    let f02 = fixture("02_ws_upgrade_wrong_subprotocol.json");
+    let f02_body: Value =
+        serde_json::from_str(f02["exchange"][1]["raw_body"].as_str().unwrap()).unwrap();
+    let (st, _, body, _) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), "ting.service.2".into())],
+    )
+    .await;
+    assert_eq!(st, 422);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f02_body);
+
+    let (st, _, _, _) = ws_open_path(h.addr, "/v1/service", &[]).await;
+    assert_eq!(st, 422);
+
+    // 03: query string rejected (including bare ?)
+    let f03 = fixture("03_ws_upgrade_query_secret.json");
+    let f03_body: Value =
+        serde_json::from_str(f03["exchange"][1]["raw_body"].as_str().unwrap()).unwrap();
+    let (st, _, body, _) = ws_open_path(
+        h.addr,
+        &format!("/v1/service?token={TOK_1}"),
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 422);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f03_body);
+
+    let (st, _, _, _) = ws_open_path(
+        h.addr,
+        "/v1/service?",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 422);
+
+    // 04: restricted token refused with 403 forbidden before discovery/identity checks
+    let f04 = fixture("04_ws_upgrade_restricted_token.json");
+    let f04_body: Value =
+        serde_json::from_str(f04["exchange"][1]["raw_body"].as_str().unwrap()).unwrap();
+    let rtok = issue_restricted_token(
+        h.addr,
+        TOK_1,
+        json!({"tings": "*", "actions": "*", "identity": "*"}),
+    )
+    .await;
+    let mut r_headers = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        &rtok,
+        "service:example-1",
+        &svc_kp,
+        b"",
+    );
+    r_headers.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, _, body, _) = ws_open_path(h.addr, "/v1/service", &r_headers).await;
+    assert_eq!(st, 403);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f04_body);
+
+    // Restricted token without proof headers also returns 403 forbidden
+    let (st, _, body, _) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[
+            ("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()),
+            ("Authorization".into(), format!("Bearer {rtok}")),
+            ("X-Ting-Identity".into(), "nonexistent:id".into()),
+        ],
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), f04_body);
+
+    // Legacy / unkeyed IAM rejected both unsigned and with ad-hoc proof
+    let (st, _, body, _) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[
+            ("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()),
+            ("Authorization".into(), format!("Bearer {TOK_1}")),
+            ("X-Ting-Identity".into(), "legacy:unkeyed".into()),
+        ],
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "identity_proof"
+    );
+    let mut legacy_signed = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        TOK_1,
+        "legacy:unkeyed",
+        &svc_kp,
+        b"",
+    );
+    legacy_signed.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, _, body, _) = ws_open_path(h.addr, "/v1/service", &legacy_signed).await;
+    assert_eq!(st, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "identity_proof"
+    );
+
+    // Unsigned keyed IAM rejected
+    let (st, _, body, _) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[
+            ("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()),
+            ("Authorization".into(), format!("Bearer {TOK_1}")),
+            ("X-Ting-Identity".into(), "service:example-1".into()),
+        ],
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "identity_proof"
+    );
+
+    // Wrong keypair rejected
+    let (other_kp, _) = new_keypair();
+    let mut wrong_key = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        TOK_1,
+        "service:example-1",
+        &other_kp,
+        b"",
+    );
+    wrong_key.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, _, body, _) = ws_open_path(h.addr, "/v1/service", &wrong_key).await;
+    assert_eq!(st, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "identity_proof"
+    );
+
+    // Closed IAM rejected with 410 Gone
+    let mut closed_hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        TOK_1,
+        "service:closed-1",
+        &svc_kp,
+        b"",
+    );
+    closed_hdrs.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, _, _, _) = ws_open_path(h.addr, "/v1/service", &closed_hdrs).await;
+    assert_eq!(st, 410);
+
+    // 01: valid signed GET succeeds, and replaying the exact same signed GET fails
+    let mut signed = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        TOK_1,
+        "service:example-1",
+        &svc_kp,
+        b"",
+    );
+    signed.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, head, _, ws1) = ws_open_path(h.addr, "/v1/service", &signed).await;
+    assert_eq!(st, 101);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("sec-websocket-protocol: ting.service.1")
+    );
+    let (st, _, body, _) = ws_open_path(h.addr, "/v1/service", &signed).await;
+    assert_eq!(st, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "identity_proof"
+    );
+
+    drop(ws1);
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ws_login_frame_ok_invalid_and_timeout() {
+    let (h, svc_kp, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            login_timeout: Duration::from_millis(120),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+
+    // 05: valid login frame then declare
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    let proof = proof_map_for_login(h.addr, TOK_1, "service:example-1", &svc_kp);
+    let login = json!({
+        "token": TOK_1,
+        "identity": "service:example-1",
+        "proof": proof,
+    });
+    ws.send_text(&login.to_string()).await;
+    ws.send_text(&sample_declare_json(1)).await;
+    let ack = ws.recv_json().await;
+    assert_eq!(ack["jsonrpc"], "2.0");
+    assert_eq!(ack["id"], 1);
+    let rev = ack["result"]["revision"].as_str().unwrap();
+    assert!(ting_services::is_valid_revision(rev));
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0
+    })
+    .await;
+
+    // 06: disallowed proof header in login frame -> exact unauthorized frame + close
+    let f06 = fixture("06_ws_login_frame_invalid.json");
+    let f06_in = f06["exchange"][0]["raw"].as_str().unwrap();
+    let f06_out: Value = serde_json::from_str(f06["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    ws.send_text(f06_in).await;
+    assert_eq!(ws.recv_json().await, f06_out);
+    assert!(matches!(
+        ws.recv_event().await,
+        WsEvent::Close(_) | WsEvent::Eof
+    ));
+    drop(ws);
+
+    // Restricted token in login frame -> forbidden frame + close
+    let rtok = issue_restricted_token(
+        h.addr,
+        TOK_1,
+        json!({"tings": "*", "actions": "*", "identity": "*"}),
+    )
+    .await;
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    let rproof = proof_map_for_login(h.addr, &rtok, "service:example-1", &svc_kp);
+    ws.send_text(
+        &json!({"token": rtok, "identity": "service:example-1", "proof": rproof}).to_string(),
+    )
+    .await;
+    assert_eq!(ws.recv_json().await["error"], "forbidden");
+    assert!(matches!(
+        ws.recv_event().await,
+        WsEvent::Close(_) | WsEvent::Eof
+    ));
+    drop(ws);
+
+    // Login timeout releases pending count
+    let (st, _, _, mut ws) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    assert_eq!(ws.recv_json().await["error"], "unauthorized");
+    assert!(matches!(
+        ws.recv_event().await,
+        WsEvent::Close(_) | WsEvent::Eof
+    ));
+    drop(ws);
+
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn declare_semantics_limits_errors_and_first_declare_timeout() {
+    let (h, svc_kp, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            first_declare_timeout: Duration::from_millis(150),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+
+    // First-declare timeout closes with 4001 protocol_error
+    let mut ws_timeout = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    assert_eq!(
+        ws_timeout.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::ProtocolError.code(),
+            CloseCode::ProtocolError.reason().into()
+        )))
+    );
+    drop(ws_timeout);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // Valid declare (12), invalid enum (14), duplicate key (58), invalid envelope (37),
+    // unknown method (38), invalid command name (39), reused id, empty declare (13),
+    // 64/16 limits, 128 KiB cap, and parse error -> -32700 + 4001 (08/36).
+    let (h, svc_kp, _) = start().await;
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+
+    // 12_ws_declare_ok
+    let f12 = fixture("12_ws_declare_ok.json");
+    ws.send_text(f12["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    let r1 = ws.recv_json().await;
+    assert_eq!(r1["id"], 1);
+    let rev1 = r1["result"]["revision"].as_str().unwrap().to_owned();
+    assert!(ting_services::is_valid_revision(&rev1));
+
+    // 14_ws_declare_invalid_enum -> -32602, preserves rev1
+    let f14 = fixture("14_ws_declare_invalid_enum.json");
+    let f14_out: Value = serde_json::from_str(f14["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    ws.send_text(f14["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    assert_eq!(ws.recv_json().await, f14_out);
+    assert_eq!(
+        h.app
+            .services
+            .active_generation("iam-k2p9x")
+            .unwrap()
+            .1
+            .as_deref(),
+        Some(rev1.as_str())
+    );
+
+    // 38_rpc_error_32601_method_not_found
+    let f38 = fixture("38_rpc_error_32601_method_not_found.json");
+    let f38_out: Value = serde_json::from_str(f38["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    ws.send_text(f38["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    assert_eq!(ws.recv_json().await, f38_out);
+
+    // 39_rpc_error_32602_invalid_params
+    let f39 = fixture("39_rpc_error_32602_invalid_params.json");
+    let f39_out: Value = serde_json::from_str(f39["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    ws.send_text(f39["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    assert_eq!(ws.recv_json().await, f39_out);
+
+    // 58_ws_declare_duplicate_key
+    let f58 = fixture("58_ws_declare_duplicate_key.json");
+    let f58_out: Value = serde_json::from_str(f58["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    ws.send_text(f58["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    assert_eq!(ws.recv_json().await, f58_out);
+
+    // 37_rpc_error_32600_invalid_request (using id 6 because id 1 was already used)
+    ws.send_text(r#"{"jsonrpc":"1.0","id":6,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    assert_eq!(
+        ws.recv_json().await,
+        json!({"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid Request"}})
+    );
+
+    // Reused ID (id: 1) rejected with -32600
+    ws.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    assert_eq!(ws.recv_json().await["error"]["code"], -32600);
+
+    // 64 commands with 16 params accepted
+    let mut cmds_64 = Vec::new();
+    for i in 0..64 {
+        let params: Vec<Value> = (0..16)
+            .map(|p| json!({"name": format!("p{p}"), "type": "text", "doc": "d"}))
+            .collect();
+        cmds_64.push(json!({"name": format!("cmd-{i}"), "doc": "d", "params": params}));
+    }
+    ws.send_text(
+        &json!({"jsonrpc":"2.0","id":10,"method":"declare","params":{"commands":cmds_64}})
+            .to_string(),
+    )
+    .await;
+    let r10 = ws.recv_json().await;
+    assert_eq!(r10["id"], 10);
+    let rev10 = r10["result"]["revision"].as_str().unwrap().to_owned();
+    assert_ne!(rev10, rev1);
+
+    // 65 commands rejected (-32602), rev10 preserved
+    let mut cmds_65 = cmds_64.clone();
+    cmds_65.push(json!({"name": "cmd-64", "doc": "d", "params": []}));
+    ws.send_text(
+        &json!({"jsonrpc":"2.0","id":11,"method":"declare","params":{"commands":cmds_65}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(ws.recv_json().await["error"]["code"], -32602);
+    assert_eq!(
+        h.app
+            .services
+            .active_generation("iam-k2p9x")
+            .unwrap()
+            .1
+            .as_deref(),
+        Some(rev10.as_str())
+    );
+
+    // 17 params rejected (-32602)
+    let params_17: Vec<Value> = (0..17)
+        .map(|p| json!({"name": format!("p{p}"), "type": "text", "doc": "d"}))
+        .collect();
+    ws.send_text(
+        &json!({"jsonrpc":"2.0","id":12,"method":"declare","params":{"commands":[{"name":"too-many","doc":"d","params":params_17}]}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(ws.recv_json().await["error"]["code"], -32602);
+
+    // 13_ws_declare_empty clears offered commands while staying connected
+    ws.send_text(r#"{"jsonrpc":"2.0","id":13,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    let r13 = ws.recv_json().await;
+    let rev13 = r13["result"]["revision"].as_str().unwrap().to_owned();
+    assert_ne!(rev13, rev10);
+
+    // 08 / 36: unparseable JSON sends -32700 (id null) AND closes with 4001 protocol_error
+    let f08 = fixture("08_ws_close_4001_protocol_error.json");
+    let f08_out: Value = serde_json::from_str(f08["exchange"][1]["raw"].as_str().unwrap()).unwrap();
+    ws.send_text(f08["exchange"][0]["raw"].as_str().unwrap())
+        .await;
+    assert_eq!(ws.recv_json().await, f08_out);
+    assert_eq!(
+        ws.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::ProtocolError.code(),
+            CloseCode::ProtocolError.reason().into()
+        )))
+    );
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // Frame > 128 KiB rejected and closes connection
+    let mut ws2 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    let big_doc = "x".repeat(MAX_FRAME_BYTES);
+    let oversized = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "declare",
+        "params": {"commands": [{"name": "big", "doc": big_doc, "params": []}]}
+    })
+    .to_string();
+    assert!(oversized.len() > MAX_FRAME_BYTES);
+    ws2.send_text(&oversized).await;
+    assert!(matches!(
+        ws2.recv_event().await,
+        WsEvent::Close(_) | WsEvent::Eof
+    ));
+    drop(ws2);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // Binary frame closes with 4001 protocol_error
+    let mut ws3 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws3.send_binary(b"\x01\x02\x03").await;
+    assert_eq!(
+        ws3.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::ProtocolError.code(),
+            CloseCode::ProtocolError.reason().into()
+        )))
+    );
+    drop(ws3);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn generation_replacement_writer_ordering_and_close_codes() {
+    let (h, svc_kp, _) = start_with(TestConfig {
+        service: ServiceConfig {
+            self_check_interval: Duration::from_millis(80),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+
+    // 07: second socket replaces first with 4000 replaced; delayed drop of old socket
+    // does not remove the new generation or its declaration.
+    let mut ws1 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws1.send_text(&sample_declare_json(1)).await;
+    let rev1 = ws1.recv_json().await["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gen1 = h.app.services.active_generation("iam-k2p9x").unwrap().0;
+
+    let mut ws2 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    assert_eq!(
+        ws1.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Replaced.code(),
+            CloseCode::Replaced.reason().into()
+        )))
+    );
+    ws2.send_text(&sample_declare_json(1)).await;
+    let rev2 = ws2.recv_json().await["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev2, rev1);
+    let gen2 = h.app.services.active_generation("iam-k2p9x").unwrap().0;
+    assert!(gen2 > gen1);
+
+    // Drop old socket late — gen2 and rev2 must remain intact!
+    drop(ws1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.app.services.active_generation("iam-k2p9x"),
+        Some((gen2, Some(rev2.clone())))
+    );
+
+    // Single ordered writer: an outbound frame handed off before declare ack flushes
+    // strictly BEFORE the declare ack on the wire, and rev3 is not active until ack.
+    let writer = h.app.services.writer_for_test("iam-k2p9x").unwrap();
+    let reservation = writer.try_reserve().unwrap();
+    // Second concurrent reservation is immediately refused with 429 busy (no queue).
+    assert_eq!(writer.try_reserve().err().unwrap().0, 429);
+    // Send declare while writer slot is held; declare cannot overtake the reserved frame.
+    ws2.send_text(r#"{"jsonrpc":"2.0","id":2,"method":"declare","params":{"commands":[]}}"#)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Still rev2 while reservation is held!
+    assert_eq!(
+        h.app
+            .services
+            .active_generation("iam-k2p9x")
+            .unwrap()
+            .1
+            .as_deref(),
+        Some(rev2.as_str())
+    );
+    let synthetic_invoke =
+        json!({"jsonrpc":"2.0","id":99,"method":"invoke","params":{"revision":rev2}}).to_string();
+    reservation.handoff(synthetic_invoke).unwrap();
+    let first_wire = ws2.recv_json().await;
+    let second_wire = ws2.recv_json().await;
+    assert_eq!(first_wire["method"], "invoke");
+    assert_eq!(first_wire["id"], 99);
+    assert_eq!(second_wire["id"], 2);
+    let rev3 = second_wire["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev3, rev2);
+    assert_eq!(
+        h.app
+            .services
+            .active_generation("iam-k2p9x")
+            .unwrap()
+            .1
+            .as_deref(),
+        Some(rev3.as_str())
+    );
+
+    // 09: credential expiry -> 4002 expired
+    h.app.services.set_expiry_for_test("iam-k2p9x", now() - 1);
+    assert_eq!(
+        ws2.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Expired.code(),
+            CloseCode::Expired.reason().into()
+        )))
+    );
+    drop(ws2);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // 10a: token revocation -> 4003 revoked
+    let mut ws3 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws3.send_text(&sample_declare_json(1)).await;
+    let _ = ws3.recv_json().await;
+    let (st, _, _, _) = http_raw(
+        h.addr,
+        "DELETE",
+        &format!("/v1/admin/tokens/{TOK_1_ID}"),
+        &[("Authorization".into(), format!("Bearer {ADMIN_TOKEN}"))],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        ws3.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Revoked.code(),
+            CloseCode::Revoked.reason().into()
+        )))
+    );
+    drop(ws3);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // 10b: IAM closure -> 4003 revoked (using TOK_2)
+    let mut ws4 = open_signed_service(h.addr, TOK_2, "service:example-1", &svc_kp).await;
+    ws4.send_text(&sample_declare_json(1)).await;
+    let _ = ws4.recv_json().await;
+    let close_body = json!({"reason": "retired"}).to_string();
+    let close_hdrs = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/iam/close",
+        TOK_2,
+        "service:example-1",
+        &svc_kp,
+        close_body.as_bytes(),
+    );
+    let (st, _, _, _) = http_raw(
+        h.addr,
+        "POST",
+        "/v1/iam/close",
+        &close_hdrs,
+        close_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        ws4.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::Revoked.code(),
+            CloseCode::Revoked.reason().into()
+        )))
+    );
+    drop(ws4);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // 11: server shutdown -> 1001 going away
+    let (h2, svc_kp2, _) = start().await;
+    let mut ws5 = open_signed_service(h2.addr, TOK_1, "service:example-1", &svc_kp2).await;
+    ws5.send_text(&sample_declare_json(1)).await;
+    let _ = ws5.recv_json().await;
+    h2.app.shutdown.begin();
+    assert_eq!(
+        ws5.recv_event().await,
+        WsEvent::Close(Some((
+            CloseCode::GoingAway.code(),
+            CloseCode::GoingAway.reason().into()
+        )))
+    );
+    drop(ws5);
+    wait_for(Duration::from_secs(2), || {
+        h2.app.live_connections.counts() == (0, 0) && h2.app.services.active_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn shared_connection_limits_do_not_leak_and_preserve_live() {
+    let (h, svc_kp, caller_kp) = start_with(TestConfig {
+        live: live::LiveLimits {
+            per_client: 2,
+            per_token: 3,
+            global: 4,
+            pending: 2,
+        },
+        ..Default::default()
+    })
+    .await;
+
+    // Open 1 /v1/live + 1 /v1/service for service:example-1 (per_client = 2)
+    let live_hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/live",
+        TOK_1,
+        "service:example-1",
+        &svc_kp,
+        b"",
+    );
+    let (st, _, _, live1) = ws_open_path(h.addr, "/v1/live", &live_hdrs).await;
+    assert_eq!(st, 101);
+
+    let svc1 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    assert_eq!(h.app.live_connections.counts(), (2, 0));
+
+    // 3rd connection for same client hits per_client = 2 -> 429 before upgrade
+    let mut svc_over = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/service",
+        TOK_1,
+        "service:example-1",
+        &svc_kp,
+        b"",
+    );
+    svc_over.push(("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into()));
+    let (st, _, _, _) = ws_open_path(h.addr, "/v1/service", &svc_over).await;
+    assert_eq!(st, 429);
+
+    // Caller takes the 3rd per_token slot on /v1/live
+    let caller_live_hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/live",
+        TOK_1,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, live2) = ws_open_path(h.addr, "/v1/live", &caller_live_hdrs).await;
+    assert_eq!(st, 101);
+    assert_eq!(h.app.live_connections.counts(), (3, 0));
+
+    // Pending cap shared across /v1/live and /v1/service (global = 4 -> 1 slot left)
+    let (st, _, _, p1) = ws_open_path(
+        h.addr,
+        "/v1/service",
+        &[("Sec-WebSocket-Protocol".into(), SUBPROTOCOL.into())],
+    )
+    .await;
+    assert_eq!(st, 101);
+    assert_eq!(h.app.live_connections.counts(), (4, 1));
+    let (st, _, _, _) = ws_open_path(h.addr, "/v1/live", &[]).await;
+    assert_eq!(st, 429);
+
+    drop((live1, live2, svc1, p1));
+    wait_for(Duration::from_secs(2), || {
+        h.app.live_connections.counts() == (0, 0) && h.app.services.active_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn discovery_list_help_visibility_restricted_and_slugs() {
+    let (h, svc_kp, caller_kp) = start().await;
+
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws.send_text(&sample_declare_json(1)).await;
+    let rev = ws.recv_json().await["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 17: GET /v1/tings/t-12345/commands
+    let mut hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    // X-Ting-Names: true must NOT decorate ListCommandsResponse
+    hdrs.push(("X-Ting-Names".into(), "true".into()));
+    let (st, _, raw, val) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &hdrs, b"").await;
+    assert_eq!(st, 200);
+    let parsed: ListCommandsResponse = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(parsed.next, None);
+    assert_eq!(parsed.commands.len(), 2);
+    assert_eq!(parsed.commands[0].name, "spawn");
+    assert_eq!(parsed.commands[0].service, "iam-k2p9x");
+    assert_eq!(
+        parsed.commands[0].reference.to_string(),
+        format!("t-12345/iam-k2p9x/spawn@{rev}")
+    );
+    assert_eq!(parsed.commands[0].summary, "Start an agent with a brief.");
+    assert_eq!(parsed.commands[1].name, "status");
+    assert_eq!(val.get("actor_names"), None);
+    assert_eq!(val.get("ting_slugs"), None);
+
+    // Listing by slug resolves to canonical t-12345 in ref
+    let slug_hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/primary/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw, _) =
+        http_raw(h.addr, "GET", "/v1/tings/primary/commands", &slug_hdrs, b"").await;
+    assert_eq!(st, 200);
+    let parsed_slug: ListCommandsResponse = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(parsed_slug.commands[0].reference.ting, "t-12345");
+
+    // 19: GET /v1/tings/t-12345/commands/iam-k2p9x/spawn (also with X-Ting-Names: true)
+    let mut help_hdrs = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands/iam-k2p9x/spawn",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    help_hdrs.push(("X-Ting-Names".into(), "true".into()));
+    let (st, _, raw, val) = http_raw(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands/iam-k2p9x/spawn",
+        &help_hdrs,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let help: HelpCommandResponse = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(help.name, "spawn");
+    assert_eq!(
+        help.doc,
+        "Start an agent with a brief.\n\nReplies at once; check progress with ting lookup."
+    );
+    assert_eq!(help.params.len(), 3);
+    assert_eq!(
+        help.params[2].values.as_deref(),
+        Some(&["worker".to_owned(), "reviewer".to_owned()][..])
+    );
+    assert_eq!(val.get("actor_names"), None);
+
+    // 20: restricted tokens refused with 403 forbidden BEFORE slug resolution or discovery
+    let f20 = fixture("20_http_list_restricted_forbidden.json");
+    let f20_body: Value =
+        serde_json::from_str(f20["exchange"][1]["raw_body"].as_str().unwrap()).unwrap();
+    let rtok = issue_restricted_token(
+        h.addr,
+        TOK_2,
+        json!({"tings": "*", "actions": "*", "identity": "*"}),
+    )
+    .await;
+    for path in [
+        "/v1/tings/t-12345/commands",
+        "/v1/tings/nonexistent-slug/commands",
+        "/v1/tings/t-99999/commands",
+        "/v1/tings/t-12345/commands/iam-k2p9x/spawn",
+        "/v1/tings/nonexistent-slug/commands/iam-00000/nope",
+    ] {
+        let rh = signed_headers(
+            h.addr,
+            "GET",
+            path,
+            &rtok,
+            "claude:caller-1",
+            &caller_kp,
+            b"",
+        );
+        let (st, _, _, body) = http_raw(h.addr, "GET", path, &rh, b"").await;
+        assert_eq!(st, 403, "path {path}");
+        assert_eq!(body, f20_body, "path {path}");
+    }
+
+    // Absent, archived, and unjoined tings all return indistinguishable 404 not_found
+    let mut not_found_bodies = Vec::new();
+    for path in [
+        "/v1/tings/t-99999/commands",
+        "/v1/tings/t-34567/commands",
+        "/v1/tings/t-23456/commands",
+        "/v1/tings/t-99999/commands/iam-k2p9x/spawn",
+        "/v1/tings/t-34567/commands/iam-k2p9x/spawn",
+        "/v1/tings/t-23456/commands/iam-k2p9x/spawn",
+        "/v1/tings/t-12345/commands/iam-k2p9x/unknown",
+        "/v1/tings/t-12345/commands/iam-00000/spawn",
+    ] {
+        let ch = signed_headers(
+            h.addr,
+            "GET",
+            path,
+            TOK_2,
+            "claude:caller-1",
+            &caller_kp,
+            b"",
+        );
+        let (st, _, _, body) = http_raw(h.addr, "GET", path, &ch, b"").await;
+        assert_eq!(st, 404, "path {path}");
+        not_found_bodies.push(body);
+    }
+    for b in &not_found_bodies[1..] {
+        assert_eq!(b, &not_found_bodies[0]);
+    }
+
+    // UTF-8 summary truncation at <= 256 bytes
+    let euros = "€".repeat(100); // 300 bytes -> 85 * 3 = 255 bytes
+    ws.send_text(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "declare",
+            "params": {"commands": [{"name": "euro", "doc": format!("{euros}\n\nSecond paragraph."), "params": []}]}
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = ws.recv_json().await;
+    let ch = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw, _) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &ch, b"").await;
+    assert_eq!(st, 200);
+    let list_euro: ListCommandsResponse = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(list_euro.commands[0].summary.len(), 255);
+    assert_eq!(list_euro.commands[0].summary.chars().count(), 85);
+
+    // Service leaving the ting immediately hides its commands from list & help
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-k2p9x' AND ting_id='t-12345'",
+            [],
+        )
+        .unwrap();
+    }
+    let ch = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw, _) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &ch, b"").await;
+    assert_eq!(st, 200);
+    let after_leave: ListCommandsResponse = serde_json::from_slice(&raw).unwrap();
+    assert!(after_leave.commands.is_empty());
+    let hh = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands/iam-k2p9x/euro",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, _) = http_raw(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands/iam-k2p9x/euro",
+        &hh,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // Rejoin service, then disconnect -> immediately hidden
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "INSERT INTO joined_tings VALUES('iam-k2p9x','t-12345','e9')",
+            [],
+        )
+        .unwrap();
+    }
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+    let ch = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw, _) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &ch, b"").await;
+    assert_eq!(st, 200);
+    assert!(
+        serde_json::from_slice::<ListCommandsResponse>(&raw)
+            .unwrap()
+            .commands
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn discovery_pagination_50_commands_64kib_256_members_and_cursors() {
+    let (h, svc_kp, caller_kp) = start().await;
+
+    // Register a second caller in t-12345 to verify cursor binding to caller
+    let (caller2_kp, caller2_keys) = new_keypair();
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+             VALUES ('s-c2','iam-call2','default','identity','claude:caller-2','Caller2','','agent',?1)",
+            [caller2_keys],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO joined_tings VALUES('iam-call2','t-12345','ec2')",
+            [],
+        )
+        .unwrap();
+        // Also join caller-1 to t-23456 so we can verify cross-ting cursor rejection
+        db.execute(
+            "INSERT INTO joined_tings VALUES('iam-def23','t-23456','ec3')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. 50-command cap: declare 55 commands on iam-k2p9x
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    let cmds: Vec<Value> = (0..55)
+        .map(|i| json!({"name": format!("c-{i:02}"), "doc": "Short summary.", "params": []}))
+        .collect();
+    ws.send_text(
+        &json!({"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":cmds}}).to_string(),
+    )
+    .await;
+    let _ = ws.recv_json().await;
+
+    let ch1 = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw1, _) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &ch1, b"").await;
+    assert_eq!(st, 200);
+    assert!(raw1.len() <= 64 * 1024);
+    let p1: ListCommandsResponse = serde_json::from_slice(&raw1).unwrap();
+    assert_eq!(p1.commands.len(), 50);
+    let cursor1 = p1.next.clone().expect("expected cursor after 50 commands");
+
+    // Stale/tampered/cross-ting/cross-caller/cross-filter cursors all return 422
+    for (path, identity, kp) in [
+        (
+            "/v1/tings/t-12345/commands?cursor=not-valid!!!",
+            "claude:caller-1",
+            &caller_kp,
+        ),
+        (
+            &format!("/v1/tings/t-12345/commands?cursor={cursor1}x"),
+            "claude:caller-1",
+            &caller_kp,
+        ),
+        (
+            &format!("/v1/tings/t-23456/commands?cursor={cursor1}"),
+            "claude:caller-1",
+            &caller_kp,
+        ),
+        (
+            &format!("/v1/tings/t-12345/commands?cursor={cursor1}"),
+            "claude:caller-2",
+            &caller2_kp,
+        ),
+        (
+            &format!("/v1/tings/t-12345/commands?cursor={cursor1}&extra=1"),
+            "claude:caller-1",
+            &caller_kp,
+        ),
+    ] {
+        let h_bad = signed_headers(h.addr, "GET", path, TOK_2, identity, kp, b"");
+        let (st, _, _, body) = http_raw(h.addr, "GET", path, &h_bad, b"").await;
+        assert_eq!(st, 422, "expected 422 for {path}, got {body}");
+    }
+
+    // Page 2 delivers the remaining 5 commands in order with next: null
+    let p2_path = format!("/v1/tings/t-12345/commands?cursor={cursor1}");
+    let ch2 = signed_headers(
+        h.addr,
+        "GET",
+        &p2_path,
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw2, _) = http_raw(h.addr, "GET", &p2_path, &ch2, b"").await;
+    assert_eq!(st, 200);
+    let p2: ListCommandsResponse = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(p2.commands.len(), 5);
+    assert_eq!(p2.next, None);
+    let mut all_names: Vec<String> = p1
+        .commands
+        .into_iter()
+        .chain(p2.commands)
+        .map(|c| c.name)
+        .collect();
+    all_names.dedup();
+    assert_eq!(all_names.len(), 55);
+    drop(ws);
+    wait_for(Duration::from_secs(2), || {
+        h.app.services.active_count() == 0
+    })
+    .await;
+
+    // 2. Byte-cap boundary including cursor field
+    let (h_small, svc_kp_s, caller_kp_s) = start_with(TestConfig {
+        service: ServiceConfig {
+            max_list_bytes: 900,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let mut ws_s = open_signed_service(h_small.addr, TOK_1, "service:example-1", &svc_kp_s).await;
+    let cmds_big: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "name": format!("big-{i:02}"),
+                "doc": "a".repeat(240),
+                "params": []
+            })
+        })
+        .collect();
+    ws_s.send_text(
+        &json!({"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":cmds_big}})
+            .to_string(),
+    )
+    .await;
+    let _ = ws_s.recv_json().await;
+
+    let mut seen = Vec::new();
+    let mut next: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        let path = match &next {
+            Some(c) => format!("/v1/tings/t-12345/commands?cursor={c}"),
+            None => "/v1/tings/t-12345/commands".into(),
+        };
+        let hdrs = signed_headers(
+            h_small.addr,
+            "GET",
+            &path,
+            TOK_2,
+            "claude:caller-1",
+            &caller_kp_s,
+            b"",
+        );
+        let (st, _, raw, _) = http_raw(h_small.addr, "GET", &path, &hdrs, b"").await;
+        assert_eq!(st, 200);
+        assert!(
+            raw.len() <= 900,
+            "page {pages} exceeded byte cap: {} > 900",
+            raw.len()
+        );
+        let resp: ListCommandsResponse = serde_json::from_slice(&raw).unwrap();
+        seen.extend(resp.commands.into_iter().map(|c| c.name));
+        next = resp.next;
+        if next.is_none() {
+            break;
+        }
+        assert!(pages < 20, "pagination did not terminate");
+    }
+    assert!(pages >= 4, "expected byte-cap pagination across >=4 pages");
+    assert_eq!(seen.len(), 10);
+    drop(ws_s);
+
+    // 3. 256-member probe bound including nonmembers & empty declarations:
+    // Register 260 non-member/empty services before a real member `iam-zzzzz` in registry.
+    let (h_mem, svc_kp_m, caller_kp_m) = start().await;
+    let mut guards = Vec::new();
+    {
+        let mut db = h_mem.app.db().unwrap();
+        let tx = db.transaction().unwrap();
+        for i in 0..260u32 {
+            let iam = format!("iam-a{i:04}");
+            let ext = format!("svc:nonmem-{i}");
+            let keys = ting_proof::public_keys(&svc_kp_m, [7u8; 32]);
+            tx.execute(
+                "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+                 VALUES (?1,?2,'default','identity',?3,'S','','agent',?4)",
+                params![format!("s-nm-{i}"), iam, ext, keys],
+            )
+            .unwrap();
+        }
+        let keys_z = ting_proof::public_keys(&svc_kp_m, [7u8; 32]);
+        tx.execute(
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+             VALUES ('s-z','iam-zzzzz','default','identity','svc:z','Z','','agent',?1)",
+            [keys_z],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO joined_tings VALUES('iam-zzzzz','t-12345','ez')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    for i in 0..260u32 {
+        let iam = format!("iam-a{i:04}");
+        let mut call = api::Call::test(&h_mem.app);
+        call.token = TOK_1.into();
+        call.identity = format!("svc:nonmem-{i}");
+        let reg = h_mem
+            .app
+            .services
+            .register(iam, TOK_1_ID.into(), Arc::new(call))
+            .unwrap();
+        guards.push(reg.guard);
+    }
+
+    // Real service `iam-zzzzz` connected over WebSocket with a declared command
+    let mut ws_z = open_signed_service(h_mem.addr, TOK_1, "svc:z", &svc_kp_m).await;
+    ws_z.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"tail","doc":"At the end.","params":[]}]}}"#,
+    )
+    .await;
+    let _ = ws_z.recv_json().await;
+
+    // Page 1 probes 256 nonmembers -> returns empty commands list + non-null cursor!
+    let ch1 = signed_headers(
+        h_mem.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp_m,
+        b"",
+    );
+    let (st, _, raw1, _) =
+        http_raw(h_mem.addr, "GET", "/v1/tings/t-12345/commands", &ch1, b"").await;
+    assert_eq!(st, 200);
+    let page1: ListCommandsResponse = serde_json::from_slice(&raw1).unwrap();
+    assert!(page1.commands.is_empty());
+    let c1 = page1
+        .next
+        .expect("must continue even on empty page after 256 probes");
+
+    // Page 2 probes remaining 4 nonmembers + iam-zzzzz -> returns `tail` with next: null!
+    let p2_path = format!("/v1/tings/t-12345/commands?cursor={c1}");
+    let ch2 = signed_headers(
+        h_mem.addr,
+        "GET",
+        &p2_path,
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp_m,
+        b"",
+    );
+    let (st, _, raw2, _) = http_raw(h_mem.addr, "GET", &p2_path, &ch2, b"").await;
+    assert_eq!(st, 200);
+    let page2: ListCommandsResponse = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(page2.commands.len(), 1);
+    assert_eq!(page2.commands[0].service, "iam-zzzzz");
+    assert_eq!(page2.commands[0].name, "tail");
+    assert_eq!(page2.next, None);
+
+    drop(ws_z);
+    drop(guards);
+}

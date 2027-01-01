@@ -90,6 +90,7 @@ async fn start(limits: Limits) -> Harness {
         routers: workers::Pool::actors(dir.path().into(), Duration::from_secs(60)),
         live: Default::default(),
         live_connections: live::Connections::with_limits(limits.live),
+        services: Default::default(),
         waits: api::Waits::with_limits(limits.waits),
         transfers: tree::Transfers::with_limits(limits.transfers),
         automations: Default::default(),

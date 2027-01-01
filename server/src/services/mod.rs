@@ -1,0 +1,400 @@
+//! Service sockets (`GET /v1/service`) and command discovery.
+//!
+//! Lock order across the server: `App.registry` first, then `services::Registry.state`.
+//! Never acquire `App.registry` while holding `services::Registry.state`, and never
+//! hold either lock across an `.await`.
+
+pub mod discovery;
+pub mod socket;
+#[cfg(test)]
+mod tests;
+
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use std::collections::BTreeMap;
+use ting_services::{
+    CloseCode, CommandSpec, FIRST_DECLARE_TIMEOUT_SECS, LOGIN_TIMEOUT_SECS, MAX_LIST_BYTES,
+    MAX_LIST_COMMANDS, MAX_LIST_MEMBERS_SCANNED, SEND_TIMEOUT_SECS,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
+const DEFAULT_SELF_CHECK_SECS: u64 = 15;
+
+#[derive(Clone, Copy)]
+pub struct ServiceConfig {
+    pub login_timeout: Duration,
+    pub first_declare_timeout: Duration,
+    pub send_timeout: Duration,
+    pub self_check_interval: Duration,
+    pub max_list_commands: usize,
+    pub max_list_bytes: usize,
+    pub max_list_members: usize,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            login_timeout: Duration::from_secs(LOGIN_TIMEOUT_SECS),
+            first_declare_timeout: Duration::from_secs(FIRST_DECLARE_TIMEOUT_SECS),
+            send_timeout: Duration::from_secs(SEND_TIMEOUT_SECS),
+            self_check_interval: Duration::from_secs(DEFAULT_SELF_CHECK_SECS),
+            max_list_commands: MAX_LIST_COMMANDS,
+            max_list_bytes: MAX_LIST_BYTES,
+            max_list_members: MAX_LIST_MEMBERS_SCANNED,
+        }
+    }
+}
+
+/// Active declaration owned by one service socket generation.
+#[derive(Clone, Debug)]
+pub struct Declaration {
+    pub revision: String,
+    pub commands: BTreeMap<String, CommandSpec>,
+}
+
+/// One outbound text frame holding the generation's single writer permit until
+/// the WebSocket send completes.
+pub(crate) struct OutboundFrame {
+    pub text: String,
+    pub _permit: OwnedSemaphorePermit,
+}
+
+/// Single ordered writer handle for a generation (1 frame in flight, no invoke queue).
+#[derive(Clone)]
+pub(crate) struct WriterHandle {
+    slot: Arc<Semaphore>,
+    tx: mpsc::Sender<OutboundFrame>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct WriterReservation {
+    tx: mpsc::Sender<OutboundFrame>,
+    permit: OwnedSemaphorePermit,
+}
+
+#[allow(dead_code)]
+impl WriterHandle {
+    pub(crate) fn try_reserve(&self) -> Result<WriterReservation> {
+        if self.tx.is_closed() {
+            return Err(missing());
+        }
+        let permit = self.slot.clone().try_acquire_owned().map_err(|_| {
+            Error(
+                429,
+                "busy",
+                "Service connection is busy. Retry shortly.".into(),
+            )
+        })?;
+        Ok(WriterReservation {
+            tx: self.tx.clone(),
+            permit,
+        })
+    }
+}
+
+#[allow(dead_code)]
+impl WriterReservation {
+    /// Synchronously hands off an already-encoded frame to the writer without waiting.
+    pub(crate) fn handoff(self, text: String) -> std::result::Result<(), String> {
+        self.tx
+            .try_send(OutboundFrame {
+                text,
+                _permit: self.permit,
+            })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(f) | mpsc::error::TrySendError::Closed(f) => f.text,
+            })
+    }
+}
+
+pub(crate) struct ActiveGeneration {
+    pub generation: u64,
+    #[allow(dead_code)]
+    pub token_id: String,
+    pub req: Arc<api::Call>,
+    pub expires: Option<i64>,
+    pub declaration: Option<Arc<Declaration>>,
+    #[allow(dead_code)]
+    pub writer: WriterHandle,
+    evict: watch::Sender<Option<CloseCode>>,
+}
+
+#[derive(Default)]
+pub(crate) struct RegistryState {
+    next_gen: u64,
+    pub active: BTreeMap<String, ActiveGeneration>,
+}
+
+/// Process-local registry of connected service socket generations.
+#[derive(Clone)]
+pub struct Registry {
+    pub(crate) state: Arc<Mutex<RegistryState>>,
+    pub(crate) cursor_key: [u8; 32],
+    pub(crate) config: ServiceConfig,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::with_config(ServiceConfig::default())
+    }
+}
+
+impl Registry {
+    pub fn with_config(config: ServiceConfig) -> Self {
+        Self {
+            state: Default::default(),
+            cursor_key: OsRng.r#gen(),
+            config,
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        iam: String,
+        token_id: String,
+        req: Arc<api::Call>,
+    ) -> Result<Registration> {
+        let slot = Arc::new(Semaphore::new(1));
+        let (tx, rx) = mpsc::channel(1);
+        let (evict_tx, evict_rx) = watch::channel(None);
+        let writer = WriterHandle {
+            slot: slot.clone(),
+            tx,
+        };
+        let expires = req.auth.expires;
+        let (generation, previous) = {
+            let mut s = self.state.lock().map_err(|_| unavailable())?;
+            s.next_gen += 1;
+            let generation = s.next_gen;
+            let previous = s.active.insert(
+                iam.clone(),
+                ActiveGeneration {
+                    generation,
+                    token_id,
+                    req,
+                    expires,
+                    declaration: None,
+                    writer,
+                    evict: evict_tx,
+                },
+            );
+            (generation, previous)
+        };
+        if let Some(old) = previous {
+            let _ = old.evict.send_replace(Some(CloseCode::Replaced));
+        }
+        Ok(Registration {
+            guard: GenerationGuard {
+                registry: self.clone(),
+                iam,
+                generation,
+            },
+            outbound_rx: rx,
+            slot,
+            evict_rx,
+        })
+    }
+
+    /// Atomically replaces the declaration for `iam` only if `generation` is still active.
+    /// Returns `true` if updated, `false` if this generation was already evicted or removed.
+    pub(crate) fn set_declaration(
+        &self,
+        iam: &str,
+        generation: u64,
+        decl: Arc<Declaration>,
+    ) -> Result<bool> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        let Some(entry) = s.active.get_mut(iam) else {
+            return Ok(false);
+        };
+        if entry.generation != generation {
+            return Ok(false);
+        }
+        entry.declaration = Some(decl);
+        Ok(true)
+    }
+
+    /// Reads the active expiry timestamp for a live generation, if any.
+    pub(crate) fn generation_expiry(&self, iam: &str, generation: u64) -> Option<i64> {
+        let s = self.state.lock().ok()?;
+        let entry = s.active.get(iam)?;
+        if entry.generation != generation {
+            return None;
+        }
+        entry.expires.or(entry.req.auth.expires)
+    }
+
+    /// Checks whether `generation` is still the active generation for `iam`.
+    pub(crate) fn is_current(&self, iam: &str, generation: u64) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.active.get(iam).map(|g| g.generation == generation))
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.state.lock().unwrap().active.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_generation(&self, iam: &str) -> Option<(u64, Option<String>)> {
+        let s = self.state.lock().unwrap();
+        s.active.get(iam).map(|g| {
+            (
+                g.generation,
+                g.declaration.as_ref().map(|d| d.revision.clone()),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_for_test(&self, iam: &str) -> Option<WriterHandle> {
+        let s = self.state.lock().unwrap();
+        s.active.get(iam).map(|g| g.writer.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_expiry_for_test(&self, iam: &str, expires_ms: i64) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(g) = s.active.get_mut(iam) {
+            g.expires = Some(expires_ms);
+        }
+    }
+}
+
+pub(crate) struct Registration {
+    pub guard: GenerationGuard,
+    pub outbound_rx: mpsc::Receiver<OutboundFrame>,
+    pub slot: Arc<Semaphore>,
+    pub evict_rx: watch::Receiver<Option<CloseCode>>,
+}
+
+/// RAII cleanup guard that removes only its own generation from `Registry`.
+pub(crate) struct GenerationGuard {
+    registry: Registry,
+    iam: String,
+    generation: u64,
+}
+
+impl GenerationGuard {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.registry.state.lock()
+            && s.active
+                .get(&self.iam)
+                .is_some_and(|g| g.generation == self.generation)
+        {
+            s.active.remove(&self.iam);
+        }
+    }
+}
+
+/// Returns `true` for service HTTP routes that require a general token before
+/// slug resolution or any discovery.
+pub fn is_service_route(req: &api::Call) -> bool {
+    let segs: Vec<&str> = req.path.split('/').collect();
+    matches!(
+        (req.method.as_str(), segs.as_slice()),
+        ("GET", ["tings", _, "commands"]) | ("GET", ["tings", _, "commands", _, _])
+    )
+}
+
+/// Enforces that the request carries a valid, live general (unrestricted) token.
+/// Called before slug resolution or any discovery so restricted tokens learn nothing.
+pub fn gate_general_token(app: &App, req: &api::Call) -> Result<()> {
+    let db = app.db()?;
+    auth::user(&db, req)?;
+    policy::require(req.auth.parent.is_none())?;
+    Ok(())
+}
+
+/// Authenticates a service socket request (`GET /v1/service` upgrade or login frame):
+/// - valid live general token (checked first before revealing anything)
+/// - existing resolved IAM (`sessions::resolve(..., false)`, no anonymous access)
+/// - live IAM (`identity::live`)
+/// - stored keys present in `agents.keys` AND matching verified request proof
+pub fn authenticate_service(app: &App, req: &api::Call) -> Result<(String, String)> {
+    let db = app.db()?;
+    let token_id = auth::user(&db, req)?;
+    policy::require(req.auth.parent.is_none())?;
+    let iam = sessions::resolve(&db, req, false)?.0;
+    identity::live(&db, &iam)?;
+    let Some(proof) = &req.proof else {
+        return Err(identity::proof_error());
+    };
+    let saved: Option<String> = db
+        .prepare_cached("SELECT keys FROM agents WHERE agent_id=?")?
+        .query_row([&iam], |r| r.get(0))
+        .optional()?
+        .flatten();
+    if saved.as_deref() != Some(proof.keys.as_str()) {
+        return Err(identity::proof_error());
+    }
+    Ok((token_id, iam))
+}
+
+/// Re-validates a previously admitted service socket request under an already-held
+/// registry lock (`db`), returning the appropriate `CloseCode` on expiry or revocation.
+pub(crate) fn check_service_auth(
+    db: &Connection,
+    req: &api::Call,
+    iam: &str,
+    expires: Option<i64>,
+) -> std::result::Result<(), CloseCode> {
+    if expires.or(req.auth.expires).is_some_and(|t| now() >= t) {
+        return Err(CloseCode::Expired);
+    }
+    if req.auth.parent.is_some() {
+        return Err(CloseCode::Revoked);
+    }
+    if auth::user(db, req).is_err() {
+        return Err(CloseCode::Revoked);
+    }
+    let Ok((resolved, _)) = sessions::resolve(db, req, false) else {
+        return Err(CloseCode::Revoked);
+    };
+    if resolved != iam {
+        return Err(CloseCode::Revoked);
+    }
+    if identity::live(db, iam).is_err() {
+        return Err(CloseCode::Revoked);
+    }
+    let Some(proof) = &req.proof else {
+        return Err(CloseCode::Revoked);
+    };
+    let saved: Option<String> = db
+        .prepare_cached("SELECT keys FROM agents WHERE agent_id=?")
+        .ok()
+        .and_then(|mut s| s.query_row([iam], |r| r.get(0)).optional().ok())
+        .flatten()
+        .flatten();
+    if saved.as_deref() != Some(proof.keys.as_str()) {
+        return Err(CloseCode::Revoked);
+    }
+    Ok(())
+}
+
+/// Checks membership via the composite primary key `(agent_id, ting_id)` on `joined_tings`.
+pub(crate) fn is_member(db: &Connection, agent_id: &str, ting_id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM joined_tings WHERE agent_id=? AND ting_id=?)")?
+        .query_row(params![agent_id, ting_id], |r| r.get(0))?)
+}
+
+/// Mints a fresh 128-bit random opaque revision (22 URL-safe unpadded base64 characters).
+pub(crate) fn mint_revision(previous: Option<&str>) -> String {
+    loop {
+        let rev = B64.encode(OsRng.r#gen::<[u8; 16]>());
+        debug_assert!(ting_services::is_valid_revision(&rev));
+        if previous != Some(rev.as_str()) {
+            return rev;
+        }
+    }
+}
