@@ -4,6 +4,8 @@ use bashkit::{
     Bash, Builtin, BuiltinContext, ExecResult, ExecutionBudgetExceeded, ExecutionLimits,
     LimitExceeded, ShellFeatures,
 };
+mod host;
+pub(super) use host::AsyncShell;
 use ting_skills::resources::render;
 use vfs::Fs;
 
@@ -259,7 +261,7 @@ pub(super) fn execution_error(e: bashkit::Error) -> Error {
 // The caller owns publication and any associated receipt.
 pub(super) fn execute(fs: &Fs, script: &str, verify: impl Fn(&Tree, bool) -> Result<()>) -> Result {
     check_text(script, 128 * 1024, "Script")?;
-    let r = decide_shell::run(fs, script, verify)?;
+    let r = host::run(fs, script, verify)?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",

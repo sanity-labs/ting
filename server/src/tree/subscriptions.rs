@@ -121,6 +121,7 @@ impl Tree {
         Ok(())
     }
     pub(super) fn change(&mut self, change: Subscription) -> Result {
+        self.check_shared_effect()?;
         if self.readonly || !self.subscribe {
             return self.fail(
                 "Changing subscriptions requires manage.subscriptions and writable execution",

@@ -307,7 +307,7 @@ fn tool(
     };
     let script = match script {
         Err(why) => {
-            return reject(
+            return save_observation(
                 app,
                 ting,
                 job,
@@ -338,7 +338,6 @@ fn tool(
     // effect even if the shell masked a failed write.
     if t.readonly {
         policy::require(t.actions.is_empty() && t.staged.keys().all(|p| virtual_path(p)))?;
-        t.readonly = false;
     }
     let mut ok = false;
     let mut result = match response {
@@ -390,7 +389,7 @@ fn tool(
         ticket,
         output: msg,
     };
-    if ok {
+    if ok && !t.readonly {
         t.boundary = Some(boundary);
         let attempted = json!({"attempted":t.staged.keys().collect::<Vec<_>>()});
         match t.commit(commit::Origin::Automation(job), attempted) {
@@ -409,7 +408,7 @@ fn tool(
                 result["error"] = json!(format!("Edit rejected ({}): {}", e.1, e.2));
                 let msg = output(id, observation(result, false), false);
                 context.reads = prior;
-                return reject(
+                return save_observation(
                     app,
                     ting,
                     job,
@@ -426,9 +425,9 @@ fn tool(
         }
     }
     drop(t);
-    reject(app, ting, job, boundary)
+    save_observation(app, ting, job, boundary)
 }
-fn reject(app: &App, ting: &str, job: &Job, boundary: Boundary) -> Result<()> {
+fn save_observation(app: &App, ting: &str, job: &Job, boundary: Boundary) -> Result<()> {
     app.workers.run(ting, |db| {
         let tx = db.transaction()?;
         job.check(&tx)?;

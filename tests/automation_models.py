@@ -366,6 +366,30 @@ END""")
         self.assertNotIn("private detail", str(failure))
         self.assertEqual(len(requests), 3)
 
+    def test_decide_requires_read_only_execution(self):
+        requests, _, _ = self.model_fixture()
+        self.shell("echo current >/doc")
+        score = "decide -s test /doc"
+        for effect in ["echo forbidden > /doc", "ting send --to /doc --tldr forbidden"]:
+            failure = self.shell(f"{effect}; {score}", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+            self.assertIn("separate exec", failure["message"])
+        self.assertEqual(len(requests), 0)
+        for effect in ["echo forbidden > /doc", "ting send --to /doc --tldr forbidden"]:
+            failure = self.shell(f"{score}; {effect}; true", code=422)
+            self.assertIn("decide is asynchronous", failure["message"])
+            self.assertIn("separate exec", failure["message"])
+        self.assertEqual(requests, [])
+        # A destination computed at runtime is caught on the first write.
+        failure = self.shell(f'out=/doc; {score}; echo bad >"$out" || true; echo masked', code=422)
+        self.assertIn("decide is asynchronous", failure["message"])
+        self.assertIn("separate exec", failure["message"])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(self.shell("cat /doc")["stdout"], "current\n")
+        result = self.shell("echo current >/tmp/x; decide -s test /tmp/x")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(self.shell("echo allowed >/doc")["exit_code"], 0)
+
     def test_decide_concurrent_edit(self):
         requests, ready, resume = self.model_fixture()
         self.shell("echo old >/article")
@@ -445,8 +469,11 @@ def review(event):
         self.assertEqual(self.terminal()["status"], "succeeded")
         self.assertEqual(
             [data["state"] for path, data in requests if path == "/systemone"],
-            [{"notice": "Preserve historic uses"}, "current\n"],
+            [{"notice": "Preserve historic uses"}],
         )
+        for _, turn in requests[2:4]:
+            self.assertIn("decide is asynchronous", turn["messages"][-1]["content"])
+            self.assertIn("separate exec", turn["messages"][-1]["content"])
         self.assertNotEqual(self.shell("cat /unpublished")["exit_code"], 0)
         self.assertNotEqual(self.shell("cat /forbidden")["exit_code"], 0)
         self.assertEqual(self.shell("cat /done")["stdout"], "done\n")
@@ -979,6 +1006,7 @@ def test(event):
                 DROP TABLE occurrences;
                 DROP TABLE schedules;
                 DROP TABLE sent_once;
+                DROP TABLE inference_retries;
                 DROP TABLE continuations;
                 DROP TABLE operation_history;
                 DROP INDEX active_operations;
