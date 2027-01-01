@@ -1012,6 +1012,11 @@ echo notice >/notice""")
         self.assertTrue(observation["rolled_back"])
         self.assertIn("diagnose", observation["stderr"])
         self.assertIn("truncated", observation["stdout"])
+        self.assertIn("32 KiB", str(requests[1][1]["tools"]))
+        clip = observation["truncated"]["stdout"]
+        self.assertEqual(clip["total_bytes"], 40001)
+        self.assertEqual(clip["shown_bytes"], 32768 - len("diagnose\n"))
+        self.assertEqual((clip["complete_lines"], clip["total_lines"]), (0, 1))
         self.assertEqual(self.shell("cat /article")["stdout"], "corrected\n")
 
     def test_mission_stop_prevents_replay(self):

@@ -124,10 +124,20 @@ pub(crate) fn legacy_history(history: &[Value]) -> Result<Vec<Message>> {
     Ok(messages)
 }
 
+pub(crate) const EXEC_PREVIEW_KIB: usize = 32;
+
+pub(crate) fn exec_description(description: &str) -> String {
+    format!(
+        "{description} Output previews share {EXEC_PREVIEW_KIB} KiB per call. Use rg -n or sed -n for targeted reads."
+    )
+}
+
 pub(crate) fn exec() -> ToolDefinition {
     ToolDefinition::new(
         tool_name(),
-        r#"Run a script in Ting's virtual Bashkit shell. Supply exactly one field, e.g. {"script":"ls /"}. Successful effects commit together. No host files or direct network access."#,
+        exec_description(
+            r#"Run a script in Ting's virtual Bashkit shell. Supply exactly one field, e.g. {"script":"ls /"}. Successful effects commit together. No host files or direct network access."#,
+        ),
         json!({"type":"object","properties":{"script":{"type":"string"}},"additionalProperties":false,"required":["script"]}),
     )
 }

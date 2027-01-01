@@ -318,15 +318,27 @@ pub(super) fn observation(mut result: Value, ok: bool) -> String {
     if !ok {
         result["rolled_back"] = json!(true);
     }
-    let mut budget = 32768;
+    let mut budget = chat::EXEC_PREVIEW_KIB * 1024;
     for key in ["error", "stderr", "stdout"] {
         if let Some(Value::String(text)) = result.get_mut(key) {
             let limit = if key == "stdout" { budget } else { budget / 2 };
             if text.len() > limit {
+                // These are output lines, not source line numbers. A pipeline
+                // may combine several files or end in the middle of a line.
+                let total_bytes = text.len();
+                let total_lines = text.lines().count();
                 text.truncate(text.floor_char_boundary(limit));
+                let shown_bytes = text.len();
+                let complete_lines = text.matches('\n').count();
                 text.push_str("\n[truncated, request smaller portions]");
+                budget = budget.saturating_sub(text.len());
+                result["truncated"][key] = json!({
+                    "shown_bytes": shown_bytes, "total_bytes": total_bytes,
+                    "complete_lines": complete_lines, "total_lines": total_lines,
+                });
+            } else {
+                budget -= text.len();
             }
-            budget = budget.saturating_sub(text.len());
         }
     }
     result.to_string()

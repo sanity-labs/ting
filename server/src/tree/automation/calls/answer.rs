@@ -32,7 +32,9 @@ fn tools() -> Vec<Arc<ToolDefinition>> {
     vec![
         Arc::new(ToolDefinition::new(
             ToolName::new("exec").unwrap(),
-            "Execute Bash commands in the current ting's read-only Bashkit shell.",
+            chat::exec_description(
+                "Execute Bash commands in the current ting's read-only Bashkit shell.",
+            ),
             json!({"type":"object","properties":{"bash":{"type":"string"}},"required":["bash"],"additionalProperties":false}),
         )),
         Arc::new(ToolDefinition::new(

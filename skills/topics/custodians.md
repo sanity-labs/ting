@@ -24,7 +24,7 @@ Each row gives a path and one probability per statement. Check every column acro
 
 Each `decide` accepts up to 32 files. Multiple calls share 64 scores per `exec`. Provider waits pause the five-second shell budget. Split large scans across executions. Async commands make the whole `exec` read-only. Edit or send separately. See `ting skill decisions`.
 
-The custodian receives the opening of `ting skill shell` automatically. Inspect the tool result for committed effects, warnings and diagnostics.
+The custodian receives the opening of `ting skill shell` automatically. Inspect the tool result for committed effects, warnings and diagnostics. Tool previews share 32 KiB per call, with diagnostics first. On clipping, `truncated` gives byte and line counts per stream. Count complete output lines only. Narrow reads with `rg -n` or `sed -n` and avoid replaying edits to recover output.
 
 The call commits prior work. Each successful `exec` commits separately. Failed tools roll back and return diagnostics to the custodian. It decides whether to try again. Ting retries transient inference failures automatically. Rig summarizes older turns and keeps recent tool exchanges when space allows. Keep reusable instructions stable for prompt caching. Python resumes with a fresh snapshot. Check for changes.
 
