@@ -275,16 +275,7 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
                 |r| r.get::<_, usize>(0),
             )? < calls::OPERATION_SLOTS
         {
-            // A legitimate import can easily exceed the event loop breaker.
-            // Pace fresh files, leaving headroom for continuations and events.
-            resume_files = tx
-                .query_row(
-                    "SELECT min(at) + ?1 + 1 FROM attempts WHERE at>?2 HAVING count(*)>=?3",
-                    params![WINDOW, at - WINDOW, RATE / 2],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()?
-                .flatten();
+            resume_files = file_wakeup(&tx, at)?;
             if resume_files.is_none() && processors::offer(&tx, epoch, at)? {
                 // Claim the selected revision while the same writer is held.
                 step = dispatch(&tx, at)?;
@@ -332,6 +323,42 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
         )
     })
 }
+// Leave room for one full causal fan-out. If other events consumed that
+// reserve, sleep until enough attempts have expired to admit the next file.
+fn file_wakeup(db: &Connection, at: i64) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT at + ?1 + 1 FROM attempts WHERE at>=?2 ORDER BY at DESC LIMIT 1 OFFSET ?3",
+        )?
+        .query_row(params![WINDOW, at - WINDOW, RATE - FANOUT - 1], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+#[cfg(test)]
+#[test]
+fn file_admission_observes_the_rolling_budget() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE attempts(at INTEGER)")
+        .unwrap();
+    let at = 2 * WINDOW;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+                INSERT INTO attempts SELECT ? FROM n",
+        params![RATE - FANOUT - 1, at],
+    )
+    .unwrap();
+    assert_eq!(file_wakeup(&db, at).unwrap(), None);
+    db.execute(
+        "INSERT INTO attempts VALUES(?),(?)",
+        params![at - 10, at - 20],
+    )
+    .unwrap();
+    assert_eq!(file_wakeup(&db, at).unwrap(), Some(at - 10 + WINDOW + 1));
+    assert_eq!(file_wakeup(&db, at - 10 + WINDOW + 1).unwrap(), None);
+}
+
 fn dispatch(db: &Connection, at: i64) -> Result<Step> {
     let (epoch, _) = engine(db)?;
     let running: i64 = db.query_row(

@@ -24,6 +24,8 @@ def incoming(event):
 * Order available new files by full path (`lexical`, default) or creation time ascending (`createdDate`, ties by path). Within a folder this orders by basename or arrival date. Order governs selection. Parallel work may finish out of order. A late arrival cannot rewind processing. Coalesce outstanding edits to the latest content. Changed files have no historical ordering guarantee.
 * Each file gets its own invocation. At enable, after restart and on tree changes, discover outstanding work from current resources and their flags. No cursor over filenames. Use subscriptions when every intermediate version matters.
 
+The scheduler serves queued events and continuations before taking another file. Among eligible processors it picks the least recently dispatched handler. Bulk processing leaves room for one maximum fan-out (128 attempts) in the existing rolling budget of 600 attempts per minute per ting. A full budget defers new files until capacity returns. The existing loop protection still applies to cascades.
+
 ## Flags and completion
 
 A named flag asserts something about one content revision. The latest assertion survives edits and restores. Keep who and when, and retain a history of sets and clears. A superseded approval never approves new content. Existing Monty flag membership and `approved` mean current. Earlier assertions discarded by older servers cannot be reconstructed.
