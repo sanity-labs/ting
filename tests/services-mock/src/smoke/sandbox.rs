@@ -28,6 +28,17 @@ const LOGIN_FILES: [&str; 3] = [
     ".claude.json",
     ".codex/auth.json",
 ];
+/// Helper files an agent CLI needs beside its binary: `(cli, helper)`. The helper is
+/// resolved the same way as the CLI and mounted read-only next to it.
+const CLI_HELPERS: [(&str, &str); 1] = [("codex", "codex-code-mode-host")];
+
+/// The helper that sits beside the resolved CLI binary, when it is a regular file.
+fn helper_for(cli: &str, real: &Path) -> Option<PathBuf> {
+    let (_, helper) = CLI_HELPERS.iter().find(|(c, _)| *c == cli)?;
+    let p = std::fs::canonicalize(real.with_file_name(helper)).ok()?;
+    p.is_file().then_some(p)
+}
+
 /// The only hosts the egress proxy may ever reach (`proxy.py` has the same list).
 const MODEL_HOSTS: [&str; 3] = ["api.anthropic.com", "api.openai.com", "chatgpt.com"];
 
@@ -340,6 +351,14 @@ impl Sandbox {
                 &format!("/usr/local/bin/{}", file.to_string_lossy()),
                 true,
             );
+            if let Some(h) = helper_for(&file.to_string_lossy(), &real) {
+                let name = h.file_name().context("a helper has no file name")?;
+                mount(
+                    &h,
+                    &format!("/usr/local/bin/{}", name.to_string_lossy()),
+                    true,
+                );
+            }
         }
         c.arg(&self.image)
             .args(["bash", "/opt/smoke/entry.sh", cmdline])
@@ -405,6 +424,32 @@ mod tests {
             "A" => Some(auth.clone()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn only_the_known_helper_is_found_beside_its_cli() {
+        let d = tempfile::tempdir().unwrap();
+        let codex = d.path().join("codex");
+        std::fs::write(&codex, "").unwrap();
+        assert!(helper_for("codex", &codex).is_none(), "absent helper");
+        let h = d.path().join("codex-code-mode-host");
+        std::fs::write(&h, "").unwrap();
+        std::fs::write(d.path().join("other"), "").unwrap();
+        assert_eq!(
+            helper_for("codex", &codex),
+            Some(std::fs::canonicalize(&h).unwrap())
+        );
+        assert!(
+            helper_for("claude", &codex).is_none(),
+            "no helper for other CLIs"
+        );
+        std::fs::remove_file(&h).unwrap();
+        std::os::unix::fs::symlink(d.path().join("other"), &h).unwrap();
+        assert_eq!(
+            helper_for("codex", &codex),
+            Some(std::fs::canonicalize(d.path().join("other")).unwrap()),
+            "a symlink resolves to a regular file, as the CLI does"
+        );
     }
 
     #[test]
