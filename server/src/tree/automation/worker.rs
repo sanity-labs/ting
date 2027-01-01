@@ -419,6 +419,15 @@ impl Job {
         }
         Ok(())
     }
+    pub(in crate::tree) fn protect_prompts(
+        &self,
+        staged: &Map<String, Option<Node>>,
+    ) -> Result<()> {
+        if let Some(prompts) = self.grants["approval"]["prompts"].as_object() {
+            policy::require(!prompts.keys().any(|p| staged.contains_key(p)))?;
+        }
+        Ok(())
+    }
     pub(in crate::tree) fn authorize(&self, reg: &Connection, ting: &str) -> Result<()> {
         sessions::target(reg, ting, true)?;
         if let Some(iam) = self.grants["iam"].as_str() {

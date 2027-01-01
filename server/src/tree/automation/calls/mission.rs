@@ -29,6 +29,15 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
     } else {
         request(&state.route, &ctx.messages)?
     };
+    ctx.turns += 1;
+    if let Some(usage) = turn["usage"].as_object() {
+        for (k, v) in usage {
+            if let Some(count) = v.as_u64() {
+                let total = ctx.usage.entry(k.clone()).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+    }
     let mut msg = turn["message"].take();
     let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
     let text = msg["content"].as_str().unwrap_or_default().to_owned();
@@ -59,7 +68,7 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
         } else {
             "completed"
         };
-        let result = json!({"status":status,"report":text,"usage":turn["usage"],"compactions":ctx.compacted});
+        let result = json!({"status":status,"report":text,"usage":ctx.usage,"turns":ctx.turns,"tools":ctx.tools,"compactions":ctx.compacted});
         return finish(app, ting, job, &state, result);
     } else {
         ctx.pending = calls;
@@ -88,6 +97,7 @@ pub(super) fn step(app: &App, ting: &str, job: &Job, mut state: CallState) -> Re
 }
 
 fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
+    state.context.tools += 1;
     let call = state.context.pending.remove(0);
     let args = decode(
         call["function"]["arguments"]

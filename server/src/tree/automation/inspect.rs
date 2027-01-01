@@ -285,16 +285,17 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"items":items}))
         }
-        Show { name } if valid(&name, "run-", 16) => {
+        Show { name, before } if valid(&name, "run-", 16) => {
             let mut v = runs(db, None, Some(&name), None, 1)?
                 .pop()
                 .ok_or_else(missing)?;
             v["details"] = detail(db, &name)?;
-            v["operations"] = calls::history(db, &name)?;
+            v["operations"] = calls::history(db, &name, before)?;
             v["expired"] = json!(v["details"].is_null() && v["ended"].is_number());
             Ok(v)
         }
-        Show { name } => definition(db, &name),
+        Show { name, before: None } => definition(db, &name),
+        Show { .. } => Err(invalid("Use --before with a run ID")),
         Runs { name, since } => Ok(json!({"items":runs(db,name.as_deref(),None,since,500)?})),
         Trace { id } => trace(db, &id),
         Subscriptions { matching } => {

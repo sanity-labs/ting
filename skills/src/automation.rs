@@ -12,6 +12,10 @@ pub enum Automation {
     Show {
         /// Automation name or run ID
         name: String,
+        /// Page through older operation records using next_before
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
     },
     /// List subscriptions, optionally matched against a path or ID
     Subscriptions {
@@ -81,7 +85,7 @@ pub enum Automation {
         /// Reason for the change
         #[arg(long)]
         because: Option<String>,
-        /// Limit legacy permissions to this comma-separated list
+        /// Limit permissions, for example --allow resource.read
         #[arg(
             long,
             value_delimiter = ',',
@@ -92,6 +96,10 @@ pub enum Automation {
         /// Require this specific revision, as shown by automation list
         #[arg(long)]
         revision: Option<i64>,
+        /// Require a matching review_id from automation show
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<String>,
     },
     /// End an automation's authorization
     Disable {

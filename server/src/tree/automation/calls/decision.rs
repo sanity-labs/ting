@@ -43,6 +43,15 @@ pub(super) fn validate(req: &Value) -> Result<Vec<&str>> {
             }
         }
     }
+    if needs.contains("box")
+        && !req["state"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part["type"].as_str(), Some("image" | "image_url")))
+        })
+    {
+        return Err(invalid("A box question requires an image in state"));
+    }
     Ok(needs.into_iter().collect())
 }
 

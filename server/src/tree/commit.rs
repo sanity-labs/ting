@@ -477,6 +477,9 @@ impl Tree {
             Origin::Automation(j) => (None, Some(j)),
         };
         self.reduce()?;
+        if let Some(job) = job {
+            job.protect_prompts(&self.staged)?;
+        }
         self.validate_model_roles()?;
         let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.

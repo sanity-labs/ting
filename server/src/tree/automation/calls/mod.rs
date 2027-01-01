@@ -28,6 +28,12 @@ pub(in crate::tree) struct Context {
     reads: Map<String, Option<i64>>,
     pending: Vec<Value>,
     compacted: usize,
+    #[serde(default)]
+    usage: Map<String, u64>,
+    #[serde(default)]
+    tools: u64,
+    #[serde(default)]
+    turns: u64,
 }
 struct CallState {
     call: String,
@@ -47,9 +53,9 @@ fn record(db: &Connection, run: &str, call: &str, kind: &str, detail: &Value) ->
     )?;
     Ok(())
 }
-pub(super) fn history(db: &Connection, run: &str) -> Result {
-    let mut stmt=db.prepare("SELECT seq,call,at,kind,detail FROM operation_history WHERE run=? ORDER BY seq DESC LIMIT 101")?;
-    let mut rows = stmt.query([run])?;
+pub(super) fn history(db: &Connection, run: &str, before: Option<i64>) -> Result {
+    let mut stmt=db.prepare("SELECT seq,call,at,kind,detail FROM operation_history WHERE run=? AND seq<? ORDER BY seq DESC LIMIT 101")?;
+    let mut rows = stmt.query(params![run, before.unwrap_or(i64::MAX)])?;
     let mut bytes = 0;
     let mut items = vec![];
     let mut more = false;
@@ -63,7 +69,8 @@ pub(super) fn history(db: &Connection, run: &str) -> Result {
         items.push(json!({"seq":r.get::<_,i64>(0)?,"call":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?,"kind":r.get::<_,String>(3)?,"detail":decode(&raw)?}));
     }
     items.reverse();
-    Ok(json!({"items":items,"truncated":more}))
+    let next = more.then(|| items[0]["seq"].clone());
+    Ok(json!({"items":items,"truncated":more,"next_before":next}))
 }
 
 pub(super) fn resume(db: &Connection, job: &Job) -> Result<Option<monty::Resume>> {

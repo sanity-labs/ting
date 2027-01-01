@@ -26,6 +26,18 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
         let mut v = inspect::read(&db, op)?;
+        if v["enabled"].is_boolean()
+            && let Some(name) = v["name"].as_str().map(str::to_owned)
+        {
+            match approval::collect(app, &db, ting, &name) {
+                Ok(deps) => {
+                    v["review_id"] = json!(approval::review_id(&db, &name, &deps)?);
+                    v["destinations"] = models::destinations(&db, &deps["roles"])?;
+                    v["dependencies"] = deps;
+                }
+                Err(error) => v["review_error"] = json!(error.2),
+            }
+        }
         if let Some(actor) = v["actor"].as_str()
             && !grant.users.allows(actor)
         {
@@ -85,6 +97,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                 because,
                 allow,
                 revision,
+                review,
             } => {
                 if allow.iter().any(|x| {
                     !matches!(
@@ -102,6 +115,9 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
                     |r| r.get(0),
                 )?;
                 let approval=approval::collect(app,&tx,ting,&name)?;
+                if let Some(expected)=review && approval::review_id(&tx,&name,&approval)? != expected {
+                    return Err(conflict("Definition or dependencies changed. Review the automation again."));
+                }
                 let iam = super::actor::bind(app, &tx, ting, &name, revision)?;
                 let grants =
                     json!({"approval":approval,"iam":iam,"token":token,"actions":actions,"membership":membership});

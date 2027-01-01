@@ -339,6 +339,17 @@ fn route_id(c: &Candidate, p: &Provider, m: &Model) -> String {
     hex(&hash(&json!([c, p.config.family, p.url, m]).to_string()))
 }
 
+pub(super) fn destinations(db: &Connection, names: &Value) -> Result {
+    let mut out = json!({});
+    if let Some(names) = names.as_object() {
+        let (_, roles) = roles(db)?;
+        for name in names.keys() {
+            out[name] = json!(roles.get(name).ok_or_else(missing)?);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn fingerprint(app: &App, db: &Connection, ting: &str, role: &str) -> Result<String> {
     let (_, roles) = roles(db)?;
     let role = roles

@@ -70,6 +70,17 @@ fn prompt(db: &Connection, path: &str) -> Result<Value> {
     }
     Ok(json!({"resource":n.id,"revision":n.content_rev}))
 }
+pub(super) fn review_id(db: &Connection, name: &str, deps: &Value) -> Result<String> {
+    let (resource, revision): (String, i64) = db.query_row(
+        "SELECT resource,revision FROM definitions WHERE name=? AND end_seq IS NULL",
+        [name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(hex(&hash(
+        &json!([name, resource, revision, deps]).to_string(),
+    )))
+}
+
 pub(super) fn collect(app: &App, db: &Connection, ting: &str, name: &str) -> Result {
     let path_str = child(DIR, &format!("{name}.py"));
     let n = Tree::lookup(db, &path_str)?.ok_or_else(missing)?;

@@ -2316,7 +2316,13 @@ mod tests {
         let auto_cases: Vec<(Automation, ReplayClass)> = vec![
             (Automation::Status, ReplayClass::SafeRead),
             (Automation::List, ReplayClass::SafeRead),
-            (Automation::Show { name: "a".into() }, ReplayClass::SafeRead),
+            (
+                Automation::Show {
+                    name: "a".into(),
+                    before: None,
+                },
+                ReplayClass::SafeRead,
+            ),
             (
                 Automation::Subscriptions { matching: None },
                 ReplayClass::SafeRead,
@@ -2398,6 +2404,7 @@ mod tests {
             (
                 Automation::Enable {
                     name: "a".into(),
+                    review: None,
                     because: None,
                     allow: vec![],
                     revision: None,
