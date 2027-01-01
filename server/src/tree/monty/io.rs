@@ -70,8 +70,12 @@ pub(super) async fn answer(
     match request(op, ctx, meter, read).await {
         Ok(value) => value.into(),
         Err(e) => {
-            let text = e.to_string();
-            let ty = if text.contains("not found") || text.contains("No such file") {
+            let original = e.to_string();
+            let text = original.to_ascii_lowercase();
+            let ty = if matches!(&e, bashkit::Error::Io(err) if err.kind() == io::ErrorKind::NotFound)
+                || text.contains("not found")
+                || text.contains("no such file")
+            {
                 ExcType::FileNotFoundError
             } else if text.contains("is a directory") {
                 ExcType::IsADirectoryError
@@ -82,7 +86,7 @@ pub(super) async fn answer(
             } else {
                 ExcType::OSError
             };
-            MontyException::new(ty, Some(text)).into()
+            meter.run(|| MontyException::new(ty, Some(original.clone())).into())
         }
     }
 }
@@ -104,16 +108,19 @@ async fn request(
     let charge = |n| read.charge(n);
     let text = matches!(op, Op::ReadText(_));
     Ok(match op {
-        Op::Getenv(args) => ctx
-            .env
-            .get(&args.key)
-            .map(Obj::string)
-            .unwrap_or(args.default),
-        Op::GetEnviron => Obj::dict(
+        Op::Getenv(args) => meter.run(|| {
             ctx.env
-                .iter()
-                .map(|(k, v)| (Obj::string(k), Obj::string(v))),
-        ),
+                .get(&args.key)
+                .map(Obj::string)
+                .unwrap_or_else(|| args.default.clone())
+        }),
+        Op::GetEnviron => meter.run(|| {
+            Obj::dict(
+                ctx.env
+                    .iter()
+                    .map(|(k, v)| (Obj::string(k), Obj::string(v))),
+            )
+        }),
         Op::Open(a) => {
             let path = resolve(&a.path);
             match a.mode {
@@ -126,10 +133,12 @@ async fn request(
                 }
                 _ => (),
             }
-            Obj::file_handle(MontyFileHandle {
-                path: path.to_string_lossy().into_owned(),
-                mode: a.mode,
-                position: 0,
+            meter.run(|| {
+                Obj::file_handle(MontyFileHandle {
+                    path: path.to_string_lossy().into_owned(),
+                    mode: a.mode,
+                    position: 0,
+                })
             })
         }
         Op::Exists(p) => Obj::bool(fs.exists(&resolve(&p)).await.unwrap_or(false)),
@@ -190,7 +199,7 @@ async fn request(
             }
             let dst = resolve(&a.dst);
             fs.rename(&resolve(&a.src), &dst).await?;
-            Obj::path(dst.to_string_lossy().to_string())
+            meter.run(|| Obj::path(dst.to_string_lossy().to_string()))
         }
         Op::Stat(p) => {
             let m = fs.stat(&resolve(&p)).await?;
@@ -205,7 +214,9 @@ async fn request(
                 file_stat(m.mode.into(), m.size as i64, at)
             }
         }
-        Op::Absolute(p) | Op::Resolve(p) => Obj::path(resolve(&p).to_string_lossy().into_owned()),
+        Op::Absolute(p) | Op::Resolve(p) => {
+            meter.run(|| Obj::path(resolve(&p).to_string_lossy().into_owned()))
+        }
         Op::Iterdir(p) => {
             let dir = resolve(&p);
             let entries = fs.read_dir_bounded(&dir, Some(&charge)).await?;

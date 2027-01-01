@@ -115,3 +115,44 @@ fn memory_limit_still_stops_python() {
     assert!(r.stderr.contains("MemoryError"), "{}", r.stderr);
     assert!(p.is_none());
 }
+
+#[test]
+fn handles_missing_files_and_globs_using_the_virtual_root() {
+    let (r, p) = call(
+        r#"
+from pathlib import Path
+try:
+    Path('/gone').read_text()
+except FileNotFoundError:
+    print('missing')
+print([str(p) for p in Path('/').glob('no?')])
+"#,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.exit_code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.to_string(), "missing\n['/now']\n");
+    assert!(p.is_none());
+}
+
+#[test]
+fn an_unsupported_async_call_cannot_be_masked_by_a_later_shell_command() {
+    let (_dir, app, mut req) = setup();
+    let t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    req.body = json!({"script":r#"echo staged > /before; monty -c 'from ting import decision
+decision(role="choice", questions={}, state="input")'; true"#});
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    let err = shell::run(t, &req).unwrap_err();
+    assert!(
+        err.2
+            .contains("Async operations require a durable invocation"),
+        "{err:?}"
+    );
+    let t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    assert!(t.original("/before").unwrap().is_none());
+}

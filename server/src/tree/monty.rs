@@ -339,7 +339,13 @@ impl Driver {
                 }
                 Progress::FunctionCall(call) if call.function_name == "_ting_async" => {
                     let Some(h) = &self.handler else {
-                        anyhow::bail!("Async operations require a durable invocation");
+                        // A later command ("; true") must not publish effects from
+                        // a composition we cannot checkpoint safely.
+                        let reason = "Async operations require a durable invocation";
+                        if let Ok(mut tree) = self.fs.0.lock() {
+                            tree.failed.get_or_insert_with(|| reason.to_owned());
+                        }
+                        anyhow::bail!(reason);
                     };
                     let data = call
                         .args
@@ -371,10 +377,14 @@ impl Driver {
                     }
                     anyhow::ensure!(call.args.args().len() <= 8, "Too many binding arguments");
                     let args: Vec<_> = call.args.args().map(|a| a.to_owned()).collect();
-                    let result = match self.local(&call.function_name, &args) {
-                        Ok(v) => ExtFunctionResult::Return(v),
-                        Err(err) => runtime_error(err.2),
-                    };
+                    // Create the interpreter's copy within the metered window.
+                    // Importing an unmetered host allocation would refund its
+                    // bytes when Monty releases the value.
+                    let host = self.local(&call.function_name, &args);
+                    let result = meter.run(|| match &host {
+                        Ok(v) => ExtFunctionResult::Return(v.clone()),
+                        Err(err) => runtime_error(&err.2),
+                    });
                     step!(call.resume(result, output!()))
                 }
                 Progress::ResolveFutures(_) => anyhow::bail!("Unresolved futures in Ting script"),

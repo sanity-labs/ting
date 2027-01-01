@@ -61,6 +61,16 @@ Monty's dump alone cannot resume an enclosing Bashkit pipeline. For a first impl
 
 For manual execution, we propose returning a stable run reference at the first suspension. A CLI can follow until completion or reconnect later. Use an initial request ID so a lost reply never requires blind resubmission. Disconnecting a viewer does not cancel work.
 
+### Interpreter choices on this branch
+
+Ting registers a Bashkit builtin backed by the exact Monty revision in Bashkit. The builtin yields to the scheduler at the external call and returns a versioned dump. Resume imports the stored answer or exception directly at the saved Python frame, including when a loop invokes the same line repeatedly. Only the server may supply these bytes. Before upgrading Monty, test restore against a dump from the previous release.
+
+Monty's process-wide metering hooks accept one driver. Shell scripts and handlers therefore share the driver in `server/src/tree/monty.rs`. Bashkit still supplies shell budgets, command isolation, the current directory and the scoped virtual filesystem. The server forwards allocations to the system allocator and counts live bytes on the executing thread during synchronous Monty work. The accounting window closes before an asynchronous filesystem call. Each step has a five-second deadline and a 32 MiB interpreter allowance. The operation request is limited to 1 MiB before resolving attachments, and a checkpoint to 32 MiB.
+
+A new step has a fresh scratch directory, output buffer and snapshot. A Monty file handle records a virtual path, mode and offset. It holds no database reader or host file descriptor. Close handles before suspending, then reopen and recheck content before writing. The transaction clock remains fixed within a step. Python locals retain values from earlier steps.
+
+The adapter currently accepts suspension from handler invocations. A shell without a durable run rejects an async call and invalidates the whole transaction, even when the shell catches the failed command. Supporting standalone manual invocation also requires durable caller and credential records.
+
 ## Accounting
 
 Meter active local execution separately from time waiting. Each tool call obeys ordinary shell budgets. Measure model usage, cumulative work, queue time, elapsed time and compactions per mission and run. Keep a small protected recovery record independent of expiring diagnostics. Finished runs release interpreter state. Retain receipts and causal links as required for deduplication and attribution.
