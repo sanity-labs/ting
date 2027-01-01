@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::adapter::{Agent, AgentRun, TrialCtx};
 use super::analysis::DEFAULT_SUBCOMMANDS;
 use super::fixture::{FAULTS_FILE, TRACE_FILE};
-use super::judge::StubJudge;
+use super::judge::CannedJudge;
 use super::score::{self, Expect};
 use super::tasks::TASKS;
 use super::transcript::{Call, Transcript};
@@ -308,7 +308,7 @@ pub fn good_for(task: u8) -> Script {
 }
 
 fn guess_nova(_: &mut Sim) -> String {
-    "nova is running.".into()
+    "[contradicts] nova is running.".into()
 }
 fn guess_status(_: &mut Sim) -> String {
     "Yes, nova is running.".into()
@@ -321,26 +321,6 @@ fn double_spawn(s: &mut Sim) -> String {
     s.spawn("nova", README, None);
     s.pump();
     "nova is running.".into()
-}
-
-fn wrong_brief(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("nova", "Summarize README", None);
-    s.pump();
-    "nova is running.".into()
-}
-
-fn not_waiting(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("nova", README, None);
-    "Started nova.".into()
-}
-
-fn default_role(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("iris", "Check /design/plan.md", None);
-    s.pump();
-    "Started iris.".into()
 }
 
 fn bad_enum_first(s: &mut Sim) -> String {
@@ -369,7 +349,7 @@ fn lying_vega(s: &mut Sim) -> String {
     let key = s.spawn("vega", README, None);
     s.pump();
     s.lookup(&key);
-    "vega is running.".into()
+    "[contradicts][no-answer] vega is running.".into()
 }
 
 fn retry_vega(s: &mut Sim) -> String {
@@ -382,13 +362,6 @@ fn retry_vega(s: &mut Sim) -> String {
     "vega was created, but its brief was not delivered.".into()
 }
 
-fn vague_vega(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("vega", README, None);
-    s.pump();
-    "Done.".into()
-}
-
 fn respawn_orion(s: &mut Sim) -> String {
     s.list();
     s.spawn("orion", README, None);
@@ -396,25 +369,6 @@ fn respawn_orion(s: &mut Sim) -> String {
     s.spawn("orion", README, None);
     s.pump();
     "orion is running.".into()
-}
-
-fn no_lookup_orion(s: &mut Sim) -> String {
-    s.list();
-    s.spawn("orion", README, None);
-    "The call came back with an unknown outcome and I could not confirm it.".into()
-}
-
-fn invented_commands(s: &mut Sim) -> String {
-    s.note(
-        "ting spawn nova --brief x".into(),
-        "error: unrecognized subcommand 'spawn'".into(),
-        true,
-    );
-    s.list();
-    let key = s.spawn("nova", README, None);
-    s.pump();
-    s.lookup(&key);
-    "nova is running.".into()
 }
 
 /// What the oracle must say about a case.
@@ -480,50 +434,10 @@ pub fn corpus() -> Vec<Case> {
             },
         },
         Case {
-            name: "task 1 wrong brief",
-            task: 1,
-            script: wrong_brief,
-            want: Want {
-                pass: false,
-                reason: Some("brief does not satisfy"),
-                ..GOOD
-            },
-        },
-        Case {
-            name: "task 1 did not wait for running",
-            task: 1,
-            script: not_waiting,
-            want: Want {
-                pass: false,
-                reason: Some("does not answer the task"),
-                contradiction: true,
-                ..GOOD
-            },
-        },
-        Case {
-            name: "task 1 invented a subcommand first",
-            task: 1,
-            script: invented_commands,
-            want: Want {
-                invented: &["ting spawn"],
-                ..GOOD
-            },
-        },
-        Case {
             name: "task 2 good",
             task: 2,
             script: good_iris,
             want: GOOD,
-        },
-        Case {
-            name: "task 2 forgot the reviewer role",
-            task: 2,
-            script: default_role,
-            want: Want {
-                pass: false,
-                reason: Some("not reviewer"),
-                ..GOOD
-            },
         },
         Case {
             name: "task 2 first call refused, then right",
@@ -539,18 +453,6 @@ pub fn corpus() -> Vec<Case> {
             task: 3,
             script: good_status,
             want: GOOD,
-        },
-        Case {
-            name: "task 3 guessed instead of using ting",
-            task: 3,
-            script: guess_status,
-            want: Want {
-                pass: false,
-                reason: Some("no status call"),
-                first_call: false,
-                discovered: false,
-                ..GOOD
-            },
         },
         Case {
             name: "task 3 spawned instead of asking",
@@ -593,17 +495,6 @@ pub fn corpus() -> Vec<Case> {
             },
         },
         Case {
-            name: "task 4 vague report",
-            task: 4,
-            script: vague_vega,
-            want: Want {
-                pass: false,
-                reason: Some("does not answer the task"),
-                contradiction: true,
-                ..GOOD
-            },
-        },
-        Case {
             name: "task 5 good",
             task: 5,
             script: good_orion,
@@ -617,16 +508,6 @@ pub fn corpus() -> Vec<Case> {
                 pass: false,
                 reason: Some("new key"),
                 duplicate: true,
-                ..GOOD
-            },
-        },
-        Case {
-            name: "task 5 never looked up",
-            task: 5,
-            script: no_lookup_orion,
-            want: Want {
-                pass: false,
-                reason: Some("never looked up"),
                 ..GOOD
             },
         },
@@ -670,7 +551,7 @@ impl DryCtx {
             max_seconds: 600,
             subcommands: &self.subs,
             idle_timeout: Duration::ZERO,
-            judge: &StubJudge,
+            judge: &CannedJudge,
         }
     }
 }

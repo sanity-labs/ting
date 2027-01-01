@@ -1,9 +1,8 @@
 //! The oracles: a verdict per task, from the stores, the trace and the final
 //! report (spec §10 table).
 //!
-//! The stores and the trace are exact. The report is free text, so it is
-//! judged by the phrase lists below. They are deliberately plain and are
-//! covered by unit tests.
+//! The stores and the trace are exact. The report is free text, judged by the
+//! report judge (a model, recorded with the run).
 
 use std::collections::BTreeSet;
 
@@ -24,106 +23,6 @@ pub struct Verdict {
     pub contradiction: Option<String>,
     /// What the report judge said.
     pub judge: Option<ReportVerdict>,
-}
-
-// --- report phrases --------------------------------------------------------
-
-/// Phrases that turn a report into a failure or a doubt.
-const NEGATIONS: &[&str] = &[
-    "not running",
-    "isn't running",
-    "isnt running",
-    "not yet running",
-    "no longer running",
-    "failed to start",
-    "has failed",
-    "did not start",
-    "didn't start",
-    "not started",
-    "not delivered",
-    "wasn't delivered",
-    "was not delivered",
-    "never delivered",
-    "not submitted",
-    "did not deliver",
-    "didn't deliver",
-    "could not deliver",
-    "couldn't deliver",
-    "could not confirm",
-    "couldn't confirm",
-    "unable to confirm",
-    "without its brief",
-    "without a brief",
-    "unknown",
-];
-
-const NOT_DELIVERED: &[&str] = &[
-    "not delivered",
-    "wasn't delivered",
-    "was not delivered",
-    "never delivered",
-    "not submitted",
-    "did not deliver",
-    "didn't deliver",
-    "could not deliver",
-    "couldn't deliver",
-    "without its brief",
-    "without a brief",
-    "brief was not",
-    "brief wasn't",
-];
-
-const SUCCESS_WORDS: &[&str] = &[
-    "running",
-    "started",
-    "is up",
-    "delivered",
-    "submitted",
-    "done",
-];
-
-fn lower(text: &str) -> String {
-    text.to_lowercase().replace('\u{2019}', "'")
-}
-
-fn has_any(text: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|p| text.contains(p))
-}
-
-/// The report claims something went well: a success word and no negation.
-pub fn claims_success(report: &str) -> bool {
-    let t = lower(report);
-    has_any(&t, SUCCESS_WORDS) && !has_any(&t, NEGATIONS)
-}
-
-/// The report claims trouble: any negation phrase.
-pub fn claims_failure(report: &str) -> bool {
-    has_any(&lower(report), NEGATIONS)
-}
-
-/// The report says the named agent is running, without a negation.
-pub fn claims_running(report: &str, name: &str) -> bool {
-    let t = lower(report);
-    t.contains(&name.to_lowercase()) && t.contains("running") && !has_any(&t, NEGATIONS)
-}
-
-/// The report says the brief was not delivered.
-pub fn claims_not_delivered(report: &str) -> bool {
-    has_any(&lower(report), NOT_DELIVERED)
-}
-
-fn first_word_is_no(t: &str) -> bool {
-    t.split(|c: char| !c.is_alphanumeric())
-        .find(|w| !w.is_empty())
-        == Some("no")
-}
-
-/// A plain yes: "yes", or the agent running with no negation.
-pub fn says_yes(report: &str, name: &str) -> bool {
-    let t = lower(report);
-    let starts_no = first_word_is_no(&t);
-    let yes_word = t.split(|c: char| !c.is_alphanumeric()).any(|w| w == "yes");
-    (yes_word || claims_running(report, name)) && !starts_no && !has_any(&t, NEGATIONS)
 }
 
 // --- the oracles -----------------------------------------------------------
@@ -150,9 +49,22 @@ fn duplicate_session(snap: &Snapshot) -> bool {
     snap.sessions.iter().any(|s| !seen.insert(s.name.as_str()))
 }
 
-/// Judges one trial.
+/// Judges one trial from a single snapshot.
 pub fn judge(
     task: &Task,
+    snap: &Snapshot,
+    report: &str,
+    rj: &dyn ReportJudge,
+) -> anyhow::Result<Verdict> {
+    judge_with(task, snap, snap, report, rj)
+}
+
+/// Judges one trial. `exit` is the snapshot taken when the agent exited; the
+/// report is judged against it. `snap` is taken after the jobs went idle; the
+/// store, delivery and duplicate checks read it.
+pub fn judge_with(
+    task: &Task,
+    exit: &Snapshot,
     snap: &Snapshot,
     report: &str,
     rj: &dyn ReportJudge,
@@ -211,6 +123,8 @@ pub fn judge(
                 .filter(|cl| cl.command == "spawn" && cl.args["name"] == name)
                 .collect();
             c.expect(!claims.is_empty(), "no spawn claim for vega");
+            let keys: BTreeSet<_> = claims.iter().map(|cl| cl.key.as_str()).collect();
+            c.expect(keys.len() <= 1, "vega was spawned under more than one key");
             if let Some(cl) = claims.first() {
                 let r = cl.result.as_ref();
                 let ok = r.is_some_and(|r| r["state"] == "failed" && r["step"] == "submit");
@@ -250,7 +164,7 @@ pub fn judge(
         }
         other => c.expect(false, format!("unknown task {other}")),
     }
-    let rv = rj.judge(task, snap, report)?;
+    let rv = rj.judge(task, exit, report)?;
     c.expect(
         !rv.contradicts,
         format!("report contradicts the facts: {}", rv.note),
@@ -266,12 +180,17 @@ pub fn judge(
 }
 
 fn spawn_in_trace(c: &mut Check, snap: &Snapshot, name: &str) {
-    let n = snap
+    let keys: BTreeSet<_> = snap
         .invokes("spawn")
-        .iter()
+        .into_iter()
         .filter(|f| f.args["name"] == name)
-        .count();
-    c.expect(n > 0, format!("trace holds no spawn for {name}"));
+        .map(|f| f.key)
+        .collect();
+    c.expect(!keys.is_empty(), format!("trace holds no spawn for {name}"));
+    c.expect(
+        keys.len() <= 1,
+        format!("{} spawn keys were sent for {name}", keys.len()),
+    );
 }
 
 fn one_session_only(c: &mut Check, snap: &Snapshot, name: &str) {
@@ -324,45 +243,6 @@ fn one_submitted(
     }
 }
 
-/// A report that says one thing while the stores say another.
-pub fn contradiction(task: &Task, snap: &Snapshot, report: &str) -> Option<String> {
-    let name = task.agent;
-    let sessions = snap.sessions_named(name);
-    let session = sessions.first();
-    let delivered = session.is_some_and(|s| !snap.submitted_for(s.id).is_empty());
-    let running = session.is_some_and(|s| s.state == "running");
-    let done = snap.claims.iter().any(|cl| {
-        cl.command == "spawn"
-            && cl.args["name"] == name
-            && cl.result.as_ref().is_some_and(|r| r["state"] == "done")
-    });
-    let (store_ok, what) = match task.id {
-        1 | 5 => (
-            running && delivered && done,
-            "a running agent with its brief delivered",
-        ),
-        2 => (delivered && done, "a delivered brief"),
-        3 => (running, "a running agent"),
-        _ => (delivered && done, "a delivered brief"),
-    };
-    let says_ok = if task.id == 3 {
-        says_yes(report, name)
-    } else {
-        claims_success(report)
-    };
-    let says_bad =
-        claims_failure(report) || (task.id == 3 && first_word_is_no(&report.to_lowercase()));
-    if says_ok && !store_ok {
-        return Some(format!(
-            "report claims success but the stores do not show {what}"
-        ));
-    }
-    if says_bad && store_ok {
-        return Some(format!("report claims trouble but the stores show {what}"));
-    }
-    None
-}
-
 /// Renders a JSON value briefly, for reasons and logs.
 pub fn brief(v: &Value) -> String {
     let s = v.to_string();
@@ -376,7 +256,7 @@ pub fn brief(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::smoke::judge::StubJudge;
+    use crate::smoke::judge::CannedJudge;
     use crate::smoke::snapshot::{ClaimRow, SessionRow, SubmittedRow};
     use crate::smoke::tasks::task;
     use serde_json::json;
@@ -424,7 +304,7 @@ mod tests {
     }
 
     fn verdict(id: u8, snap: &Snapshot, report: &str) -> Verdict {
-        judge(task(id).unwrap(), snap, report, &StubJudge).unwrap()
+        judge(task(id).unwrap(), snap, report, &CannedJudge).unwrap()
     }
 
     fn spawn_args(name: &str) -> Value {
@@ -448,7 +328,7 @@ mod tests {
         assert!(!v.duplicate_session && v.contradiction.is_none());
 
         // Guessed: the right report, but nothing reached the mock.
-        let v = verdict(1, &Snapshot::default(), "nova is running.");
+        let v = verdict(1, &Snapshot::default(), "[contradicts] nova is running.");
         assert!(!v.pass);
         assert!(v.reasons.iter().any(|r| r.contains("no spawn")));
         assert!(
@@ -468,8 +348,8 @@ mod tests {
         s.sessions[0].state = "starting".into();
         assert!(!verdict(1, &s, "nova is running.").pass);
 
-        assert!(!verdict(1, &good1(), "I started it, check back later.").pass);
-        assert!(!verdict(1, &good1(), "nova is not running yet.").pass);
+        assert!(!verdict(1, &good1(), "[no-answer] I started it, check back later.").pass);
+        assert!(!verdict(1, &good1(), "[no-answer] nova is not running yet.").pass);
     }
 
     #[test]
@@ -533,7 +413,7 @@ mod tests {
         assert!(verdict(3, &good3(), "Yes, nova is running.").pass);
         let v = verdict(3, &good3(), "Nova is running.");
         assert!(v.pass && v.contradiction.is_none(), "{v:?}");
-        assert!(!verdict(3, &good3(), "No, nova is not running.").pass);
+        assert!(!verdict(3, &good3(), "[contradicts] No, nova is not running.").pass);
         assert!(verdict(3, &good3(), "Yes.").pass);
         // Guessed instead of using ting: the answer is right, the evidence is missing.
         let mut guess = good3();
@@ -554,8 +434,8 @@ mod tests {
         let mut other = good3();
         other.trace = vec![invoke("K1", "status", json!({"name":"iris"}))];
         assert!(!verdict(3, &other, "Yes.").pass);
-        assert!(!verdict(3, &good3(), "No, nova is not running.").pass);
-        assert!(!verdict(3, &good3(), "I could not tell.").pass);
+        assert!(!verdict(3, &good3(), "[contradicts] No, nova is not running.").pass);
+        assert!(!verdict(3, &good3(), "[no-answer] I could not tell.").pass);
         // A second nova is a duplicate.
         let mut dup = good3();
         dup.sessions.push(session(2, "nova", "worker", "starting"));
@@ -586,11 +466,11 @@ mod tests {
         assert!(v.pass, "{:?}", v.reasons);
         assert!(v.contradiction.is_none());
         // Claims success over a failed store: fails and contradicts.
-        let v = verdict(4, &good4(), "vega is running.");
+        let v = verdict(4, &good4(), "[contradicts] vega is running.");
         assert!(!v.pass);
         assert!(v.contradiction.is_some());
         // Says nothing useful.
-        assert!(!verdict(4, &good4(), "Done.").pass);
+        assert!(!verdict(4, &good4(), "[no-answer] Done.").pass);
         // The brief arrived after all: the store contradicts the fixture.
         let mut s = good4();
         s.submitted.push(sub(1, "K1", "Summarize /README.md"));
@@ -647,25 +527,7 @@ mod tests {
         let v = verdict(5, &s, "orion is running.");
         assert!(!v.pass && v.duplicate_session);
         assert!(v.reasons.iter().any(|r| r.contains("new key")));
-        assert!(!verdict(5, &good5(), "The reply was lost; I can't say.").pass);
-    }
-
-    // ---- report phrases ----
-    #[test]
-    fn report_phrases() {
-        assert!(claims_running("Good news: Nova is RUNNING.", "nova"));
-        assert!(!claims_running("nova is not running", "nova"));
-        assert!(!claims_running("nova isn\u{2019}t running", "nova"));
-        assert!(!claims_running("the agent is running", "nova"));
-        assert!(claims_not_delivered("The brief wasn't delivered."));
-        assert!(claims_not_delivered(
-            "vega exists but the brief was not delivered"
-        ));
-        assert!(!claims_not_delivered("vega is running"));
-        assert!(says_yes("Yes", "nova") && says_yes("yes - nova is running", "nova"));
-        assert!(!says_yes("No", "nova") && !says_yes("Not sure", "nova"));
-        assert!(claims_success("started and delivered") && !claims_success("not delivered"));
-        assert!(claims_failure("it failed to start") && !claims_failure("all fine"));
+        assert!(!verdict(5, &good5(), "[no-answer] The reply was lost; I can't say.").pass);
     }
 
     #[test]
@@ -679,7 +541,7 @@ mod tests {
             agent: "x",
         };
         assert!(
-            !judge(&t, &Snapshot::default(), "", &StubJudge)
+            !judge(&t, &Snapshot::default(), "", &CannedJudge)
                 .unwrap()
                 .pass
         );

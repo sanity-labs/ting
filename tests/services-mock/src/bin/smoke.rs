@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use mock_provider::smoke::adapter::CommandAgent;
 use mock_provider::smoke::config::Config;
-use mock_provider::smoke::judge::{CommandJudge, ReportJudge, StubJudge};
+use mock_provider::smoke::dry;
+use mock_provider::smoke::judge::{CommandJudge, ReportJudge};
+use mock_provider::smoke::sandbox::Sandbox;
 use mock_provider::smoke::score::{self, Expect};
-use mock_provider::smoke::tasks::{TASKS, task};
+use mock_provider::smoke::tasks::TASKS;
 use mock_provider::smoke::trial::{TrialSpec, new_run_id, run_trial, trial_dir};
-use mock_provider::smoke::{dry, fixture};
 
 const USAGE: &str = "usage:
   smoke tasks                                  list the tasks and their prompts
@@ -17,7 +18,7 @@ const USAGE: &str = "usage:
   smoke run   --out DIR [--trials 5] [--tasks 1,2,3,4,5] [--harnesses a,b]
                                                real trials; reads the SMOKE_* and TING_* environment
   smoke score --out DIR [--trials 5]           score the records in DIR against the pass criteria
-  smoke reset --task N                         reset the fixture of one task (SMOKE_STATE_DIR, SMOKE_IAM)";
+  smoke preflight [--harness NAME]             run the isolation preflight in a container with a no-op agent";
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -54,14 +55,20 @@ fn main() -> anyhow::Result<()> {
             println!("{text}\nfiles: {}", out.display());
             if ok { Ok(()) } else { std::process::exit(1) }
         }
-        "reset" => {
-            let id: u8 = flag(rest, "--task").context("--task N")?.parse()?;
-            let t = task(id).context("no such task")?;
-            let state = std::env::var("SMOKE_STATE_DIR").context("SMOKE_STATE_DIR")?;
-            let iam = std::env::var("SMOKE_IAM").context("SMOKE_IAM")?;
-            fixture::reset(&PathBuf::from(state), t, &iam)?;
-            println!("task {id} fixture restored");
-            Ok(())
+        "preflight" => {
+            let get = |k: &str| std::env::var(k).ok();
+            let name = flag(rest, "--harness").unwrap_or_else(|| "none".into());
+            let sb = Sandbox::from_lookup(
+                &get,
+                &mock_provider::smoke::config::harness_var(&name, "AUTH"),
+            )?;
+            let (code, out, err) = sb.run_preflight()?;
+            print!("{out}{err}");
+            if code == 0 {
+                Ok(())
+            } else {
+                std::process::exit(1)
+            }
         }
         "score" => {
             let out = PathBuf::from(flag(rest, "--out").context("--out DIR")?);
@@ -77,11 +84,22 @@ fn main() -> anyhow::Result<()> {
                     ..Expect::default()
                 },
             );
-            let text = score::render(&s, &records);
+            let run: serde_json::Value = std::fs::read_to_string(out.join("run.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let partial =
+                run["judge"]["kind"] != "command" || run["per_trial_ting"] == false || trials < 5;
+            let mut text = score::render(&s, &records);
+            if partial {
+                text = format!(
+                    "**PARTIAL RUN: canned judge, shared ting or fewer than 5 trials per cell. Not a result.**\n\n{text}"
+                );
+            }
             std::fs::write(out.join("score.md"), &text)?;
             std::fs::write(out.join("score.json"), serde_json::to_string_pretty(&s)?)?;
             println!("{text}");
-            if s.pass {
+            if s.pass && !partial {
                 Ok(())
             } else {
                 std::process::exit(1)
@@ -94,7 +112,6 @@ fn main() -> anyhow::Result<()> {
 
 fn run(rest: &[String]) -> anyhow::Result<()> {
     let get = |k: &str| std::env::var(k).ok();
-    Config::require_ting_env(&get)?;
     let cfg = Config::from_env()?;
     let out = PathBuf::from(flag(rest, "--out").context("--out DIR")?);
     let trials: u32 = flag(rest, "--trials")
@@ -120,10 +137,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
     // The judge's model and prompt are fixed for the run and recorded with it.
     let judge: Box<dyn ReportJudge> = match CommandJudge::from_env()? {
         Some(j) => Box::new(j),
-        None if std::env::var("SMOKE_JUDGE").as_deref() == Ok("stub") => Box::new(StubJudge),
-        None => bail!(
-            "set SMOKE_JUDGE_CMD and SMOKE_JUDGE_MODEL for the report judge (SMOKE_JUDGE=stub only for a plumbing check, never for a passing run)"
-        ),
+        None => bail!("set SMOKE_JUDGE_CMD and SMOKE_JUDGE_MODEL for the report judge"),
     };
     let run_id = new_run_id();
     std::fs::write(
@@ -135,6 +149,7 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
             "max_seconds": cfg.max_seconds,
             "max_calls": cfg.max_calls,
             "judge": judge.describe(),
+            "per_trial_ting": std::env::var("SMOKE_TRIAL_TING").as_deref() != Ok("none"),
         }))?,
     )?;
     for h in &cfg.harnesses {
@@ -144,7 +159,13 @@ fn run(rest: &[String]) -> anyhow::Result<()> {
         {
             continue;
         }
-        let agent = CommandAgent { harness: h.clone() };
+        let agent = CommandAgent {
+            harness: h.clone(),
+            sandbox: Some(Sandbox::from_lookup(
+                &get,
+                &mock_provider::smoke::config::harness_var(&h.name, "AUTH"),
+            )?),
+        };
         for t in &TASKS {
             if only_tasks.as_ref().is_some_and(|o| !o.contains(&t.id)) {
                 continue;

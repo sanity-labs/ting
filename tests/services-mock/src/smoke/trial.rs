@@ -55,6 +55,9 @@ pub struct TrialRecord {
     pub contradiction: Option<String>,
     #[serde(default)]
     pub judge: Option<ReportVerdict>,
+    /// The harness, not the agent, failed; the trial does not count as a result.
+    #[serde(default)]
+    pub harness_error: Option<String>,
 }
 
 pub fn now_unix() -> u64 {
@@ -91,19 +94,46 @@ pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRec
     let duration_ms = start.elapsed().as_millis() as u64;
     std::fs::write(spec.out_dir.join("transcript.jsonl"), &run.raw)?;
 
+    // One snapshot at exit judges the report; a second, once the jobs are
+    // idle, judges the stores, delivery and duplicates.
+    let exit_snap = Snapshot::load(spec.state_dir)?;
+    let mut harness_error: Option<String> = None;
+    if !fixture::wait_idle(spec.state_dir, spec.iam, spec.idle_timeout) {
+        harness_error = Some(format!(
+            "jobs were still running {} s after the agent exited",
+            spec.idle_timeout.as_secs()
+        ));
+    }
     let snap = Snapshot::load(spec.state_dir)?;
     std::fs::write(
         spec.out_dir.join("snapshot.json"),
         serde_json::to_string_pretty(&snap)?,
     )?;
     let report = run.transcript.final_text.clone();
-    let mut verdict: Verdict = oracle::judge(
+    let mut verdict = match oracle::judge_with(
         spec.task,
+        &exit_snap,
         &snap,
         report.as_deref().unwrap_or(""),
         spec.judge,
-    )
-    .context("judging the report")?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            // A judge failure costs this trial, not the run.
+            harness_error.get_or_insert(format!("judging the report: {e:#}"));
+            Verdict {
+                pass: false,
+                reasons: vec![],
+                duplicate_session: false,
+                contradiction: None,
+                judge: None,
+            }
+        }
+    };
+    if let Some(e) = &harness_error {
+        verdict.pass = false;
+        verdict.reasons.push(format!("harness error: {e}"));
+    }
     if report.is_none() {
         verdict.pass = false;
         verdict
@@ -144,6 +174,7 @@ pub fn run_trial(spec: &TrialSpec, agent: &dyn Agent) -> anyhow::Result<TrialRec
         duplicate_session: verdict.duplicate_session,
         contradiction: verdict.contradiction,
         judge: verdict.judge,
+        harness_error,
     };
     std::fs::write(
         spec.out_dir.join("record.json"),

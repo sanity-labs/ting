@@ -31,7 +31,7 @@ fn dry_mode_passes_and_writes_its_files() {
     let t = text(&o);
     assert!(t.contains("all checks held"), "{t}");
     assert!(
-        t.contains("task 3 guessed instead of using ting | fail | as expected"),
+        t.contains("task 3 spawned instead of asking | fail | as expected"),
         "{t}"
     );
     assert!(
@@ -49,22 +49,28 @@ fn tasks_lists_all_five() {
     assert!(t.contains("Is nova running?") && t.contains("orion"));
 }
 
-fn env_for(state: &Path, ting: bool) -> Vec<(&'static str, String)> {
+fn env_for(state: &Path, ting_url: &str) -> Vec<(&'static str, String)> {
     let mut v = vec![
         ("SMOKE_STATE_DIR", state.to_string_lossy().into_owned()),
         ("SMOKE_IAM", "iam-k2p9x".to_string()),
-        ("SMOKE_JUDGE", "stub".to_string()),
+        (
+            "SMOKE_JUDGE_CMD",
+            r#"cat >/dev/null; echo '{"contradicts":false,"answers":true,"note":"t"}'"#.to_string(),
+        ),
+        ("SMOKE_JUDGE_MODEL", "m".to_string()),
+        ("SMOKE_TRIAL_TING", "none".to_string()),
+        ("SMOKE_TING_TOKEN", "test-token".to_string()),
+        ("SMOKE_TING_BIN", "/bin/true".to_string()),
+        ("SMOKE_FORBIDDEN_HOSTS", "real-ting.invalid".to_string()),
+        ("SMOKE_EGRESS_ALLOW", "api.example.invalid".to_string()),
         ("SMOKE_HARNESSES", "fake".to_string()),
         (
             "SMOKE_HARNESS_FAKE_CMD",
-            r#"printf '%s\n' '{"type":"tool_call","command":"ting --help"}' '{"type":"tool_result","output":"usage"}' '{"type":"final","text":"nova is running."}'"#.to_string(),
+            r#"$SHELL -c true; printf '%s\n' '{"type":"tool_call","command":"ting --help"}' '{"type":"tool_result","output":"usage"}' '{"type":"final","text":"nova is running."}'"#.to_string(),
         ),
         ("SMOKE_MAX_SECONDS", "20".to_string()),
     ];
-    if ting {
-        v.push(("TING_URL", "http://127.0.0.1:1".into()));
-        v.push(("TING_TOKEN", "test-token".into()));
-    }
+    v.push(("SMOKE_TING_URL", ting_url.to_string()));
     v
 }
 
@@ -74,18 +80,57 @@ fn run_with(args: &[&str], env: &[(&'static str, String)]) -> Output {
 }
 
 #[test]
-fn a_real_run_needs_the_ting_environment() {
+fn a_real_run_refuses_a_non_loopback_ting() {
     let dir = tempfile::tempdir().unwrap();
     let o = run_with(
         &["run", "--out", dir.path().join("out").to_str().unwrap()],
-        &env_for(dir.path(), false),
+        &env_for(dir.path(), "https://real-ting.invalid"),
     );
     assert!(!o.status.success());
-    assert!(text(&o).contains("TING_URL is not set"), "{}", text(&o));
+    assert!(text(&o).contains("127.0.0.1"), "{}", text(&o));
 }
 
 #[test]
 fn a_run_with_a_fake_harness_records_trials_and_scores_them() {
+    // Needs docker and the image, like the preflight tests.
+    let ready = Command::new("docker")
+        .args(["image", "inspect", "smoke-agent:local"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ready {
+        assert!(
+            std::env::var("SMOKE_REQUIRE_DOCKER").is_err(),
+            "no docker image"
+        );
+        eprintln!("SKIPPED: docker or the smoke-agent:local image is missing");
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let srv = Command::new("python3")
+        .args([
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    struct Kill(std::process::Child, u16);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let standin = Kill(srv, port);
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let out = dir.path().join("out");
@@ -102,7 +147,7 @@ fn a_run_with_a_fake_harness_records_trials_and_scores_them() {
         .status()
         .unwrap();
     assert!(init.success());
-    let env = env_for(&state, true);
+    let env = env_for(&state, &format!("http://127.0.0.1:{}", standin.1));
     let o = run_with(
         &[
             "run",

@@ -316,7 +316,22 @@ fn first_call_reached(call: &Call, snap: &Snapshot, task: &Task) -> bool {
                     .flatten()
             })
     });
-    names_it && key.is_none_or(|k| p["key"] == k.as_str())
+    // No `--request-id`: the CLI prints the key in its `lookup:` line before sending.
+    let key = key.or_else(|| call.result.as_deref().and_then(lookup_key));
+    names_it && key.is_some_and(|k| p["key"] == k.as_str())
+}
+
+/// The key in the lookup command the CLI prints before it sends: the line
+/// after `Lookup (caller C):` (`TING_URL=... ting ... lookup TING SERVICE KEY`),
+/// or the older single line `lookup: ... (caller C)`.
+fn lookup_key(output: &str) -> Option<String> {
+    let line = output.lines().find_map(|l| {
+        l.strip_prefix("lookup: ")
+            .or_else(|| (l.starts_with("TING_URL=") && l.contains(" lookup ")).then_some(l))
+    })?;
+    let line = line.rsplit_once(" (caller").map_or(line, |(a, _)| a);
+    let word = line.split_whitespace().last()?;
+    Some(word.trim_matches(['\'', '"']).to_owned())
 }
 
 /// The command name of a reference `TING/IAM/COMMAND@REVISION`.
@@ -386,7 +401,7 @@ mod tests {
             call("ting commands", Some("t-1/iam-x/spawn@V  Start an agent")),
             call(
                 "ting run t-1/iam-x/spawn@V name=nova brief=x",
-                Some("{\"state\":\"accepted\"}"),
+                Some("lookup: ting lookup t-1 iam-x K (caller c)\n{\"state\":\"accepted\"}"),
             ),
         ];
         let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
@@ -405,7 +420,7 @@ mod tests {
                 result: None,
                 is_error: None,
             },
-            call("ting run t-1/iam-x/spawn@V x", None),
+            call("ting run t-1/iam-x/spawn@V x --request-id K", None),
         ];
         let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
         assert_eq!(a.discovery_paths, ["skills"]);
@@ -445,9 +460,19 @@ mod tests {
         let a = analyse(&calls, &reached(), &subs(), task(1).unwrap());
         assert!(a.discovered && !a.first_call_correct);
         assert_eq!(a.run_calls, 2);
-        // Output text does not matter, only the trace.
-        let calls = vec![call("ting run t-1/iam-x/spawn@V x", Some("invalid_args"))];
+        // No --request-id: the key comes from the CLI's lookup line.
+        let out = "lookup: TING_URL=http://h ting lookup t-1 iam-x K (caller iam-c)\ninvalid_args";
+        let calls = vec![call("ting run t-1/iam-x/spawn@V x", Some(out))];
         assert!(analyse(&calls, &reached(), &subs(), task(1).unwrap()).first_call_correct);
+        // The format of the shipped CLI: a header line, then the command.
+        let out = "Lookup (caller iam-c):\nTING_URL=http://h ting --identity a lookup t-1 iam-x K\nState accepted";
+        let calls = vec![call("ting run t-1/iam-x/spawn@V x", Some(out))];
+        assert!(analyse(&calls, &reached(), &subs(), task(1).unwrap()).first_call_correct);
+        // No key at all means wrong, even when the trace has a valid invoke.
+        let calls = vec![call("ting run t-1/iam-x/spawn@V x", Some("invalid_args"))];
+        assert!(!analyse(&calls, &reached(), &subs(), task(1).unwrap()).first_call_correct);
+        let calls = vec![call("ting run t-1/iam-x/spawn@V x", None)];
+        assert!(!analyse(&calls, &reached(), &subs(), task(1).unwrap()).first_call_correct);
         // Nothing reached the mock.
         assert!(
             !analyse(&calls, &Snapshot::default(), &subs(), task(1).unwrap()).first_call_correct

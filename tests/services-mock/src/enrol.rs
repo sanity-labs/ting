@@ -119,3 +119,28 @@ pub fn join(
     }
     Ok(())
 }
+
+/// Creates a new ting on the tingd and joins the mock's enrolled IAM to it
+/// (`dir` is the mock's directory from `enrol`). Returns the ting id.
+pub fn fresh_ting(
+    base: &str,
+    token: &str,
+    dir: &std::path::Path,
+    title: &str,
+) -> anyhow::Result<String> {
+    let url = format!("{}/v1/tings", base.trim_end_matches('/'));
+    let created: Value = ureq::post(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({ "title": title }))
+        .context("creating the trial ting")?
+        .into_json()?;
+    let ting = created["id"]
+        .as_str()
+        .with_context(|| format!("no ting id in {created}"))?
+        .to_owned();
+    let identity = std::fs::read_to_string(dir.join(IDENTITY_FILE))
+        .with_context(|| format!("reading {IDENTITY_FILE} in {}", dir.display()))?;
+    let keys = MockKeys::load_or_create(&dir.join(KEY_FILE))?;
+    join(base, token, identity.trim(), &ting, &keys)?;
+    Ok(ting)
+}

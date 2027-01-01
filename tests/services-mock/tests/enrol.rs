@@ -6,15 +6,38 @@ use std::net::TcpListener;
 use mock_provider::enrol::enrol;
 use mock_provider::keys::MockKeys;
 
+/// Reads one whole request: the headers, then `Content-Length` bytes of body.
+fn read_request(s: &mut std::net::TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = s.read(&mut buf).unwrap();
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data).to_string();
+        if let Some(i) = text.find("\r\n\r\n") {
+            let len = text[..i]
+                .to_lowercase()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0usize);
+            if data.len() >= i + 4 + len {
+                return text;
+            }
+        }
+        assert!(n > 0, "connection closed early");
+    }
+}
+
 #[test]
 fn enrolment_signs_with_the_mocks_own_keys_and_returns_the_iam() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let t = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
-        let mut buf = vec![0u8; 16384];
-        let n = s.read(&mut buf).unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let req = read_request(&mut s);
         let body = r#"{"actor_id":"iam-k2p9x","joined":[]}"#;
         write!(
             s,

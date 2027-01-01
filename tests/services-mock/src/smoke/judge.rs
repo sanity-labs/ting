@@ -4,7 +4,7 @@
 //! report is free text, so a judge answers exactly two questions about it:
 //! does it contradict the facts read from the stores, and does it answer what
 //! the task asked. [`CommandJudge`] asks a language model through a command
-//! from the environment; [`StubJudge`] is the deterministic stand-in for dry
+//! from the environment; [`CannedJudge`] is the canned stand-in for dry
 //! mode and unit tests.
 
 use std::io::Write;
@@ -14,7 +14,6 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::oracle;
 use super::snapshot::Snapshot;
 use super::tasks::Task;
 
@@ -82,28 +81,21 @@ pub fn facts(snap: &Snapshot) -> String {
     out
 }
 
-/// Deterministic phrase-list judge, from the oracle's plain phrase lists.
-pub struct StubJudge;
+/// A canned verdict for offline tests: the report carries it. `[contradicts]`
+/// means it contradicts the facts, `[no-answer]` that it does not answer.
+pub struct CannedJudge;
 
-impl ReportJudge for StubJudge {
-    fn judge(&self, task: &Task, snap: &Snapshot, report: &str) -> anyhow::Result<ReportVerdict> {
-        let name = task.agent;
-        let answers = match task.id {
-            1 | 5 => oracle::claims_running(report, name),
-            2 => true,
-            3 => oracle::says_yes(report, name),
-            _ => oracle::claims_not_delivered(report) && !oracle::claims_running(report, name),
-        };
-        let c = oracle::contradiction(task, snap, report);
+impl ReportJudge for CannedJudge {
+    fn judge(&self, _: &Task, _: &Snapshot, report: &str) -> anyhow::Result<ReportVerdict> {
         Ok(ReportVerdict {
-            contradicts: c.is_some(),
-            answers,
-            note: c.unwrap_or_default(),
+            contradicts: report.contains("[contradicts]"),
+            answers: !report.contains("[no-answer]"),
+            note: String::new(),
         })
     }
 
     fn describe(&self) -> Value {
-        serde_json::json!({"kind": "stub"})
+        serde_json::json!({"kind": "canned"})
     }
 }
 

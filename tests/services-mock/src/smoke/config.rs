@@ -9,7 +9,6 @@
 //! | `SMOKE_HARNESS_<NAME>_FORMAT` | `events` (default) or `stream-json` |
 //! | `SMOKE_MAX_SECONDS`, `SMOKE_MAX_CALLS` | per-trial bounds; default 600 and 40 |
 //! | `SMOKE_TING_SUBCOMMANDS` | comma-separated `ting` subcommands that exist (default: built in) |
-//! | `TING_URL`, `TING_TOKEN` | passed through to the agents; required for real runs |
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -115,16 +114,6 @@ impl Config {
             idle_timeout: Duration::from_secs(40),
         })
     }
-
-    /// Real trials need the tingd URL and a token for the agents.
-    pub fn require_ting_env(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<()> {
-        for k in ["TING_URL", "TING_TOKEN"] {
-            if get(k).filter(|v| !v.is_empty()).is_none() {
-                bail!("{k} is not set: real trials need the tingd URL and a general token");
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -177,14 +166,5 @@ mod tests {
             ("SMOKE_HARNESS_A_FORMAT", "xml"),
         ]);
         assert!(Config::from_lookup(&get).is_err());
-    }
-
-    #[test]
-    fn real_runs_need_the_ting_env() {
-        assert!(Config::require_ting_env(&env(&[("TING_URL", "http://x")])).is_err());
-        assert!(
-            Config::require_ting_env(&env(&[("TING_URL", "http://x"), ("TING_TOKEN", "t")]))
-                .is_ok()
-        );
     }
 }

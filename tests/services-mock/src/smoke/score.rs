@@ -312,6 +312,7 @@ mod tests {
     fn rec(harness: &str, task: u8, n: u32) -> TrialRecord {
         TrialRecord {
             judge: None,
+            harness_error: None,
             run_id: "run-1".into(),
             harness: harness.into(),
             task,

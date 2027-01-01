@@ -446,5 +446,13 @@ fn the_mock_against_a_real_tingd() {
     assert!(!err.contains("reconnecting"), "{err}");
     // The good connection is untouched.
     assert!(!w.commands().is_empty());
+
+    // A fresh trial ting: the mock serves it, and it shares nothing with the first.
+    let t2 = mock_provider::enrol::fresh_ting(&w.base, &w.token, &w.dir, "trial").unwrap();
+    assert_ne!(t2, w.ting);
+    join(&w.base, &w.token, w.identity, &t2, &w.caller).unwrap();
+    let (st, v) = w.call("GET", &format!("/v1/tings/{t2}/commands"), None, None);
+    assert_eq!(st, 200, "{v}");
+    assert!(!v["commands"].as_array().unwrap().is_empty(), "{v}");
     let _ = &mut w.tingd;
 }

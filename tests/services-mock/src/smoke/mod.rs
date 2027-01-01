@@ -19,6 +19,7 @@ pub mod dry;
 pub mod fixture;
 pub mod judge;
 pub mod oracle;
+pub mod sandbox;
 pub mod score;
 pub mod snapshot;
 pub mod tasks;
