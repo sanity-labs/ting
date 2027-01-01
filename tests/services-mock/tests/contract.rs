@@ -66,7 +66,7 @@ fn role(n: u32) -> Role {
         15 | 16 => Role::Crossed,
         12 | 13 => Role::Declare,
         14 | 36..=39 | 58 => Role::DeclareReply,
-        1..=11 => Role::Socket,
+        1..=11 | 61 => Role::Socket,
         _ => Role::TingdSide,
     }
 }
@@ -91,7 +91,7 @@ fn keys(v: &Value) -> BTreeSet<String> {
 #[test]
 fn every_fixture_is_classified_and_the_ids_are_complete() {
     let all = cases();
-    assert_eq!(all.len(), 60, "a fixture was added or removed: classify it");
+    assert_eq!(all.len(), 61, "a fixture was added or removed: classify it");
     let mut counts = std::collections::BTreeMap::new();
     for c in &all {
         assert_eq!(c.v["id"], c.name.as_str());

@@ -287,13 +287,32 @@ fn an_unparseable_frame_closes_with_protocol_error() {
 #[test]
 fn login_refused_4004_is_final_and_never_reconnects() {
     let e = Env::new();
-    let (addr, seen) = tingd(true, |_, ws| {
+    // The close comes from fixture 61.
+    let fx: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/services/v1/61_ws_login_frame_wrong_proof.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let close = fx["exchange"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "ws_close")
+        .unwrap()
+        .clone();
+    assert_eq!(close["code"], 4004);
+    let reason = close["reason"].as_str().unwrap().to_string();
+    let r2 = reason.clone();
+    let (addr, seen) = tingd(true, move |_, ws| {
         let _ = recv(ws);
-        close_with(ws, 4004, "login_refused");
+        close_with(ws, 4004, &r2);
     });
     let stop = AtomicBool::new(false);
     let ended = wire::run(&config(&addr), &wire(&e), &stop).unwrap();
-    assert_eq!(ended, Closed::LoginRefused("login_refused".into()));
+    assert_eq!(ended, Closed::LoginRefused(reason));
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(seen.accepted.load(Ordering::SeqCst), 1);
 }

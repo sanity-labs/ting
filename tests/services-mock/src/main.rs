@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
   mock-provider worker --dir DIR --iam IAM       (job worker only; MOCK_FAULTS names the faults file)
   mock-provider seed-session --dir DIR --name NAME [--role ROLE] [--state STATE]
   mock-provider seed-stranded --dir DIR --iam IAM --ting T --caller C --key K [--command spawn] [--args JSON]
-  mock-provider enrol  --dir DIR [--name NAME]
+  mock-provider enrol  --dir DIR [--name NAME] [--join TING]
       enrols the mock's IAM with its own keys (DIR/mock.key), prints the iam id, then runs init.
       Environment: TING_URL (http://host:port), TING_TOKEN (a general token).
   mock-provider run    --dir DIR [--iam IAM]
@@ -118,6 +118,15 @@ fn main() -> anyhow::Result<()> {
             )?;
             std::fs::write(dir.join(enrol::IDENTITY_FILE), &identity)?;
             std::fs::write(dir.join(enrol::IAM_FILE), &iam)?;
+            if let Some(ting) = flags.get("--join") {
+                enrol::join(
+                    &env("TING_URL")?,
+                    &env("TING_TOKEN")?,
+                    &identity,
+                    &ting,
+                    &keys,
+                )?;
+            }
             Provider::init(&dir.join("provider.sqlite"), &iam)?;
             println!("{iam}");
             Ok(())

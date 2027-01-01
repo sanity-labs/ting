@@ -91,3 +91,15 @@ A trial record also holds the discovery paths, every call, invented commands and
 ## Dry mode
 
 `smoke dry` runs 19 simulated agent behaviours (good and bad) through the full trial path against the real mock core and checks each verdict, including the "guessed instead of using ting" case. It then scores a fabricated 50-trial run, which must pass, a run with six guessed answers, which must fail at 44 of 50, and a run with one duplicate session, which must fail. It writes its files under `--out` and exits non-zero on any mismatch. It does many small database writes, so point `--out` at a fast disk.
+
+## End-to-end test against a real tingd
+
+`tests/e2e.rs` starts a local tingd on 127.0.0.1 with a throwaway data directory and a temporary HOME, enrols a caller and the mock (`enrol --join`), and drives the real HTTP endpoints. It is skipped unless `TINGD_BIN` names a tingd binary:
+
+```
+cargo build -p tingd            # in the repository root
+cd tests/services-mock
+TINGD_BIN=../../target/debug/tingd cargo test --locked --test e2e -- --nocapture
+```
+
+It never reads an existing ting config or token, and never talks to a live server. It takes about 35 s.
