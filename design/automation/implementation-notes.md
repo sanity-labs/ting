@@ -46,3 +46,17 @@ Rollback means stopping the new daemon and restoring the matched pre-upgrade cop
 - `python3 -B tests/automation_live.py` exercised a real System One Decision and a DeepSeek Flash mission on a synthetic opening-day change. The custodian read, edited and verified the file, and the script saved the report. The separate live library trial preserved a historical reference while changing the current name, then the next scheduled preview found no outstanding work. The model tried unsupported host commands on the way. The example prompt now names useful shell tools explicitly.
 - `TING_LONG_MISSION=1 python3 -B tests/e2e.py Ting.test_mission_scale` used a local model fixture to issue 400 batches and 3,000 Bashkit edits. The test killed the daemon after observing 1,407 receipts and restarted against the same database. It verified the independent list of 3,000 output paths and contents, one revision each, and successful compaction and report delivery. Both debug and release builds passed.
 - Separate fixtures interrupted an in-flight model request, stopped a mission before replay, changed an article between commands, changed a bound prompt and role, and upgraded a simulated version 13 database with a read-only legacy grant. The tests also exercise calendar transitions and a scheduled preview. A daily journal with verified interval coverage remains a follow-up.
+
+## Verification record
+
+`cargo fmt --all --check` and strict workspace Clippy passed. All 227 Rust tests passed with `cargo test --locked -- --test-threads=1`. Parallel runs under heavy CPU contention intermittently expired the transfer test's 80 ms lease before its capacity assertions. The production limits and test timing were left unchanged. The final end-to-end suite passed in four groups, 206 cases plus the separately exercised long mission. All seven TUI tests passed.
+
+The release automation benchmark passed with 1.76× parallel speedup, an 880 ms overlap and a 3 ms quick handler during a 781 ms calculation. Busy p95 was 2.57 ms for metadata, 4.14 ms for writes and 3.68 ms for status.
+
+The [delivery benchmark](../../research/load-optimized.md) ran on the same Apple M4 with Node 26.14.0 and no other project builds or tests. Unrelated workloads left 0–2% CPU idle. Each revision had three runs of `node tests/benchmark.mjs`. Each run verified 14,500 deliveries. Both missed the reference timing thresholds. These figures cannot establish an idle-host pass or a speed improvement. Repeat on an idle host before merge.
+
+| Revision | Median workload | Median push p95 | Total HTTP 503s |
+| --- | ---: | ---: | ---: |
+| Feature `cea13a4` | 25.97 s | 246.47 ms | 0 |
+| Base `2f8ff41` | 27.26 s | 270.72 ms | 0 |
+| Repository limits | 10.65 s | 63.45 ms | 0 |
