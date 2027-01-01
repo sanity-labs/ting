@@ -1,0 +1,81 @@
+{
+  "id": "17_http_list_commands",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "caller_to_ting",
+  "method": "GET /v1/tings/{ting}/commands",
+  "description": "List available service commands in a ting; summaries are the first paragraph of doc, truncated to 256 UTF-8 bytes.",
+  "preconditions": {
+    "token_kind": "general",
+    "caller_joined": true,
+    "service_joined": true,
+    "active_revision": "Vx3q9k7DfPz2Lm8RtY4wAb"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-k2p9x": {
+      "role": "service_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "Vx3q9k7DfPz2Lm8RtY4wAb": {
+      "role": "revision",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "generated_by": "tingd"
+    },
+    "tok-fedcba9876543210.examplecaller": {
+      "role": "caller_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/tings/t-12345/commands",
+      "headers": [
+        [
+          "authorization",
+          "Bearer tok-fedcba9876543210.examplecaller"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 200,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"commands\":[{\"ref\":\"t-12345/iam-k2p9x/spawn@Vx3q9k7DfPz2Lm8RtY4wAb\",\"service\":\"iam-k2p9x\",\"name\":\"spawn\",\"summary\":\"Start an agent with a brief.\"},{\"ref\":\"t-12345/iam-k2p9x/status@Vx3q9k7DfPz2Lm8RtY4wAb\",\"service\":\"iam-k2p9x\",\"name\":\"status\",\"summary\":\"Show whether an agent is running.\"}],\"next\":null}"
+    }
+  ],
+  "expected": {
+    "disposition": "accept",
+    "http_status": 200,
+    "wire_valid": true
+  }
+}

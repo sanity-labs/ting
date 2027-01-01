@@ -1,0 +1,75 @@
+{
+  "id": "48_refusal_422_invalid_input_bad_lookup_key",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "caller_to_ting",
+  "method": "GET /v1/tings/{ting}/services/{iam}/calls/{key}",
+  "description": "Lookup path key with invalid alphabet character is rejected with 422 invalid_input before contacting the service.",
+  "preconditions": {
+    "token_kind": "general"
+  },
+  "substitutions": {
+    "t-12345": {
+      "role": "ting_id",
+      "pattern": "^t-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "iam-k2p9x": {
+      "role": "service_iam",
+      "pattern": "^iam-[a-z0-9]{5}$",
+      "generated_by": "harness"
+    },
+    "tok-fedcba9876543210.examplecaller": {
+      "role": "caller_token",
+      "pattern": "^tok-[a-z0-9]{16}\\..+$",
+      "generated_by": "harness"
+    },
+    "claude:caller-1": {
+      "role": "caller_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "caller_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/tings/t-12345/services/iam-k2p9x/calls/Qm3vT8kLp2XcR7nW4yZa9!",
+      "headers": [
+        [
+          "authorization",
+          "Bearer tok-fedcba9876543210.examplecaller"
+        ],
+        [
+          "x-ting-identity",
+          "claude:caller-1"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_caller",
+      "kind": "http_response",
+      "status": 422,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"invalid_input\",\"message\":\"Key must be 22 characters from [A-Za-z0-9_-]\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 422,
+    "http_error": "invalid_input",
+    "sent_to_service": false,
+    "wire_valid": false
+  }
+}

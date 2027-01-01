@@ -1,0 +1,111 @@
+{
+  "id": "04_ws_upgrade_restricted_token",
+  "version": "ting.service.1",
+  "transport": "http",
+  "direction": "service_to_ting",
+  "method": "GET /v1/service",
+  "description": "Restricted token is refused with 403 forbidden before discovery or identity checks.",
+  "preconditions": {
+    "token_kind": "restricted"
+  },
+  "substitutions": {
+    "ting_eyJpIjoidGluZzp2MTp0b2stMDEyMzQ1Njc4OWFiY2RlZjp0ZXN0bm9uY2UxMjM0NTY3ODkwMTIzNCIsImMiOlt7ImkiOiJ7XCJ0aW5nc1wiOlwiKlwiLFwiYWN0aW9uc1wiOlwiKlwifSJ9XSwiczY0IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0ifQ": {
+      "role": "restricted_token",
+      "pattern": "^ting_.+$",
+      "generated_by": "harness"
+    },
+    "service:example-1": {
+      "role": "service_identity",
+      "pattern": "^[\\x21-\\x7e]{1,1024}$",
+      "generated_by": "harness"
+    },
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=": {
+      "role": "proof_keys",
+      "pattern": "^[A-Za-z0-9+/=]+ [A-Za-z0-9+/=]+$",
+      "generated_by": "harness"
+    },
+    "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689600;nonce=\"0123456789abcdef0123456789abcdef\";alg=\"ed25519\";tag=\"ting-v1\"": {
+      "role": "proof_signature_input",
+      "pattern": "^ting=\\(.+\\);created=[0-9]+;nonce=\"[0-9a-f]{32}\";alg=\"ed25519\";tag=\"ting-v1\"$",
+      "generated_by": "harness"
+    },
+    "ting=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:": {
+      "role": "proof_signature",
+      "pattern": "^ting=:[A-Za-z0-9+/=]+:$",
+      "generated_by": "harness"
+    }
+  },
+  "exchange": [
+    {
+      "step": 1,
+      "transport": "http",
+      "direction": "service_to_ting",
+      "kind": "http_request",
+      "http_method": "GET",
+      "path": "/v1/service",
+      "headers": [
+        [
+          "connection",
+          "Upgrade"
+        ],
+        [
+          "upgrade",
+          "websocket"
+        ],
+        [
+          "sec-websocket-version",
+          "13"
+        ],
+        [
+          "sec-websocket-protocol",
+          "ting.service.1"
+        ],
+        [
+          "authorization",
+          "Bearer ting_eyJpIjoidGluZzp2MTp0b2stMDEyMzQ1Njc4OWFiY2RlZjp0ZXN0bm9uY2UxMjM0NTY3ODkwMTIzNCIsImMiOlt7ImkiOiJ7XCJ0aW5nc1wiOlwiKlwiLFwiYWN0aW9uc1wiOlwiKlwifSJ9XSwiczY0IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQT0ifQ"
+        ],
+        [
+          "x-ting-identity",
+          "service:example-1"
+        ],
+        [
+          "x-ting-keys",
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        ],
+        [
+          "content-digest",
+          "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+        ],
+        [
+          "signature-input",
+          "ting=(\"@method\" \"@authority\" \"@request-target\" \"authorization\" \"x-ting-identity\" \"x-ting-keys\" \"content-digest\");created=1735689600;nonce=\"0123456789abcdef0123456789abcdef\";alg=\"ed25519\";tag=\"ting-v1\""
+        ],
+        [
+          "signature",
+          "ting=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:"
+        ]
+      ],
+      "raw_body": ""
+    },
+    {
+      "step": 2,
+      "transport": "http",
+      "direction": "ting_to_service",
+      "kind": "http_response",
+      "status": 403,
+      "headers": [
+        [
+          "content-type",
+          "application/json"
+        ]
+      ],
+      "raw_body": "{\"error\":\"forbidden\",\"message\":\"Credential does not permit this operation\"}"
+    }
+  ],
+  "expected": {
+    "disposition": "reject",
+    "http_status": 403,
+    "http_error": "forbidden",
+    "wire_valid": true
+  }
+}
