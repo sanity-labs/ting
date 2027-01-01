@@ -147,6 +147,7 @@ struct Tree {
     policy: policy::Policy,
     paths: Set<String>,
     observed: Map<String, Option<i64>>,
+    content_reads: Set<String>,
     addressed: Set<String>,
     subscription_snapshot: std::cell::Cell<Option<i64>>,
     dirs: Set<String>,
@@ -225,6 +226,7 @@ impl Tree {
             app: app.clone(),
             paths: Set::new(),
             observed: Map::new(),
+            content_reads: Set::new(),
             addressed: Set::new(),
             subscription_snapshot: Default::default(),
             dirs: Set::new(),
@@ -394,6 +396,9 @@ impl Tree {
         }
         let n = bytes.min(left) as usize;
         self.reads += n;
+        if self.automation.is_some() && !virtual_path(p) {
+            self.content_reads.insert(p.into());
+        }
         Ok(n)
     }
     fn read_file(&mut self, n: &Node, p: &str) -> Result<Vec<u8>> {

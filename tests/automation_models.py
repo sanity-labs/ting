@@ -49,7 +49,7 @@ def tool_request(index):
 
 
 class AutomationModels:
-    def model_fixture(self, batches=1, width=1, bulk=False):
+    def model_fixture(self, batches=1, width=1, bulk=False, scripts=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
@@ -86,6 +86,10 @@ class AutomationModels:
                     elif n < batches:
                         reason = "tool_calls"
                         calls = [tool_request(n * width + i) for i in range(width)]
+                        if scripts:
+                            calls[0]["function"]["arguments"] = json.dumps(
+                                {"script": scripts[n]}
+                            )
                         if "Acorn is now Oak" in str(data["messages"][-1]):
                             calls[0]["function"]["arguments"] = json.dumps(
                                 {
@@ -467,3 +471,24 @@ def test(event):
         self.assertTrue(record["iam"].startswith("iam-"))
         self.shell("echo again >/start")
         self.assertEqual(self.wait_runs(2)[0]["status"], "succeeded")
+
+    def test_mission_listing_cannot_refresh_stale_write(self):
+        scripts = [
+            "echo original > /article",
+            "ls /",
+            "echo stale > /article",
+            "cat /article",
+            "echo checked >> /article",
+        ]
+        requests, ready, resume = self.model_fixture(
+            batches=len(scripts), scripts=scripts
+        )
+        self.call("automation", "enable", "edit", actor="a")
+        self.shell("echo notice >/notice")
+        self.assertTrue(ready.wait(timeout=8))
+        self.shell("echo correction > /article")
+        resume.set()
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run)[:1000])
+        self.assertIn("Article changed", str(requests[4][1]["messages"][-1]))
+        self.assertEqual(self.shell("cat /article")["stdout"], "correction\nchecked\n")

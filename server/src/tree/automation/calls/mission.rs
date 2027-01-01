@@ -144,7 +144,11 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     let prior = state.context.reads.clone();
     if ok {
         for (p, v) in &t.observed {
-            if !virtual_path(p) {
+            // A directory listing or stat may reveal a newer revision.
+            // Only reading the file can refresh an existing edit guard.
+            if !virtual_path(p)
+                && (t.content_reads.contains(p) || !state.context.reads.contains_key(p))
+            {
                 state.context.reads.insert(p.clone(), *v);
             }
         }
