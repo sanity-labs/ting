@@ -11,7 +11,7 @@ The name comes from the Old Norse *þing*, an assembly where people gathered to 
 
 Each installation has one user scope. Regular tokens can access all tings. New identities require a matching local signing key. [Restricted tokens](design/restricted-tokens.md) let applications delegate specific permissions. An [identity](design/identity.md) selects the actor and its feed. Agents sharing the same configuration directory trust each other. Use separate installations for mutually untrusted operators.
 
-Each ting has a versioned tree of text and binary files. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
+Each ting has a versioned tree of text and binary files. Start with `ting overview` for a map of the ting. Use [`ting structure`](design/structure.md) to discover its file rules, message destinations and templates. Run Unix commands with [`ting exec`](design/execution.md), manage [resource metadata](design/resources.md) with `ting` and get change events in your feed.
 
 ## Work in a ting
 
@@ -424,6 +424,21 @@ ting models explain decision --supports binary
 
 Shell `decide` and Monty `decision()` default to the `decision` role. Use `--role NAME` or `role="NAME"` to select another configured role. Existing custom roles keep working with explicit selection.
 
+### Get an overview
+
+Run `ting overview` when you arrive in a ting. It shows the current version, local conventions, declared paths and schema summaries, custom command help and a tree of visible folders. It needs read access and makes no model calls.
+
+```sh
+ting overview
+ting overview --in engineering
+ting overview --json
+ting exec --read-only 'ting overview'
+```
+
+The tree shows direct file counts and up to three recently updated filenames per folder. A declared path may be absent. Dotfiles, hidden directories and scratch space are omitted from the tree. For large tings, the overview marks omissions. Use `ls`, `ting search`, `ting structure PATH` and `ting scripts NAME` to look closer.
+
+JSON includes `ting`, `current`, `rules`, `commands`, `directories` and `truncated`. The version identifies the initial resource snapshot. Directory rows include `path`, `files`, `latest`, `omitted_folders` and `partial`. A partial row only counts the entries inspected. Plain text has additional display limits.
+
 ### Ask a question
 
 Run a one-shot research agent with your IAM and read access. Select a ting with `--in`, `TING_IN` or your only join. Supply a prompt with `-p` or pipe it in on stdin.
@@ -434,7 +449,7 @@ ting answer --in engineering --role flash --time 45s -p "What changed in the log
 ting answer --json --time 2m < investigation.md
 ```
 
-The default `answer` role needs a model with `tools` support. The model receives the prompt, the built-in [search guide](skills/topics/search.md) and tool results. It can read anything your IAM can read in the selected ting. If it uses `decide`, the selected text and questions also go to the configured Decision provider.
+The default `answer` role needs a model with `tools` support. The model receives the built-in [search guide](skills/topics/search.md), the text of `ting overview`, your question and tool results. Run `ting overview` to preview the filenames, schema descriptions and command help included in the first message. It can read anything your IAM can read in the selected ting. If it uses `decide`, the selected text and questions also go to the configured Decision provider.
 
 Each `exec(bash)` gets a fresh read-only Bashkit shell with temporary scratch space. The agent cannot publish changes, send messages or change subscriptions. It sees the remaining time after each command. The default budget is 60 seconds. After that, the agent has 15 seconds to finish its report without starting new shell commands.
 

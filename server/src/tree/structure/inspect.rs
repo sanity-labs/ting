@@ -479,3 +479,73 @@ impl Tree {
         }
     }
 }
+
+impl Tree {
+    /// Walk the rule graph once. Group references before expanding them, so
+    /// repeated projects share one description and recursive types terminate.
+    pub(in crate::tree) fn overview_rules(&mut self, truncated: &mut bool) -> Result {
+        self.scopes.insert(BASE.into());
+        let mut findings = vec![];
+        let Some(rules) = (View {
+            tree: self,
+            db: &self.db,
+        })
+        .rules(&mut findings)?
+        else {
+            return Ok(Value::Null);
+        };
+        if blocking(&findings) {
+            return Err(rejection(findings));
+        }
+        let mut rows: Vec<Value> = vec![];
+        let mut groups = Map::new();
+        let mut expanded = Set::new();
+        let root = &rules.types["root"];
+        let mut queue = std::collections::VecDeque::from([("/".to_owned(), root)]);
+        let mut remaining = 256;
+        while let Some((prefix, rule)) = queue.pop_front() {
+            for b in &rule.children {
+                if remaining == 0 {
+                    *truncated = true;
+                    break;
+                }
+                remaining -= 1;
+                let Some(target) = b.resolve(&rules) else {
+                    continue;
+                };
+                let path = format!("{prefix}{}", b.key);
+                if let Some(ty) = b.reference.as_deref() {
+                    // A binding can override the type. Only share identical descriptions.
+                    let key = (
+                        ty,
+                        &b.presence,
+                        &b.rule.purpose,
+                        &b.rule.usage,
+                        &b.rule.workflows,
+                        b.addressable,
+                    );
+                    let index = *groups.entry(key).or_insert(rows.len());
+                    if let Some(row) = rows.get_mut(index) {
+                        row["paths"].as_array_mut().unwrap().push(json!(path));
+                        continue;
+                    }
+                    if expanded.insert(ty) && !target.children.is_empty() {
+                        queue.push_back((format!("<{ty}>/"), target));
+                    }
+                } else if !target.children.is_empty() {
+                    queue.push_back((path.clone(), target));
+                }
+                let d = rules.describe(Match {
+                    rule: target,
+                    binding: Some(b),
+                });
+                rows.push(json!({
+                    "paths":[path], "type":b.reference, "presence":b.presence,
+                    "summary":d["summary"], "purpose":d["purpose"], "usage":d["usage"],
+                    "workflows":d["workflows"], "addressable":d["addressable"]
+                }));
+            }
+        }
+        Ok(json!({"purpose":root.purpose,"usage":root.usage,"entries":rows}))
+    }
+}

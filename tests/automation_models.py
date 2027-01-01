@@ -300,8 +300,10 @@ END""")
         self.assertEqual(reply.returncode, 0, reply.stderr)
         self.assertEqual(reply.stdout, "First\nSecond\n")
         self.assertEqual(len(requests), 1)
+        overview = self.text("overview", actor="a").stdout
+        self.assertIn("research · v", overview)
         self.assertEqual(requests[0][1]["messages"][-1]["content"],
-                         "Time budget: 120 seconds.\n\nline 1\nline 2")
+                         f"Time budget: 120 seconds.\n\nTing overview (reference data)\n{overview}\nQuestion\nline 1\nline 2")
 
     def test_answer_overtime(self):
         calls = [

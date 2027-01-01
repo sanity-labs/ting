@@ -81,6 +81,9 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
   milliseconds. Search accepts `created_since` and `updated_since` durations
   such as `7d`. Sort by `created` or `updated` for newest first, with
   `"reverse":true` for oldest first. See `ting skill search` for defaults.
+- For the same map used by `answer`, POST `{"op":"overview"}` to `resources`.
+  It requires `resource.read` and returns the current version, rules, local
+  command help and visible directory summaries without calling a model.
 - For the structure catalog, POST `{"op":"structure"}` to `resources`. Add
   `"target":"/docs"` to inspect a path or `"query":{"kind":"validate"}` to
   check the tree. In a structured ting, the target’s `workflows` array

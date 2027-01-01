@@ -21,6 +21,7 @@ pub(crate) use files::file;
 mod history;
 mod monty;
 mod ops;
+mod overview;
 mod shell;
 mod structure;
 pub(crate) use structure::Cache;

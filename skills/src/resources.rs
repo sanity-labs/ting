@@ -119,6 +119,8 @@ pub enum History {
 #[derive(Subcommand, Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Show this ting's structure, local commands and a compact tree of recent files
+    Overview {},
     /// List custom commands or read one command's documentation
     Scripts {
         /// Command name for full documentation
@@ -228,7 +230,7 @@ impl Action {
                     .map(String::as_str)
             }),
             Self::Workflow { query } => query.target(),
-            Self::Scripts { .. } => None,
+            Self::Overview {} | Self::Scripts { .. } => None,
             Self::Flag { target, .. } => Some(target),
             Self::Meta { target, .. } | Self::Archive { target } | Self::Restore { target, .. } => {
                 Some(target)
@@ -453,6 +455,9 @@ pub fn file_paths(v: &Value) -> String {
 }
 
 pub fn render(v: &Value) -> String {
+    if v["directories"].is_array() {
+        return crate::overview::render(v);
+    }
     if is_meta(v) {
         return meta(v);
     }

@@ -331,6 +331,7 @@ impl Tree {
             return self.search(*q, &key);
         }
         match op {
+            Action::Overview {} => return self.overview(),
             Action::Scripts { command } => return self.scripts(command),
             Action::Structure {
                 query,
