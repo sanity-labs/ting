@@ -9,6 +9,10 @@ pub struct Search {
     /// Words or a quoted phrase, optionally followed by a scope
     #[arg(num_args=0..=2, value_name="TEXT_OR_SCOPE")]
     pub terms: Vec<String>,
+    /// Print one matching file path per line, for pipelines
+    #[arg(short = 'l', long)]
+    #[serde(skip)]
+    pub files_only: bool,
     /// Force text interpretation of an ID or path
     #[arg(long)]
     pub text: Option<String>,
@@ -384,6 +388,17 @@ fn meta(v: &Value) -> String {
         }
     );
     out
+}
+
+pub fn file_paths(v: &Value) -> String {
+    v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["kind"] == "file")
+        .filter_map(|r| r["path"].as_str())
+        .map(|path| format!("{path}\n"))
+        .collect()
 }
 
 pub fn render(v: &Value) -> String {

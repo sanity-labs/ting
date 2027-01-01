@@ -20,7 +20,7 @@ version = 1
 description = "Review knowledge articles"
 routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
 
-[roles.judgement]
+[roles.decision]
 description = "Classify notices"
 routes = [{ provider = "gateway", model = "djev" }]
 ```
@@ -28,7 +28,9 @@ routes = [{ provider = "gateway", model = "djev" }]
 ```sh
 ting models roles
 ting models explain review --supports tools
-ting models explain judgement --supports binary,choice
+ting models explain decision --supports binary,choice
 ```
 
 Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after changes.
+
+Shell `decide` and Monty `decision()` default to the `decision` role. Override it with `--role NAME` or `role="NAME"`. Selection stays within that role. A custodian still needs an explicit tool-capable role. See `ting skill decisions` and `ting skill search`.

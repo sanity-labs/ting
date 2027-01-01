@@ -20,7 +20,6 @@ def review(event):
                 continue
             text = resource.read(notice.id, revision=rev)
             assessment = decision(
-                role="judgement",
                 state={"notice": text},
                 questions={
                     "exception": {

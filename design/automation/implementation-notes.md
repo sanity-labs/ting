@@ -6,7 +6,7 @@ The branch implements an event or timer starting a Monty handler, a Decision sel
 
 ## Try the library example
 
-Use a disposable ting and trusted model destinations. Configure `judgement` with a binary Decision model and `flash` and `review` with tool-capable models. They may point at the same chat model. Review the host allowlist and every route with `ting models explain ROLE`.
+Use a disposable ting and trusted model destinations. Configure `decision` with a binary Decision model and `flash` and `review` with tool-capable models. They may point at the same chat model. Review the host allowlist and every route with `ting models explain ROLE`.
 
 Create `/changes`, `/knowledge` and `/reviews`. Copy [library.py](example/library.py) and [its prompt](example/prompts/librarian.md) under `/.config/scripts/automations` with the same relative paths. Create an article that uses Acorn as the current name and another with the first name in a historical account.
 

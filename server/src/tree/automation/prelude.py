@@ -123,7 +123,7 @@ def signal(project, key, ready, tldr):
 def reply(ref, tldr, body=""):
     return _ting_reply(ref, tldr, body)
 
-def decision(*, role, questions, state):
+def decision(*, questions, state, role="decision"):
     import json
     return _ting_async(json.dumps({"kind": "decision", "role": role, "questions": questions, "state": state}))
 

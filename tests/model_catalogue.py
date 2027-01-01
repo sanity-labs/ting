@@ -151,7 +151,7 @@ routes = [
                         GATEWAY_API_KEY="test-only")
         self.restart_automation()
         self.call("cp", "-p", "-", ":/.config/models.toml", data=roles, actor="a")
-        for role, caps in [("review", "tools"), ("flash", "tools"), ("judgement", "binary,choice")]:
+        for role, caps in [("review", "tools"), ("flash", "tools"), ("decision", "binary,choice")]:
             preview = self.call("models", "explain", role, "--supports", caps, actor="a")
             self.assertEqual(preview["routes"][0]["status"], "selected")
         for topic in ["automation", "automation-events", "schedules", "monty-workflow",

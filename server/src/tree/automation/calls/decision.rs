@@ -96,7 +96,21 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
+pub(in crate::tree) fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| unavailable())
+}
+
+pub(in crate::tree) async fn send(
+    client: &reqwest::Client,
+    route: &models::Route,
+    req: &Value,
+) -> Result {
     let path = match route.protocol.as_str() {
         "decisions" => "decisions",
         "systemone" => "systemone",
@@ -112,13 +126,6 @@ pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
             q["type"] = json!("noul");
         }
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| unavailable())?;
     let mut post = client
         .post(format!("{}/{path}", route.base_url))
         .json(&json!({"model":route.model,"questions":questions,"state":req["state"]}));
@@ -129,11 +136,10 @@ pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
         .send()
         .await
         .map_err(|_| invalid("Decision transport failed. Provider outcome unknown."))?;
-    if !r.status().is_success() {
-        return Err(invalid(format!(
-            "Decision failed with HTTP {}",
-            r.status().as_u16()
-        )));
+    let status = r.status();
+    let http_error = || invalid(format!("Decision failed with HTTP {}", status.as_u16()));
+    if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
+        return Err(http_error());
     }
     let mut bytes = vec![];
     while let Some(chunk) = r
@@ -145,6 +151,20 @@ pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
             return Err(invalid("Decision response exceeds 2 MiB"));
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        // Identify LunaRoute's input limit without echoing provider data or prompts.
+        if let Ok(raw) = serde_json::from_slice::<Value>(&bytes)
+            && raw["error"]["code"] == "systemone_invalid_request"
+            && raw["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("max_input_tokens"))
+        {
+            return Err(invalid(
+                "Decision model input token limit exceeded. Select a shorter excerpt or use a role with a larger context.",
+            ));
+        }
+        return Err(http_error());
     }
     let raw: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("Expected a decision response"))?;

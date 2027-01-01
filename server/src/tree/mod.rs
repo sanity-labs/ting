@@ -14,6 +14,7 @@ use blob::FileData;
 pub(crate) use stream::TransferLimits;
 pub(crate) use stream::{Transfers, control, raw};
 mod commit;
+mod decide_shell;
 mod files;
 pub(crate) use files::file;
 mod history;

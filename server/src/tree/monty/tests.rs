@@ -27,7 +27,6 @@ for i in range(2):
     before = Path('/now').read_text()
     times.append(datetime.now(timezone.utc).second)
     result = decision(
-        role="judgement",
         state={"index": i, "before": before},
         questions={"topic": {"type":"choice","instructions":"Which?","criteria":{"a":"A","b":"B"}}}
     )
@@ -40,6 +39,7 @@ print(times)
     let mut wait = p.unwrap();
     for i in 0..=1 {
         assert_eq!(wait.operation["kind"], "decision");
+        assert_eq!(wait.operation["role"], "decision");
         assert_eq!(wait.operation["state"]["index"], i);
         let resume = Resume {
             checkpoint: wait.checkpoint,

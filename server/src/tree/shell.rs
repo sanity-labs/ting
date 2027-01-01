@@ -65,6 +65,7 @@ impl Builtin for Fs {
             .0
             .lock()
             .map_err(|_| std::io::Error::other("Execution aborted"))?;
+        let paths = matches!(&args.command,Command::Resource(Action::Search(q)) if q.files_only);
         let result = match args.command {
             Command::Skill { topic } => {
                 if !args.json
@@ -100,6 +101,7 @@ impl Builtin for Fs {
                 ExecResult::ok(format!("{}\n", v["document"]))
             }
             Ok(v) if args.json => ExecResult::ok(format!("{v}\n")),
+            Ok(v) if paths => ExecResult::ok(ting_skills::resources::file_paths(&v)),
             Ok(mut v) => {
                 if let Err(e) = messages::with_names(&t.app, &mut v) {
                     return Ok(ExecResult::err(e.2, 1));
@@ -189,6 +191,7 @@ fn allowed(name: &str) -> bool {
             | "help"
             | "command"
             | "ting"
+            | "decide"
             | "monty"
             | "python"
             | "python3"
@@ -233,7 +236,24 @@ pub(super) fn build(fs: &Fs, command: Box<dyn Builtin>) -> Bash {
         .builtin("python", Box::new(PythonHint))
         .builtin("python3", Box::new(PythonHint))
         .builtin("ting", Box::new(fs.clone()))
+        .host_call_builtin("decide")
         .build()
+}
+
+pub(super) fn execution_error(e: bashkit::Error) -> Error {
+    match e {
+        bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
+            ExecutionBudgetExceeded::InputBytes { .. },
+        )) => invalid(
+            "Shell input exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed.",
+        ),
+        bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
+            ExecutionBudgetExceeded::LiveBytes { .. },
+        )) => invalid(
+            "Shell working memory exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed.",
+        ),
+        _ => invalid(e.to_string()),
+    }
 }
 
 pub(super) fn run(tree: Tree, req: &Call) -> Result {
@@ -242,20 +262,10 @@ pub(super) fn run(tree: Tree, req: &Call) -> Result {
         .ok_or_else(|| invalid("Expected script"))?;
     check_text(script, 128 * 1024, "Script")?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut bash = interpreter(&fs);
-    // Live output would turn a single redirect into repeated append_file
-    // calls, each staging the entire growing file.
-    let r = tokio::runtime::Handle::current()
-        .block_on(bash.exec(script))
-        .map_err(|e| match e {
-            bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
-                ExecutionBudgetExceeded::InputBytes { .. },
-            )) => invalid("Shell input exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed."),
-            bashkit::Error::ResourceLimit(LimitExceeded::ExecutionBudget(
-                ExecutionBudgetExceeded::LiveBytes { .. },
-            )) => invalid("Shell working memory exceeds 32 MiB. Narrow the inputs or use ting cp. No changes committed."),
-            _ => invalid(e.to_string()),
-        })?;
+    let r = decide_shell::run(&fs, script, |t, _| {
+        access(&*t.app.db()?, req, &t.ting, &t.actor)?;
+        Ok(())
+    })?;
     if r.stdout_truncated || r.stderr_truncated {
         return Err(invalid(
             "Output limit exceeded (1 MiB stdout, 128 KiB stderr). Narrow the command or use ting cp. No changes committed.",

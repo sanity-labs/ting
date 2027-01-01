@@ -20,6 +20,8 @@ ting workflow start /docs/a.md --claim
 ting workflow list --assigned-to me
 ```
 
+Use `ting search -l` for matching file paths only. See `ting skill search` for `rg`, full-text search and `decide` pipelines.
+
 A path tracks a location, even before a file exists. A `res-…` ID from
 `ting meta` follows an object through moves. Cancel with the subscription ID.
 Quote globs so the host shell passes them through.
