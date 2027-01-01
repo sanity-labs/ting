@@ -119,8 +119,12 @@ pub fn change(db: &Connection, actor: &str, req: &Call, path: &[&str]) -> Result
     policy::require(field.as_deref() == Some("*"))?;
     match path {
         ["commands"] => {
+            let mut body = req.body.clone();
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("session_defaults");
+            }
             let decl: Declaration =
-                serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?;
+                serde_json::from_value(body).map_err(|e| invalid(e.to_string()))?;
             decl.validate().map_err(invalid)?;
             let data = json!(decl).to_string();
             if data.len() > 65536 {

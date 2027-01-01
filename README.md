@@ -534,6 +534,16 @@ ting exec 'echo "Operational events" > /alerts'
 ting send --to /alerts --tldr "Payment error rate exceeded 5%" < report.txt
 ```
 
+Set `TING_SESSION_DEFAULTS` on the enrolling process to choose an initial
+profile and memberships, including when starting `ting mcp`.
+
+```sh
+export TING_SESSION_DEFAULTS='{"name":"Orca","description":"Maintainer","join":["engineering"]}'
+```
+
+The daemon applies these defaults only when creating an IAM. Profile edits
+and explicit leaves survive restarts. See `ting skill identity`.
+
 The CLI automatically saves signing and encryption keys in the platform configuration directory. Keep the same server URL and keys across restarts. Set `TING_CONFIG_DIR` to choose an isolated directory. Existing unprotected actors stay open during an upgrade. See [identity enrollment](design/identity.md#enrollment-and-storage) before upgrading non-CLI clients.
 
 Run `ting iam close` to retire the current IAM permanently across every ting. This releases unfinished assignments and preserves attribution. An optional `--reason` is visible to other participants. The CLI removes the matching key file after confirmation. If the same session later joins, connects or writes a profile, it gets a new IAM and fresh keys. The old address stays closed. For a temporary absence, disconnect instead.

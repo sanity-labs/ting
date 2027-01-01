@@ -42,6 +42,29 @@ A rename affects every agent using that identity; a subagent must not use
 `ting iam --name` to name itself — give it its own `--identity` instead.
 `ting join --name` and `ting connect --name` never rename an existing profile.
 
+## Defaults on first enrollment
+
+Set `TING_SESSION_DEFAULTS` to a JSON object with optional `name`,
+`description` and `join` fields. The join list accepts ting slugs and IDs.
+An operator can set this just for the process that starts an agent.
+
+```sh
+export TING_SESSION_DEFAULTS='{"name":"Orca","description":"Maintainer","join":["engineering"]}'
+ting connect
+```
+
+The same defaults work with `ting mcp`. Discovery leaves the identity
+untouched. Channel activation enrolls the actor and applies the joins
+before the first welcome. Normal identity selection still applies.
+
+Explicit profile fields win. `ting join ID` adds ID alongside default joins.
+An explicit list on `ting connect` or `ting join --all` replaces the default
+selection. Every join requires normal permission. An invalid default or
+failed initial join rolls back enrollment. An existing IAM ignores defaults
+completely, so edits and leaves survive reconnects and changes to this variable.
+
+## Inspect an identity
+
 `ting status` works without an identity: it reports the server, the token and
 what identity detection found, and says how to create one. It exits non-zero
 only when the server is unreachable or the token is rejected.

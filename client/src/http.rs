@@ -127,6 +127,30 @@ pub fn delivery_keys(harness: &str) -> &'static [&'static str] {
 pub fn env_value(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
+// Preserve the raw value until tingd knows whether this request creates
+// an IAM. Even malformed or stale defaults must not break a reconnect.
+fn enrollment_body(method: &str, path: &str, body: &str) -> Result<Option<String>> {
+    let path = path.split('?').next().unwrap_or(path);
+    let enrolls = match method {
+        "POST" => matches!(path, "iam" | "connect" | "tings"),
+        "PUT" => {
+            matches!(path, "commands" | "join-all")
+                || path.starts_with("services/")
+                || (path.starts_with("tings/") && path.ends_with("/join"))
+        }
+        _ => false,
+    };
+    if !enrolls {
+        return Ok(None);
+    }
+    let Some(defaults) = env_value("TING_SESSION_DEFAULTS") else {
+        return Ok(None);
+    };
+    let mut data: serde_json::Map<String, Value> = serde_json::from_str(body)?;
+    data.insert("session_defaults".into(), Value::String(defaults));
+    Ok(Some(json!(data).to_string()))
+}
+
 fn header(s: &str) -> Result<()> {
     ensure!(
         s.bytes().all(|b| b.is_ascii_graphic()),
@@ -746,6 +770,18 @@ impl Client {
         timeout: Duration,
     ) -> std::result::Result<(Value, Vec<String>), retry::ExchangeError> {
         let route = retry::safe_route(path);
+        let enriched = if self.has_identity() {
+            enrollment_body(method, path, body.unwrap_or("{}")).map_err(|e| {
+                retry::ExchangeError::Local {
+                    method: method.to_owned(),
+                    route: route.clone(),
+                    message: e.to_string(),
+                }
+            })?
+        } else {
+            None
+        };
+        let body = enriched.as_deref().or(body);
         let mut req = self.raw_on(agent, method, path, key).timeout(timeout);
         if self.names {
             req = req.set("X-Ting-Names", "true");

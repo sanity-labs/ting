@@ -37,16 +37,70 @@ fn profile(req: &Call) -> Result<(Option<&str>, Option<&str>)> {
             .map(|v| v.as_str().ok_or_else(|| invalid("Expected text")))
             .transpose()
     };
-    let name = field("name")?;
-    let desc = field("description")?;
+    Ok((field("name")?, field("description")?))
+}
+
+fn validate_profile(name: Option<&str>, desc: Option<&str>) -> Result<()> {
     if let Some(n) = name {
         check_text(n, 128, "name")?
     }
     if desc.is_some_and(|s| s.len() > 4096) {
         return Err(invalid("Description exceeds 4096 bytes"));
     }
-    Ok((name, desc))
+    Ok(())
 }
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionDefaults {
+    name: Option<String>,
+    description: Option<String>,
+    join: Vec<String>,
+}
+
+impl SessionDefaults {
+    fn read(req: &Call) -> Result<Self> {
+        let Some(raw) = req.body.get("session_defaults") else {
+            return Ok(Self::default());
+        };
+        let raw = raw
+            .as_str()
+            .ok_or_else(|| invalid("Expected session_defaults JSON text"))?;
+        if !raw.trim_start().starts_with('{') {
+            return Err(invalid("TING_SESSION_DEFAULTS must be a JSON object"));
+        }
+        serde_json::from_str(raw)
+            .map_err(|e| invalid(format!("Invalid TING_SESSION_DEFAULTS ({e})")))
+    }
+
+    fn join(&self, db: &Connection, req: &Call, actor: &str) -> Result<()> {
+        // An explicit connect list replaces the complete membership set.
+        if self.join.is_empty()
+            || req.path == "join-all"
+            || (req.path == "connect" && req.body.get("tings").is_some())
+        {
+            return Ok(());
+        }
+        let grant = &req.auth.policy;
+        require(grant.manage.subscriptions)?;
+        let policy = req.access(db, Some(actor))?;
+        for target in &self.join {
+            let id = if ting_skills::resources::is_slug(target) {
+                let (id, _) = slugs::lookup(db, target)?;
+                if !policy.catalog(&id) {
+                    return Err(missing());
+                }
+                id
+            } else {
+                target.clone()
+            };
+            policy.ting(&id)?;
+            add(db, actor, &id)?;
+        }
+        Ok(())
+    }
+}
+
 fn locked<'a>(value: Option<&'a str>, limit: Option<&'a str>) -> Result<Option<&'a str>> {
     match limit {
         Some("*") => Ok(value),
@@ -166,11 +220,26 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
             .into(),
         ));
     }
+    enroll(db, req, manual, legacy)
+}
+
+#[cold]
+fn enroll(
+    db: &Connection,
+    req: &Call,
+    manual: bool,
+    legacy: bool,
+) -> Result<(String, Option<String>)> {
+    let policy = &req.auth.policy;
     let (name, desc) = if req.path == "tings" {
         (None, None)
     } else {
         profile(req)?
     };
+    let defaults = SessionDefaults::read(req)?;
+    let name = name.or(defaults.name.as_deref());
+    let desc = desc.or(defaults.description.as_deref());
+    validate_profile(name, desc)?;
     let handle = if legacy {
         req.session.clone()
     } else if req.identity.starts_with("ses-") {
@@ -206,6 +275,7 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
             ],
         )? == 1
         {
+            defaults.join(db, req, &a)?;
             return Ok((a, manual.then_some(handle)));
         }
     }
@@ -404,6 +474,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         ));
     }
     let (name, desc) = profile(req)?;
+    validate_profile(name, desc)?;
     let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
     let grant = &req.auth.policy;
     locked(name, grant.name.as_deref())?;
