@@ -299,7 +299,7 @@ pub enum Cmd {
         #[command(subcommand)]
         topic: Option<ting_skills::Topic>,
     },
-    /// Serve built-in guides as read-only MCP resources over stdio
+    /// Serve MCP guides and supported session channels over stdio
     Mcp {
         /// Also expose the authenticated ting_query read tool
         #[arg(long)]
