@@ -204,6 +204,45 @@ impl Call {
     }
 }
 
+// Classify once, before decoding the body. Ordinary traffic (including
+// long polls) should not allocate path vectors to rule out service routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceRoute {
+    Other,
+    Discovery,
+    Invoke,
+    Lookup,
+}
+
+impl ServiceRoute {
+    fn classify(method: &Method, path: &str) -> Self {
+        let Some((_, rest)) = path.strip_prefix("tings/").and_then(|s| s.split_once('/')) else {
+            return Self::Other;
+        };
+        match (method.as_str(), rest) {
+            ("POST", "commands") => Self::Invoke,
+            ("GET", "commands") => Self::Discovery,
+            ("GET", rest) => {
+                let mut parts = rest.split('/');
+                match parts.next() {
+                    Some("commands") if parts.by_ref().take(3).count() == 2 => Self::Discovery,
+                    Some("services")
+                        if parts.nth(1) == Some("calls") && parts.by_ref().take(2).count() == 1 =>
+                    {
+                        Self::Lookup
+                    }
+                    _ => Self::Other,
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn is_call(self) -> bool {
+        matches!(self, Self::Invoke | Self::Lookup)
+    }
+}
+
 pub async fn handle(
     State(app): State<App>,
     method: Method,
@@ -213,9 +252,10 @@ pub async fn handle(
     bytes: Bytes,
 ) -> Result<Response> {
     let names = headers.get("x-ting-names").is_some_and(|v| v == "true");
-    let mut req = parse(&app, method, uri, headers, query, &bytes)?;
-    if services::is_service_call_route(&req) {
-        return services::call::handle(app, req, bytes).await;
+    let (mut req, route) = parse_inner(&app, method, uri, headers, query, &bytes, true)?;
+    if route.is_call() {
+        // Keep the service call state machine out of every other request's future.
+        return Box::pin(services::call::handle(app, req, bytes)).await;
     }
     // Queue manual shells and synchronous automation test runs before they can
     // occupy all HTTP dispatch slots. Move the owned permit into spawn_blocking
@@ -240,7 +280,7 @@ pub async fn handle(
     if let Some(expiry) = req.auth.expires {
         until = until.min(Instant::now() + Duration::from_millis((expiry - now()).max(0) as u64));
     }
-    let service_route = services::is_service_route(&req);
+    let service_route = route == ServiceRoute::Discovery;
     loop {
         // A blocking task can outlive a dropped HTTP request. Stop foreground
         // inference when the caller goes away, even during a model retry.
@@ -335,7 +375,7 @@ pub(crate) fn parse(
     query: BTreeMap<String, String>,
     bytes: &[u8],
 ) -> Result<Call> {
-    parse_inner(app, method, uri, headers, query, bytes, true)
+    parse_inner(app, method, uri, headers, query, bytes, true).map(|(call, _)| call)
 }
 
 pub(crate) fn parse_raw(
@@ -346,7 +386,7 @@ pub(crate) fn parse_raw(
     query: BTreeMap<String, String>,
     bytes: &[u8],
 ) -> Result<Call> {
-    parse_inner(app, method, uri, headers, query, bytes, false)
+    parse_inner(app, method, uri, headers, query, bytes, false).map(|(call, _)| call)
 }
 
 fn parse_inner(
@@ -357,7 +397,7 @@ fn parse_inner(
     query: BTreeMap<String, String>,
     bytes: &[u8],
     parse_json: bool,
-) -> Result<Call> {
+) -> Result<(Call, ServiceRoute)> {
     let header = |key: &str| {
         headers
             .get(key)
@@ -380,13 +420,12 @@ fn parse_inner(
         .strip_prefix("/v1/")
         .ok_or_else(missing)?
         .to_owned();
-    let segs: Vec<&str> = path.split('/').collect();
-    let is_service_invoke =
-        parse_json && method == Method::POST && matches!(segs.as_slice(), ["tings", _, "commands"]);
-    let is_service_lookup = parse_json
-        && method == Method::GET
-        && matches!(segs.as_slice(), ["tings", _, "services", _, "calls", _]);
-    let body: Value = if !parse_json || is_service_invoke || is_service_lookup || bytes.is_empty() {
+    let route = if parse_json {
+        ServiceRoute::classify(&method, &path)
+    } else {
+        ServiceRoute::Other
+    };
+    let body: Value = if !parse_json || route.is_call() || bytes.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(bytes).map_err(|_| invalid("Invalid JSON"))?
@@ -425,7 +464,7 @@ fn parse_inner(
             return Err(invalid("Invalid or duplicate condition header"));
         }
     }
-    if is_service_invoke
+    if route == ServiceRoute::Invoke
         && auth.parent.is_none()
         && (headers.get_all("idempotency-key").iter().count() > 1
             || headers
@@ -483,7 +522,7 @@ fn parse_inner(
         query,
     };
     call.proof = identity::verify(app, &call, &method, &uri, &headers, bytes)?;
-    Ok(call)
+    Ok((call, route))
 }
 
 fn dispatch(
@@ -646,6 +685,33 @@ pub(crate) async fn run_admitted<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_routes_require_exact_methods_and_segment_counts() {
+        use ServiceRoute::*;
+        for (method, path, expected) in [
+            (Method::GET, "tings/t/commands", Discovery),
+            (Method::GET, "tings/t/commands/iam/name", Discovery),
+            (Method::POST, "tings/t/commands", Invoke),
+            (Method::GET, "tings/t/services/iam/calls/key", Lookup),
+            (Method::GET, "tings/t/services/iam/calls/key/more", Other),
+            (Method::GET, "tings/t/services/iam/calls", Other),
+            (Method::GET, "tings/t/services/iam/other/key", Other),
+            (Method::POST, "tings/t/services/iam/calls/key", Other),
+            (Method::GET, "tings/t/commands/iam", Other),
+            (Method::GET, "tings/t/commands/iam/name/more", Other),
+            (Method::POST, "tings/t/commands/iam/name", Other),
+            (Method::GET, "feed/poll", Other),
+            (Method::POST, "tings/t/messages", Other),
+        ] {
+            assert_eq!(
+                ServiceRoute::classify(&method, path),
+                expected,
+                "{method} {path}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn notifications_are_targeted_coalesced_and_cleaned_up() {
         let waits = Waits::default();

@@ -995,28 +995,6 @@ impl Drop for GenerationGuard {
     }
 }
 
-/// Returns `true` for async service call/lookup routes handled by `services::call`.
-pub fn is_service_call_route(req: &api::Call) -> bool {
-    let segs: Vec<&str> = req.path.split('/').collect();
-    matches!(
-        (req.method.as_str(), segs.as_slice()),
-        ("POST", ["tings", _, "commands"]) | ("GET", ["tings", _, "services", _, "calls", _])
-    )
-}
-
-/// Returns `true` for service HTTP routes that require a general token before
-/// slug resolution or any discovery.
-pub fn is_service_route(req: &api::Call) -> bool {
-    let segs: Vec<&str> = req.path.split('/').collect();
-    matches!(
-        (req.method.as_str(), segs.as_slice()),
-        ("GET", ["tings", _, "commands"])
-            | ("GET", ["tings", _, "commands", _, _])
-            | ("POST", ["tings", _, "commands"])
-            | ("GET", ["tings", _, "services", _, "calls", _])
-    )
-}
-
 /// Enforces that the request carries a valid, live general (unrestricted) token.
 /// Called before slug resolution or any discovery so restricted tokens learn nothing.
 pub fn gate_general_token(app: &App, req: &api::Call) -> Result<()> {
