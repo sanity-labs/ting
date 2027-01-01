@@ -131,6 +131,7 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     };
     // Context and edits publish together. For a failed command, discard its
     // overlay and record the failure as a model observation instead.
+    let prior = state.context.reads.clone();
     if ok {
         for (p, v) in &t.observed {
             if !virtual_path(p) {
@@ -156,7 +157,8 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
     };
     if ok {
         t.boundary = Some(boundary);
-        match t.commit(commit::Origin::Automation(job), json!({})) {
+        let attempted = json!({"attempted":t.staged.keys().collect::<Vec<_>>()});
+        match t.commit(commit::Origin::Automation(job), attempted) {
             Ok(_) => return Ok(()),
             Err(e) if matches!(e.0, 400 | 403 | 409 | 422) && e.1 != "stale_run" => {
                 let Some(Boundary::Tool {
@@ -169,6 +171,7 @@ fn tool(app: &App, ting: &str, job: &Job, mut state: CallState) -> Result<()> {
                     return Err(unavailable());
                 };
                 let msg = json!({"role":"tool","tool_call_id":call_id(&context),"content":"Edit rejected. Check current files, permissions and structure before retrying.","is_error":true});
+                context.reads = prior;
                 context.messages.pop();
                 context.messages.push(msg.clone());
                 return reject(

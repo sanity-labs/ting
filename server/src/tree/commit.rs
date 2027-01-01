@@ -582,6 +582,10 @@ impl Tree {
             let changed = definitions.install(&tx, &self.actor)?;
             if !self.staged.is_empty() {
                 automation::approval::invalidate(&self.app, &tx, &self.ting, Some(&self.staged))?;
+                // A handler cannot replace an approved prompt, even outside /.config.
+                if let Some(job) = job {
+                    job.check(&tx)?;
+                }
             }
             // Keep the shared registry unlocked during tree and index work.
             let reg = self.app.db()?;

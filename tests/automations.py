@@ -46,7 +46,7 @@ class AutomationTests:
             if len(rows) >= count and (
                 rows[0]["status"] == state
                 if state
-                else all(r["status"] not in ("running", "pending") for r in rows)
+                else all(r["status"] not in ("running", "pending", "waiting", "calling", "ready") for r in rows)
             ):
                 return rows
             time.sleep(0.01)

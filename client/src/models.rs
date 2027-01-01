@@ -30,13 +30,18 @@ enum View {
     Providers,
     /// Inspect a provider and exact model ID (including any slashes)
     Show {
+        /// Provider name in the server configuration
         provider_name: String,
+        /// Exact provider model ID
         model: String,
     },
     /// List roles and their ordered routes
     Roles,
     /// Preview route selection without calling a provider
-    Explain { role: String },
+    Explain {
+        /// Model role in this ting
+        role: String,
+    },
 }
 
 pub fn run(c: &Client, options: Options, json: bool) -> Result<()> {

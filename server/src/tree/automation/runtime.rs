@@ -290,6 +290,7 @@ pub(super) fn handler(
 ) -> Result<()> {
     let mut t = snapshot(app, ting, job)?;
     *base = t.base;
+    t.at = data["at_ms"].as_i64().unwrap_or(t.at);
     if !dry {
         job.check(&t.db)?;
     }
@@ -323,16 +324,15 @@ pub(super) fn handler(
     m.source
         .push_str(&format!("\n{}(_ting_event())\n", job.handler));
     t.put("/tmp/handler.py", m.source.as_bytes())?;
-    let resume=if dry {None}else{calls::resume(&t.db,job)?};
+    let resume = if dry {
+        None
+    } else {
+        calls::resume(&t.db, job)?
+    };
+    let clock = t.at;
     let fs = Fs(Arc::new(Mutex::new(t)));
 
-    let (result, pending) = monty::handler(
-        &fs,
-        &job.id,
-        object(&data["input"]),
-        data["at_ms"].as_i64().unwrap_or_else(now),
-        resume,
-    )?;
+    let (result, pending) = monty::handler(&fs, &job.id, object(&data["input"]), clock, resume)?;
 
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
     data["reads"] = json!(t.observed);
@@ -350,7 +350,7 @@ pub(super) fn handler(
     }
     if let Some(pending) = pending {
         if !dry {
-            calls::suspend(&mut t,job,pending)?;
+            calls::suspend(&mut t, job, pending)?;
         } else {
             data["operation"] = pending.operation;
             data["checkpoint_bytes"] = json!(pending.checkpoint.len());

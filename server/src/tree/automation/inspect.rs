@@ -50,7 +50,7 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
         "DELETE FROM operation_history WHERE at<? AND run NOT IN (SELECT run FROM continuations)",
         [at - DAY],
     )?;
-    db.execute("DELETE FROM continuations WHERE run IN (SELECT id FROM runs WHERE status IN ('skipped','interrupted','failed'))",[])?;
+    db.execute("DELETE FROM continuations WHERE EXISTS (SELECT 1 FROM runs WHERE id=continuations.run AND status IN ('skipped','interrupted','failed'))",[])?;
     db.execute("DELETE FROM details WHERE at<?", [at - DAY])?;
     db.execute("DELETE FROM details WHERE rowid <= (SELECT rowid FROM details ORDER BY rowid DESC LIMIT 1 OFFSET 256)",[])?;
     db.execute("DELETE FROM automation_log WHERE at<?", [at - DAY])?;

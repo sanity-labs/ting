@@ -62,6 +62,9 @@ pub(super) fn bind(
     let path = child(DIR, &format!("{slug}.py"));
     let n = Tree::lookup(db, &path)?.ok_or_else(missing)?;
     Tree::live(db, &n.id)?;
+    if !db.prepare_cached("SELECT 1 FROM definitions WHERE resource=? AND name=? AND revision=? AND end_seq IS NULL")?.exists(params![n.id,slug,n.rev])? {
+        return Err(missing());
+    }
     if revision.is_some_and(|r| r != n.rev) {
         return Err(conflict("Definition revision changed"));
     }

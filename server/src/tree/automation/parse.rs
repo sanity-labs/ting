@@ -117,7 +117,8 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                                     | "decision"
                                     | "custodian"
                                     | "actor"
-                                    | "message" | "reply"
+                                    | "message"
+                                    | "reply"
                             ))
                     {
                         return Err(fail("Unknown or aliased Ting binding"));

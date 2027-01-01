@@ -170,9 +170,8 @@ pub(super) fn transition(
     )?;
     if !on {
         db.execute("UPDATE runs SET status='skipped',ended=?,outcome='Engine stopped' WHERE status IN ('pending','waiting','ready','calling')",[now()])?;
-    }
-    if !on {
-        db.execute("UPDATE runs SET status='interrupted',outcome='Engine stopped during async work' WHERE status='skipped' AND id IN (SELECT run FROM continuations)",[])?;
+        db.execute("UPDATE runs SET status='interrupted',ended=?,outcome='Engine stopped during async work' WHERE status IN ('running','skipped') AND id IN (SELECT run FROM continuations)",[now()])?;
+        inspect::prune(db)?;
     }
     inspect::status(db)
 }

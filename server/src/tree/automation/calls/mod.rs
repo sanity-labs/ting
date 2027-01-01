@@ -20,7 +20,7 @@ pub(in crate::tree) enum Boundary {
         output: Value,
     },
 }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub(in crate::tree) struct Context {
     route: String,
     messages: Vec<Value>,
@@ -177,7 +177,22 @@ impl Boundary {
                 context,
                 output,
             } => {
-                advance(db, job, call, *turn, context)?;
+                let mut committed = context.reads.clone();
+                for p in data["attempted"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !virtual_path(p) {
+                        committed.insert(p.into(), Tree::lookup(db, p)?.map(|n| n.rev));
+                    }
+                }
+                let updated = Context {
+                    reads: committed,
+                    ..context.clone()
+                };
+                advance(db, job, call, *turn, &updated)?;
                 record(
                     db,
                     run,

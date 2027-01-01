@@ -309,6 +309,8 @@ fn dispatch(db: &Connection) -> Result<Step> {
     };
     if status == "waiting" {
         job.attempt -= 1;
+    } else if status == "ready" {
+        job.attempt = 1;
     }
     if epoch != job.epoch || !job.current(db)? || job.attempt > ATTEMPTS {
         let why = if job.attempt > ATTEMPTS {
@@ -317,7 +319,7 @@ fn dispatch(db: &Connection) -> Result<Step> {
             "Engine or authorized revision changed"
         };
         db.execute(
-            "UPDATE runs SET status='skipped',outcome=?,ended=? WHERE id=?",
+            "UPDATE runs SET status=CASE WHEN id IN (SELECT run FROM continuations) THEN 'interrupted' ELSE 'skipped' END,outcome=?,ended=? WHERE id=?",
             params![why, now(), job.id],
         )?;
         inspect::log(db, &job.id, "finish", why)?;
@@ -326,15 +328,6 @@ fn dispatch(db: &Connection) -> Result<Step> {
     if status == "waiting" {
         db.execute("UPDATE runs SET status='calling' WHERE id=?", [&job.id])?;
         return Ok(Step::Operation(Box::new(job)));
-    }
-    if status == "ready" {
-        db.execute(
-            "UPDATE runs SET status='running',attempt=1 WHERE id=?",
-            [&job.id],
-        )?;
-        job.attempt = 1;
-        inspect::log(db, &job.id, "resume", "Resuming from checkpoint")?;
-        return Ok(Step::Run(Box::new(job)));
     }
     let at = now();
     db.execute("DELETE FROM attempts WHERE at<?", [at - WINDOW])?;
@@ -377,6 +370,14 @@ fn dispatch(db: &Connection) -> Result<Step> {
         }
     }
     db.execute("INSERT INTO attempts VALUES(?,?)", params![job.id, at])?;
+    if status == "ready" {
+        db.execute(
+            "UPDATE runs SET status='running',attempt=1 WHERE id=?",
+            [&job.id],
+        )?;
+        inspect::log(db, &job.id, "resume", "Resuming from checkpoint")?;
+        return Ok(Step::Run(Box::new(job)));
+    }
     db.execute(
         "UPDATE runs SET status='running',attempt=?,started=? WHERE id=?",
         params![job.attempt, at, job.id],
@@ -514,7 +515,13 @@ impl Job {
             let tx = db.transaction()?;
             let before = head(&tx)?;
             let stale = self.check(&tx).is_err() || error.1 == "stale_run";
-            let status = if stale {
+            let status = if stale
+                && tx
+                    .prepare_cached("SELECT 1 FROM continuations WHERE run=?")?
+                    .exists([&self.id])?
+            {
+                "interrupted"
+            } else if stale {
                 "skipped"
             } else if error.0 == 409 && self.attempt < ATTEMPTS {
                 "pending"
@@ -560,13 +567,13 @@ pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result
     }
     let count: i64 = db.query_row(
         "SELECT count(*) FROM runs r JOIN definitions d ON d.seq=r.definition
-        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND d.enabled AND d.end_seq IS NULL",
+        WHERE r.source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=r.id) AND d.enabled AND d.end_seq IS NULL",
         params![from, to],
         |r| r.get(0),
     )?;
     if apply {
         db.execute("UPDATE runs SET epoch=?,status='pending',ended=NULL,outcome=NULL
-            WHERE source BETWEEN ? AND ? AND status='skipped' AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
+            WHERE source BETWEEN ? AND ? AND status='skipped' AND NOT EXISTS (SELECT 1 FROM operation_history WHERE run=runs.id) AND definition IN(SELECT seq FROM definitions WHERE enabled AND end_seq IS NULL)",params![epoch,from,to])?;
     }
     Ok(json!({"from":from,"to":to,"eligible":count,"submitted":if apply{count}else{0}}))
 }

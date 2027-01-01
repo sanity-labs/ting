@@ -38,13 +38,8 @@ pub(super) fn validate(req: &Value) -> Result<Vec<&str>> {
     }
     if let Some(parts) = req["state"].as_array() {
         for v in parts {
-            if v["type"] == "image" {
+            if v["type"] == "image" || v["type"] == "image_url" {
                 needs.insert("image");
-            }
-            if v["type"] == "image_url" {
-                return Err(invalid(
-                    "Use a pinned ting image resource, not an external URL",
-                ));
             }
         }
     }
@@ -56,7 +51,11 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
     let Some(parts) = req["state"].as_array_mut() else {
         return Ok(());
     };
+    let mut budget = 6 << 20;
     for part in parts {
+        if part["type"] == "image_url" {
+            return Err(invalid("Use a pinned ting image resource"));
+        }
         if part["type"] != "image" {
             continue;
         }
@@ -69,7 +68,13 @@ pub(super) fn images(t: &mut Tree, req: &mut Value) -> Result<()> {
         if node.content_rev.is_none() || node.content_rev != part["revision"].as_i64() {
             return Err(invalid("Expected the current image content revision"));
         }
-        let bytes = t.content(&node)?;
+        let size = node.file.as_ref().ok_or_else(missing)?.size;
+        if size > budget {
+            return Err(invalid("Decision images exceed 6 MiB"));
+        }
+        budget -= size;
+        t.reserve_read(&path, size, ReadMode::Whole)?;
+        let bytes = t.file(&node)?.read(&t.blob_dir())?;
         let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             "image/png"
         } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -100,6 +105,8 @@ pub(super) async fn send(route: &models::Route, req: &Value) -> Result {
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| unavailable())?;

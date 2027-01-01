@@ -4,6 +4,9 @@ from pathlib import Path
 import json
 import threading
 import time
+import os
+import sqlite3
+import unittest
 
 DIR = "/.config/scripts/automations"
 
@@ -37,11 +40,12 @@ def tool_request(index):
         "name": "exec", "arguments": json.dumps({"script": f"echo edit-{index} >> /article"})}}
 
 class AutomationModels:
-    def model_fixture(self, batches=1, width=1):
+    def model_fixture(self, batches=1, width=1, bulk=False, tools=None):
         self.automation_setup()
         requests = []
         ready = threading.Event()
         resume = threading.Event()
+        batch = 0
         class Server(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
@@ -52,15 +56,34 @@ class AutomationModels:
                 if self.path == "/systemone":
                     response = {"model":"check", "answers":{"exception":{"type":"noul","noul":.875}}}
                 else:
-                    n = sum(p == "/chat/completions" for p,_ in requests) - 1
-                    if n == 1:
+                    nonlocal batch
+                    compact = "Checkpoint this unfinished mission" in str(data["messages"][-1])
+                    n = batch
+                    if not compact:
+                        batch += 1
+                    if n == 1 and not compact:
                         ready.set()
                         resume.wait(timeout=30)
                     msg = {"role":"assistant","content":"Completed article"}
                     reason = "stop"
-                    if n < batches:
+                    if compact:
+                        msg["content"] = "Finished batch " + str(n)
+                    elif n < batches:
                         reason = "tool_calls"
-                        msg = {"role":"assistant","content":None,"tool_calls":[tool_request(n*width+i) for i in range(width)]}
+                        calls = [tool_request(n*width+i) for i in range(width)]
+                        if tools:
+                            calls = [tools(n)]
+                        if bulk:
+                            start = n * 15 // 2
+                            calls = []
+                            for i in range(start, (n+1)*15//2):
+                                tool = tool_request(i)
+                                script = f"echo edit-{i} >> /article-{i}"
+                                if i == 1407:
+                                    script = 'for x in $(seq 1 1000); do true; done; ' + script
+                                tool["function"]["arguments"] = json.dumps({"script":script})
+                                calls.append(tool)
+                        msg = {"role":"assistant","content":None,"tool_calls":calls}
                     response = {"id": f"reply-{n}", "object":"chat.completion","created":100,"model":"writer",
                         "choices":[{"index":0,"finish_reason":reason,"message":msg}],
                         "usage":{"prompt_tokens":30,"completion_tokens":25,"total_tokens":55}}
@@ -149,3 +172,59 @@ END""")
         self.assertEqual(len(requests),3)
         self.assertEqual(self.shell("cat /article")["stdout"],"edit-0\n")
         self.assertNotEqual(self.shell("cat /report")["exit_code"],0)
+
+    def test_mission_stop_prevents_replay(self):
+        requests, ready, resume = self.model_fixture()
+        self.call("automation","enable","edit",actor="a")
+        self.shell("echo notice >/notice")
+        self.assertTrue(ready.wait(timeout=8))
+        self.automation("stop",because="Review")
+        resume.set()
+        run = self.terminal()
+        self.assertEqual(run["status"], "interrupted")
+        self.automation("start")
+        replay = self.automation("replay", **{"from":run["seq"],"to":run["seq"],"apply":True})
+        self.assertEqual(replay["submitted"],0)
+        self.assertEqual(self.shell("cat /article")["stdout"],"edit-0\n")
+        self.assertNotEqual(self.shell("cat /report")["exit_code"],0)
+
+    def test_mission_concurrent_correction(self):
+        requests, ready, resume = self.model_fixture(batches=2)
+        self.call("automation","enable","edit",actor="a")
+        self.shell("echo notice >/notice")
+        self.assertTrue(ready.wait(timeout=8))
+        self.shell("echo correction > /article")
+        resume.set()
+        run = self.terminal()
+        self.assertEqual(run["status"], "succeeded", str(run)[:1000])
+        self.assertIn("Article changed", str(requests[-1][1]["messages"][-1]))
+        self.assertEqual(self.shell("cat /article")["stdout"],"correction\n")
+
+    @unittest.skipUnless(os.getenv("TING_LONG_MISSION"), "opt-in 3000 command recovery test")
+    def test_mission_scale(self):
+        requests, _, resume = self.model_fixture(batches=400,bulk=True)
+        resume.set()
+        self.call("automation","enable","edit",actor="a")
+        self.shell("echo notice >/notice")
+        with sqlite3.connect(Path(self.tmp)/"tings"/(self.ting_id+".sqlite")) as db:
+            until = time.monotonic()+300
+            while time.monotonic()<until:
+                n = db.execute("SELECT count(*) FROM operation_history WHERE kind='tool'").fetchone()[0]
+                if n >= 1407:
+                    self.restart_automation(crash=True)
+                    break
+                if n < 1405:
+                    time.sleep(.003)
+            else:
+                self.fail(f"stalled after {n} calls")
+            self.assertEqual(n,1407)
+            run = self.terminal(timeout=300)
+            self.assertEqual(run["status"], "succeeded", str(run)[:1200])
+            counts = dict(db.execute("SELECT kind,count(*) FROM operation_history GROUP BY kind"))
+            self.assertEqual(counts["tool"],3000)
+            self.assertEqual(counts["model"],400)
+            self.assertGreater(counts["compaction"],0)
+            self.assertEqual(counts["result"],2)
+            actual = dict(db.execute("SELECT path,CAST(content AS TEXT) FROM versions JOIN resources USING(id) WHERE path LIKE '/article-%'"))
+            self.assertEqual(actual, {f"/article-{n}":f"edit-{n}\n" for n in range(3000)})
+            self.assertEqual(db.execute("SELECT count(*) FROM versions JOIN resources USING(id) WHERE path LIKE '/article-%'").fetchone()[0],3000)
