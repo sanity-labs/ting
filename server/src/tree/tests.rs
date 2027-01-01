@@ -22,6 +22,7 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
     .unwrap();
     let app = App {
         structures: Default::default(),
+        models: Default::default(),
         nonces: Default::default(),
         registry: Arc::new(Mutex::new(reg)),
         admin: [0; 32],

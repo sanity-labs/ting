@@ -5,6 +5,7 @@ mod copy;
 mod delivery;
 mod http;
 mod keys;
+mod models;
 mod provenance;
 mod resources;
 mod restricted;
@@ -534,6 +535,7 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
     let mut footer = "";
     let mut renamed_from: Option<String> = None;
     let mut out = match cmd {
+        Cmd::Models(options) => return models::run(&client, options, cli.json),
         Cmd::Automation { ting, action } => {
             return automation::run(&client, ting, action, cli.json);
         }

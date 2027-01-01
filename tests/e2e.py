@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from automations import AutomationTests
+from model_catalogue import ModelCatalogueTests
 from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,7 +229,7 @@ class Unreachable(unittest.TestCase):
             self.assertEqual(err, "")
 
 
-class Ting(AutomationTests, unittest.TestCase):
+class Ting(AutomationTests, ModelCatalogueTests, unittest.TestCase):
     def start_server(self, addr="127.0.0.1:0"):
         if addr == "127.0.0.1:0" and "TING_URL" in self.env:
             addr = self.env["TING_URL"].split("//")[1]
