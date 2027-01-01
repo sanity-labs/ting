@@ -21,3 +21,11 @@ def send(to, tldr, body=""):
 
 def signal(project, key, ready, tldr):
     return _ting_signal(project.id, key, ready, tldr)
+
+def decision(*, role, questions, state):
+    import json
+    return _ting_async(json.dumps({"kind": "decision", "role": role, "questions": questions, "state": state}))
+
+def custodian(*, prompt, role, mission):
+    import json
+    return _ting_async(json.dumps({"kind": "custodian", "prompt": prompt, "role": role, "mission": mission}))

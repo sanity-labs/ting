@@ -29,6 +29,9 @@ subtle="2"
 ring="0.17"
 
 bashkit={git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d",default-features=false,features=["jq","python"]}
+monty={package="bashkit-monty",git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d"}
+monty-types={package="bashkit-monty-types",git="https://github.com/sanity-labs/bashkit.git",rev="047276771fb4fc8af447a0f088dafc9e00c3293d"}
+stacker="0.1"
 async-trait="0.1"
 globset="0.4"
 similar="2.7"

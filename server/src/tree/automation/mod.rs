@@ -6,7 +6,7 @@ fn summary(doc: &str) -> &str {
 }
 mod control;
 mod inspect;
-mod runtime;
+pub(super) mod runtime;
 mod worker;
 pub(crate) use control::{release, request};
 pub(super) use inspect::interests;

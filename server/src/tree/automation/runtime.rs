@@ -1,11 +1,11 @@
 //! No shell interpolation of source, event fields or argument values.
 use super::*;
-use bashkit::{ExcType, ExtFunctionResult, MontyException, MontyObject as Obj, Python};
+use bashkit::MontyObject as Obj;
 use commit::Effect;
 use ting_skills::workflow::{StartOptions, Workflow};
 use vfs::Fs;
 
-fn object(v: &Value) -> Obj {
+pub(in crate::tree) fn object(v: &Value) -> Obj {
     match v {
         Value::Null => Obj::none(),
         Value::Bool(b) => Obj::bool(*b),
@@ -16,7 +16,12 @@ fn object(v: &Value) -> Obj {
     }
 }
 
-fn binding(tree: &mut Tree, run: &str, func: &str, args: &[Obj]) -> Result<Obj> {
+pub(in crate::tree) fn binding(
+    tree: &mut Tree,
+    run: &str,
+    func: &str,
+    args: &[Obj],
+) -> Result<Obj> {
     let string = |i: usize| {
         args.get(i)
             .and_then(|s| s.as_ref().as_str())
@@ -288,48 +293,14 @@ pub(super) fn handler(
         .push_str(&format!("\n{}(_ting_event())\n", job.handler));
     t.put("/tmp/handler.py", m.source.as_bytes())?;
     let fs = Fs(Arc::new(Mutex::new(t)));
-    let host = fs.clone();
-    let event = object(&data["input"]);
-    let run = job.id.clone();
-    let mut bash = shell::build(&fs, |limits| {
-        Box::new(
-            Python::with_limits(limits).with_external_handler_and_prelude(
-                [
-                    "_ting_event",
-                    "_ting_resource",
-                    "_ting_send",
-                    "_ting_task",
-                    "_ting_signal",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-                Arc::new(move |func, args, _| {
-                    let result = if func == "_ting_event" {
-                        Ok(event.clone())
-                    } else {
-                        host.0
-                            .lock()
-                            .map_err(|_| unavailable())
-                            .and_then(|mut t| binding(&mut t, &run, &func, &args))
-                    };
-                    Box::pin(async move {
-                        match result {
-                            Ok(v) => ExtFunctionResult::Return(v),
-                            Err(e) => ExtFunctionResult::Error(MontyException::new(
-                                ExcType::RuntimeError,
-                                Some(e.2),
-                            )),
-                        }
-                    })
-                }),
-                include_str!("prelude.py").into(),
-            ),
-        )
-    });
-    let result = tokio::runtime::Handle::current()
-        .block_on(bash.exec("monty /tmp/handler.py"))
-        .map_err(|e| invalid(e.to_string()))?;
+    let resume = None;
+    let (result, pending) = monty::handler(
+        &fs,
+        &job.id,
+        object(&data["input"]),
+        data["at_ms"].as_i64().unwrap_or_else(now),
+        resume,
+    )?;
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
     data["reads"] = json!(t.observed);
     data["attempted"] = json!({
@@ -343,6 +314,13 @@ pub(super) fn handler(
     }
     if result.exit_code != 0 {
         return Err(invalid("Monty execution failed"));
+    }
+    if let Some(pending) = pending {
+        if !dry {
+            return Err(invalid("No durable dispatcher configured"));
+        }
+        data["operation"] = pending.operation;
+        data["checkpoint_bytes"] = json!(pending.checkpoint.len());
     }
     if dry {
         let mut effects = vec![];
