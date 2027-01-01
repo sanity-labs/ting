@@ -629,3 +629,89 @@ fn a_due_timer_cannot_append_events_after_archival() {
         })
         .unwrap();
 }
+
+#[test]
+fn event_work_defers_the_clock_until_the_missed_policy_can_be_applied() {
+    for policy in ["skip", "each", "latest"] {
+        let (_root, app, _) = scheduled(policy, true);
+        app.workers.run(TING_ID, |db| {
+            let due = timers::next(db)?.unwrap();
+            let source = event(db, "resource.created", A, "res-abcdefgh", "/x", "new")?;
+            db.execute(
+                "INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status,started)
+                 SELECT 'run-event',?1,seq,resource,revision,'on_event',0,?1,1,'running',?2
+                 FROM definitions WHERE enabled AND end_seq IS NULL",
+                params![source, due - 1000],
+            )?;
+            for status in ["running", "waiting", "calling", "ready", "pending"] {
+                db.execute("UPDATE runs SET status=? WHERE id='run-event'", [status])?;
+                assert_eq!(timers::next(db)?, None, "{status}");
+                timers::advance(db, 0, due, 0)?;
+                assert!(!db.prepare("SELECT 1 FROM occurrences")?.exists([])?);
+            }
+
+            // Even a completion only one second after the deadline counts
+            // as busy for skip. For latest and each, miss a second hour.
+            let at = due + 1000 + if policy == "skip" { 0 } else { 3_600_000 };
+            db.execute(
+                "UPDATE runs SET status='succeeded',ended=? WHERE id='run-event'", [at],
+            )?;
+            assert_eq!(timers::next(db)?, Some(due));
+            timers::advance(db, 0, at, 0)?;
+            let top = &inspect::definition(db, "hourly")?["recent"][0];
+            let (status, instant, missed) = match policy {
+                "skip" => ("skipped", due, 1),
+                "latest" => ("pending", due + 3_600_000, 1),
+                _ => ("pending", due, 0),
+            };
+            assert_eq!(top["status"], status);
+            assert_eq!(top["scheduled_ms"], instant);
+            assert_eq!(top["missed_count"], missed);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn recording_downtime_does_not_skip_a_tick_after_restart() {
+    let (_root, app, _) = scheduled("skip", true);
+    app.workers
+        .run(TING_ID, |db| {
+            let due = timers::next(db)?.unwrap();
+            let next = due + 3_600_000;
+            let startup = next - 1000;
+            let at = next + 1000;
+            timers::advance(db, 0, at, startup)?;
+            assert_eq!(
+                inspect::definition(db, "hourly")?["recent"][0]["status"],
+                "skipped"
+            );
+            assert_eq!(timers::next(db)?, Some(next));
+            timers::advance(db, 0, at, startup)?;
+            let top = &inspect::definition(db, "hourly")?["recent"][0];
+            assert_eq!(top["scheduled_ms"], next);
+            assert_eq!(top["status"], "pending");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn archived_parent_does_not_block_a_missed_receipt() {
+    let (_root, app, req) = scheduled("skip", true);
+    let mut t = Tree::open(&app, &req, TING_ID, A, false).unwrap();
+    t.action(Action::Archive { target: DIR.into() }).unwrap();
+    commit(&mut t, &req).unwrap();
+    app.workers.run(TING_ID, |db| {
+        let due = timers::next(db)?.unwrap();
+        timers::advance(db, 0, due + 1000, due + 1000)?;
+        assert_eq!(timers::next(db)?, Some(due + 3_600_000));
+        let path: String = db.query_row(
+            "SELECT t.path FROM event_targets t JOIN events e USING(seq) WHERE e.type='automation.missed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(path, child(DIR, "hourly.py"));
+        Ok(())
+    }).unwrap();
+}

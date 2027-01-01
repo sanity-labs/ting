@@ -91,27 +91,46 @@ pub(super) fn describe(db: &Connection, name: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-// Track a single outstanding run per schedule. Further occurrences wait
-// behind it, including during retries. Completion always wakes the scheduler.
+// One execution lane per automation, shared by every event and schedule.
+// Keep due times on the clock until the lane drains. Otherwise a stale
+// occurrence would already be pending when we evaluate its missed policy.
+// Use the same predicate for the alarm so a blocked clock never spins.
+// Each arm of the subquery can use its corresponding partial index.
+const AVAILABLE: &str = "
+    FROM schedules s JOIN definitions d ON d.seq=s.definition
+    WHERE s.next_ms IS NOT NULL AND d.end_seq IS NULL AND d.enabled
+      AND d.resource NOT IN (
+          SELECT resource FROM runs WHERE status='running'
+          UNION ALL SELECT resource FROM runs WHERE status IN ('waiting','calling','ready')
+          UNION ALL SELECT resource FROM runs WHERE status='pending'
+      )";
+
 pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
-    Ok(db.prepare_cached("SELECT s.next_ms FROM schedules s LEFT JOIN runs r ON r.id=s.last_run
-        WHERE s.next_ms IS NOT NULL AND (s.last_run IS NULL OR r.status IN ('succeeded','failed','skipped','interrupted'))
-        ORDER BY s.next_ms LIMIT 1")?.query_row([],|r|r.get(0)).optional()?)
+    let sql = format!("SELECT s.next_ms {AVAILABLE} ORDER BY s.next_ms LIMIT 1");
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row([], |r| r.get(0))
+        .optional()?)
 }
 
 // Process one schedule in bounded work. A catch-up spanning many minutes
 // yields the writer repeatedly instead of starving interactive requests.
 pub(super) fn advance(db: &Connection, epoch: i64, at: i64, startup: i64) -> Result<()> {
+    // Look up the run that occupied this lane at the due instant. A skipped
+    // receipt has no start time. Its recording time cannot make a later
+    // occurrence late (e.g. crossing a minute during restart).
+    let sql = format!(
+        "SELECT s.definition,s.handler,s.cron,s.tz,s.missed,s.next_ms,s.previous_ms,
+          s.pending_count,s.pending_first,d.resource,d.revision,
+          (SELECT at FROM engine WHERE seq=?1),
+          (SELECT ended FROM runs WHERE resource=d.resource AND started<s.next_ms
+           ORDER BY started DESC LIMIT 1),d.name
+        {AVAILABLE}
+          AND s.next_ms<=?2 AND (SELECT running FROM engine WHERE seq=?1)
+        ORDER BY s.next_ms LIMIT 1"
+    );
     let row = db
-        .prepare_cached(
-            "SELECT s.definition,s.handler,s.cron,s.tz,s.missed,s.next_ms,s.previous_ms,
-          s.pending_count,s.pending_first,d.resource,d.revision,eng.at,r.ended
-        FROM schedules s JOIN definitions d ON d.seq=s.definition JOIN engine eng ON eng.seq=?1
-        LEFT JOIN runs r ON r.id=s.last_run
-        WHERE s.next_ms<=?2 AND d.end_seq IS NULL AND d.enabled AND eng.running
-          AND (s.last_run IS NULL OR r.status IN ('succeeded','failed','skipped','interrupted'))
-        ORDER BY s.next_ms LIMIT 1",
-        )?
+        .prepare_cached(&sql)?
         .query_row(params![epoch, at], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -127,6 +146,7 @@ pub(super) fn advance(db: &Connection, epoch: i64, at: i64, startup: i64) -> Res
                 r.get::<_, i64>(10)?,
                 r.get::<_, i64>(11)?,
                 r.get::<_, Option<i64>>(12)?,
+                r.get::<_, String>(13)?,
             ))
         })
         .optional()?;
@@ -144,6 +164,7 @@ pub(super) fn advance(db: &Connection, epoch: i64, at: i64, startup: i64) -> Res
         revision,
         started,
         ended,
+        name,
     )) = row
     else {
         return Ok(());
@@ -191,14 +212,15 @@ pub(super) fn advance(db: &Connection, epoch: i64, at: i64, startup: i64) -> Res
                 let notice =
                     reason.unwrap_or_else(|| format!("Combined {missed} earlier occurrence(s)"));
                 inspect::log(db, &run, "schedule", &notice)?;
-                // Deliver a visible diagnostic on the script file only. This
-                // event, like engine transitions, cannot trigger automations.
+                // Attribute the diagnostic to the definition's recorded path.
+                // An archived ancestor blocks execution at job.check(), but
+                // must not roll back a receipt and stall every other timer.
                 super::event(
                     db,
                     "automation.missed",
                     "system",
                     &resource,
-                    &Tree::live(db, &resource)?,
+                    &child(DIR, &format!("{name}.py")),
                     &notice,
                 )?;
             }
