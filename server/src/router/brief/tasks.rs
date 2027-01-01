@@ -71,14 +71,13 @@ pub(crate) fn status(app: &App, req: &Call, a: &str, v: &mut Value) -> Result<()
     }
     let db = app.db()?;
     auth::user(&db, req)?;
-    let ids: Vec<String> = v["joined"]
+    let ids: Vec<&str> = v["joined"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .filter_map(|t| t["id"].as_str())
         .collect();
-    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let counts = services::discovery::counts_for_tings(app, &db, req, &id_refs);
+    let counts = services::discovery::counts_for_tings(app, &db, req, a, &ids);
     drop(db);
     if !counts.is_empty()
         && let Some(joined) = v["joined"].as_array_mut()
@@ -148,16 +147,18 @@ pub(super) fn orientation(
     let (v, cmd_counts) = {
         let reg = w.app.db()?;
         let v = sessions::snapshot(&reg, w.actor, w.req.access(&reg, Some(w.actor))?.as_ref())?;
-        let ids: Vec<String> = v["joined"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| t["id"].as_str())
-            .filter(|id| w.joined.contains_key(*id))
-            .map(str::to_owned)
-            .collect();
-        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let counts = services::discovery::counts_for_tings(w.app, &reg, w.req, &id_refs);
+        let counts = if first || !new.is_empty() {
+            let ids: Vec<&str> = v["joined"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["id"].as_str())
+                .filter(|id| w.joined.contains_key(*id) && (first || new.iter().any(|n| n == id)))
+                .collect();
+            services::discovery::counts_for_tings(w.app, &reg, w.req, w.actor, &ids)
+        } else {
+            BTreeMap::new()
+        };
         (v, counts)
     };
     let mut out = String::new();

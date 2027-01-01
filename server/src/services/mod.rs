@@ -534,6 +534,8 @@ pub struct Registry {
     pub(crate) hooks: Arc<Mutex<TestHooks>>,
     #[cfg(test)]
     pub(crate) handoff_count: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pub(crate) count_calls: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl Default for Registry {
@@ -552,6 +554,8 @@ impl Registry {
             hooks: Default::default(),
             #[cfg(test)]
             handoff_count: Default::default(),
+            #[cfg(test)]
+            count_calls: Default::default(),
         }
     }
 
@@ -929,6 +933,17 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn handoff_count_for_test(&self) -> u64 {
         self.handoff_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_count_call_for_test(&self, ting_ids: &[&str]) {
+        let ids = ting_ids.iter().map(|&id| id.to_owned()).collect();
+        self.count_calls.lock().unwrap().push(ids);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_count_calls_for_test(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut *self.count_calls.lock().unwrap())
     }
 
     #[cfg(test)]

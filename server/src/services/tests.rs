@@ -2799,4 +2799,619 @@ async fn status_and_connect_brief_report_command_counts_for_general_tokens_only(
     .await;
 }
 
+fn signed_headers_extra(
+    addr: SocketAddr,
+    (method, target): (&str, &str),
+    token: &str,
+    identity: &str,
+    kp: &Ed25519KeyPair,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<(String, String)> {
+    let keys = ting_proof::public_keys(kp, [7u8; 32]);
+    let mut map = BTreeMap::from([
+        ("authorization", format!("Bearer {token}")),
+        ("x-ting-identity", identity.to_owned()),
+        ("x-ting-keys", keys),
+        ("content-digest", ting_proof::digest_header(body)),
+    ]);
+    for &(k, v) in extra {
+        map.insert(k, v.to_owned());
+    }
+    let req = ting_proof::Request {
+        method,
+        authority: &addr.to_string(),
+        target,
+    };
+    let (input, sig) = req.sign(
+        |k| map.get(k).map(String::as_str),
+        kp,
+        now() as u64 / 1000,
+        &random_nonce(),
+    );
+    let mut hdrs: Vec<(String, String)> = map.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    hdrs.push(("signature-input".into(), input));
+    hdrs.push(("signature".into(), sig));
+    hdrs
+}
+
+fn signed_lease_headers(
+    addr: SocketAddr,
+    req: (&str, &str),
+    token: &str,
+    identity: &str,
+    kp: &Ed25519KeyPair,
+    lease: &str,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    signed_headers_extra(
+        addr,
+        req,
+        token,
+        identity,
+        kp,
+        &[("x-ting-lease", lease)],
+        body,
+    )
+}
+
+#[tokio::test]
+async fn command_counts_cross_page_boundary_with_max_list_members_one() {
+    let (h, svc_kp, caller_kp) = start_with(TestConfig {
+        service: ServiceConfig {
+            max_list_members: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+
+    // Add a service IAM (`iam-aaaaa`) that sorts ahead of `iam-k2p9x` and only serves `t-23456`,
+    // so with `max_list_members = 1` the only match for `t-12345` (`iam-k2p9x`) is on page two.
+    let (other_svc_kp, other_svc_keys) = new_keypair();
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-34567'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+             VALUES ('s-first','iam-aaaaa','default','identity','service:first','First','','agent',?1)",
+            [other_svc_keys],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO joined_tings(agent_id,ting_id,epoch) VALUES('iam-aaaaa','t-23456','ep-a')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut ws_first = open_signed_service(h.addr, TOK_1, "service:first", &other_svc_kp).await;
+    ws_first
+        .send_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"other-only","doc":"In other.","params":[]}]}}"#,
+        )
+        .await;
+    let _ = ws_first.recv_json().await;
+
+    let mut ws_second = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws_second.send_text(&sample_declare_json(1)).await;
+    let _ = ws_second.recv_json().await;
+
+    // Verify discovery pagination truly places the only `t-12345` match on page two.
+    let ch1 = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/tings/t-12345/commands",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw1, _) = http_raw(h.addr, "GET", "/v1/tings/t-12345/commands", &ch1, b"").await;
+    assert_eq!(st, 200);
+    let page1: ListCommandsResponse = serde_json::from_slice(&raw1).unwrap();
+    assert!(
+        page1.commands.is_empty(),
+        "expected empty page 1: {page1:?}"
+    );
+    let cursor = page1.next.expect("expected page 2 cursor");
+
+    let p2_path = format!("/v1/tings/t-12345/commands?cursor={cursor}");
+    let ch2 = signed_headers(
+        h.addr,
+        "GET",
+        &p2_path,
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, raw2, _) = http_raw(h.addr, "GET", &p2_path, &ch2, b"").await;
+    assert_eq!(st, 200);
+    let page2: ListCommandsResponse = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(page2.commands.len(), 2);
+    assert!(page2.next.is_none());
+
+    // `ting status` must count across pages and match page 2's 2 commands from 1 service.
+    let sh = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/status",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, val) = http_raw(h.addr, "GET", "/v1/status", &sh, b"").await;
+    assert_eq!(st, 200);
+    let primary = val["joined"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-12345")
+        .unwrap();
+    assert_eq!(primary["commands"], json!({"count": 2, "services": 1}));
+
+    // Connect brief must also report the page-two service's commands.
+    let connect_body = br#"{"instance":"page2-1","route":"claude"}"#;
+    let hdrs = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/connect",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        connect_body,
+    );
+    let (st, _, _, conn) = http_raw(h.addr, "POST", "/v1/connect", &hdrs, connect_body).await;
+    assert_eq!(st, 200);
+    let lease = conn["lease"].as_str().unwrap();
+    let brief_target = "/v1/connection/events?view=brief&wait=0";
+    let bh = signed_lease_headers(
+        h.addr,
+        ("GET", brief_target),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        lease,
+        b"",
+    );
+    let (st, _, _, brief) = http_raw(h.addr, "GET", brief_target, &bh, b"").await;
+    assert_eq!(st, 200);
+    let text = brief["text"].as_str().unwrap();
+    assert!(
+        text.contains("Commands  2 from 1 service · ting commands --in primary"),
+        "{text}"
+    );
+
+    drop(ws_first);
+    drop(ws_second);
+}
+
+#[tokio::test]
+async fn command_counts_omit_stale_joined_ting_after_leave() {
+    let (h, svc_kp, _caller_kp) = start().await;
+
+    // Join both caller and service to `t-23456` as well, and drop the uninitialized archived ting.
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-34567'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO joined_tings(agent_id,ting_id,epoch) VALUES
+                ('iam-def23','t-23456','ep-c-other'),
+                ('iam-k2p9x','t-23456','ep-s-other')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws.send_text(&sample_declare_json(1)).await;
+    let _ = ws.recv_json().await;
+
+    let mut call = api::Call::test(&h.app);
+    call.token = TOK_2.into();
+    call.identity = "claude:caller-1".into();
+
+    // Take the initial snapshot while `iam-def23` is still joined to both `t-12345` and `t-23456`,
+    // then simulate a concurrent leave from `t-12345` before `router::brief::status` runs.
+    let mut out = {
+        let db = h.app.db().unwrap();
+        let policy = call.access(&db, Some("iam-def23")).unwrap();
+        let snap = sessions::snapshot(&db, "iam-def23", policy.as_ref()).unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-12345'",
+            [],
+        )
+        .unwrap();
+        snap
+    };
+
+    router::brief::status(&h.app, &call, "iam-def23", &mut out).unwrap();
+
+    let joined = out["joined"].as_array().unwrap();
+    let primary = joined.iter().find(|t| t["id"] == "t-12345").unwrap();
+    let other = joined.iter().find(|t| t["id"] == "t-23456").unwrap();
+    assert!(
+        primary["tasks"].is_null(),
+        "stale ting tasks must be unavailable: {primary}"
+    );
+    assert!(
+        primary.get("commands").is_none(),
+        "stale joined ting must not reveal command counts: {primary}"
+    );
+    assert_eq!(
+        other["commands"],
+        json!({"count": 2, "services": 1}),
+        "current joined ting must keep its count: {other}"
+    );
+
+    // Direct call to `counts_for_tings` also refuses the stale ID under the same registry guard.
+    {
+        let db = h.app.db().unwrap();
+        let counts =
+            discovery::counts_for_tings(&h.app, &db, &call, "iam-def23", &["t-12345", "t-23456"]);
+        assert!(!counts.contains_key("t-12345"), "{counts:?}");
+        assert_eq!(counts.get("t-23456"), Some(&(2, 1)));
+    }
+
+    drop(ws);
+}
+
+#[tokio::test]
+async fn command_counts_omit_without_blocking_when_services_state_busy() {
+    let (h, svc_kp, caller_kp) = start().await;
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-34567'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Create the lease BEFORE connecting the service socket so `POST /v1/connect`'s
+    // registry wake cannot fire the service socket's self-check while `services.state` is held.
+    let connect_body = br#"{"instance":"busy-1","route":"claude"}"#;
+    let ch = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/connect",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        connect_body,
+    );
+    let (st, _, _, conn) = http_raw(h.addr, "POST", "/v1/connect", &ch, connect_body).await;
+    assert_eq!(st, 200);
+    let lease = conn["lease"].as_str().unwrap().to_owned();
+
+    let mut ws = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws.send_text(&sample_declare_json(1)).await;
+    let _ = ws.recv_json().await;
+
+    // Hold `services.state` on a separate OS thread so `status` and connect brief must not block.
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let state = h.app.services.state.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.await.unwrap();
+
+    let sh = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/status",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, val) = tokio::time::timeout(
+        Duration::from_secs(2),
+        http_raw(h.addr, "GET", "/v1/status", &sh, b""),
+    )
+    .await
+    .expect("GET /v1/status must not block when services.state is busy");
+    assert_eq!(st, 200);
+    let primary = val["joined"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-12345")
+        .unwrap();
+    assert!(
+        primary.get("commands").is_none(),
+        "busy state should omit counts: {primary}"
+    );
+
+    let brief_target = "/v1/connection/events?view=brief&wait=0";
+    let bh = signed_lease_headers(
+        h.addr,
+        ("GET", brief_target),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease,
+        b"",
+    );
+    let (st, _, _, brief) = tokio::time::timeout(
+        Duration::from_secs(2),
+        http_raw(h.addr, "GET", brief_target, &bh, b""),
+    )
+    .await
+    .expect("connect brief must not block when services.state is busy");
+    assert_eq!(st, 200);
+    let text = brief["text"].as_str().unwrap();
+    assert!(!text.contains("Commands  "), "{text}");
+
+    // Release the lock and verify counts immediately return on the next status call.
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    let sh2 = signed_headers(
+        h.addr,
+        "GET",
+        "/v1/status",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, val) = http_raw(h.addr, "GET", "/v1/status", &sh2, b"").await;
+    assert_eq!(st, 200);
+    let primary = val["joined"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-12345")
+        .unwrap();
+    assert_eq!(primary["commands"], json!({"count": 2, "services": 1}));
+
+    drop(ws);
+}
+
+#[tokio::test]
+async fn reoffered_and_ordinary_briefs_skip_counting_and_new_join_counts_only_new() {
+    let (h, svc_kp, caller_kp) = start().await;
+    let (other_svc_kp, other_svc_keys) = new_keypair();
+    {
+        let db = h.app.db().unwrap();
+        db.execute(
+            "DELETE FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-34567'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind,keys)
+             VALUES ('s-other','iam-bbbbb','default','identity','service:other','Other','','agent',?1)",
+            [other_svc_keys],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO joined_tings(agent_id,ting_id,epoch) VALUES('iam-bbbbb','t-23456','ep-b')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut ws1 = open_signed_service(h.addr, TOK_1, "service:example-1", &svc_kp).await;
+    ws1.send_text(&sample_declare_json(1)).await;
+    let _ = ws1.recv_json().await;
+
+    let mut ws2 = open_signed_service(h.addr, TOK_1, "service:other", &other_svc_kp).await;
+    ws2.send_text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"declare","params":{"commands":[{"name":"ping","doc":"Ping.","params":[]}]}}"#,
+    )
+    .await;
+    let _ = ws2.recv_json().await;
+
+    // Send a direct message to `iam-def23` in `t-12345` so ordinal 1 exists for re-offer.
+    let msg_body = br#"{"to":["iam-def23"],"tldr":"hello reoffer"}"#;
+    let mh = signed_headers_extra(
+        h.addr,
+        ("POST", "/v1/tings/t-12345/messages"),
+        TOK_1,
+        "service:example-1",
+        &svc_kp,
+        &[("idempotency-key", "reoffer-msg-1")],
+        msg_body,
+    );
+    let (st, _, _, msg_resp) =
+        http_raw(h.addr, "POST", "/v1/tings/t-12345/messages", &mh, msg_body).await;
+    assert_eq!(st, 200, "send msg 1: {msg_resp}");
+
+    // 1. Re-offered brief via `brief_resume` with `through: 1` skips counting completely.
+    let connect_reoffer = br#"{"instance":"reoffer-1","route":"claude","brief_resume":{"v":1,"joined":{"t-12345":"e2"},"once":false,"through":1}}"#;
+    let ch = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/connect",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        connect_reoffer,
+    );
+    let (st, _, _, conn) = http_raw(h.addr, "POST", "/v1/connect", &ch, connect_reoffer).await;
+    assert_eq!(st, 200, "connect reoffer: {conn}");
+    let lease = conn["lease"].as_str().unwrap().to_owned();
+
+    h.app.services.take_count_calls_for_test();
+    let brief_target = "/v1/connection/events?view=brief&wait=0";
+    let bh = signed_lease_headers(
+        h.addr,
+        ("GET", brief_target),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease,
+        b"",
+    );
+    let (st, _, _, brief) = http_raw(h.addr, "GET", brief_target, &bh, b"").await;
+    assert_eq!(st, 200, "reoffered brief: {brief}");
+    assert_eq!(brief["reoffered"], json!(true), "{brief}");
+    assert_eq!(brief["through"], json!(1), "{brief}");
+    let text = brief["text"].as_str().unwrap();
+    assert!(!text.contains("Commands  "), "{text}");
+    assert!(
+        h.app.services.take_count_calls_for_test().is_empty(),
+        "re-offered brief must skip counts_for_tings"
+    );
+
+    // Confirm ordinal 1 so the lease can emit the next brief.
+    let ack_body = br#"{"through":1}"#;
+    let ah = signed_lease_headers(
+        h.addr,
+        ("POST", "/v1/connection/delivered"),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease,
+        ack_body,
+    );
+    let (st, _, _, ack) = http_raw(h.addr, "POST", "/v1/connection/delivered", &ah, ack_body).await;
+    assert_eq!(st, 200, "ack: {ack}");
+
+    // 2. Joining `t-23456` on an already-connected lease counts ONLY `t-23456`, not `t-12345`.
+    let jh = signed_headers(
+        h.addr,
+        "PUT",
+        "/v1/tings/t-23456/join",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        b"",
+    );
+    let (st, _, _, _) = http_raw(h.addr, "PUT", "/v1/tings/t-23456/join", &jh, b"").await;
+    assert_eq!(st, 200);
+
+    h.app.services.take_count_calls_for_test();
+    let bh2 = signed_lease_headers(
+        h.addr,
+        ("GET", brief_target),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease,
+        b"",
+    );
+    let (st, _, _, join_brief) = http_raw(h.addr, "GET", brief_target, &bh2, b"").await;
+    assert_eq!(st, 200, "join brief: {join_brief}");
+    let join_text = join_brief["text"].as_str().unwrap();
+    assert!(
+        join_text.contains("Commands  1 from 1 service · ting commands --in other"),
+        "{join_text}"
+    );
+    assert!(
+        !join_text.contains("ting commands --in primary"),
+        "{join_text}"
+    );
+    assert_eq!(
+        h.app.services.take_count_calls_for_test(),
+        vec![vec!["t-23456".to_owned()]]
+    );
+
+    // 3. Ordinary subsequent brief (`!first && new.is_empty()`) also skips counting completely.
+    let ep_other: String = h
+        .app
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT epoch FROM joined_tings WHERE agent_id='iam-def23' AND ting_id='t-23456'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let msg_body2 = br#"{"to":["iam-def23"],"tldr":"ordinary brief ping"}"#;
+    let mh2 = signed_headers_extra(
+        h.addr,
+        ("POST", "/v1/tings/t-12345/messages"),
+        TOK_1,
+        "service:example-1",
+        &svc_kp,
+        &[("idempotency-key", "reoffer-msg-2")],
+        msg_body2,
+    );
+    let (st, _, _, msg_resp2) = http_raw(
+        h.addr,
+        "POST",
+        "/v1/tings/t-12345/messages",
+        &mh2,
+        msg_body2,
+    )
+    .await;
+    assert_eq!(st, 200, "send msg 2: {msg_resp2}");
+
+    let dh = signed_lease_headers(
+        h.addr,
+        ("DELETE", "/v1/connection"),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease,
+        b"",
+    );
+    let (st, _, _, _) = http_raw(h.addr, "DELETE", "/v1/connection", &dh, b"").await;
+    assert_eq!(st, 200);
+
+    let connect_ordinary = serde_json::to_vec(&json!({
+        "instance": "ordinary-1",
+        "route": "claude",
+        "brief_resume": {
+            "v": 1,
+            "joined": {"t-12345": "e2", "t-23456": ep_other},
+            "once": false
+        }
+    }))
+    .unwrap();
+    let ch2 = signed_headers(
+        h.addr,
+        "POST",
+        "/v1/connect",
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &connect_ordinary,
+    );
+    let (st, _, _, conn2) = http_raw(h.addr, "POST", "/v1/connect", &ch2, &connect_ordinary).await;
+    assert_eq!(st, 200, "connect ordinary: {conn2}");
+    let lease2 = conn2["lease"].as_str().unwrap().to_owned();
+
+    h.app.services.take_count_calls_for_test();
+    let bh3 = signed_lease_headers(
+        h.addr,
+        ("GET", brief_target),
+        TOK_2,
+        "claude:caller-1",
+        &caller_kp,
+        &lease2,
+        b"",
+    );
+    let (st, _, _, ord_brief) = http_raw(h.addr, "GET", brief_target, &bh3, b"").await;
+    assert_eq!(st, 200, "ordinary brief: {ord_brief}");
+    assert!(ord_brief.get("reoffered").is_none(), "{ord_brief}");
+    assert_eq!(ord_brief["through"], json!(2), "{ord_brief}");
+    let ord_text = ord_brief["text"].as_str().unwrap();
+    assert!(ord_text.contains("ordinary brief ping"), "{ord_text}");
+    assert!(!ord_text.contains("Commands  "), "{ord_text}");
+    assert!(
+        h.app.services.take_count_calls_for_test().is_empty(),
+        "ordinary brief must skip counts_for_tings"
+    );
+
+    drop(ws1);
+    drop(ws2);
+}
+
 include!("call_tests.rs");

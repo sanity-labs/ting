@@ -319,55 +319,104 @@ pub fn list(app: &App, req: &api::Call, ting_id: &str) -> Result {
 }
 
 /// Counts live, callable commands and services for each requested ting under an
-/// already-held registry connection (`db`). Returns an empty map for restricted
-/// tokens or when no services are connected.
+/// already-held registry connection (`db`). Requires current caller membership
+/// under `db`, omits counts if the services state lock is busy or poisoned, and
+/// returns an empty map for restricted tokens or when no services are connected.
 pub fn counts_for_tings(
     app: &App,
     db: &Connection,
     req: &api::Call,
+    caller: &str,
     ting_ids: &[&str],
 ) -> BTreeMap<String, (usize, usize)> {
+    #[cfg(test)]
+    app.services.record_count_call_for_test(ting_ids);
+
     let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     if req.auth.parent.is_some() || ting_ids.is_empty() {
         return counts;
     }
-    let Ok(svc) = app.services.state.lock() else {
+    // Lock order: caller already holds App.registry (`db`), now try services::Registry.state.
+    let Ok(svc) = app.services.state.try_lock() else {
         return counts;
     };
-    if svc.active.is_empty() {
+    if svc.active.is_empty()
+        || !svc.active.values().any(|a| {
+            a.declaration
+                .as_ref()
+                .is_some_and(|d| !d.commands.is_empty())
+        })
+    {
         return counts;
     }
-    let live_tings: Vec<&str> = ting_ids
-        .iter()
-        .copied()
-        .filter(|id| sessions::target(db, id, true).is_ok())
-        .collect();
-    if live_tings.is_empty() {
+    if auth::user(db, req).is_err() {
         return counts;
     }
-    let max_members = app.services.config.max_list_members;
-    for (iam, active) in svc.active.iter().take(max_members) {
-        let Some(decl) = &active.declaration else {
-            continue;
-        };
-        let cmd_count = decl.commands.len();
-        if cmd_count == 0 {
-            continue;
-        }
-        let mut matched: Vec<&str> = Vec::new();
-        for &ting_id in &live_tings {
-            if is_member(db, iam, ting_id).unwrap_or(false) {
-                matched.push(ting_id);
+    let Ok(policy) = req.access(db, Some(caller)) else {
+        return counts;
+    };
+    let requested: Vec<&str> = {
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in ting_ids {
+            if valid(id, "t-", 5) && policy.ting(id).is_ok() {
+                seen.insert(id);
             }
         }
-        if matched.is_empty() {
-            continue;
+        seen.into_iter().collect()
+    };
+    if requested.is_empty() {
+        return counts;
+    }
+
+    const SHARED_MEMBERS: &str = "
+        SELECT m.agent_id, m.ting_id
+        FROM joined_tings c
+        JOIN tings t ON t.id = c.ting_id AND t.state = 'live'
+        JOIN joined_tings m ON m.ting_id = c.ting_id
+        WHERE c.agent_id = ?1
+          AND c.ting_id IN (SELECT value FROM json_each(?2))";
+
+    let requested_json = json!(requested).to_string();
+    let mut matched: BTreeMap<&str, (&ActiveGeneration, usize, Vec<String>)> = BTreeMap::new();
+    {
+        let Ok(mut stmt) = db.prepare_cached(SHARED_MEMBERS) else {
+            return counts;
+        };
+        let Ok(mut rows) = stmt.query(params![caller, requested_json]) else {
+            return counts;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(iam) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) else {
+                continue;
+            };
+            let Some((iam_key, active)) = svc.active.get_key_value(iam) else {
+                continue;
+            };
+            let Some(cmd_count) = active
+                .declaration
+                .as_ref()
+                .map(|d| d.commands.len())
+                .filter(|&n| n > 0)
+            else {
+                continue;
+            };
+            let Ok(ting_id) = row.get::<_, String>(1) else {
+                continue;
+            };
+            matched
+                .entry(iam_key.as_str())
+                .or_insert_with(|| (active, cmd_count, Vec::new()))
+                .2
+                .push(ting_id);
         }
+    }
+
+    for (iam, (active, cmd_count, tings)) in matched {
         if check_service_auth(db, &active.req, iam, active.expires).is_err() {
             continue;
         }
-        for ting_id in matched {
-            let entry = counts.entry(ting_id.to_owned()).or_insert((0, 0));
+        for ting_id in tings {
+            let entry = counts.entry(ting_id).or_insert((0, 0));
             entry.0 += cmd_count;
             entry.1 += 1;
         }
