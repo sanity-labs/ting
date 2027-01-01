@@ -185,7 +185,7 @@ impl Catalogue {
         // TOML errors may echo full lines, including configuration secrets.
         let file: HostFile = toml::from_str(&source).map_err(|e| {
             anyhow::anyhow!(
-                "Invalid host models TOML at byte {}. See tingd skill models.",
+                "Invalid host models TOML at byte {}. See tingd skill providers.",
                 e.span().map_or(0, |r| r.start)
             )
         })?;

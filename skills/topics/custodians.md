@@ -1,0 +1,19 @@
+# Launch a one-shot custodian with Bashkit tools
+
+Save reusable instructions in `/.config/scripts/automations/prompts/editor.md`. Specify scope, evidence, verification and reporting. Configure a tool-capable role with `ting skill models`.
+
+```python
+from ting import custodian, message, subscribe
+
+@subscribe("/changes/*.md", events="message", exclude_self=True)
+def update(event):
+    work = custodian(prompt="prompts/editor.md", role="review",
+                     mission=f"Review /glossary against {event.reference}")
+    message.reply(event.reference, f"Review {work.status}", work.report)
+```
+
+Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
+
+The call commits prior work. Each successful `exec` commits separately. Context can compact over many turns. Python resumes with a fresh snapshot. Check for changes.
+
+Final reports prefixed `PARTIAL:` or `BLOCKED:` give status `partial` or `blocked`, otherwise `completed`. Verify coverage independently. Save lasting knowledge in ting files. Later missions start fresh. See `ting skill automation-runs` for receipts.

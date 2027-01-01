@@ -1,2 +1,3 @@
-Start with `tingd skill admin` to set up one daemon per data directory.
-See `tingd skill api` for integrations and `tingd skill restricted` for worker access.
+Start with `tingd skill admin` for daemon setup and credentials.
+For optional model access, set `--models-file` or `TING_MODELS_FILE`.
+Use `tingd skill providers` for host TOML and `tingd skill models` for per-ting roles.

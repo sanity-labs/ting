@@ -40,7 +40,7 @@ use tokio::sync::Semaphore;
     version,
     about = "Serve Ting on loopback. Set TING_ADMIN_TOKEN before startup.",
     args_conflicts_with_subcommands = true,
-    after_help = "Run tingd skill admin for setup and token rotation."
+    after_help = "Run tingd skill admin for setup and token rotation. See tingd skill providers for model configuration."
 )]
 struct Cli {
     /// Loopback address and port

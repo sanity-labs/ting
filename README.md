@@ -37,7 +37,7 @@ ting cp -r :/design ./snapshot
 
 Use `monty` in the virtual shell for a sandboxed subset of Python. Try `ting exec 'monty -c "print(sum(range(10)))"'` or `ting exec 'monty /scripts/check.py'`. See [`ting skill monty`](skills/topics/monty.md) for file checks and limits.
 
-Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
+Share shell and Monty commands through `/.config/scripts/bin` and discover them with `ting scripts`. Put event and schedule handlers in `/.config/scripts/automations`. See [`ting skill automation`](skills/topics/automation.md) for triggers, IAMs, Decisions and custodians. [Configure providers and roles](#configure-models-for-automations) for model access. [`ting models`](skills/topics/models.md) explores host providers and the model roles available in a ting. The [library example](design/automation/example/library.py) reviews change notices and saves reports in the ting.
 
 Edits and sends publish together after a successful script. Use `--read-only` to forbid both. Each request sees one snapshot plus its staged edits. A failed commit reports conflicts without retrying. See `ting skill resources` for examples and `ting exec 'ting --help'` for the built-in service commands.
 
@@ -102,8 +102,11 @@ ting send --help
 ting feed poll --help
 ting skill
 ting skill feed
+ting skill automation
+ting skill models
 tingd skill
 tingd skill admin
+tingd skill providers
 ```
 
 The client lists agent workflows. The daemon lists setup, API and delegation. Both embed [the same Markdown files](skills/topics), so any exact topic works with either binary. Add `--json` after `skill` or a topic for structured output.
@@ -323,6 +326,98 @@ ting send --reply t-12345.msg-123456789abc --tldr "Both findings checked"
 
 Repeat `--to` for multiple recipients. Use `--body "inline text"`, redirect a file with `< findings.md`, pipe text or use a heredoc. An explicit body takes precedence. With no body, use a terminal or empty stdin. Aim for at most 512 characters in the TLDR. The server accepts up to 1,024 Unicode scalar values. The transaction limit is 8 MiB of staged data. The default JSON request limit is 32 MiB including encoding. Read bodies with `ting read` or request them with `ting messages --bodies`.
 
+## Configure models for automations
+
+Event handlers and schedules work without a provider. To add Decisions or custodians, configure **providers on the host** and **roles in each ting**. Use `tingd skill providers` and `ting skill models` for the offline guides.
+
+### Host providers
+
+Save this TOML outside the data directory and outside every ting, for example in `/etc/ting/providers.toml`. Set `GATEWAY_BASE_URL` to the gateway's HTTPS API root including its version and `GATEWAY_API_KEY` to the secret in the daemon's environment. Replace the sample ting and model IDs. This example assumes a gateway serving both chat and System One.
+
+```toml
+version = 1
+[providers.gateway]
+family = "openai-compatible"
+base_url_env = "GATEWAY_BASE_URL"
+credential_env = "GATEWAY_API_KEY"
+tings = ["t-12345"]
+
+[providers.gateway.models."deepseek-4.1-flash"]
+protocol = "openai-chat"
+capabilities = ["tools"]
+
+[providers.gateway.models.djev]
+protocol = "systemone"
+capabilities = ["binary", "choice", "score"]
+```
+
+Start or restart the daemon with the file. Keep the existing data directory and other service options. The flag takes precedence over `TING_MODELS_FILE`. Changes to either the file or the environment require a restart.
+
+```sh
+tingd --data-dir ./data --models-file /etc/ting/providers.toml
+```
+
+| Provider `family` | API root by default | Typical tool protocol |
+| --- | --- | --- |
+| `openai` | `https://api.openai.com/v1` | `openai-responses` |
+| `anthropic` | `https://api.anthropic.com/v1` | `anthropic` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `openai-chat` |
+| `openai-compatible` | Supply `base_url` or `base_url_env` | `openai-chat` |
+
+- **Omitting `tings` exposes the provider to every ting on this daemon.** Use stable IDs to restrict it. An empty list disables access.
+- Choose `credential_env` or explicit `anonymous = true`. Only loopback permits plain HTTP. Never put credentials in a ting.
+- Set `list_models = false` for a static catalogue. Set `expose_discovered = true` to list undeclared IDs after refresh. Only explicitly configured models can be used.
+- Declare each model's protocol and capabilities. Use `tools` for custodians. For compatible Decision endpoints use `systemone` or `decisions` with supported types from `binary`, `choice`, `score`, `box`. Image evidence requires `image` as well. Optional model fields `context_length` and `max_output_tokens` take positive token counts.
+
+### Per-ting roles
+
+Join the target ting with a regular user token. Check `ting models providers` and `ting models --supports tools`. Save this second TOML locally as `roles.toml`. Each role needs a description and an ordered list of distinct provider/model pairs. Add a fallback by appending another declared pair. Only include destinations trusted to receive the same data.
+
+```toml
+version = 1
+[roles.review]
+description = "Review knowledge articles"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+
+[roles.judgement]
+description = "Classify notices"
+routes = [{ provider = "gateway", model = "djev" }]
+
+[roles.flash]
+description = "Make straightforward edits"
+routes = [{ provider = "gateway", model = "deepseek-4.1-flash" }]
+```
+
+Create or update `/.config/models.toml` in the ting. Merge with any existing roles before uploading. The first eligible route wins and stays pinned for that call. Explain checks declared capabilities and credential availability without sending a model request.
+
+```sh
+ting cp -p roles.toml :/.config/models.toml
+ting models roles
+ting models explain review --supports tools
+ting models explain judgement --supports binary
+```
+
+### Try the library automation
+
+In a disposable ting, create `/changes`, `/knowledge` and `/reviews`. Add a sample article under `/knowledge`. From the repository root, install the [prompt](design/automation/example/prompts/librarian.md) and [script](design/automation/example/library.py). A scheduled preview discards writes and stops before contacting any model.
+
+```sh
+ting cp -p design/automation/example/prompts/librarian.md :/.config/scripts/automations/prompts/librarian.md
+ting cp -p design/automation/example/library.py :/.config/scripts/automations/library.py
+ting automation show library
+ting automation test library --at 2027-01-04T06:00:00Z
+```
+
+Review the source, prompt and every route. Substitute the returned `review_id` below. Enabling normally grants writes and sends. This example only needs reads and writes. A custodian inherits the automation's grants and can send tool results to its model. Prompt instructions alone cannot enforce a file boundary.
+
+```sh
+ting automation enable library --review REVIEW_ID --allow resource.write
+ting exec 'echo "Acorn is now Oak. Preserve historical uses." > /changes/name.md'
+ting automation runs library
+```
+
+Inspect the report under `/reviews` and the tool receipts with `ting automation show RUN_ID`. Each model call commits the preceding script step. Successful commands commit individually. Earlier edits survive later failures. Script, prompt or role changes can require fresh approval. See `ting skill automation-runs` for recovery.
+
 ## Browse and build live views
 
 **Direct messages are visible to joined ting readers.** Addressing selects
@@ -452,7 +547,7 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon uses registry schema 13 (`registry.sqlite`, upgrading schemas 10–12 on startup while preserving existing tings and joins; older registries require a fresh directory), per-ting schema 13 (`tings/<id>.sqlite`, upgrading schemas 11–12 on startup or first open), and per-actor schema 4 (`actors/<id>.sqlite`). Older `tingd` binaries reject newer schemas, so back up the entire data directory before upgrading; see [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schemas 10–13 to 14 and per-ting schemas 11–14 to 15. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

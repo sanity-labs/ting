@@ -188,7 +188,7 @@ pub fn run(c: &Client, options: Options, json: bool) -> Result<()> {
                     "{}",
                     match action {
                         Some(Providers) =>
-                            "No providers configured for this ting. See tingd skill models.",
+                            "No providers configured for this ting. See tingd skill providers.",
                         Some(Roles) =>
                             "No roles defined. Configure /.config/models.toml. See ting skill models.",
                         _ => "No matching models. See ting models providers or ting skill models.",

@@ -7,6 +7,10 @@ shells. Start with a fresh private data directory and run one daemon per directo
 tingd --data-dir ./data --listen 127.0.0.1:7744
 ```
 
+For model access, add `--models-file /etc/ting/providers.toml` or set
+`TING_MODELS_FILE`. See `tingd skill providers` for the host file, access
+controls and credential environment. Local automations need no provider.
+
 Use a TLS reverse proxy for remote access. Set `TING_URL` on clients.
 Mint in the admin shell and store the printed token securely. Give agents
 only the URL and a user or restricted token in `TING_TOKEN`.
