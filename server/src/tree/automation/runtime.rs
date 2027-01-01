@@ -38,7 +38,11 @@ pub(in crate::tree) fn binding(
         return tree.fail("Too many actions");
     }
     match func {
-        "_ting_actor" => reminders::actor(tree, string(0)?),
+        "_ting_actor" => reminders::actors(tree, Some(string(0)?)),
+        "_ting_actors" => reminders::actors(tree, None),
+        "_ting_workflow_update" => {
+            reminders::update(tree, string(0)?, optional(1)?, optional(2)?, optional(3)?)
+        }
         "_ting_workflows" => reminders::workflows(tree, string(0)?, optional(1)?, optional(2)?),
         "_ting_message" => {
             reminders::message(tree, string(0)?, string(1)?, string(2)?, optional(3)?)

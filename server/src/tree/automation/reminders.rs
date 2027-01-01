@@ -21,24 +21,42 @@ fn datetime(ms: i64) -> Result<Obj> {
     }))
 }
 
-pub(super) fn actor(tree: &Tree, id: &str) -> Result<Obj> {
+pub(super) fn actors(tree: &Tree, reference: Option<&str>) -> Result<Obj> {
     policy::require(tree.policy.actions.allows("resource.read"))?;
-    let actor = if id == "me" { &tree.actor } else { id };
-    if !tree.visible(actor) {
-        return Ok(Obj::none());
-    }
-    let profile = tree.app.db()?.query_row(
-        "SELECT display_name,description,kind,EXISTS(SELECT 1 FROM leases WHERE agent_id=?1 AND expires>?3)
+    let actor = reference.map(|id| if id == "me" { tree.actor.as_str() } else { id });
+    let reg = tree.app.db()?;
+    let selection = "SELECT a.agent_id,a.display_name,a.description,a.kind,
+            EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND l.expires>?2)
         FROM agents a JOIN joined_tings j USING(agent_id)
-        WHERE a.agent_id=?1 AND j.ting_id=?2 AND closed_ms IS NULL",
-        params![actor,tree.ting,now()],|r|Ok(json!({
-            "id":actor,"name":r.get::<_,String>(0)?,"description":r.get::<_,String>(1)?,
-            "kind":r.get::<_,String>(2)?,"connected":r.get::<_,bool>(3)?
-        }))).optional()?;
-    Ok(profile
-        .as_ref()
-        .map(runtime::object)
-        .unwrap_or_else(Obj::none))
+        WHERE j.ting_id=?1 AND a.closed_ms IS NULL";
+    let mut profiles = reg.prepare_cached(&if actor.is_some() {
+        format!("{selection} AND a.agent_id=?3")
+    } else {
+        format!("{selection} ORDER BY a.agent_id")
+    })?;
+    let mut rows = match actor {
+        Some(id) => profiles.query(params![tree.ting, now(), id])?,
+        None => profiles.query(params![tree.ting, now()])?,
+    };
+    let mut members = vec![];
+    while let Some(r) = rows.next()? {
+        let id = r.get::<_, String>(0)?;
+        if !tree.visible(&id) {
+            continue;
+        }
+        if members.len() >= ITEMS {
+            return Err(invalid("Too many members. Use actor.get instead"));
+        }
+        members.push(runtime::object(&json!({
+            "id":id, "name":r.get::<_,String>(1)?, "description":r.get::<_,String>(2)?,
+            "kind":r.get::<_,String>(3)?, "connected":r.get::<_,bool>(4)?
+        })));
+    }
+    Ok(if actor.is_some() {
+        members.pop().unwrap_or_else(Obj::none)
+    } else {
+        Obj::list(members)
+    })
 }
 
 fn staged_ids(tree: &Tree) -> Set<String> {
@@ -90,6 +108,23 @@ pub(super) fn workflow(tree: &mut Tree, reference: &str) -> Result<Obj> {
         Err(e) if e.0 == 404 => Ok(Obj::none()),
         Err(e) => Err(e),
     }
+}
+
+pub(super) fn update(
+    tree: &mut Tree,
+    id: &str,
+    state: Option<&str>,
+    assignee: Option<&str>,
+    description: Option<&str>,
+) -> Result<Obj> {
+    policy::require(tree.policy.actions.allows("resource.read"))?;
+    let row = tree.workflow(Workflow::Update {
+        id: id.to_owned(),
+        state: state.map(str::to_owned),
+        assign: assignee.map(str::to_owned),
+        description: description.map(str::to_owned),
+    })?;
+    record(tree, &row, &staged_ids(tree))
 }
 
 pub(super) fn workflows(
