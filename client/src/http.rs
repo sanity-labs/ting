@@ -127,6 +127,13 @@ pub fn delivery_keys(harness: &str) -> &'static [&'static str] {
 pub fn env_value(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
+pub fn env_enabled(key: &str) -> bool {
+    env_value(key).is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 // Preserve the raw value until tingd knows whether this request creates
 // an IAM. Even malformed or stale defaults must not break a reconnect.
 fn enrollment_body(method: &str, path: &str, body: &str) -> Result<Option<String>> {
@@ -143,11 +150,18 @@ fn enrollment_body(method: &str, path: &str, body: &str) -> Result<Option<String
     if !enrolls {
         return Ok(None);
     }
-    let Some(defaults) = env_value("TING_SESSION_DEFAULTS") else {
+    let defaults = env_value("TING_SESSION_DEFAULTS");
+    let no_welcome = env_enabled("TING_NO_WELCOME");
+    if defaults.is_none() && !no_welcome {
         return Ok(None);
-    };
+    }
     let mut data: serde_json::Map<String, Value> = serde_json::from_str(body)?;
-    data.insert("session_defaults".into(), Value::String(defaults));
+    if let Some(defaults) = defaults {
+        data.insert("session_defaults".into(), Value::String(defaults));
+    }
+    if no_welcome {
+        data.insert("no_welcome".into(), Value::Bool(true));
+    }
     Ok(Some(json!(data).to_string()))
 }
 

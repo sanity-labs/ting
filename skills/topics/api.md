@@ -25,6 +25,9 @@ ambiguous; file byte streams remain independent of the JSON retry budget.
 - Requests that can enroll an IAM accept an optional `session_defaults`
   string containing the JSON from `TING_SESSION_DEFAULTS`. The daemon parses
   it only on first enrollment. See `ting skill identity`.
+- Enrolling requests also accept boolean `no_welcome`, the API form of
+  `TING_NO_WELCOME=1`. Set it to `true` to skip the automatic `main` join
+  for a new agent, without changing explicit joins or `session_defaults`.
 - `PUT /v1/join-all` with `{}` joins visible live tings. See `ting skill tings`.
 - `GET /v1/services` lists published actors with optional `ting`, `cursor` and
   `limit`. Use `PUT /v1/services/github` with `{}` to publish yourself or
