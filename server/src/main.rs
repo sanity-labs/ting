@@ -2,6 +2,7 @@ mod actors;
 mod api;
 mod auth;
 mod catalog;
+mod federation;
 mod identity;
 mod live;
 mod messages;
@@ -9,6 +10,7 @@ mod policy;
 mod query;
 mod restricted;
 mod router;
+mod service;
 mod sessions;
 mod shutdown;
 mod slugs;
@@ -90,9 +92,11 @@ enum Local {
 
 #[derive(Clone)]
 struct App {
+    links: federation::Links,
     structures: tree::Cache,
     models: tree::models::Catalogue,
     retention: i64,
+    feed_commits: router::Commits,
     registry: Arc<Mutex<Connection>>,
     nonces: Arc<Mutex<identity::Nonces>>,
     workers: workers::Pool,
@@ -250,7 +254,7 @@ fn main() -> anyhow::Result<()> {
 fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     anyhow::ensure!(
-        matches!(version, 0 | 10..=16),
+        matches!(version, 0 | 10..=17),
         "Incompatible registry schema. Start tingd with a fresh data directory."
     );
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -279,6 +283,12 @@ fn init_registry(db: &mut Connection) -> anyhow::Result<()> {
         }
     }
     tx.execute_batch(include_str!("registry.sql"))?;
+    tx.execute_batch(include_str!("federation/schema.sql"))?;
+    tx.execute_batch(include_str!("federation/wire.sql"))?;
+    tx.execute_batch(include_str!("federation/profiles.sql"))?;
+    // Existing local-only registries stay readable by pre-link daemons.
+    // Creating an installation identity fences out those older binaries.
+    tx.pragma_update(None, "user_version", version.max(16))?;
     if upgrade {
         tx.execute_batch("INSERT INTO agents(session_id,agent_id,scope_id,harness,external_id,display_name,description,kind)
             SELECT * FROM old_agents;
@@ -345,13 +355,17 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("Cannot recover {ting_id}"))?;
         db.execute("UPDATE tings SET state='live' WHERE id=?", [ting_id])?;
     }
-    let live_tings = strings(&db, "SELECT id FROM tings WHERE state='live'", [])
+    let links = federation::Links::load(&db)?;
+    let mut live_tings = strings(&db, "SELECT id FROM tings WHERE state='live'", [])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    live_tings.retain(|id| !links.is_linked(id));
     let app = App {
+        links,
         structures: Default::default(),
         models,
         retention: i64::from(args.retention_days) * 86400000,
         nonces: Default::default(),
+        feed_commits: router::Commits::install(&db)?,
         registry: Arc::new(Mutex::new(db)),
         workers: pool,
         routers: workers::Pool::actors(args.data_dir.join("actors"), idle),
@@ -368,6 +382,27 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
     };
     identity::recover(&app)
         .map_err(|e| anyhow::anyhow!("Cannot finish identity closure: {e:?}"))?;
+    let recovery = app.clone();
+    tokio::spawn(async move {
+        loop {
+            if recovery.links.any() {
+                let Some(guard) = recovery.shutdown.guard() else {
+                    break;
+                };
+                let app = recovery.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    identity::retry_closures(&app);
+                    let _ = federation::profiles::flush_all(&app);
+                })
+                .await;
+            }
+            tokio::select! {
+                _=recovery.shutdown.wait()=>break,
+                _=tokio::time::sleep(Duration::from_secs(60))=>{},
+            }
+        }
+    });
     let pools = [app.workers.clone(), app.routers.clone()];
     let registry = app.registry.clone();
     let nonces = app.nonces.clone();
@@ -438,6 +473,7 @@ fn http_router(app: App, max_request_bytes: usize) -> Router {
                 .put(tree::file)
                 .delete(tree::file),
         )
+        .route("/v1/peer", axum::routing::post(federation::wire::receive))
         .route("/v1/live", axum::routing::get(live::upgrade))
         .fallback(api::handle)
         .layer(DefaultBodyLimit::max(max_request_bytes))

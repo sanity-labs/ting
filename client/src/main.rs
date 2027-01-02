@@ -6,6 +6,7 @@ mod copy;
 mod delivery;
 mod http;
 mod keys;
+mod links;
 mod models;
 mod provenance;
 mod resources;
@@ -357,6 +358,11 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         | Cmd::Restricted(_)
         | Cmd::Services { action: None, .. }
         | Cmd::Create(_)
+        | Cmd::Invite { .. }
+        | Cmd::Link { .. }
+        | Cmd::Links { .. }
+        | Cmd::RevokeLink { .. }
+        | Cmd::Unlink { .. }
         | Cmd::List { .. }
         | Cmd::Update { .. } => false,
         _ => true,
@@ -663,6 +669,19 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
                 &format!("Check with ting read {}.", ting_skills::escape(&id)),
                 retry::ResponseValidation::always(&retry::require_ting_record),
             )
+        }
+        Cmd::Invite { ting } => {
+            return links::run(&client, links::Action::Invite { ting }, cli.json);
+        }
+        Cmd::Link { url, invite, slug } => {
+            return links::run(&client, links::Action::Link { url, invite, slug }, cli.json);
+        }
+        Cmd::Links { ting } => return links::run(&client, links::Action::List { ting }, cli.json),
+        Cmd::RevokeLink { link_id } => {
+            return links::run(&client, links::Action::Revoke { id: link_id }, cli.json);
+        }
+        Cmd::Unlink { ting } => {
+            return links::run(&client, links::Action::Unlink { ting }, cli.json);
         }
         Cmd::Services { action, ting, page } => {
             return actors::services(&client, action, ting, page, cli.json);

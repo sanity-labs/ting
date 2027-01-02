@@ -26,7 +26,7 @@ pub(super) fn actors(tree: &Tree, reference: Option<&str>) -> Result<Obj> {
     let reg = tree.app.db()?;
     let actor = match reference {
         Some("me") => Some(tree.actor.clone()),
-        Some(name) => Some(crate::actors::resolve(&reg, name)?),
+        Some(name) => Some(tree.actor_name(&reg, name)?),
         None => None,
     };
     let selection = "SELECT a.agent_id,a.display_name,a.description,a.kind,
@@ -180,7 +180,7 @@ pub(super) fn message(
         }
     }
     let mut target = to.to_owned();
-    crate::actors::selector(&tree.app, &mut target)?;
+    tree.actor_selector(&mut target)?;
     if valid(&target, "iam-", 5) {
         tree.require_member(&*tree.app.db()?, &target)?;
     }

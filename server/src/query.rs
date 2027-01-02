@@ -7,7 +7,7 @@ fn limit() -> usize {
     50
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Query {
     Tings {
@@ -67,7 +67,7 @@ pub enum Query {
     Feed(Stream),
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub enum Include {
     Workflow,
@@ -77,7 +77,7 @@ pub enum Include {
     Children,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Stream {
     pub ting: Option<String>,
@@ -114,6 +114,14 @@ impl Query {
             s.limit = 500;
         }
         q
+    }
+    pub(crate) fn home_group<'a>(&'a self, app: &App) -> &'a str {
+        if let Self::Actors { ting: Some(t), .. } = self
+            && app.links.is_linked(t)
+        {
+            return t;
+        }
+        self.group()
     }
     pub fn group(&self) -> &str {
         match self {
@@ -152,7 +160,18 @@ impl Query {
     }
 }
 
+// A home cannot resolve an origin member's service slug. Parse the rest of
+// the schema here and resolve/revalidate that field at the admitted origin.
+pub(crate) fn parse_home(app: &App, v: Value) -> Result<Query> {
+    let remote = v["type"] != "feed" && v["ting"].as_str().is_some_and(|t| app.links.is_linked(t));
+    parse_inner(v, remote)
+}
 pub fn parse(v: Value) -> Result<Query> {
+    parse_inner(v, false)
+}
+fn parse_inner(v: Value, remote: bool) -> Result<Query> {
+    let actor = |a: &str| valid(a, "iam-", 5) || remote && ting_skills::actors::slug(a);
+
     let mut q: Query = serde_json::from_value(v).map_err(|e| invalid(e.to_string()))?;
     if !(1..=500).contains(&q.limit()) {
         return Err(invalid("Limit must be 1–500"));
@@ -174,7 +193,7 @@ pub fn parse(v: Value) -> Result<Query> {
         if s.ting.as_ref().is_some_and(|u| !valid(u, "t-", 5)) {
             return Err(invalid("Expected ting ID"));
         }
-        if s.from.as_ref().is_some_and(|a| !valid(a, "iam-", 5))
+        if s.from.as_ref().is_some_and(|a| !actor(a))
             || s.thread.as_ref().is_some_and(|t| !valid(t, "msg-", 12))
         {
             return Err(invalid("Invalid sender or thread"));
@@ -205,7 +224,7 @@ pub fn parse(v: Value) -> Result<Query> {
         Query::Actors {
             filter, ting, id, ..
         } => {
-            if id.as_ref().is_some_and(|a| !valid(a, "iam-", 5)) {
+            if id.as_ref().is_some_and(|a| !actor(a)) {
                 return Err(invalid("Expected actor ID"));
             }
             filter.get_or_insert_with(|| {
@@ -264,9 +283,11 @@ pub fn messages(app: &App, req: &Call, ting: &str) -> Result {
             _ => json!(value),
         };
     }
-    once(app, req, parse(v)?)
+    once(app, req, parse_home(app, v)?)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Page {
     pub items: Vec<Value>,
     pub more: bool,
@@ -332,7 +353,7 @@ pub fn once(app: &App, req: &Call, q: Query) -> Result {
     let page = batch(
         app,
         req,
-        q.group(),
+        q.home_group(app),
         &[(&q, q.stream().and_then(|s| s.after))],
     )?
     .remove(0)?;
@@ -342,28 +363,35 @@ pub fn once(app: &App, req: &Call, q: Query) -> Result {
 pub type Read<'a> = (&'a Query, Option<i64>);
 
 pub fn batch(app: &App, req: &Call, group: &str, reads: &[Read<'_>]) -> Result<Vec<Result<Page>>> {
-    let a = {
-        let db = app.db()?;
-        auth::user(&db, req)?;
-        if group == "registry" {
-            return Ok(reads.iter().map(|(q, _)| registry(&db, req, q)).collect());
+    if app.links.is_linked(group) {
+        return federation::operations::views(app, req, group, reads);
+    }
+    let db = app.db()?;
+    match group {
+        "registry" => {
+            auth::user(&db, req)?;
+            Ok(reads.iter().map(|(q, _)| registry(&db, req, q)).collect())
         }
-        if group != "feed" && req.anonymous() {
-            if reads.iter().any(|(q, _)| q.mine()) {
+        "feed" => {
+            auth::user(&db, req)?;
+            let a = sessions::resolve(&db, req, false)?.0;
+            drop(db);
+            Ok(reads
+                .iter()
+                .map(|(q, after)| router::window(app, req, &a, q.stream().unwrap(), *after))
+                .collect())
+        }
+        ting => {
+            let home = service::HomeCall::bind(&db, req, true)?;
+            if req.anonymous() && reads.iter().any(|(q, _)| q.mine()) {
                 return Err(invalid("Select an identity to filter by me"));
             }
-            String::new()
-        } else {
-            sessions::resolve(&db, req, false)?.0
+            policy::require(req.auth.policy.actions.allows("resource.read"))?;
+            let caller = home.local(ting)?;
+            drop(db);
+            tree::views::batch(app, &caller, reads)
         }
-    };
-    if group == "feed" {
-        return Ok(reads
-            .iter()
-            .map(|(q, after)| router::window(app, req, &a, q.stream().unwrap(), *after))
-            .collect());
     }
-    tree::views::read(app, req, group, &a, reads)
 }
 
 impl Query {

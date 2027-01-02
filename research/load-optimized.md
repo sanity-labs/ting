@@ -288,3 +288,21 @@ No other project jobs were running. Background applications left roughly
 85% CPU idle before the run. The workload exercises the existing DM and
 channel paths with the new router installed. It does not measure concurrent
 scripts, file copies or resource subscriptions.
+
+## Local path with the federation adapter installed
+
+On an Apple M4 Max (Node 22.19.0, Rust 1.97.1), the working tree with
+[the service split](../design/service-boundary.md) and federation was measured
+with `node tests/benchmark.mjs`. Immediately afterwards the same workload
+and checks ran against a saved clean release build of `56acde3`. No other
+project jobs were running; CPU was 85% idle before the comparison.
+
+| Build | Workload runs (s) | Median | Push p95 | HTTP 503s |
+| --- | --- | ---: | ---: | ---: |
+| `56acde3` | 12.19, 12.26, 12.22 | 12.22 s | 79.03 ms | 0 |
+| With federation | 11.78, 11.74, 11.90 | 11.78 s | 76.71 ms | 0 |
+
+All six runs verified 14,500 deliveries each. Both builds exceeded the fixed
+Apple M4 limits (10.65 s, 63.45 ms); the benchmark exited 1. This paired
+comparison showed no local slowdown. It measures a single local ting, not
+network delivery or a mixed local and linked workload.

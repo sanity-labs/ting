@@ -44,6 +44,22 @@ fn actor(app: &App, req: &Call, value: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// Unlike the local service directory, a peer can resolve names only among
+/// the current members of its pinned ting. Unknown and hidden look alike.
+pub(crate) fn origin_actor(
+    db: &Connection,
+    ting: &str,
+    actor: &str,
+    policy: &policy::Policy,
+    selector: &str,
+) -> Result<String> {
+    if !ting_skills::actors::slug(selector) {
+        return Ok(selector.into());
+    }
+    db.prepare_cached("SELECT s.agent_id FROM actor_slugs s JOIN joined_tings j USING(agent_id) WHERE j.ting_id=? AND s.slug=?")?
+        .query_row(params![ting,selector],|r|r.get(0)).optional()?.filter(|id:&String|id==actor||policy.users.allows(id)).ok_or_else(missing)
+}
+
 impl Resolver {
     pub fn warnings(&self) -> impl Iterator<Item = &str> {
         self.resolved
@@ -146,14 +162,35 @@ impl Resolver {
         Ok(())
     }
 
+    // Address fields (unlike search terms) can name a service as alias:slug.
+    fn destinations(&mut self, app: &App, req: &Call, v: &mut Value) -> Result<()> {
+        if let Some(to) = v.get_mut("to") {
+            let targets = match to {
+                Value::Array(a) => a.as_mut_slice(),
+                item => std::slice::from_mut(item),
+            };
+            for item in targets {
+                if let Value::String(s) = item
+                    && let Some(ting) = ting_skills::actors::qualifier(s)
+                    && let Some(id) = self.resolve(app, req, ting)?
+                {
+                    s.replace_range(..ting.len(), id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn query(&mut self, app: &App, req: &Call, v: &mut Value) -> Result<()> {
         if let Some(Value::String(name)) = v.get_mut("ting")
             && let Some(id) = self.resolve(app, req, name)?
         {
             *name = id.into();
         }
-        actors::query(v, |s| actor(app, req, s))?;
-        self.fields(app, req, v, &["to"])
+        if v["type"] == "feed" || !v["ting"].as_str().is_some_and(|t| app.links.is_linked(t)) {
+            actors::query(v, |s| actor(app, req, s))?;
+        }
+        self.destinations(app, req, v)
     }
 
     // Only visit selector fields, never user content, metadata or scripts.
@@ -173,13 +210,33 @@ impl Resolver {
         }
         for key in ["to", "matching"] {
             if let Some(mut value) = req.query.remove(key) {
-                self.reference(app, req, &mut value, false)?;
+                if key == "to"
+                    && let Some(ting) = ting_skills::actors::qualifier(&value)
+                    && let Some(id) = self.resolve(app, req, ting)?
+                {
+                    value.replace_range(..ting.len(), id);
+                } else {
+                    self.reference(app, req, &mut value, false)?;
+                }
                 req.query.insert(key.into(), value);
             }
         }
         let by_id =
             req.path == "actors" || req.path.ends_with("/actors") || req.path.ends_with("/members");
+        // Feed selectors are evaluated at home. A linked roster or message
+        // query must instead resolve service names among origin members.
+        let peer_selectors = app.links.any()
+            && !req.path.starts_with("feed")
+            && req
+                .path
+                .strip_prefix("tings/")
+                .and_then(|s| s.split('/').next())
+                .or(req.param("ting"))
+                .is_some_and(|t| app.links.is_linked(t));
         for key in ["from", "to", "owner", "assigned_to", "id"] {
+            if peer_selectors {
+                break;
+            }
             if (key != "id" || by_id) && req.param(key).is_some_and(ting_skills::actors::slug) {
                 let mut value = req.query.remove(key).unwrap();
                 actor(app, req, &mut value)?;
@@ -214,7 +271,7 @@ impl Resolver {
                     if let Some(Value::String(reply)) = body.get_mut("reply_to") {
                         self.reference(app, req, reply, true)?;
                     }
-                    self.fields(app, req, &mut body, &["to"])?;
+                    self.destinations(app, req, &mut body)?;
                 }
                 ["tings", _, "subscriptions"] => {
                     if let Some(Value::String(id)) = body.get_mut("id") {

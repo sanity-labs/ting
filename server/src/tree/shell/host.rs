@@ -127,6 +127,19 @@ pub(super) fn run(
     verify: impl Fn(&Tree, bool) -> Result<()>,
 ) -> Result<ExecResult> {
     let mut clock = Clock::new(caller);
+    // Guests have a fixed proof deadline; a caller cannot extend it by
+    // keeping an interpreter busy. Never pause a guest for a provider call.
+    if let Some(until) =
+        fs.0.lock()
+            .map_err(|_| unavailable())?
+            .authority
+            .as_ref()
+            .and_then(Authority::peer_deadline)
+    {
+        clock.deadline = clock
+            .deadline
+            .min(Instant::now() + Duration::from_millis((until - now()).max(0) as u64));
+    }
     let scores = decide_shell::Scores::default();
     let result = drive(fs, script, &mut clock, &scores, verify);
     if let Some(block) = &mut fs.0.lock().map_err(|_| unavailable())?.async_shell {
@@ -177,7 +190,7 @@ fn drive(
         // Wake a parked interpreter and interrupt CPU-bound builtins through
         // Bashkit's cooperative cancellation even if they do not yield.
         let remaining = clock.remaining()?;
-        let until = Instant::now() + remaining;
+        let until = (Instant::now() + remaining).min(clock.deadline);
         let token = cancel.clone();
         let watchdog = server.spawn(async move {
             tokio::time::sleep_until(until).await;
@@ -272,6 +285,7 @@ fn declares_write(script: &str) -> Result<bool> {
 
 impl Tree {
     fn require_read_only_shell(&mut self, script: &str, block: AsyncShell) -> Result<()> {
+        policy::require(!self.visiting())?; // No outbound provider calls on behalf of a peer.
         // Keep the original cause and cancellation token for the whole block.
         if self.async_shell.is_some() {
             return Ok(());

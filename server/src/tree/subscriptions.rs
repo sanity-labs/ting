@@ -276,24 +276,66 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
     policy::require(req.auth.policy.actions.allows("resource.read"))?;
     let matching = req.param("matching");
     let tings = sessions::feed_tings(app, req, actor, matching.and_then(qualifier))?;
+    // A combined result can outlive the first membership while waiting for
+    // another origin. Pin epochs only when doing I/O, check them again as
+    // one home decision before returning any private subscription text.
+    let epochs = |db: &Connection| -> Result<Vec<String>> {
+        auth::user(db, req)?;
+        policy::require(sessions::resolve(db, req, false)?.0 == actor)?;
+        let mut statement =
+            db.prepare_cached("SELECT epoch FROM joined_tings WHERE ting_id=? AND agent_id=?")?;
+        tings
+            .iter()
+            .map(|t| Ok(statement.query_row(params![t, actor], |r| r.get(0))?))
+            .collect()
+    };
+    let baseline = if tings.iter().any(|t| app.links.is_linked(t)) {
+        Some(epochs(&*app.db()?)?)
+    } else {
+        None
+    };
     let mut items = vec![];
-    for ting in tings {
-        let tree = Tree::open(app, req, &ting, actor, true)?;
-        let target = matching
-            .map(|s| {
-                let local = tree.local(s)?;
-                if local.starts_with('/') {
-                    return clean(local);
-                }
-                if !valid(local, "res-", 8) {
-                    return Err(invalid("Expected an absolute path or resource ID"));
-                }
-                Ok(local.to_owned())
-            })
-            .transpose()?;
-        {
-            let mut q = tree.db.prepare_cached(
-                "SELECT s.id,s.target,s.because,s.filters,r.path,e.created_ms
+    for ting in &tings {
+        if app.links.is_linked(ting) {
+            items.extend(federation::operations::subscriptions(
+                app, req, ting, matching,
+            )?);
+            continue;
+        }
+        let caller = TingCall::local(&*app.db()?, req, ting, actor)?;
+        items.extend(source_subscriptions(app, &caller, matching)?);
+    }
+    if let Some(previous) = baseline
+        && previous != epochs(&*app.db()?)?
+    {
+        return Err(conflict("Membership changed during listing"));
+    }
+    req.page(actor, items)
+}
+pub(crate) fn source_subscriptions(
+    app: &App,
+    caller: &TingCall,
+    matching: Option<&str>,
+) -> Result<Vec<Value>> {
+    policy::require(caller.policy.actions.allows("resource.read"))?;
+    let (actor, ting) = (&caller.actor, &caller.ting);
+    let tree = Tree::admitted(app, caller, true)?;
+    let mut items = Vec::new();
+    let target = matching
+        .map(|s| {
+            let local = tree.local(s)?;
+            if local.starts_with('/') {
+                return clean(local);
+            }
+            if !valid(local, "res-", 8) {
+                return Err(invalid("Expected an absolute path or resource ID"));
+            }
+            Ok(local.to_owned())
+        })
+        .transpose()?;
+    {
+        let mut q = tree.db.prepare_cached(
+            "SELECT s.id,s.target,s.because,s.filters,r.path,e.created_ms
                 FROM subscriptions s JOIN events e ON e.seq=s.start_seq
                 LEFT JOIN resources r ON r.id=s.target
                 LEFT JOIN resources current ON current.id=?2
@@ -301,20 +343,24 @@ pub fn list(app: &App, req: &Call, actor: &str) -> Result {
                 AND (?2 IS NULL OR r.path=coalesce(current.path,?2)
                     OR (s.target LIKE '/%' AND ting_match(s.target,coalesce(current.path,?2))))
                 ORDER BY s.target",
-            )?;
-            let mut rows = q.query(params![actor, target])?;
-            while let Some(row) = rows.next()? {
-                let mut v = Record::row(row)?.value(&ting);
-                v["path"] = json!(row.get::<_, Option<String>>(4)?);
-                v["created_ms"] = json!(row.get::<_, i64>(5)?);
-                items.push(v);
+        )?;
+        let mut rows = q.query(params![actor, target])?;
+        while let Some(row) = rows.next()? {
+            if caller.authority.visiting() && items.len() >= 8192 {
+                return Err(invalid(
+                    "Too many subscriptions for a linked listing. Narrow the match",
+                ));
             }
+            let mut v = Record::row(row)?.value(ting);
+            v["path"] = json!(row.get::<_, Option<String>>(4)?);
+            v["created_ms"] = json!(row.get::<_, i64>(5)?);
+            items.push(v);
         }
-        tree.db.execute_batch("ROLLBACK")?;
-        app.workers.recycle(ting.clone(), tree.db);
-        access(&*app.db()?, req, &ting, actor)?;
     }
-    req.page(actor, items)
+    tree.db.execute_batch("ROLLBACK")?;
+    app.workers.recycle(ting.clone(), tree.db);
+    caller.check(&*app.db()?)?;
+    Ok(items)
 }
 
 pub(super) fn normalize(events: Vec<String>) -> Result<String> {

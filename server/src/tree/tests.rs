@@ -21,9 +21,11 @@ pub(super) fn setup() -> (tempfile::TempDir, App, Call) {
     )
     .unwrap();
     let app = App {
+        links: Default::default(),
         structures: Default::default(),
         models: Default::default(),
         nonces: Default::default(),
+        feed_commits: router::Commits::install(&reg).unwrap(),
         registry: Arc::new(Mutex::new(reg)),
         admin: [0; 32],
         retention: 86400000,

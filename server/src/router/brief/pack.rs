@@ -137,6 +137,24 @@ fn groups(w: &Window) -> Result<(usize, BTreeMap<Key, Group>)> {
         groups.insert((ting_id, sub), g);
     }
     for (ting_id, ids) in tings {
+        // Linked copies carry their reasons; never open the source here.
+        if w.app.links.is_linked(&ting_id) {
+            let mut stmt = w.db.prepare_cached(
+                "SELECT r.value->>'id',min(r.value->>'target') FROM feed f,json_each(f.reasons) r
+                WHERE f.ting=?1 AND f.reasons IS NOT NULL
+                  AND r.value->>'id' IN (SELECT value FROM json_each(?2)) GROUP BY 1",
+            )?;
+            let mut rows = stmt.query(params![ting_id, json!(ids).to_string()])?;
+            while let Some(row) = rows.next()? {
+                if let Some(g) = groups.get_mut(&(ting_id.clone(), row.get(0)?))
+                    && let Some(target) = row.get::<_, Option<String>>(1)?
+                {
+                    g.label = escape(&target);
+                    g.target = target;
+                }
+            }
+            continue;
+        }
         const SELECTORS: &str = "SELECT id,target FROM subscriptions
             WHERE actor=? AND id IN (SELECT value FROM json_each(?))";
         w.app.workers.run(&ting_id, |db| {
@@ -210,7 +228,9 @@ fn paths(w: &Window, groups: &mut BTreeMap<Key, Group>) -> Result<Vec<(Key, Stri
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
-fn message(v: &Value, me: &str, names: &BTreeMap<String, String>) -> String {
+// `names` is None for a copy from another installation: the home registry may
+// hold a different IAM under the same ID, so only IDs are shown for its recipients.
+fn message(v: &Value, me: &str, names: Option<&BTreeMap<String, String>>) -> String {
     let from = actor(field(v, "sender"), v["sender_name"].as_str());
     let ting_id = field(v, "ting");
     let dest = v["resources"]
@@ -237,7 +257,7 @@ fn message(v: &Value, me: &str, names: &BTreeMap<String, String>) -> String {
         write!(
             s,
             " · also {}",
-            actor(id, names.get(id).map(String::as_str))
+            actor(id, names.and_then(|n| n.get(id)).map(String::as_str))
         )
         .unwrap();
     }
@@ -299,10 +319,12 @@ fn select(w: &Window, n: &mut Notice, direct: bool) -> Result<()> {
             break;
         }
         messages::recipients(w.req, w.actor, &mut batch);
+        // Resolve names in the home registry for local rows only.
         let names = messages::names(
             &*w.app.db()?,
             batch
                 .iter()
+                .filter(|r| !w.app.links.is_linked(field(r, "ting")))
                 .flat_map(|r| r["to"].as_array().into_iter().flatten())
                 .filter_map(Value::as_str)
                 .filter(|s| *s != w.actor),
@@ -313,7 +335,11 @@ fn select(w: &Window, n: &mut Notice, direct: bool) -> Result<()> {
         )?);
         for (v, keys) in batch.iter_mut().zip(matches) {
             ting_skills::ting_references(v, &mut |id| n.slugs.get(id).cloned());
-            let line = message(v, w.actor, &names);
+            let line = message(
+                v,
+                w.actor,
+                (!w.app.links.is_linked(field(v, "ting"))).then_some(&names),
+            );
             let mut selected = None;
             if direct {
                 n.direct.push(line);

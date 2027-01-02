@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) enum Origin<'a> {
-    Request(&'a Call),
+    Request(&'a Work<'a>),
     Automation(&'a automation::Job),
 }
 
@@ -337,7 +337,7 @@ impl Tree {
         tx.execute("UPDATE versions SET content=NULL,retained=0 WHERE rowid IN (SELECT rowid FROM versions WHERE expires<=? AND retained=1 LIMIT 256)",[at])?;
         Ok(())
     }
-    fn effects(&self, tx: &Connection, reg: &Connection, at: i64) -> Result<()> {
+    fn effects(&self, tx: &Connection, at: i64) -> Result<()> {
         for op in &self.actions {
             match op {
                 Effect::MessageFlag {
@@ -435,29 +435,14 @@ impl Tree {
                         tx.execute("INSERT INTO message_data VALUES(?,?)", params![seq, data])?;
                     }
                     for actor in direct {
-                        // A joined member is reachable at once and the message waits
-                        // in its feed. Non-members, including actors who left,
-                        // and closed actors are refused.
-                        self.require_member(reg, actor)?;
+                        // Validate these tentative addresses at publication, under
+                        // the same registry guard as the writer's commit.
                         tx.prepare_cached(
                             "INSERT INTO event_recipients(event_seq,actor_id) VALUES(?,?)",
                         )?
                         .execute(params![seq, actor])?;
                     }
                     for (actor, via) in owners {
-                        // An owner who left meanwhile is skipped, not an error.
-                        // The rule keeps the target that qualified at send time.
-                        // The receipt counted this owner, so a change of membership
-                        // since then is a conflict the sender can retry.
-                        if !self.current_member(reg, actor) {
-                            return Err(Error(
-                                409,
-                                "conflict",
-                                format!(
-                                    "{actor} left before the message was published. Retry the send."
-                                ),
-                            ));
-                        }
                         tx.prepare_cached(
                             "INSERT OR IGNORE INTO event_recipients(event_seq,actor_id,rule) VALUES(?,?,?)",
                         )?
@@ -498,6 +483,9 @@ impl Tree {
     }
 
     pub(super) fn receipt(&self, db: &Connection, req: &Call) -> Result<Option<Value>> {
+        self.replay(db, &Work::local(req))
+    }
+    pub(super) fn replay(&self, db: &Connection, req: &Work<'_>) -> Result<Option<Value>> {
         if req.key.is_empty() {
             return Ok(None);
         }
@@ -508,7 +496,8 @@ impl Tree {
             })
             .optional()?;
         if let Some((digest, result)) = found {
-            if digest != self.digest(req) {
+            self.recheck(&*self.app.db()?)?;
+            if Some(digest.as_str()) != req.digest.as_deref() {
                 return Err(conflict(
                     "Request key reused with different content or credentials",
                 ));
@@ -519,33 +508,8 @@ impl Tree {
         }
         Ok(None)
     }
-    fn digest(&self, req: &Call) -> String {
-        if let Some(digest) = &req.digest {
-            return digest.clone();
-        }
-        if req.method == "POST"
-            && matches!(
-                req.path.split('/').collect::<Vec<_>>().as_slice(),
-                ["tings", _, "files"]
-            )
-        {
-            return hex(&hash(
-                &json!([
-                    "files",
-                    req.method,
-                    req.path,
-                    req.body,
-                    hex(&hash(&req.token))
-                ])
-                .to_string(),
-            ));
-        }
-        hex(&hash(
-            &json!([req.path, req.body, hex(&hash(&req.token))]).to_string(),
-        ))
-    }
     pub(super) fn finish(&mut self, req: &Call, out: Value) -> Result {
-        self.commit(Origin::Request(req), out)
+        self.commit(Origin::Request(&Work::local(req)), out)
     }
     pub(super) fn commit(&mut self, origin: Origin<'_>, mut out: Value) -> Result {
         if let Some(err) = &self.failed {
@@ -563,26 +527,16 @@ impl Tree {
         let definitions = self.definitions()?;
         // End the snapshot before taking the writer or reusing the reader.
         self.db.execute_batch("ROLLBACK")?;
-        let transfer_commit = req.is_some_and(|r| {
-            r.method == "POST"
-                && matches!(
-                    r.path.split('/').collect::<Vec<_>>().as_slice(),
-                    ["tings", _, "transfers", _, "commit"]
-                )
-        });
-        if let Some(req) = req
-            && self.actions.is_empty()
-            && self.staged.is_empty()
-            && !transfer_commit
-        {
-            access(&*self.app.db()?, req, &self.ting, &self.actor)?;
+        let transfer_commit = req.is_some_and(|r| r.transfer_commit);
+        if req.is_some() && self.actions.is_empty() && self.staged.is_empty() && !transfer_commit {
+            self.recheck(&*self.app.db()?)?;
             return Ok(out);
         }
         if self.readonly {
             return Err(invalid("Read-only execution"));
         }
-        let key = req.filter(|r| !r.key.is_empty()).map(|r| &r.key);
-        let digest = req.filter(|_| key.is_some()).map(|r| self.digest(r));
+        let key = req.filter(|r| !r.key.is_empty()).map(|r| r.key);
+        let digest = req.and_then(|r| r.digest.as_deref());
         let message = req.and_then(|r| r.body["message"].as_str());
         if let Some(m) = message {
             check_text(m, 1024, "Commit message")?;
@@ -601,7 +555,7 @@ impl Tree {
         self.app.workers.run(&self.ting, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(req) = req
-                && let Some(saved) = self.receipt(&tx, req)?
+                && let Some(saved) = self.replay(&tx, req)?
             {
                 return Ok(saved);
             }
@@ -672,16 +626,9 @@ impl Tree {
                     job.check(&tx)?;
                 }
             }
-            // Keep the shared registry unlocked during tree and index work.
-            let reg = self.app.db()?;
-            if let Some(req) = req {
-                access(&reg, req, &self.ting, &self.actor)?;
-            }
-            for actor in &self.addressed {
-                self.check_actor(&reg, actor)?;
-            }
-            self.effects(&tx, &reg, at)?;
-            drop(reg);
+            // Nothing in effects is visible before commit. Materialize and index
+            // with the registry unlocked; validate the addresses once, below.
+            self.effects(&tx, at)?;
             if let Some(job) = job {
                 job.complete(
                     &tx,
@@ -695,22 +642,30 @@ impl Tree {
                 Some(seq) => automation::index_events(&tx, seq)?,
                 None => vec![],
             };
-            // Linearize addressing and publication with dismissal and permanent closure.
+            // Linearize authorization, membership and delivery with archive,
+            // leave, dismissal and permanent closure. Keep this guard through
+            // publication (also for requests with no direct recipients).
             let reg = self.app.db()?;
             match origin {
-                Origin::Request(r) => {
-                    auth::user(&reg, r)?;
-                    identity::live(&reg, &self.actor)?;
-                }
+                Origin::Request(_) => self.recheck(&reg)?,
                 Origin::Automation(job) => job.authorize(&reg, &self.ting)?,
             }
             for actor in &self.addressed {
-                identity::live(&reg, actor)?
+                self.check_actor(&reg, actor)?;
             }
             for action in &self.actions {
-                if let Effect::Send { direct, .. } = action {
+                if let Effect::Send { direct, owners, .. } = action {
                     for a in direct {
-                        identity::available(&reg, a)?
+                        self.require_recipient(&reg, a)?;
+                    }
+                    for a in owners.keys() {
+                        // The receipt counted this owner; a changed membership
+                        // invalidates that count and the sender can retry.
+                        if !self.current_member(&reg, a) {
+                            return Err(conflict(&format!(
+                                "{a} left before the message was published. Retry the send."
+                            )));
+                        }
                     }
                 }
             }

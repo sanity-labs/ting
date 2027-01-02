@@ -80,9 +80,11 @@ async fn start(limits: Limits) -> Harness {
     )
     .unwrap();
     let app = App {
+        links: Default::default(),
         structures: Default::default(),
         models: Default::default(),
         nonces: Arc::new(Mutex::new(identity::Nonces::with_limits(limits.nonces))),
+        feed_commits: router::Commits::install(&reg).unwrap(),
         registry: Arc::new(Mutex::new(reg)),
         admin: hash(ADMIN_TOKEN),
         retention: 86_400_000,
@@ -310,7 +312,7 @@ async fn transfer_limits_isolate_clients_and_reclaim_released_and_expired_slots(
             per_actor: 2,
             per_token: 3,
             global: 4,
-            idle: Duration::from_millis(80),
+            idle: Duration::from_secs(60),
         },
         ..Default::default()
     })
@@ -396,8 +398,9 @@ async fn transfer_limits_isolate_clients_and_reclaim_released_and_expired_slots(
     let (st, _) = open_transfer(TOK_1, "alice", "/hello.txt").await;
     assert_eq!(st, 200);
 
-    // After idle expiry, on-demand pruning reclaims slots without waiting for the sweeper.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Age the sessions, not the test. Slow CI must not expire slots during
+    // the capacity assertions above. The next open still has to prune them.
+    h.app.transfers.age_sessions();
     let (st, _) = open_transfer(TOK_1, "alice", "/hello.txt").await;
     assert_eq!(st, 200);
     let (st, _) = open_transfer(TOK_2, "dave", "/hello.txt").await;

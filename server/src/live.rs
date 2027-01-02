@@ -279,6 +279,7 @@ struct View {
 }
 #[derive(Default)]
 struct Views {
+    linked_feed_timer: bool,
     generation: Option<u64>,
     map: Map<String, View>,
 }
@@ -314,7 +315,7 @@ impl Views {
                 return Err(invalid("Cannot open and close the same ID"));
             }
             slugs.query(app, req, &mut v)?;
-            let q = query::parse(v)?;
+            let q = query::parse_home(app, v)?;
             if q.stream().is_some_and(|s| s.before.is_some()) {
                 return Err(invalid("Use HTTP for historical pages"));
             }
@@ -354,7 +355,7 @@ impl Views {
         let mut presence = false;
         let started = now();
         for (name, v) in &self.map {
-            let group = v.query.group();
+            let group = v.query.home_group(app);
             presence |= matches!(v.query, Query::Actors { .. });
             if dirty.all || dirty.groups.contains(group) || (v.state.is_none() && v.seen.is_none())
             {
@@ -375,7 +376,15 @@ impl Views {
                     (read, after)
                 })
                 .collect::<Vec<_>>();
-            let pages = match query::batch(app, req, &group, &reads) {
+            // A slow peer must not stall the other windows on this socket.
+            // Linked tree/directory streams have no subscription protocol;
+            // one-off queries still work. Personal feed windows are local.
+            let batch = if app.links.is_linked(&group) {
+                Err(federation::operations::unsupported())
+            } else {
+                query::batch(app, req, &group, &reads)
+            };
+            let pages = match batch {
                 Ok(p) => p,
                 Err(e) if e.0 == 401 => return Err(e),
                 Err(e) => names
@@ -459,13 +468,26 @@ impl Views {
         }
         let db = app.db()?;
         auth::user(&db, req)?;
-        sessions::optional(&db, req)?;
+        let actor = sessions::optional(&db, req)?;
+        let feed_can_follow_peer = app.links.any()
+            && self.map.values().any(|v| match &v.query {
+                Query::Feed(s) => s.ting.as_deref().is_none_or(|t| app.links.is_linked(t)),
+                _ => false,
+            });
+        self.linked_feed_timer = match actor {
+            Some(a) if feed_can_follow_peer => router::linked_feed(app, &db, &a)?,
+            _ => false,
+        };
         // Presence can change without a write when a lease or activity expires.
         let expiry = if presence {
             db.query_row("SELECT min(deadline) FROM (SELECT expires AS deadline FROM leases UNION ALL SELECT last_activity_ms+? FROM participation) WHERE deadline>?",params![sessions::WEEK,started],|r|r.get(0))?
         } else {
             None
         };
+        let expiry = expiry
+            .into_iter()
+            .chain(self.linked_feed_timer.then(|| now() + 2000))
+            .min();
         Ok((packets, again, expiry))
     }
 }
@@ -608,13 +630,14 @@ async fn run(
                         Err(_)=>break
                     }
                 }
-                if !dirty.all && !views.map.values().any(|v|dirty.groups.contains(v.query.group())){
+                if !dirty.all && !views.map.values().any(|v|dirty.groups.contains(v.query.home_group(app))){
                     dirty=Dirty::default();
                     continue;
                 }
             },
             _=sleep(Duration::from_millis(deadline.saturating_sub(now()).clamp(0,86400000) as u64))=>{
                 dirty.groups.insert("registry".into());
+                if views.linked_feed_timer{dirty.groups.insert("feed".into());}
             }
             _=tokio::task::yield_now(),if dirty.pending()=>{}
             _=app.shutdown.wait()=>return Ok(())
@@ -661,6 +684,35 @@ async fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn foreign_live_tree_closes_only_its_view_without_contacting_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "tok-aaaaaaaaaaaaaaaa.app";
+        let app = service::in_process::node(dir.path(), token);
+        service::in_process::catalog(&app, "t-local");
+        app.links.reserve("t-other".into());
+        let mut req = api::Call::test(&app);
+        req.path = "live".into();
+        req.token = token.into();
+        let mut views = Views::default();
+        let edit = json!({"replace":{"local":{"type":"tings"},"remote":{"type":"resources","ting":"t-other","path":"/*"}}});
+        views
+            .edit(&edit.to_string(), &app, &req, &mut Default::default())
+            .unwrap();
+        let (packets, _, _) = views.refresh(&app, &req, Dirty::default()).unwrap();
+        let changes = packets
+            .iter()
+            .flat_map(|p| p["changes"].as_array().unwrap());
+        assert!(changes.clone().any(|v| v["view"] == "remote"
+            && v["error"] == "unsupported_link_operation"
+            && v["closed"] == true));
+        assert!(
+            changes
+                .into_iter()
+                .any(|v| v["view"] == "local" && v["snapshot"][0]["id"] == "t-local")
+        );
+        assert!(!app.workers.exists("t-other").unwrap());
+    }
     #[test]
     fn live_connection_limits_isolate_clients_tokens_and_release_on_drop() {
         let conns = Connections::with_limits(LiveLimits {

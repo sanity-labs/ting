@@ -197,6 +197,12 @@ impl Transfers {
             limits,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn age_sessions(&self) {
+        for slot in self.active.lock().unwrap().values() {
+            slot.session.lock().unwrap().used -= self.limits.idle;
+        }
+    }
     pub(super) fn pin(&self, ting: &str) -> Result<Arc<()>> {
         Ok(self
             .pins
@@ -505,6 +511,9 @@ pub(crate) async fn raw(
                 .resolve(&app, &req, &ting_id)?
                 .unwrap_or(&ting_id)
                 .to_owned();
+            if app.links.is_linked(&ting_id) {
+                return federation::operations::reject(&app, &req, &ting_id);
+            }
             let actor = authorize(&app, &req, &ting_id, method == Method::PATCH)?;
             let handle = app.transfers.session(&id)?;
             let mut session = handle.try_lock().map_err(|_| busy())?;

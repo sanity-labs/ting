@@ -405,6 +405,44 @@ pub enum Cmd {
         #[arg(long,value_parser=parse_welcome)]
         welcome: Option<String>,
     },
+    /// Create a single-use invitation so another installation can link a ting
+    #[command(
+        after_help = "Prints the secret once. Send it and your URL privately.\n  invite=$(ting invite engineering)\nThe other side runs ting link URL --invite - --as NAME. See ting skill tings."
+    )]
+    Invite {
+        /// Ting slug or ID (t-12345) on this installation
+        ting: String,
+    },
+    /// Add a ting from another installation to this catalog
+    #[command(
+        after_help = "Example\n  printf %s \"$invite\" | ting link https://ting.example.org --invite - --as acme\n  ting join acme\nNeeds no identity. Use --invite - so the secret stays out of argv."
+    )]
+    Link {
+        /// Origin installation URL, such as https://ting.example.org
+        url: String,
+        /// Invitation from ting invite, or - to read it from stdin
+        #[arg(long, value_name = "SECRET")]
+        invite: String,
+        /// Local slug (default: the slug the origin offers)
+        #[arg(long = "as", value_name = "SLUG")]
+        slug: Option<String>,
+    },
+    /// List links granted on a ting you own
+    Links {
+        /// Ting slug or ID (t-12345)
+        #[arg(long = "in")]
+        ting: String,
+    },
+    /// Withdraw a link granted on a ting you own
+    RevokeLink {
+        /// Link ID from ting links --in TING
+        link_id: String,
+    },
+    /// Remove a linked ting from this catalog without archiving its origin
+    Unlink {
+        /// Linked ting slug or ID (t-12345)
+        ting: String,
+    },
     /// Search your deliveries across tings, newest first
     #[command(
         args_conflicts_with_subcommands = true,
@@ -464,15 +502,20 @@ mod tests {
             "create",
             "exec",
             "iam",
+            "invite",
             "join",
             "leave",
+            "link",
+            "links",
             "mcp",
             "profile",
             "restricted",
+            "revoke-link",
             "self-update",
             "services",
             "token",
             "tui",
+            "unlink",
             "update",
         ];
         let mut shared = names(&host);

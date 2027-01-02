@@ -472,6 +472,9 @@ pub(crate) async fn file(
                 .resolve(&app, &req, ting_seg)?
                 .unwrap_or(ting_seg)
                 .to_owned();
+            if app.links.is_linked(&ting_id) {
+                return federation::operations::reject(&app, &req, &ting_id);
+            }
             let actor = {
                 let db = app.db()?;
                 auth::user(&db, &req)?;

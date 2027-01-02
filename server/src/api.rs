@@ -317,7 +317,7 @@ pub async fn handle(
                         );
                     }
                     if names && (req.path.starts_with("feed") || req.path.starts_with("tings/")) {
-                        messages::with_names(&a, &mut result)?;
+                        messages::client_names(&a, &req, &mut result)?;
                     }
                     Ok(Json(result))
                 });
@@ -507,10 +507,26 @@ fn dispatch(
     disconnect: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result {
     let path = req.path.split('/').collect::<Vec<_>>();
+    if let Some(result) = federation::management(app, req, &path) {
+        return result;
+    }
+    if let Some(result) = federation::operations::dispatch(app, req, &path) {
+        return result;
+    }
     match (req.method.as_str(), path.as_slice()) {
         ("POST", ["iam", "close"]) => return identity::close(app, req),
-        ("POST", ["query"]) => return query::once(app, req, query::parse(req.body.clone())?),
+        ("POST", ["query"]) => {
+            return query::once(app, req, query::parse_home(app, req.body.clone())?);
+        }
         ("GET", ["tings", ting_id, "messages"]) => return query::messages(app, req, ting_id),
+        (
+            "POST",
+            [
+                "tings",
+                ting_id,
+                kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages" | "files"),
+            ],
+        ) => return service::local_execute(app, req, ting_id, service::Kind::parse(kind)?),
         _ => {}
     }
     if let ["admin", rest @ ..] = path.as_slice() {
@@ -543,11 +559,21 @@ fn dispatch(
             ("GET", ["services"]) => return actors::directory(&db, req),
             ("PUT" | "DELETE", ["actors", name, "dismissed"]) => {
                 let dismissed = req.method == "PUT";
-                let id = actors::set_dismissed(&mut db, req, name, dismissed)?;
+                let done = actors::set_dismissed(&mut db, req, name, dismissed)?;
                 drop(db);
                 app.live.registry();
-                app.waits.wake(&id);
-                return Ok(json!({"id":id,"dismissed":dismissed}));
+                app.waits.wake(&done.id);
+                // Tell joined origins after the guard is gone; an offline one stays pending.
+                let pending =
+                    done.pending && federation::profiles::flush(app, &done.id).unwrap_or(true);
+                let mut out = json!({"id":done.id,"dismissed":dismissed});
+                if done.home {
+                    out["home_dismissed"] = json!(true);
+                }
+                if pending {
+                    out["remote_pending"] = json!(true);
+                }
+                return Ok(out);
             }
             ("GET", ["actors", name]) => {
                 let me = sessions::optional(&db, req)?;
@@ -580,6 +606,12 @@ fn dispatch(
                 let a = sessions::resolve(&db, req, false)?.0;
                 if wait {
                     *listener = Some(app.waits.listen(&parent, &a)?);
+                    if req.path == "feed/poll"
+                        && req.param("ting").is_none_or(|t| app.links.is_linked(t))
+                        && router::linked_feed(app, &db, &a)?
+                    {
+                        *deadline = Some(now() + 5000);
+                    }
                 }
                 (parent, a)
             }
@@ -589,14 +621,6 @@ fn dispatch(
         ("POST" | "DELETE", ["tings", ting_id, "transfers", rest @ ..]) => {
             tree::control(app, req, ting_id, &token_id, &a, rest)
         }
-        (
-            "POST",
-            [
-                "tings",
-                ting_id,
-                kind @ ("subscriptions" | "resources" | "exec" | "copy" | "messages" | "files"),
-            ],
-        ) => tree::request(app, req, ting_id, &a, kind),
         ("POST", ["tings", ting_id, "answer"]) => {
             tree::answer(app, req, ting_id, &a, disconnect.ok_or_else(unavailable)?)
         }

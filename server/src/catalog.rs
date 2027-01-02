@@ -19,14 +19,14 @@ fn fields(req: &Call) -> Result<(Option<&str>, Option<&str>)> {
     }
     Ok((title, description))
 }
-fn slug(req: &Call) -> Result<Option<&str>> {
+pub(crate) fn slug(req: &Call) -> Result<Option<&str>> {
     req.body.get("slug").map(|v| {
         v.as_str().filter(|s| ting_skills::resources::is_slug(s))
             .ok_or_else(|| invalid("Expected a slug of 1–63 lowercase letters or digits with single hyphens, including a letter. Ting IDs, resource IDs and 'subscribed' are reserved."))
     }).transpose()
 }
 
-fn reserve(db: &Connection, id: &str, slug: &str) -> Result<()> {
+pub(crate) fn reserve(db: &Connection, id: &str, slug: &str) -> Result<()> {
     db.execute(
         "INSERT INTO ting_slugs(slug,ting_id,created_ms) VALUES(?,?,?) ON CONFLICT(slug) DO NOTHING",
         params![slug, id, now()],
@@ -94,6 +94,15 @@ pub fn update(db: &mut Connection, req: &Call, id: &str) -> Result {
     sessions::target(db, id, true)?;
     let (title, description) = fields(req)?;
     let welcome = welcome(req)?;
+    if (title.is_some() || description.is_some() || welcome.is_some())
+        && db
+            .prepare_cached("SELECT 1 FROM linked_tings WHERE ting_id=?")?
+            .exists([id])?
+    {
+        return Err(conflict(
+            "Only the local alias can be changed here. Edit the ting at its origin",
+        ));
+    }
     let slug = slug(req)?;
     if title.is_none() && description.is_none() && welcome.is_none() && slug.is_none() {
         return Err(invalid("Supply a slug, title, description or welcome"));
@@ -166,6 +175,9 @@ pub fn create(app: &App, req: &Call) -> Result {
 pub fn archive(app: &App, req: &Call, id: &str) -> Result {
     require(req.auth.policy.manage.tings)?;
     sessions::target(&*app.db()?, id, false)?;
+    if app.links.is_linked(id) {
+        return Err(conflict("Use unlink to remove a linked ting"));
+    }
     // Serialize the fence after already admitted writes in this ting.
     app.workers.run(id, |_| {
         let mut guard = app.db()?;

@@ -366,24 +366,47 @@ pub fn close(app: &App, req: &api::Call) -> Result {
         (a, receipt)
     };
     app.wake();
-    cleanup(app, &a)?;
+    cleanup(app, &a, true)?;
     Ok(receipt)
 }
 
 // Never wait for a ting writer while holding the registry lock. Cleanup is
 // idempotent across process death between the separate SQLite commits.
-fn cleanup(app: &App, a: &str) -> Result<()> {
+fn cleanup(app: &App, a: &str, notify_peers: bool) -> Result<()> {
     let tings = strings(
         &*app.db()?,
         "SELECT ting_id FROM identity_tings WHERE agent_id=?",
         [a],
     )?;
+    let mut pending = false;
     for ting in tings {
-        tree::release_actor(app, &ting, a)?;
+        if app.links.is_linked(&ting) {
+            // Offline origins must not block local startup, or prevent cleanup
+            // in another ting. Keep failed notifications on the durable list.
+            if !notify_peers {
+                continue;
+            }
+            if federation::close(app, a, &ting).is_err() {
+                pending = true;
+                continue;
+            }
+        } else {
+            tree::release_actor(app, &ting, a)?;
+        }
         app.db()?.execute(
             "DELETE FROM identity_tings WHERE agent_id=? AND ting_id=?",
             params![a, ting],
         )?;
+    }
+    if pending {
+        // A known, committed local close is not a transient gateway error.
+        // Report the failed dependency without triggering a CLI replay loop.
+        return Err(Error(
+            424,
+            "cleanup_pending",
+            "IAM permanently closed here; remote cleanup is pending. Retry close to check again."
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -394,9 +417,33 @@ pub fn recover(app: &App) -> Result<()> {
         [],
     )?;
     for a in pending {
-        cleanup(app, &a)?
+        cleanup(app, &a, false)?
     }
     Ok(())
+}
+
+/// Reuse the existing closure journal; this is not a delivery pump. No
+/// per-IAM work, and not even a registry query on an unlinked installation.
+pub fn retry_closures(app: &App) {
+    if !app.links.any() {
+        return;
+    }
+    let Ok(db) = app.db() else { return };
+    let pending = strings(
+        &db,
+        "SELECT DISTINCT agent_id FROM identity_tings JOIN agents USING(agent_id)
+        JOIN linked_tings USING(ting_id) WHERE closed_ms IS NOT NULL AND scope_id='default'",
+        [],
+    );
+    drop(db);
+    if let Ok(pending) = pending {
+        for a in pending {
+            if app.shutdown.requested() {
+                break;
+            }
+            let _ = cleanup(app, &a, true);
+        }
+    }
 }
 
 #[cfg(test)]

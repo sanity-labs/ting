@@ -3,7 +3,7 @@ use super::*;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Selector {
     #[serde(rename = "*")]
