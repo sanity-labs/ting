@@ -56,6 +56,26 @@ ting search -l Acorn /docs --ext md --updated-since 7d
 
 Ting indexes names, titles, descriptions and current inline text. A title can match even when the body never mentions Acorn. All terms must match. Keep the inner double quotes for an exact phrase. The default output includes excerpts. `-l` gives only file paths, in search order. The host CLI can also run `ting search` directly.
 
+## Filter by file flags
+
+After reviewing `/docs/login.md`, mark its current content as reviewed. Then
+find Markdown files matching `login` that have been reviewed but not approved.
+Both commands work directly on the host and inside `ting exec`.
+
+```sh
+ting flag /docs/login.md reviewed
+ting search -l login '/docs/**/*.md' --with-flag reviewed --without-flag approved
+```
+
+Both options select files only and work without a text query. Repeat `--with-flag`
+to require **all** the named flags. Repeat `--without-flag` to exclude files with
+**any** of those flags. Names are literal and case-sensitive. Don't put the same
+name on both sides.
+
+Only flags on the current content count. Editing the content makes an old flag
+show as `superseded` in `ting meta` and match `--without-flag`. Clearing a flag
+also makes it absent. Moving a file or changing its metadata preserves its flags.
+
 ## Rank and test the evidence
 
 ```sh

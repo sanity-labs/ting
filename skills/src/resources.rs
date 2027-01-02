@@ -53,6 +53,14 @@ pub struct Search {
     /// File or folder
     #[arg(long,value_parser=["file","folder"])]
     pub kind: Vec<String>,
+    /// Require this flag on the current file content. Repeat to require all
+    #[arg(long, value_name = "NAME")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with_flag: Vec<String>,
+    /// Exclude files with this current flag. Repeat to exclude any listed flag
+    #[arg(long, value_name = "NAME")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without_flag: Vec<String>,
     /// Owner IAM, actor slug or me
     #[arg(long)]
     pub owner: Vec<String>,

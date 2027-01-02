@@ -422,7 +422,7 @@ END""")
         self.shell("mkdir /docs /guides; echo 'Acorn login sign in' >/docs/login.md; echo current >/notice")
         guide = self.shell("ting skill search")["stdout"]
         blocks = re.findall(r"```sh\n(.*?)```", guide, re.S)
-        self.assertEqual(len(blocks), 6)
+        self.assertEqual(len(blocks), 7)
         for block in blocks[:-1]:
             for script in block.replace("\\\n", "").splitlines():
                 result = self.shell(script)
