@@ -69,10 +69,15 @@ pub fn services(
     }
     for row in items {
         println!(
-            "{:18} {}  {}  {}",
+            "{:18} {}  {}{}  {}",
             safe(&row["slug"]),
             safe(&row["id"]),
             safe(&row["name"]),
+            if row["dismissed"] == true {
+                " (dismissed)"
+            } else {
+                ""
+            },
             safe(&row["description"])
         );
     }

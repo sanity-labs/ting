@@ -123,7 +123,9 @@ fn status_report(v: &Value) -> String {
 }
 fn status_parts(v: &Value) -> (String, String) {
     // The state is the live connector, not membership of a ting.
-    let connector = if v["connected"] == true {
+    let connector = if v["dismissed"] == true {
+        "dismissed. Direct messages are refused until recall."
+    } else if v["connected"] == true {
         "running"
     } else {
         "none. Messages wait in your feed. See skill connect."

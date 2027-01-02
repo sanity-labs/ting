@@ -253,6 +253,9 @@ impl Parameter {
 pub fn describe(actor: &Value) -> String {
     let text = |v: &Value| crate::escape(v.as_str().unwrap_or_default());
     let mut out = format!("{} ({})\n", text(&actor["name"]), text(&actor["id"]));
+    if actor["dismissed"] == true {
+        out.push_str("Dismissed. Direct messages and commands are unavailable until recall.\n");
+    }
     if let Some(slug) = actor["slug"].as_str() {
         let _ = writeln!(out, "Published as {}", crate::escape(slug));
     }

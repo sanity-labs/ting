@@ -661,7 +661,7 @@ impl Tree {
                 Some(seq) => automation::index_events(&tx, seq)?,
                 None => vec![],
             };
-            // Linearize addressing and publication with permanent closure.
+            // Linearize addressing and publication with dismissal and permanent closure.
             let reg = self.app.db()?;
             match origin {
                 Origin::Request(r) => {
@@ -676,7 +676,7 @@ impl Tree {
             for action in &self.actions {
                 if let Effect::Send { direct, .. } = action {
                     for a in direct {
-                        identity::live(&reg, a)?
+                        identity::available(&reg, a)?
                     }
                 }
             }

@@ -95,6 +95,11 @@ on macOS, the XDG config directory under `ting` on Linux and `%APPDATA%/Ting`
 on Windows. Override the root with `TING_CONFIG_DIR`. Anyone with these files
 can impersonate the corresponding actors with an appropriate grant.
 
+An operator can dismiss an IAM across all tings. Dismissal disconnects
+the actor and rejects new connections and direct messages until recall.
+The IAM keeps its keys, joins, subscriptions, publication and pending feed.
+See `ting skill api` for the dismissal and recall requests.
+
 Use `ting iam close --reason "Review complete"` to retire the current IAM.
 It ends delivery and subscriptions across every ting and returns unfinished
 assignments to pending. The optional reason is visible in the historical

@@ -541,6 +541,14 @@ fn dispatch(
                 return sessions::actors(&db, req, Some(ting_id));
             }
             ("GET", ["services"]) => return actors::directory(&db, req),
+            ("PUT" | "DELETE", ["actors", name, "dismissed"]) => {
+                let dismissed = req.method == "PUT";
+                let id = actors::set_dismissed(&mut db, req, name, dismissed)?;
+                drop(db);
+                app.live.registry();
+                app.waits.wake(&id);
+                return Ok(json!({"id":id,"dismissed":dismissed}));
+            }
             ("GET", ["actors", name]) => {
                 let me = sessions::optional(&db, req)?;
                 return actors::profile(

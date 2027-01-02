@@ -4765,6 +4765,51 @@ BODY
         self.assertEqual(self.call("read", receipt["reference"], actor="b")["command"]["args"],
                          {"since": "--yesterday"})
 
+    def test_actor_dismissal(self):
+        self.call("join", self.ting_id, actor="a")
+        b = self.call("join", self.ting_id, "--name", "Orca", actor="b")["actor_id"]
+        self.call("services", "publish", "orca", actor="b")
+        self.call("commands", "declare", actor="b", data=json.dumps(
+            {"commands": [{"name": "run", "doc": "Run"}]}))
+        stop(self.server)
+        with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
+            db.executescript("DROP TABLE dismissed_actors; PRAGMA user_version=15;")
+        self.start_server()
+        path = "actors/" + b
+        self.assertFalse(self.http("GET", path)["dismissed"])
+        action = path + "/dismissed"
+        token = self.restrict(identity="codex:a", users=[b], actions="*")
+        self.http("PUT", action, {}, token=token, code=403)
+        self.assertNotIn("identity", self.http("GET", path, token=token))
+        first = self.send(b)
+        peer = self.call("iam", actor="a")["actor_id"]
+        msg = self.call("send", "--to", peer, "--tldr", "hi", actor="b")
+        lease = self.http("POST", "connect", {"instance":"test"}, identity="codex:b")["lease"]
+        self.assertTrue(self.http("GET", path)["connected"])
+        for _ in range(2):
+            self.assertEqual(self.http("PUT", action, {}), {"id": b, "dismissed": True})
+        self.http("POST", "connection/renew", {}, identity="codex:b", code=409, **{"X-Ting-Lease":lease})
+        self.assertTrue(self.call("status", actor="b")["dismissed"])
+        stop(self.server)
+        self.start_server()
+        actor = self.http("GET", "actors/orca")
+        self.assertEqual((actor["identity"], actor["dismissed"], actor["connected"]), ("codex:b", True, False))
+        self.assertEqual(actor["commands"][0]["name"], "run")
+        self.assertTrue(self.call("services")["items"][0]["dismissed"])
+        refused = self.http("POST", "connect", {"instance":"test"}, identity="codex:b", code=409)
+        self.assertEqual(refused["error"], "actor_dismissed")
+        self.send("orca", error="actor_dismissed")
+        self.call("send", "--reply", msg["reference"], "--tldr", "reply", actor="a", error="actor_dismissed")
+        self.call("commands", "orca", "run", "--in", self.ting_id, actor="a", error="actor_dismissed")
+        for _ in range(2):
+            self.assertEqual(self.http("DELETE", action), {"id": b, "dismissed": False})
+        self.send(b, "again")
+        conn, actor = self.connect("b")
+        self.assertEqual(actor, b)
+        self.assertEqual(json.loads(line(conn.stdout))["reference"], first["reference"])
+        self.assertEqual(json.loads(line(conn.stdout))["tldr"], "again")
+        stop(conn)
+
     def test_actor_commands(self):
         declaration = {"commands": [{"name": "sync", "doc": "Import issues", "params": [
             {"name": "since", "type": "text", "required": True, "doc": "Start here"},
@@ -4932,7 +4977,7 @@ BODY
         self.call("update", self.ting_id, "--slug", "notes")
         self.assertEqual(self.call("exec", "--in", "notes", "cat /note", actor="a")["stdout"], "retained\n")
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (15,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (16,))
 
     def test_slug_upgrade_preserves_reused_identity(self):
         closed = self.call("join", self.ting_id, actor="a")["actor_id"]
@@ -5101,7 +5146,7 @@ BODY
     def test_registry_requires_fresh_directory(self):
         stop(self.server)
         with sqlite3.connect(Path(self.tmp) / "registry.sqlite") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (15,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (16,))
             db.execute("PRAGMA user_version=9")
         attempt = subprocess.run(
             [BIN / "tingd", "--data-dir", self.tmp, "--listen", "127.0.0.1:0"],
