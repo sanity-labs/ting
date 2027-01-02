@@ -113,7 +113,7 @@ pub(super) fn run(tree: &mut Tree, input: &str) -> Result<Obj> {
                 "ting":tree.ting, "after":after, "limit":limit, "bodies":true,
                 "thread":thread, "to":to.map(me), "from":sender.map(me),
             });
-            actors::query(&mut input, |s| actors::selector(&tree.app, s))?;
+            actors::query(&mut input, |s| tree.actor_selector(s))?;
             let stream = query::parse(input)?;
             let mut filter = stream.stream().ok_or_else(unavailable)?.clone();
             page(tree, &mut filter, messages, after, through, cursor)?

@@ -1,6 +1,7 @@
 //! One short-lived snapshot and a sparse, private write set per request.
 use super::*;
 use api::Call;
+use service::{Authority, Kind, TingCall, Work};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 use ting_skills::resources::{Action, Search, Subscription, qualifier};
@@ -26,6 +27,7 @@ mod shell;
 mod structure;
 pub(crate) use structure::Cache;
 mod subscriptions;
+pub(crate) use subscriptions::source_subscriptions;
 pub use subscriptions::{explanation, list};
 mod transfer;
 mod vfs;
@@ -154,6 +156,7 @@ struct Tree {
     subscribe: bool,
     app: App,
     policy: policy::Policy,
+    authority: Option<Authority>,
     paths: Set<String>,
     observed: Map<String, Option<i64>>,
     content_reads: Set<String>,
@@ -171,40 +174,33 @@ struct Tree {
     warnings: std::cell::RefCell<Set<String>>,
 }
 fn access(reg: &Connection, req: &Call, ting: &str, a: &str) -> Result<policy::Policy> {
-    auth::user(reg, req)?;
-    // Only query::batch passes an empty actor, for reads without an identity.
-    if a.is_empty() {
-        policy::require(req.anonymous())?;
-        sessions::target(reg, ting, true)?;
-        return Ok(req.auth.policy.clone());
-    }
-    let p = req.access(reg, Some(a))?;
-    let joined = sessions::joined(reg, a)?.iter().any(|s| s == ting);
-    // Say so only when joining is actionable: the credential names this ting
-    // and may manage joins. A "subscribed" grant covers existing joins only, so
-    // it gets the plain error and learns nothing about other tings.
-    let policy = &req.auth.policy;
-    if !joined
-        && policy.tings.allows(ting)
-        && policy.manage.subscriptions
-        && sessions::target(reg, ting, true).is_ok()
-    {
-        return Err(Error(
-            403,
-            "forbidden",
-            format!("You have not joined {ting}. Run ting join {ting} first."),
-        ));
-    }
-    p.ting(ting)?;
-    sessions::target(reg, ting, true)?;
-    policy::require(joined)?;
-    Ok(p.into_owned())
+    Ok(TingCall::local(reg, req, ting, a)?.policy)
 }
 impl Tree {
     fn open(app: &App, req: &Call, ting: &str, a: &str, readonly: bool) -> Result<Self> {
-        policy::require(readonly || !a.is_empty())?;
-        let policy = access(&*app.db()?, req, ting, a)?;
-        Self::snapshot(app, ting, a, readonly, policy)
+        let caller = TingCall::local(&*app.db()?, req, ting, a)?;
+        Self::admitted(app, &caller, readonly)
+    }
+    fn admitted(app: &App, caller: &TingCall, readonly: bool) -> Result<Self> {
+        policy::require(readonly || !caller.actor.is_empty())?;
+        let mut tree = Self::snapshot(
+            app,
+            &caller.ting,
+            &caller.actor,
+            readonly,
+            caller.policy.clone(),
+        )?;
+        tree.authority = Some(caller.authority.clone());
+        Ok(tree)
+    }
+    fn visiting(&self) -> bool {
+        self.authority.as_ref().is_some_and(Authority::visiting)
+    }
+    fn recheck(&self, reg: &Connection) -> Result<()> {
+        self.authority
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .check(reg, &self.ting, &self.actor)
     }
     fn snapshot(
         app: &App,
@@ -235,6 +231,7 @@ impl Tree {
             send: policy.actions.allows("message.send"),
             subscribe: policy.manage.subscriptions,
             policy,
+            authority: None,
             app: app.clone(),
             paths: Set::new(),
             observed: Map::new(),
@@ -313,16 +310,38 @@ impl Tree {
     fn visible(&self, actor: &str) -> bool {
         actor == self.actor || self.policy.users.allows(actor)
     }
+    /// Resolve a guest's aliases inside this ting, never in the installation
+    /// directory. Historical sender IDs in the ledger need not still be joined.
+    fn actor_name(&self, db: &Connection, s: &str) -> Result<String> {
+        if self.visiting() && ting_skills::actors::slug(s) {
+            return slugs::origin_actor(db, &self.ting, &self.actor, &self.policy, s);
+        }
+        actors::resolve(db, s)
+    }
+    fn actor_selector(&self, s: &mut String) -> Result<()> {
+        if ting_skills::actors::slug(s) {
+            *s = self.actor_name(&*self.app.db()?, s)?;
+        }
+        Ok(())
+    }
     fn profile(&self, p: &str) -> Result<Option<Node>> {
         let mut n = Node::new(&self.actor, true, self.at);
         n.id = p.into();
         if let Some(a) = p.strip_prefix("/.actors/") {
             let db = self.app.db()?;
-            let Ok(id) = actors::resolve(&db, a) else {
+            let Ok(id) = self.actor_name(&db, a) else {
                 return Ok(None);
             };
             let a = id.as_str();
-            if !valid(a, "iam-", 5) || !self.visible(a) {
+            if !valid(a, "iam-", 5)
+                || !self.visible(a)
+                || (self.visiting()
+                    && !db
+                        .prepare_cached(
+                            "SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?",
+                        )?
+                        .exists(params![self.ting, a])?)
+            {
                 return Ok(None);
             }
             let profile = db.query_row(
@@ -439,11 +458,19 @@ impl Tree {
         self.dirs.insert(p.into());
         let mut paths = Set::new();
         if p == "/.actors" {
-            let ids = strings(
-                &*self.app.db()?,
-                "SELECT agent_id FROM agents LIMIT 8193",
-                [],
-            )?;
+            let ids = if self.visiting() {
+                strings(
+                    &*self.app.db()?,
+                    "SELECT agent_id FROM joined_tings WHERE ting_id=? LIMIT 8193",
+                    [&self.ting],
+                )?
+            } else {
+                strings(
+                    &*self.app.db()?,
+                    "SELECT agent_id FROM agents LIMIT 8193",
+                    [],
+                )?
+            };
             for a in ids {
                 if self.visible(&a) {
                     paths.insert(child(p, &a));
@@ -478,6 +505,9 @@ impl Tree {
     fn writable(&mut self, p: &str) -> Result<()> {
         if !below(p, "/tmp") {
             self.check_shared_effect()?;
+        }
+        if self.visiting() && below(p, "/.config") {
+            return self.fail("Visitors cannot write origin configuration");
         }
         if self.automation.is_some() && below(p, "/.config") {
             return self.fail("Automations cannot write configuration");
@@ -749,7 +779,7 @@ impl Tree {
                 };
                 if valid(s, "iam-", 5) || ting_skills::actors::slug(s) {
                     let mut actor = s.to_owned();
-                    actors::selector(&self.app, &mut actor)?;
+                    self.actor_selector(&mut actor)?;
                     let s = actor.as_str();
                     if s == self.actor {
                         return Err(invalid("Cannot send to yourself"));
@@ -772,6 +802,12 @@ impl Tree {
         }
         if resources.is_empty() && direct.is_empty() {
             return Err(invalid("Missing recipients"));
+        }
+        if self.visiting() {
+            let reg = self.app.db()?;
+            for actor in &direct {
+                self.require_member(&reg, actor)?;
+            }
         }
         for a in &direct {
             policy::require(self.policy.users.allows(a))?;
@@ -843,64 +879,53 @@ impl Tree {
     }
 }
 
-pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result {
-    if kind == "messages" {
-        policy::require(req.auth.policy.actions.allows("message.send"))?;
-    } else if kind == "files" {
-        if req.if_match.is_some() || req.if_none_match.is_some() {
-            return Err(invalid("Use per-change if_match in batch requests"));
-        }
-        policy::require(
-            req.auth.policy.actions.allows("resource.read")
-                && req.auth.policy.actions.allows("resource.write"),
-        )?;
-    } else {
-        policy::require(req.auth.policy.actions.allows("resource.read"))?;
-    }
-    let read_only = match req.body.get("read_only") {
-        None => false,
-        Some(Value::Bool(v)) => *v,
-        _ => return Err(invalid("Expected read_only boolean")),
-    };
-    if kind == "messages" || !req.key.is_empty() {
-        check_text(&req.key, 160, "Idempotency-Key")?;
-    }
-    let mut tree = Tree::open(app, req, ting, a, read_only)?;
-    if let Some(saved) = tree.receipt(&tree.db, req)? {
+#[cfg(test)]
+fn request(app: &App, req: &Call, ting: &str, _actor: &str, kind: &str) -> Result {
+    service::local_execute(app, req, ting, Kind::parse(kind)?)
+}
+
+pub(crate) fn execute(
+    app: &App,
+    caller: &TingCall,
+    kind: Kind,
+    read_only: bool,
+    op: Work<'_>,
+) -> Result {
+    let mut tree = Tree::admitted(app, caller, read_only)?;
+    if let Some(saved) = tree.replay(&tree.db, &op)? {
         tree.db.execute_batch("ROLLBACK")?;
         app.workers.recycle(tree.ting, tree.db);
         return Ok(saved);
     }
     let v = match kind {
-        "exec" => return shell::run(tree, req),
-        "copy" => tree.transfer(&req.body)?,
-        "files" => tree.file_batch(&req.body)?,
-        "subscriptions" => tree.change(
-            serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
-        )?,
-        "resources" => tree.action(
-            serde_json::from_value(req.body.clone()).map_err(|e| invalid(e.to_string()))?,
-        )?,
-        "messages" => {
+        Kind::Exec => return shell::execute_operation(tree, &op),
+        Kind::Copy => tree.transfer(op.body)?,
+        Kind::Files => tree.file_batch(op.body)?,
+        Kind::Subscriptions => tree
+            .change(serde_json::from_value(op.body.clone()).map_err(|e| invalid(e.to_string()))?)?,
+        Kind::Resources => tree
+            .action(serde_json::from_value(op.body.clone()).map_err(|e| invalid(e.to_string()))?)?,
+        Kind::Messages => {
             let msg: messages::SendInput =
-                serde_json::from_value(req.body.clone()).map_err(|_| invalid("Invalid message"))?;
+                serde_json::from_value(op.body.clone()).map_err(|_| invalid("Invalid message"))?;
             if msg.to.is_some() == msg.reply_to.is_some() {
                 return Err(invalid("Supply either to or reply_to"));
             }
             let mut v = tree.post_message(msg)?;
             let mut warnings: Vec<String> = tree.warnings.borrow().iter().cloned().collect();
-            warnings.extend(sessions::unconnected_warning(app, ting, a)?);
+            if !tree.visiting() {
+                warnings.extend(sessions::unconnected_warning(app, &tree.ting, &tree.actor)?);
+            }
             if !warnings.is_empty() {
                 v["warnings"] = json!(warnings);
             }
             v
         }
-        _ => return Err(missing()),
     };
     if v.to_string().len() > 32 * 1024 * 1024 {
         return Err(invalid("Result too large. Narrow the request"));
     }
-    let result = tree.finish(req, v);
+    let result = tree.commit(commit::Origin::Request(&op), v);
     app.workers.recycle(tree.ting, tree.db);
     result
 }
@@ -1011,3 +1036,6 @@ pub(crate) fn release_actor(app: &App, ting: &str, a: &str) -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod visitor_tests;

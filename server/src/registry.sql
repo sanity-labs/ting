@@ -80,4 +80,3 @@ WHEN OLD.state='creating' AND NEW.state='live'
 BEGIN
  INSERT INTO joined_tings SELECT agent_id,NEW.id,lower(hex(randomblob(16))) FROM join_all;
 END;
-PRAGMA user_version=16;

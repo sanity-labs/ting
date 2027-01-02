@@ -13,13 +13,6 @@ pub fn resolve(db: &Connection, name: &str) -> Result<String> {
         .ok_or_else(|| invalid(format!("Unknown actor {name}")))
 }
 
-pub fn selector(app: &App, name: &mut String) -> Result<()> {
-    if slug(name) {
-        *name = resolve(&*app.db()?, name)?
-    }
-    Ok(())
-}
-
 pub fn query(v: &mut Value, resolve: impl Fn(&mut String) -> Result<()>) -> Result<()> {
     let fields: &[&str] = match v["type"].as_str() {
         Some("actors") => &["id"],
@@ -50,31 +43,65 @@ pub fn decode(data: Option<String>) -> Result<Declaration> {
     }
 }
 
+/// Outcome of an operator dismissal or recall at this installation.
+pub struct Dismissal {
+    pub id: String,
+    /// Still dismissed by the IAM's home after an operator recall here.
+    pub home: bool,
+    /// A home refresh for this IAM has not yet been acknowledged.
+    pub pending: bool,
+}
+
+/// An operator's dismissal is this installation's own flag. It is independent
+/// of the IAM's home: a home recall never clears it and a local recall never
+/// clears the home's. `dismissed_actors` stays the union every reader uses.
+/// A home IAM's dismissal is also projected to each joined origin (durably).
 pub fn set_dismissed(
     db: &mut Connection,
     req: &Call,
     name: &str,
     dismissed: bool,
-) -> Result<String> {
+) -> Result<Dismissal> {
     // This changes another actor across the installation, beyond a restricted grant.
     policy::require(req.auth.parent.is_none())?;
     let tx = db.transaction()?;
     sessions::optional(&tx, req)?;
     let id = resolve(&tx, name)?;
-    if !tx
-        .prepare_cached("SELECT 1 FROM agents WHERE agent_id=? AND closed_ms IS NULL")?
-        .exists([&id])?
-    {
+    let owned: Option<bool> = tx
+        .prepare_cached(
+            "SELECT scope_id='default' FROM agents WHERE agent_id=? AND closed_ms IS NULL",
+        )?
+        .query_row([&id], |r| r.get(0))
+        .optional()?;
+    let Some(owned) = owned else {
         return Err(missing());
-    }
+    };
+    let dismissed_now = |tx: &Connection| -> Result<bool> {
+        Ok(tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=?)")?
+            .query_row([&id], |r| r.get(0))?)
+    };
+    let was = dismissed_now(&tx)?;
     if dismissed {
+        tx.execute("INSERT OR IGNORE INTO local_dismissals VALUES(?)", [&id])?;
         tx.execute("INSERT OR IGNORE INTO dismissed_actors VALUES(?)", [&id])?;
         tx.execute("DELETE FROM leases WHERE agent_id=?", [&id])?;
     } else {
-        tx.execute("DELETE FROM dismissed_actors WHERE agent_id=?", [&id])?;
+        tx.execute("DELETE FROM local_dismissals WHERE agent_id=?", [&id])?;
+        if !federation::profiles::home_dismissed(&tx, &id)? {
+            tx.execute("DELETE FROM dismissed_actors WHERE agent_id=?", [&id])?;
+        }
     }
+    let home = !dismissed && dismissed_now(&tx)?;
+    let pending = if !owned {
+        false
+    } else if was != dismissed_now(&tx)? {
+        federation::profiles::dismissal_changed(&tx, &id)?
+    } else {
+        federation::profiles::pending(&tx, &id)?
+    };
     tx.commit()?;
-    Ok(id)
+    Ok(Dismissal { id, home, pending })
 }
 
 pub fn profile(
@@ -123,6 +150,16 @@ pub fn directory(db: &Connection, req: &Call) -> Result {
         policy.ting(t)?;
         sessions::target(db, t, false)?
     }
+    directory_page(db, &req.params(), me.as_deref(), &policy, ting)
+}
+
+pub(crate) fn directory_page(
+    db: &Connection,
+    req: &api::Params<'_>,
+    me: Option<&str>,
+    policy: &policy::Policy,
+    ting: Option<&str>,
+) -> Result {
     let mut rows = vec![];
     let sql = "SELECT slug,agent_id,display_name,description,
         EXISTS(SELECT 1 FROM leases WHERE agent_id=a.agent_id AND expires>?1),
@@ -133,7 +170,7 @@ pub fn directory(db: &Connection, req: &Call) -> Result {
     let mut query = stmt.query(params![now(), ting])?;
     while let Some(r) = query.next()? {
         let id: String = r.get(1)?;
-        if me.as_ref() == Some(&id) || policy.users.allows(&id) {
+        if me == Some(id.as_str()) || policy.users.allows(&id) {
             rows.push(
                 json!({"id":id,"slug":r.get::<_,String>(0)?,"name":r.get::<_,String>(2)?,
                 "description":r.get::<_,String>(3)?,"connected":r.get::<_,bool>(4)?,"dismissed":r.get::<_,bool>(5)?}),

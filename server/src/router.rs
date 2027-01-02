@@ -1,7 +1,12 @@
+mod commits;
+pub(crate) use commits::Commits;
 pub(crate) mod brief;
+mod linked;
+pub(crate) mod source;
 pub(crate) mod spool;
 use super::*;
 use api::Call;
+pub(crate) use linked::linked_feed;
 
 pub fn duration(input: &str) -> Result<i64> {
     ting_skills::resources::duration_ms(input).map_err(invalid)
@@ -71,6 +76,34 @@ pub fn copy(app: &App, a: &str, ting: &str, id: &str) -> Result<Option<messages:
     })
 }
 
+/// A saved copy by message reference, from the actor DB alone: no ting worker
+/// and no origin call, so it answers with the source down, left or unlinked.
+/// Not found means this IAM has no saved copy.
+pub(crate) fn read_saved(app: &App, req: &Call, a: &str, ting: &str, mid: &str) -> Result {
+    if !app.routers.exists(a)? {
+        return Err(missing());
+    }
+    let mut v = actor(app, req, a, |db| {
+        let mut q = db.prepare_cached(
+            "SELECT envelope,body_id,body,reasons FROM feed WHERE ting=? AND envelope->>'id'=?",
+        )?;
+        let mut rows = q.query(params![ting, mid])?;
+        let row = rows.next()?.ok_or_else(missing)?;
+        let mut v: Value =
+            serde_json::from_str(&row.get::<_, String>(0)?).map_err(|_| unavailable())?;
+        let reference: Option<String> = row.get(1)?;
+        let materialized = row.get::<_, Option<String>>(3)?.is_some();
+        // A local reference needs its ledger; the local read resolves those.
+        if reference.is_some() && !materialized {
+            return Err(unavailable());
+        }
+        v["body"] = json!(row.get::<_, Option<String>>(2)?);
+        Ok(v)
+    })?;
+    messages::recipients(req, a, std::slice::from_mut(&mut v));
+    Ok(v)
+}
+
 fn ordinal(s: &str) -> Result<i64> {
     s.parse()
         .ok()
@@ -101,15 +134,24 @@ pub(crate) fn show_saved(
     scope: Option<(&str, &Connection)>,
 ) -> Result {
     let mut q = db.prepare_cached(&format!(
-            "SELECT {COLS},ting,body_id,subscription_ids FROM feed WHERE ordinal=?1 AND (?2 IS NULL OR ting=?2)"
+            "SELECT {COLS},ting,body_id,subscription_ids,body,reasons FROM feed WHERE ordinal=?1 AND (?2 IS NULL OR ting=?2)"
         ))?;
     let mut rows = q.query(params![ord, scope.map(|s| s.0)])?;
     let row = rows.next()?.ok_or_else(missing)?;
     let mut v = delivery(row)?;
+    let ting: String = row.get(3)?;
     if view == Some("reference") {
+        // `send --reply ORDINAL` uses this value to select a mutation
+        // destination. Only the home-owned source column can name that ting.
+        if app.links.is_linked(&ting) {
+            let mid = v["id"]
+                .as_str()
+                .filter(|s| valid(s, "msg-", 12) || valid(s, "evt-", 12))
+                .ok_or_else(unavailable)?;
+            return Ok(json!({"reference":format!("{ting}.{mid}")}));
+        }
         return Ok(json!({"reference":v["reference"]}));
     }
-    let ting: String = row.get(3)?;
     let ids: String = row.get(5)?;
     let owner_rule = (v["rule"] == "owner").then(|| v["because"].clone());
     let direct = v["to"]
@@ -125,6 +167,17 @@ pub(crate) fn show_saved(
     };
     v["direct"] = json!(direct);
     v["subscriptions"] = json!([]);
+    // A copy from another installation carries its own details.
+    if let Some(reasons) = row.get::<_, Option<String>>(7)? {
+        v["subscriptions"] = serde_json::from_str(&reasons).map_err(|_| unavailable())?;
+        if let (Some(because), Some(list)) = (&owner_rule, v["subscriptions"].as_array_mut()) {
+            list.push(json!({"id":"system","rule":"owner","because":because}));
+        }
+        if view != Some("subscriptions") {
+            v["body"] = json!(row.get::<_, Option<String>>(6)?);
+        }
+        return Ok(v);
+    }
     if ids != "[]" || body.is_some() {
         let details = |source: &Connection| -> Result<()> {
             if ids != "[]" {
@@ -163,7 +216,13 @@ pub(crate) fn feed_page(
 ) -> Result {
     let ting = req.param("ting");
     let live = match refresh {
-        Some(call) => ingest_tings(app, call, a, false)?,
+        Some(call) => {
+            let (local, linked) = ingest_tings(app, call, a, false)?;
+            if !linked.is_empty() {
+                linked::foreground(app, call, a, &linked, spool::Trigger::Connector, false)?;
+            }
+            local
+        }
         None => {
             policy::require(ting.is_some())?;
             vec![]
@@ -262,19 +321,26 @@ fn parse_after(value: Option<&str>) -> Result<i64> {
 
 // Ting selection limits new ingestion. Saved copies belong to the actor,
 // including copies from tings since left or archived.
-fn ingest_tings(app: &App, req: &Call, a: &str, manual: bool) -> Result<Vec<String>> {
+// Returns local and linked sources; linked ones are imported through their
+// origin, never opened here.
+fn ingest_tings(
+    app: &App,
+    req: &Call,
+    a: &str,
+    manual: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
     let reg = app.db()?;
     let filter = req.param("ting");
     if let Some(ting) = filter {
         sessions::target(&reg, ting, false)?;
     }
     if !manual && !sessions::connected(&reg, a)? {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
     let policy = req.access(&reg, Some(a))?;
     let mut tings = sessions::joined(&reg, a)?;
     tings.retain(|ting| filter.is_none_or(|s| s == ting) && policy.tings.allows(ting));
-    Ok(tings)
+    Ok(linked::split(app, tings))
 }
 
 fn forward(db: &Connection, after: i64, ting: Option<&str>, limit: usize) -> Result<Vec<Value>> {
@@ -296,8 +362,14 @@ fn page(req: &Call, a: &str, mut rows: Vec<Value>) -> Result {
 pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
     let after = after(req)?;
     let limit = req.limit()?;
-    let tings = ingest_tings(app, req, a, true)?;
+    let (tings, linked) = ingest_tings(app, req, a, true)?;
+    let refreshed = if linked.is_empty() {
+        Ok(())
+    } else {
+        linked::foreground(app, req, a, &linked, spool::Trigger::ManualPoll, true)
+    };
     if tings.is_empty() && !app.routers.exists(a)? {
+        refreshed?;
         return Ok(Value::Null);
     }
     let rows = actor(app, req, a, |db| {
@@ -306,6 +378,11 @@ pub fn manual_poll(app: &App, req: &Call, a: &str) -> Result {
         }
         forward(db, after, req.param("ting"), limit)
     })?;
+    // Never suppress a saved page. But an explicit poll of one linked
+    // source must not report a failed refresh as an empty source.
+    if rows.is_empty() {
+        refreshed?;
+    }
     page(req, a, rows)
 }
 
@@ -322,7 +399,10 @@ pub(crate) fn window(
     if let Some(u) = &s.ting {
         call.query.insert("ting".into(), u.clone());
     }
-    let tings = ingest_tings(app, &call, a, true)?;
+    let (tings, linked) = ingest_tings(app, &call, a, true)?;
+    if !linked.is_empty() {
+        linked::background(app, &call, a, linked, spool::Trigger::ManualPoll);
+    }
     actor(app, &call, a, |db| {
         for u in tings {
             spool::route(app, db, a, &u, &call, spool::Trigger::ManualPoll)?;
@@ -376,7 +456,7 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
     };
     // Cache only which source revisions this lease has scanned. Rejoining
     // changes the epoch. A new publication invalidates the cached revision.
-    let targets = {
+    let mut targets = {
         let reg = app.db()?;
         let lease = check_lease(&reg, req, a)?;
         if !native && lease.native {
@@ -402,10 +482,31 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
         targets.retain(|(ting, ..)| policy.tings.allows(ting));
         targets
     };
+    // Linked sources refresh beside this poll and wake it when copies land.
+    // A waiting connector rechecks them on a bounded interval.
+    let mut linked = vec![];
+    if app.links.any() {
+        targets.retain(|(ting, ..)| {
+            let remote = app.links.is_linked(ting);
+            if remote {
+                linked.push(ting.clone());
+            }
+            !remote
+        });
+    }
+    let remote = !linked.is_empty();
+    if remote {
+        linked::background(app, req, a, linked, spool::Trigger::Connector);
+    }
+    if remote {
+        let t = now() + linked::RECHECK_MS;
+        *deadline = Some(t);
+    }
     if !native && req.method == "GET" && targets.is_empty() && !app.routers.exists(a)? {
         return Ok(Value::Null);
     }
-    app.routers.run(a, |db| {
+    let recheck = *deadline;
+    let result = app.routers.run(a, |db| {
         // Persist a completed handoff before waiting for new work. Long
         // poll wakeups may repeat the same confirmation, which is harmless.
         let cursor = cursor(app, db, req, a)?;
@@ -435,7 +536,11 @@ pub fn poll(app: &App, req: &Call, a: &str, deadline: &mut Option<i64>) -> Resul
         }
         drop(reg);
         page(req, a, rows)
-    })
+    });
+    if let (Some(t), true) = (recheck, remote) {
+        *deadline = Some(deadline.map_or(t, |d| d.min(t)));
+    }
+    result
 }
 
 fn cursor(app: &App, db: &Connection, req: &Call, a: &str) -> Result<i64> {

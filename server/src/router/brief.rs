@@ -2,11 +2,11 @@
 //! position remains identity.delivered in the actor database.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod pack;
 mod tasks;
-pub(crate) use tasks::status;
+pub(crate) use tasks::{origin_tasks, status};
 
 const MINUTE: i64 = 60_000;
 
@@ -152,7 +152,8 @@ pub(super) fn advance(
         Ok(through)
     };
     if !lease.native {
-        drop(reg);
+        // Keep the checked lease stable without serializing unrelated polls.
+        let _ticket = app.feed_commits.begin(reg);
         if through > lease.offered
             || !db
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM feed WHERE ordinal=?)")?
@@ -185,7 +186,7 @@ impl Window<'_> {
         let mut q = self.db.prepare_cached(
             "SELECT ting,source_seq,envelope->>'type',
             EXISTS(SELECT 1 FROM json_each(envelope,'$.to') WHERE value=?2),
-            EXISTS(SELECT 1 FROM json_each(subscription_ids) WHERE value GLOB 'wf-*')
+            EXISTS(SELECT 1 FROM json_each(subscription_ids) WHERE value GLOB 'wf-*'),urgent
             FROM feed WHERE ordinal>?1 AND envelope->>'type' IN
              ('message','workflow.started','workflow.updated','workflow.completed','workflow.cancelled') ORDER BY ordinal")?;
         let mut rows = q.query(params![start, self.actor])?;
@@ -199,9 +200,17 @@ impl Window<'_> {
             if !message && !system {
                 continue;
             }
+            // A copy from another installation carries its frozen priority.
+            if let Some(urgent) = row.get::<_, Option<bool>>(5)? {
+                if urgent {
+                    return Ok(true);
+                }
+                continue;
+            }
             let ting_id: String = row.get(0)?;
             if self.joined.contains_key(&ting_id)
                 && self.req.auth.policy.actions.allows("resource.read")
+                && !self.app.links.is_linked(&ting_id)
             {
                 let batch = check.entry(ting_id.clone()).or_default();
                 batch.push(row.get(1)?);
@@ -236,6 +245,22 @@ impl Window<'_> {
                 .query_row(params![json!(seq).to_string(), self.actor], |r| r.get(0))?)
         })
     }
+}
+
+/// Origin: which of these positions would raise a brief's priority for
+/// `actor` (a message on a resource it owns, or a workflow change that is not
+/// a continued own assignment). Same rule as the local check.
+pub(crate) fn priority(db: &Connection, actor: &str, seq: &[i64]) -> Result<BTreeSet<i64>> {
+    const PRIORITY: &str = "SELECT j.value FROM json_each(?1) j JOIN events e ON e.seq=j.value
+            JOIN event_targets t ON t.seq=e.seq JOIN resources r ON r.id=t.resource
+            WHERE e.type='message' AND r.meta->>'owner'=?2
+        UNION
+        SELECT j.value FROM json_each(?1) j JOIN workflow_versions w ON w.seq=j.value
+            WHERE w.terminal OR w.assignee IS NOT ?2 OR NOT EXISTS(
+              SELECT 1 FROM workflow_versions p WHERE p.assignee=?2 AND p.id=w.id AND p.next_seq=w.seq)";
+    let mut q = db.prepare_cached(PRIORITY)?;
+    let rows = q.query_map(params![json!(seq).to_string(), actor], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn poll(
@@ -377,6 +402,35 @@ pub(super) fn poll(
     check_lease(&reg, req, a)?;
     s.save(&reg, a)?;
     Ok(s.offer.unwrap_or(Value::Null))
+}
+
+/// Render a brief over the actor's saved feed for a test.
+#[cfg(test)]
+pub(crate) fn render_for_test(
+    app: &App,
+    db: &Connection,
+    req: &Call,
+    actor: &str,
+    first: bool,
+    after: i64,
+    through: i64,
+) -> Result<String> {
+    let joined = {
+        let reg = app.db()?;
+        let mut q = reg.prepare("SELECT ting_id,epoch FROM joined_tings WHERE agent_id=?")?;
+        let rows = q.query_map([actor], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Epochs>>()?
+    };
+    let w = Window {
+        app,
+        db,
+        req,
+        actor,
+        joined,
+        after,
+        through,
+    };
+    pack::render(&w, first, &[])
 }
 
 #[cfg(test)]

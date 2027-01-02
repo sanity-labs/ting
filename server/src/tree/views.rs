@@ -3,15 +3,14 @@ use super::*;
 use query::{Include, Page, Query, Read, Stream};
 use ting_skills::workflow::Workflow;
 
-pub(crate) fn read(
+pub(crate) fn batch(
     app: &App,
-    req: &Call,
-    ting: &str,
-    a: &str,
+    caller: &TingCall,
     queries: &[Read<'_>],
 ) -> Result<Vec<Result<Page>>> {
-    policy::require(req.auth.policy.actions.allows("resource.read"))?;
-    let mut tree = Tree::open(app, req, ting, a, true)?;
+    policy::require(caller.policy.actions.allows("resource.read"))?;
+    policy::require(queries.iter().all(|(q, _)| q.group() == caller.ting))?;
+    let mut tree = Tree::admitted(app, caller, true)?;
     let head = Tree::event_head(&tree.db)?;
     let mut bytes = 0;
     let pages = queries
@@ -32,7 +31,7 @@ pub(crate) fn read(
         .collect();
     tree.db.execute_batch("ROLLBACK")?;
     app.workers.recycle(tree.ting, tree.db);
-    access(&*app.db()?, req, ting, a)?;
+    caller.check(&*app.db()?)?;
     Ok(pages)
 }
 
@@ -395,7 +394,7 @@ impl Tree {
             } else {
                 self.local(to)?.to_owned()
             };
-            actors::selector(&self.app, &mut target)?;
+            self.actor_selector(&mut target)?;
             let to = target.as_str();
             if valid(to, "iam-", 5) {
                 policy::require(self.visible(to))?;

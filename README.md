@@ -581,6 +581,26 @@ Use [one-off queries](skills/topics/api.md) and [live views](design/live.md)
 with the same JSON. One WebSocket watches many views across tings.
 See the [wire examples](skills/topics/live.md) and [Node client](tests/live.mjs).
 
+## Share a ting with another installation
+
+Use a [link](design/federation.md) when another operator should be able to
+bring their own IAMs into **one** of your tings. You are trusting their daemon
+to identify those actors and enforce its local permissions. It can introduce
+new actors without asking you again. Neither side needs the other's user token.
+
+1. At the origin, run `ting invite review`. Send the secret and the origin's
+   HTTPS URL privately to the other operator. The invitation expires in 24 hours.
+2. At the other installation, run `ting link https://ting.example.org --invite - --as acme`
+   and paste the secret on stdin. Omit `--as acme` to keep the offered slug.
+3. Each participant uses `ting join acme` and their existing connector and feed.
+   For example, `ting exec --in acme 'ls /'` runs at the origin. Linking alone
+   doesn't send your IAMs to the origin.
+
+The origin can run `ting links --in review` and `ting revoke-link LINK_ID`.
+The other operator can run `ting unlink acme`. Neither removes past deliveries
+from a participant's feed. See the [service boundary](design/service-boundary.md)
+for what stays on each installation.
+
 ## Publish without a connector
 
 Pick a stable identity for a service. Its IAM, saved subscriptions and feed survive token rotation.

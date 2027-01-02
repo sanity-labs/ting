@@ -53,13 +53,19 @@ impl Tree {
                 if actor == "declare" {
                     return Err(invalid("Declare commands on the host CLI"));
                 }
-                let row = actors::profile(
+                let actor = self.actor_name(&*self.app.db()?, &actor)?;
+                let mut row = actors::profile(
                     &*self.app.db()?,
                     &actor,
                     &self.policy,
                     Some(&self.actor),
                     Some(&self.ting),
                 )?;
+                if self.visiting()
+                    && let Some(m) = row.as_object_mut()
+                {
+                    m.remove("identity");
+                }
                 let mut raw = json;
                 let Some(name) = opt.args.first().cloned() else {
                     return Ok((
@@ -195,6 +201,7 @@ impl Tree {
                 json!({"actor_id":self.actor,"name":name,"ting":self.ting,"joined":[ting],"read_only":self.readonly})
             }
             Command::Shared(Shared::Models(opts)) => {
+                policy::require(!self.visiting())?;
                 let q = opts.params().map_err(invalid)?;
                 model = Some(opts.action);
                 self.inspect_models(&Params {
@@ -227,8 +234,9 @@ impl Tree {
                 action: Some(FeedAction::Subscriptions { matching, page, .. }),
                 ..
             }) => {
-                // Subscription reasons are private to the actor too.
-                policy::require(self.personal_feed)?;
+                // This view is scoped to the admitted IAM and this one ting;
+                // model tools do not get private subscription reasons.
+                policy::require(self.personal_feed || self.visiting())?;
                 let mut q = page_params(&page, &self.ting);
                 if let Some(s) = matching {
                     q.insert("matching".into(), s);
@@ -268,7 +276,7 @@ impl Tree {
                 q.extend(feed.filters().map(|(key, value)| (key.to_owned(), value)));
                 for k in ["from", "to"] {
                     if let Some(s) = q.get_mut(k) {
-                        actors::selector(&self.app, s)?
+                        self.actor_selector(s)?
                     }
                 }
                 empty = "No deliveries yet. See skill connect.\n";
@@ -295,7 +303,9 @@ impl Tree {
         if let Some(view) = model {
             return ting_skills::models::render(view.as_ref(), &value).map_err(invalid);
         }
-        messages::with_names(&self.app, &mut value)?;
+        if !self.visiting() {
+            messages::with_names(&self.app, &mut value)?;
+        }
         ting_skills::intelligible(&mut value);
         if let Some(items) = value["items"].as_array() {
             let mut out = String::new();
@@ -327,7 +337,9 @@ impl Tree {
 
     fn format_result(&self, mut value: Value, format: Format) -> Result<(String, String)> {
         if !matches!(format, Format::Json | Format::Paths) {
-            messages::with_names(&self.app, &mut value)?;
+            if !self.visiting() {
+                messages::with_names(&self.app, &mut value)?;
+            }
             ting_skills::intelligible(&mut value);
         }
         Ok(format.render(&value))
@@ -406,7 +418,7 @@ impl Tree {
             return Err(invalid("Only this ting is available inside exec"));
         }
         input["ting"] = json!(self.ting);
-        actors::query(&mut input, |s| actors::selector(&self.app, s))?;
+        actors::query(&mut input, |s| self.actor_selector(s))?;
         let query = query::parse(input)?;
         let after = query.stream().and_then(|s| s.after);
         let page = match &query {

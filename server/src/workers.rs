@@ -236,6 +236,20 @@ fn open(path: &PathBuf, id: &str) -> Result<Connection> {
             || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
         {
             return Err(unavailable());
+        } else if db
+            .prepare("SELECT body,reasons,urgent FROM feed LIMIT 0")
+            .is_err()
+        {
+            // The v4 reader and writer name every column. This additive,
+            // nullable extension is backwards compatible for local feeds.
+            // Only registry v17 allows foreign copies and fences old daemons.
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE feed ADD COLUMN body TEXT;
+                 ALTER TABLE feed ADD COLUMN reasons TEXT;
+                 ALTER TABLE feed ADD COLUMN urgent INTEGER;
+                 COMMIT;",
+            )?;
         }
         tree::register(&db)?;
         return Ok(db);

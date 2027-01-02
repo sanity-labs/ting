@@ -101,6 +101,13 @@ The CLI stores 32 random signing seed bytes followed by 32 separate X25519 priva
 
 ## Permanent closure
 
+A [linked ting](federation.md#ending-access) can be offline. Dismissal,
+recall and closure take effect at the IAM home first. Another origin stops
+direct addressing when it receives the change. Home retries interrupted
+notifications; `cleanup_pending` means closure is already permanent here,
+not that a rollback occurred. A separate dismissal by an origin operator
+remains in force until that operator recalls the IAM.
+
 ```sh
 ting iam close --reason "Review complete. Luca has the findings."
 ```

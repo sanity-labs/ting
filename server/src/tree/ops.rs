@@ -56,34 +56,56 @@ fn matches(choices: &[String], value: Option<&str>, me: &str) -> bool {
 }
 impl Tree {
     /// A live actor with a current join. Unlike `check_actor`, recent activity
-    /// after leaving does not qualify.
-    pub(super) fn current_member(&self, reg: &Connection, a: &str) -> bool {
-        self.policy.users.allows(a)
-            && identity::live(reg, a).is_ok()
-            && reg
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?)",
-                )
-                .and_then(|mut q| q.query_row(params![self.ting, a], |r| r.get::<_, bool>(0)))
-                .unwrap_or(false)
+    /// after leaving does not qualify. Check dismissal only for a final DM.
+    fn member(&self, reg: &Connection, a: &str, for_dm: bool) -> Result<bool> {
+        let sql = "SELECT 1 FROM joined_tings j JOIN agents a USING(agent_id)
+                   WHERE j.ting_id=?1 AND j.agent_id=?2 AND a.closed_ms IS NULL
+                   AND (NOT ?3 OR NOT EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=?2))";
+        Ok(reg
+            .prepare_cached(sql)?
+            .exists(params![self.ting, a, for_dm])?)
     }
-    /// A new DM needs a live actor with a current join. Leaving ends eligibility.
+    pub(super) fn current_member(&self, reg: &Connection, a: &str) -> bool {
+        self.policy.users.allows(a) && self.member(reg, a, false).unwrap_or(false)
+    }
     pub(super) fn require_member(&self, reg: &Connection, a: &str) -> Result<()> {
+        self.check_member(reg, a, false)
+    }
+    pub(super) fn require_recipient(&self, reg: &Connection, a: &str) -> Result<()> {
+        self.check_member(reg, a, true)
+    }
+    fn check_member(&self, reg: &Connection, a: &str, for_dm: bool) -> Result<()> {
         if a == self.actor {
-            return Ok(());
+            return if for_dm {
+                identity::available(reg, a)
+            } else {
+                Ok(())
+            };
         }
         policy::require(self.policy.users.allows(a))?;
-        identity::live(reg, a)?;
-        if !self.current_member(reg, a) {
-            return Err(invalid(format!("{a} is not a member of this ting")));
+        if self.member(reg, a, for_dm)? {
+            return Ok(());
         }
-        Ok(())
+        // Preserve the local closure/dismissal errors. A guest must not be
+        // able to inspect an unjoined IAM's closure reason.
+        let joined = reg
+            .prepare_cached("SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?")?
+            .exists(params![self.ting, a])?;
+        if self.visiting() && !joined {
+            return Err(missing());
+        }
+        identity::live(reg, a)?;
+        if joined && for_dm {
+            identity::available(reg, a)?;
+        }
+        Err(invalid(format!("{a} is not a member of this ting")))
     }
     pub(super) fn check_actor(&self, reg: &Connection, a: &str) -> Result<()> {
         if a == self.actor {
             return Ok(());
         }
         policy::require(self.policy.users.allows(a))?;
+        if self.visiting() && !reg.prepare_cached("SELECT 1 FROM joined_tings WHERE ting_id=?1 AND agent_id=?2 UNION ALL SELECT 1 FROM participation WHERE ting_id=?1 AND agent_id=?2 LIMIT 1")?.exists(params![self.ting,a])? {return Err(missing());}
         identity::live(reg, a)?;
         if !reg
             .prepare_cached(
@@ -98,7 +120,7 @@ impl Tree {
     }
     pub(super) fn actor_ref(&mut self, s: &str) -> Result<String> {
         let db = self.app.db()?;
-        let resolved = actors::resolve(&db, s)?;
+        let resolved = self.actor_name(&db, s)?;
         let actor = if s == "me" { &self.actor } else { &resolved };
         self.check_actor(&db, actor)?;
         self.addressed.insert(actor.into());
@@ -482,7 +504,7 @@ impl Tree {
             .chain(&mut q.assigned_to)
             .chain(&mut q.subscribed_by)
         {
-            actors::selector(&self.app, actor)?;
+            self.actor_selector(actor)?;
         }
         for name in q.with_flag.iter().chain(&q.without_flag) {
             check_text(name, 64, "Flag name")?;

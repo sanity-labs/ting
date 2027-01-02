@@ -73,7 +73,14 @@ impl SessionDefaults {
             .map_err(|e| invalid(format!("Invalid TING_SESSION_DEFAULTS ({e})")))
     }
 
-    fn join(&self, db: &Connection, req: &Call, actor: &str, kind: &str) -> Result<()> {
+    fn join(
+        &self,
+        db: &Connection,
+        req: &Call,
+        actor: &str,
+        kind: &str,
+        mut pending: Option<&mut Vec<federation::Change>>,
+    ) -> Result<()> {
         // An explicit connect list replaces the complete membership set.
         if req.path == "join-all" || (req.path == "connect" && req.body.get("tings").is_some()) {
             return Ok(());
@@ -92,7 +99,8 @@ impl SessionDefaults {
         if kind == "agent" && !no_welcome {
             // Only the current local slug counts, never a reserved former name.
             let sql = "SELECT t.id FROM ting_slugs s JOIN tings t ON t.id=s.ting_id
-                       WHERE s.slug='main' AND t.slug=s.slug AND t.state='live'";
+                       WHERE s.slug='main' AND t.slug=s.slug AND t.state='live'
+                       AND NOT EXISTS(SELECT 1 FROM linked_tings WHERE ting_id=t.id)";
             let main: Option<String> = db
                 .prepare_cached(sql)?
                 .query_row([], |r| r.get(0))
@@ -114,7 +122,20 @@ impl SessionDefaults {
                 target.clone()
             };
             policy.ting(&id)?;
-            add(db, actor, &id)?;
+            if db
+                .prepare_cached("SELECT 1 FROM linked_tings WHERE ting_id=?")?
+                .exists([&id])?
+            {
+                let changes = pending
+                    .as_deref_mut()
+                    .ok_or_else(|| invalid("Join this linked ting explicitly"))?;
+                if req.session.is_empty() && req.identity.is_empty() {
+                    return Err(invalid("Create the IAM first, then join this linked ting"));
+                }
+                changes.push(federation::Change::stage(db, req, &id, true)?);
+            } else {
+                add(db, actor, &id)?;
+            }
         }
         Ok(())
     }
@@ -163,6 +184,14 @@ fn binding(req: &Call, row: &rusqlite::Row<'_>) -> Result<(String, Option<String
 }
 
 pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Option<String>)> {
+    resolve_for_change(db, req, create, None)
+}
+fn resolve_for_change(
+    db: &Connection,
+    req: &Call,
+    create: bool,
+    pending: Option<&mut Vec<federation::Change>>,
+) -> Result<(String, Option<String>)> {
     let policy = &req.auth.policy;
     require(policy.identity.is_some())?;
     let manual = req.identity.is_empty() && req.session.is_empty();
@@ -239,7 +268,7 @@ pub fn resolve(db: &Connection, req: &Call, create: bool) -> Result<(String, Opt
             .into(),
         ));
     }
-    enroll(db, req, manual, legacy)
+    enroll(db, req, manual, legacy, pending)
 }
 
 #[cold]
@@ -248,6 +277,7 @@ fn enroll(
     req: &Call,
     manual: bool,
     legacy: bool,
+    pending: Option<&mut Vec<federation::Change>>,
 ) -> Result<(String, Option<String>)> {
     let policy = &req.auth.policy;
     let (name, desc) = if req.path == "tings" {
@@ -282,7 +312,7 @@ fn enroll(
         let insert = "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,kind,keys)
                       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
         if db.execute(insert, params![handle, a, h, ext, name, desc, kind, keys])? == 1 {
-            defaults.join(db, req, &a, kind)?;
+            defaults.join(db, req, &a, kind, pending)?;
             return Ok((a, manual.then_some(handle)));
         }
     }
@@ -483,7 +513,13 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     }
     let (name, desc) = profile(req)?;
     validate_profile(name, desc)?;
-    let (a, handle) = resolve(&db, req, create || op == ("POST", &["iam"][..]))?;
+    let mut pending = vec![];
+    let (a, handle) = resolve_for_change(
+        &db,
+        req,
+        create || op == ("POST", &["iam"][..]),
+        Some(&mut pending),
+    )?;
     let grant = &req.auth.policy;
     locked(name, grant.name.as_deref())?;
     locked(desc, grant.description.as_deref())?;
@@ -491,9 +527,15 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     let kind = kind(req)?;
     let replacement = req.body.get("tings");
     match op {
-        (_, ["tings", s, "join"]) => {
+        (method, ["tings", s, "join"]) => {
             require(grant.manage.subscriptions)?;
-            policy.ting(s)?;
+            // Only a linked leave already in progress may outlive its saved join.
+            let finish = method == "DELETE"
+                && app.links.is_linked(s)
+                && federation::finishes_leave(&db, req, &a, s)?;
+            if !finish {
+                policy.ting(s)?;
+            }
         }
         ("POST", ["connect"]) if replacement.is_some() => require(grant.manage.subscriptions)?,
         _ => {}
@@ -525,7 +567,11 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             }
             for id in strings(&db, "SELECT id FROM tings WHERE state='live'", [])? {
                 if policy.tings.allows(&id) {
-                    add(&db, &a, &id)?
+                    if app.links.is_linked(&id) {
+                        pending.push(federation::Change::stage(&db, req, &id, true)?);
+                    } else {
+                        add(&db, &a, &id)?;
+                    }
                 }
             }
             if connected(&db, &a)? {
@@ -548,6 +594,21 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             let sql = "UPDATE agents SET display_name=coalesce(?,display_name),
                        description=coalesce(?,description),kind=coalesce(?,kind) WHERE agent_id=?";
             db.execute(sql, params![name, desc, kind, a])?;
+        }
+        (method @ ("PUT" | "DELETE"), ["tings", ting_id, "join"])
+            if app.links.is_linked(ting_id) =>
+        {
+            // Leaving a ting that was never joined is a local no-op. Do not
+            // publish this IAM's profile just to tell a peer it isn't there.
+            // A staged or interrupted join still needs a higher leave fence.
+            let joining = method == "PUT";
+            if joining
+                || db.prepare_cached(
+                    "SELECT 1 FROM link_members WHERE ting_id=? AND agent_id=? AND (desired OR NOT confirmed)",
+                )?.exists(params![ting_id, a])?
+            {
+                pending.push(federation::Change::stage(&db, req, ting_id, joining)?);
+            }
         }
         ("PUT", ["tings", ting_id, "join"]) => {
             add(&db, &a, ting_id)?;
@@ -604,8 +665,33 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                 if policy.tings == policy::Selector::All {
                     db.execute("DELETE FROM join_all WHERE agent_id=?", [&a])?;
                 }
-                for saved in joined(&db, &a)? {
-                    if policy.tings.allows(&saved) {
+                // Saved joins are not the whole set at a linked origin: an
+                // unconfirmed join or a leave awaiting its origin has no
+                // saved join. Include those intents so a repeat converges.
+                let mut saved_all: std::collections::BTreeSet<String> =
+                    joined(&db, &a)?.into_iter().collect();
+                if app.links.any() {
+                    saved_all.extend(
+                        federation::unfinished(&db, &a)?
+                            .into_iter()
+                            .filter(|id| app.links.is_linked(id)),
+                    );
+                }
+                for saved in saved_all {
+                    let linked = app.links.is_linked(&saved);
+                    // A restricted token may only finish its own pending leave
+                    // of a ting it can no longer see; never anything else.
+                    let visible = policy.tings.allows(&saved)
+                        || (linked
+                            && !targets.contains(&saved)
+                            && federation::finishes_leave(&db, req, &a, &saved)?);
+                    if visible {
+                        if linked {
+                            if !targets.contains(&saved) {
+                                pending.push(federation::Change::stage(&db, req, &saved, false)?);
+                            }
+                            continue;
+                        }
                         db.execute(
                             "DELETE FROM joined_tings WHERE agent_id=? AND ting_id=?",
                             params![a, saved],
@@ -614,7 +700,11 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
                 }
                 for ting_id in targets {
                     policy.ting(&ting_id)?;
-                    add(&db, &a, &ting_id)?
+                    if app.links.is_linked(&ting_id) {
+                        pending.push(federation::Change::stage(&db, req, &ting_id, true)?);
+                    } else {
+                        add(&db, &a, &ting_id)?;
+                    }
                 }
             }
             let g = secret();
@@ -639,7 +729,50 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
         }
         _ => return Err(missing()),
     }
-    let mut out = snapshot(&db, &a, req.access(&db, Some(&a))?.as_ref())?;
+    let sync_profile = app.links.any()
+        && matches!(
+            op,
+            ("POST", ["iam"]) | ("PATCH", ["me"]) | ("PUT", ["commands"])
+        )
+        && federation::profiles::touch(&db, &a)?;
+    // Keep the single transaction for ordinary local sessions. Only a
+    // request changing linked membership needs to commit intent, release
+    // the registry for I/O, then take a fresh snapshot after confirmation.
+    let mut out = if pending.is_empty() {
+        let value = snapshot(&db, &a, req.access(&db, Some(&a))?.as_ref())?;
+        db.commit()?;
+        drop(guard);
+        value
+    } else {
+        db.commit()?;
+        drop(guard);
+        app.live.registry();
+        app.waits.wake(&a);
+        for change in pending {
+            if let Err(e) = change.apply(app, req) {
+                // Never strand a client that failed to receive its new lease.
+                if let Some(g) = &generation {
+                    app.db()?.execute(
+                        "DELETE FROM leases WHERE agent_id=? AND generation=?",
+                        params![a, g],
+                    )?;
+                }
+                return Err(e);
+            }
+        }
+        let reg = app.db()?;
+        auth::user(&reg, req)?;
+        let policy = req.access(&reg, Some(&a))?;
+        if connected(&reg, &a)? {
+            touch(&reg, &a, None, &policy)?;
+        }
+        snapshot(&reg, &a, &policy)?
+    };
+    if sync_profile {
+        // Peer unavailability does not roll back a local edit. Durable
+        // pending revisions are retried by the recovery sweep.
+        let _ = federation::profiles::flush(app, &a);
+    }
     if let Some(handle) = handle {
         out["identity"] = json!(handle);
         out["session"] = json!(handle)
@@ -647,8 +780,6 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
     if let Some(g) = generation {
         out["lease"] = json!(g)
     }
-    db.commit()?;
-    drop(guard);
     if op == ("POST", &["connect"][..]) && req.param("view") == Some("orientation") {
         router::brief::status(app, req, &a, &mut out)?;
     }

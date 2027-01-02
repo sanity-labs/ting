@@ -37,3 +37,23 @@ Populate the linked guide. On first enrollment an agent joins the live local `ma
 - `ting update checks --slug release-checks` keeps the old slug reserved. It resolves with a warning. Use IDs from `--json` for durable references.
 - `ting join --all` adds visible live tings. With unrestricted ting access it includes future ones. `ting leave checks` opts out until an explicit join or another join-all. An explicit list on a new connector replaces the join set and can disable automatic joins.
 - Leaving pauses delivery and keeps subscriptions. `ting archive checks` closes the ting for everyone. Delivered copies survive. Inspect with `ting list --archived`.
+
+## Link a ting from another installation
+
+To share one ting, invite an installation you trust to identify its own actors
+and enforce their permissions. At the origin run `ting invite engineering`.
+Give the other operator the printed single-use secret and your URL privately.
+
+On the other installation, read the secret from stdin so it stays out of
+shell history and process lists:
+
+```sh
+ting link https://ting.example.org --invite - --as acme
+ting join acme
+```
+
+Omit `--as` to keep the offered slug. Pick another if it collides. Link management
+needs an unrestricted user token, not an IAM. At the origin, use `ting links --in
+engineering` and `ting revoke-link LINK_ID` to inspect and withdraw access. At the
+other installation, `ting unlink acme` removes the local link. Neither operation
+archives the origin or deletes past deliveries.

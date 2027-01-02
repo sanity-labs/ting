@@ -245,12 +245,42 @@ pub(crate) fn filter_recipients(users: &policy::Selector, a: &str, rows: &mut [V
 
 fn source(reg: &Connection, req: &Call, a: &str, ting_id: &str, v: &Value) -> Result<()> {
     let access = req.access(reg, Some(a))?;
+    source_policy(&access, a, ting_id, v)
+}
+
+fn source_policy(access: &policy::Policy, a: &str, ting_id: &str, v: &Value) -> Result<()> {
     access.ting(ting_id)?;
     if v["resources"].is_array() {
         policy::require(access.actions.allows("resource.read"))?;
     }
     let sender = v["sender"].as_str().ok_or_else(unavailable)?;
     policy::require(sender == a || access.users.allows(sender))
+}
+
+/// Read only from the origin. Reading an IAM's saved copy is a distinct
+/// home operation; visitors must never open an actor spool here.
+pub(crate) fn source_event(
+    db: &Connection,
+    app: &App,
+    ting: &str,
+    a: &str,
+    mid: &str,
+    p: &policy::Policy,
+    ledger: bool,
+) -> Result {
+    let mut event = envelope(db, ting, mid)?;
+    if event.value["type"] == "message" {
+        if !ledger {
+            participant(db, mid, a)?;
+        }
+    } else if event.value["sender"] != a {
+        return Err(missing());
+    }
+    source_policy(p, a, ting, &event.value)?;
+    attribute(&*app.db()?, &mut event.value)?;
+    event.value["body"] = body(db, event.body_id)?;
+    filter_recipients(&p.users, a, std::slice::from_mut(&mut event.value));
+    Ok(event.value)
 }
 
 pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result {
@@ -273,23 +303,19 @@ pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result 
                 copy
             }
             None => {
-                let mut event = envelope(db, ting_id, mid)?;
-                if event.value["type"] == "message" {
-                    ledger_access = req.auth.policy.actions.allows("resource.read")
-                        && sessions::joined(&*app.db()?, a)?
-                            .iter()
-                            .any(|s| s == ting_id);
-                    if !ledger_access {
-                        participant(db, mid, a)?;
-                    }
-                } else if event.value["sender"] != a {
-                    return Err(missing());
-                }
                 let reg = app.db()?;
                 auth::user(&reg, req)?;
-                source(&reg, req, a, ting_id, &event.value)?;
-                attribute(&reg, &mut event.value)?;
-                event
+                let p = req.access(&reg, Some(a))?;
+                let ledger = p.actions.allows("resource.read")
+                    && reg
+                        .prepare_cached(
+                            "SELECT 1 FROM joined_tings WHERE ting_id=? AND agent_id=?",
+                        )?
+                        .exists(params![ting_id, a])?;
+                drop(reg);
+                let event = source_event(db, app, ting_id, a, mid, &p, ledger)?;
+                ledger_access = ledger && event["type"] == "message";
+                return Ok(event);
             }
         };
         event.value["body"] = body(db, event.body_id)?;
@@ -356,6 +382,68 @@ pub fn with_names(app: &App, v: &mut Value) -> Result<()> {
     });
     if !ids.is_empty() {
         v["actor_names"] = json!(names(&*app.db()?, ids.iter().map(String::as_str))?);
+    }
+    Ok(())
+}
+
+/// An origin can describe actors in its ting, but cannot nominate arbitrary
+/// IDs for a metadata lookup in the IAM home's directory. Keep the local
+/// enrichment path unchanged. For foreign rows decorate only their actual
+/// source with its home alias; attribution is already part of the envelope.
+pub(crate) fn client_names(app: &App, req: &Call, v: &mut Value) -> Result<()> {
+    if !app.links.any() {
+        return with_names(app, v);
+    }
+    let pinned = req
+        .path
+        .strip_prefix("tings/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|t| app.links.is_linked(t));
+    let foreign = |row: &Value| row["ting"].as_str().is_some_and(|t| app.links.is_linked(t));
+    let rows = v
+        .get("items")
+        .or_else(|| v.get("events"))
+        .and_then(Value::as_array);
+    if pinned.is_none() && !foreign(v) && rows.is_none_or(|a| !a.iter().any(foreign)) {
+        return with_names(app, v);
+    }
+    let mut sources = BTreeSet::new();
+    let mut local = vec![];
+    if let Some(t) = pinned {
+        sources.insert(t.to_owned());
+    } else if foreign(v) {
+        sources.insert(v["ting"].as_str().unwrap().to_owned());
+    } else if let Some(rows) = rows {
+        for row in rows {
+            if foreign(row) {
+                sources.insert(row["ting"].as_str().unwrap().to_owned());
+            } else {
+                local.push(row);
+            }
+        }
+    }
+    let mut names = json!({"items":local});
+    if !local.is_empty() {
+        with_names(app, &mut names)?;
+    }
+    let Some(value) = v.as_object_mut() else {
+        return Err(invalid("Invalid origin response"));
+    };
+    let mut slugs = slugs::current(&*app.db()?, sources.iter().map(String::as_str))?;
+    if let Some(m) = names["ting_slugs"].as_object() {
+        for (id, s) in m {
+            if let Some(s) = s.as_str() {
+                slugs.insert(id.clone(), s.into());
+            }
+        }
+    }
+    value.remove("actor_names");
+    value.remove("ting_slugs");
+    if !slugs.is_empty() {
+        value.insert("ting_slugs".into(), json!(slugs));
+    }
+    if let Some(n) = names.get("actor_names") {
+        value.insert("actor_names".into(), n.clone());
     }
     Ok(())
 }

@@ -98,10 +98,12 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         INSERT INTO joined_tings VALUES ('iam-abcde','t-12345','join');
         INSERT INTO leases VALUES ('iam-abcde','token','generation','instance',9223372036854775807,'stdout',0,NULL,NULL);").unwrap();
     let app = App {
+        links: Default::default(),
         structures: Default::default(),
         models: Default::default(),
         retention: 86400000,
         nonces: Default::default(),
+        feed_commits: router::Commits::install(&reg).unwrap(),
         registry: Arc::new(Mutex::new(reg)),
         workers: workers::Pool::new(root.path().into(), Duration::from_secs(60)),
         routers: workers::Pool::actors(root.path().into(), Duration::from_secs(60)),
@@ -125,7 +127,18 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
             [],
         )
         .unwrap();
-    let req = api::Call::test(&app);
+    // The spool revalidates the credential and lease at each page commit.
+    app.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO tokens(id,verifier,label,generation,created_ms)
+         SELECT 'token',?,'reader',generation,0 FROM scope",
+            [hash("reader").as_slice()],
+        )
+        .unwrap();
+    let mut req = api::Call::test(&app);
+    req.token = "token.reader".into();
+    req.lease = "generation".into();
     app.workers.initialize(ting, None).unwrap();
     app.workers
         .run(ting, |log| {
@@ -152,6 +165,23 @@ fn indexed_catch_up_across_pages_and_subscription_changes() {
         .unwrap();
     app.routers
         .run(who, |actor| {
+            let mut revoked = req.clone();
+            revoked.token = "token.bad-secret".into();
+            let refused = router::spool::route(
+                &app,
+                actor,
+                who,
+                ting,
+                &revoked,
+                router::spool::Trigger::Connector,
+            )
+            .unwrap_err();
+            assert_eq!(refused.0, 401);
+            assert!(
+                !actor
+                    .prepare("SELECT 1 FROM feed UNION ALL SELECT 1 FROM checkpoints")?
+                    .exists([])?
+            );
             for _ in 0..2 {
                 router::spool::route(
                     &app,

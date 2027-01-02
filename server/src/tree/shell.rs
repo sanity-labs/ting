@@ -252,33 +252,33 @@ pub(super) fn execute(
     Ok(out)
 }
 
-pub(super) fn run(mut tree: Tree, req: &Call) -> Result {
-    tree.personal_feed = true;
+#[cfg(test)]
+pub(super) fn run(tree: Tree, req: &Call) -> Result {
+    execute_operation(tree, &Work::local(req))
+}
+
+pub(super) fn execute_operation(mut tree: Tree, req: &Work<'_>) -> Result {
+    tree.personal_feed = !tree.visiting();
     let script = req.body["script"]
         .as_str()
         .ok_or_else(|| invalid("Expected script"))?;
     let fs = Fs(Arc::new(Mutex::new(tree)));
-    let mut out = execute(
-        &fs,
-        script,
-        Caller::Manual(req.exec_wait.clone()),
-        |t, _| {
-            access(&*t.app.db()?, req, &t.ting, &t.actor)?;
-            Ok(())
-        },
-    )?;
+    let mut out = execute(&fs, script, Caller::Manual(req.wait.clone()), |t, _| {
+        t.recheck(&*t.app.db()?)?;
+        Ok(())
+    })?;
     let mut tree = fs.0.lock().map_err(|_| unavailable())?;
     if out["exit_code"] != 0 {
         // Failed scripts still return their output and bypass finish().
-        access(&*tree.app.db()?, req, &tree.ting, &tree.actor)?;
+        tree.recheck(&*tree.app.db()?)?;
         if !tree.actions.is_empty() || tree.staged.keys().any(|p| !virtual_path(p)) {
             out["committed"] = json!(false);
         }
         return Ok(out);
     }
-    match tree.finish(req, out.clone()) {
+    match tree.commit(commit::Origin::Request(req), out.clone()) {
         Err(mut e) if e.1 == "structure" => {
-            access(&*tree.app.db()?, req, &tree.ting, &tree.actor)?;
+            tree.recheck(&*tree.app.db()?)?;
             let mut report: Value = serde_json::from_str(&e.2).unwrap_or_default();
             report["stdout"] = out["stdout"].clone();
             report["stderr"] = out["stderr"].clone();

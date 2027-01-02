@@ -408,7 +408,7 @@ impl Tree {
             }
             if let Some(a) = assign {
                 let next = if let Some((expected, next)) = a.split_once(':') {
-                    let resolved = actors::resolve(&*self.app.db()?, expected)?;
+                    let resolved = self.actor_name(&*self.app.db()?, expected)?;
                     let expected = match resolved.as_str() {
                         "none" => None,
                         "me" => Some(self.actor.as_str()),
@@ -464,7 +464,7 @@ impl Tree {
             validate_state(s)?;
         }
         let assigned_to = assigned_to
-            .map(|v| actors::resolve(&*self.app.db()?, &v))
+            .map(|v| self.actor_name(&*self.app.db()?, &v))
             .transpose()?;
         let who = match assigned_to.as_deref() {
             Some("me") => Some(self.actor.as_str()),
