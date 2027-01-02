@@ -33,7 +33,10 @@ A complete backup must include the entire `--data-dir` tree, not just
 - `registry.sqlite` (and any `registry.sqlite-wal` / `registry.sqlite-shm` side
   files) — current schema **16** (upgrades schemas 10–15 on startup). The registry stores actor dismissals, actor slugs, command declarations and join-all preferences. Protect the private automation keys in this file.
 - `tings/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema
-  **17** (upgrades schemas 11–16 on startup/open). Schema 17 adds command and result metadata to messages. The schema 16 upgrade recovers creation
+  **18** (upgrades schemas 11–17 on startup/open). Schema 18 adds file processors
+  and records flag history, including assertions still present at upgrade.
+  Flags discarded before the upgrade cannot be recovered.
+  Schema 17 adds command and result metadata to messages. The schema 16 upgrade recovers creation
   times from the first commit for each live or deleted resource. For the root
   folder it uses the earliest recorded change or the stored update time if
   there is no change history.

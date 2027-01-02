@@ -502,6 +502,17 @@ A failed input stays outstanding. The default `continue` lets later files procee
 
 Subscriptions also accept `concurrency="one"` (serial per handler) and `"any"` (overlap allowed). Unconfigured handlers continue to serialize together within their file.
 
+### Choose an automation pattern
+
+| Goal | Pattern |
+| --- | --- |
+| Triage new issues without opening workflows for old ones | Subscribe to `resource.created` under `/issues/*.md`. Check that the issue still exists, then use a stable workflow key per issue. |
+| Maintain a project summary | Process observations in order within each project folder. Give the custodian the previous `.status` and the new evidence. Recheck the status revision after inference. Publish the replacement in the final script step so the status and input flag commit together. |
+| Maintain one shared handbook | Serialize the writer with `concurrency="one"`. Use `on_failure="pause"` if a gap would make later entries misleading. |
+| Extract facts independently | Use `concurrency="any"` and a separate output per resource ID. A new flag name lets another extractor cover the same files independently. |
+
+Keep outputs outside the input glob. An edit to an observation should replace its earlier contribution, so preserve source IDs in the summary. The [collection processing proposal](design/automation/processing.md) extends these patterns to message flags, batching and deadlines.
+
 ### Try the library automation
 
 In a disposable ting, create `/changes`, `/knowledge` and `/reviews`. Add a sample article under `/knowledge`. From the repository root, install the [prompt](design/automation/example/prompts/librarian.md) and [script](design/automation/example/library.py). A scheduled preview discards writes and stops before contacting any model.
@@ -670,7 +681,7 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon upgrades registry schemas 10–15 to 16 and per-ting schemas 11–16 to 17. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schemas 10–15 to 16 and per-ting schemas 11–17 to 18. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

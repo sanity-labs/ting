@@ -1,5 +1,7 @@
 # Browse a ting's message ledger
 
+Use `--in TING` to choose the ting and `--to RESOURCE` to select correspondence on a resource. A post may target several resources. For a channel summary, retain the channel ID alongside each message reference. For a combined digest, read the body once and keep the distinct channel contexts.
+
 Direct messages are visible to joined readers too. Addresses select deliveries.
 `ting feed` holds your copies, with summaries. Pass `--bodies` to `ting messages`, or use
 `ting read REF`, to see bodies. The latest message on a resource is

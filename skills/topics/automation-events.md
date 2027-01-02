@@ -35,6 +35,8 @@ def index(item):
     print(item.kind, item.path, len(text))
 ```
 
+For rolling memory, keep one `.status` per folder outside the glob. Read it alongside the pinned input. Retain source IDs so a changed observation can replace an old conclusion. After a custodian returns, check its status and reread the summary’s ID and revision. Raise on a conflict. Write the replacement in the final script step so summary and flag commit together. Use `one` if every folder updates a shared document. Use `any` for independent outputs keyed by resource ID.
+
 - The glob selects files. `one` (default) serializes the handler, `folder` each immediate parent path, `any` independent files. Async waits keep the slot. New files are selected by path (`lexical`, default) or oldest first (`createdDate`, path breaks ties). Parallel completion can differ.
 - `item.kind` is `new` (flag absent) or `changed` (superseded). Also available are `new` (boolean), `folder`, `flag` and `previous_revision`. Current flags skip work. Use a new flag for a fresh pass. Moves preserve flags.
 - Returning normally sets the flag on the input revision. Raise an error for incomplete work. An edit during a run leaves newer content outstanding. Keep outputs outside the glob. Earlier commits survive failure.
