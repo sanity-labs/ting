@@ -955,6 +955,44 @@ def once(event):
             self.assertFalse(preview.get("error"), preview)
         self.assertEqual([r["group"] for r in rows if r["handler"] == "once"], [msg["id"]])
 
+    def test_rolling_memory_skill(self):
+        from e2e import local
+
+        guide = local("ting", "skill", "rolling-memory")
+        prompt = guide.split("```text\n")[1].split("```")[0]
+        script = guide.split("```python\n")[1].split("```")[0]
+        requests, ready, resume = self.model_fixture(scripts=["echo evidence"])
+        channel = "/projects/ting/changes.ch"
+        self.shell(f"mkdir -p /memory /projects/ting; echo changes >{channel}")
+        self.call("cp", "-p", "-", f":{DIR}/prompts/synthesis.md", data=prompt, actor="a")
+        self.install(script, name="memory", allow=["resource.write"])
+        self.call("join", self.ting_id, actor="b")
+        self.call("feed", "subscribe", f"{DIR}/memory.py", "--events",
+                  "automation.failed,automation.recovered", actor="b")
+        key = self.call("meta", channel, actor="a")["id"]
+        path = f"/memory/{key}.md"
+        posts = [self.call("send", "--to", channel, "--tldr", text, actor="a")
+                 for text in ("first", "second")]
+        self.automation("flush", name="memory", group=key)
+        self.assertTrue(ready.wait(timeout=8))
+        self.shell(f"echo correction >{path}")
+        resume.set()
+        failed = self.wait_runs(1)[0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("Summary changed", self.automation("show", name=failed["id"])["details"]["stderr"])
+        self.assertEqual(self.shell(f"cat {path}")["stdout"], "correction\n")
+        for post in posts:
+            self.assertFalse(self.call("read", post["reference"], actor="a")["resources"][0].get("flags"))
+        self.automation("reconcile", name="memory", group=key, apply=True)
+        self.assertEqual(self.wait_runs(2)[0]["status"], "succeeded")
+        self.assertEqual(self.shell(f"cat {path}")["stdout"], "Completed article")
+        for post in posts:
+            self.assertIn(post["reference"], str(requests[-1]))
+            target = self.call("read", post["reference"], actor="a")["resources"][0]
+            self.assertEqual([f["name"] for f in target["flags"]], ["processed:memory"])
+        events = self.call("feed", "poll", "--wait", "0", actor="b")["events"]
+        self.assertEqual([e["type"] for e in events], ["automation.failed", "automation.recovered"])
+
     def test_collection_read_only_synthesis(self):
         scripts = ["echo early >/status", "ting send --to /input.ch --tldr early",
                    "cat /status >/tmp/check; cat /tmp/check"]

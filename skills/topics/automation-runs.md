@@ -17,6 +17,18 @@ Inspect `operations.items` for requests, tool receipts, compactions and reports.
 
 A loop can stop the ting. Use `ting automation stop` to intervene. Disable the culprit, then `ting automation start` for new events. Preview skipped work with `ting automation replay --from 10 --to 20` or evaluate current resources with `ting automation reconcile review`. Add `--apply` to submit. Interrupted missions cannot replay from the beginning.
 
+## Monitor an automation through its file
+
+Subscribe from the supervising actor. Pick one script or replace its path with `'/.config/scripts/automations/**'` for all scripts.
+
+```sh
+ting feed subscribe /.config/scripts/automations/memory.py --events automation.failed,automation.recovered
+ting feed subscribe /.config/scripts/automations --events automation.stopped,automation.started
+ting connect
+```
+
+Ting reports health changes on the script file. Consecutive failures give one alert. A successful run signals recovery when no failed processor work remains. Check `ting automation runs memory` and `ting automation show RUN_ID` for individual failures and committed effects. Engine stop and start events target the directory. See `ting skill feed` for delivery.
+
 ## Inspect and drain processing groups
 
 ```sh
