@@ -108,7 +108,7 @@ pub struct Visibility {
 #[derive(Args)]
 pub struct GuideQuestion {
     /// Rank all embedded guides with the ting's Decision model (sends the question and guides)
-    #[arg(short='q', long, conflicts_with="find", value_parser=ting_skills::find::query)]
+    #[arg(short='q', long, conflicts_with_all=["find", "list"], value_parser=ting_skills::find::query)]
     pub question: Option<String>,
     /// Select a ting for model ranking
     #[arg(long = "in", requires = "question")]

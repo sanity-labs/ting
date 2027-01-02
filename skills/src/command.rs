@@ -26,9 +26,8 @@ pub enum Shared<
         subcommand_help_heading = "Topics"
     )]
     Skill {
-        /// Search all guides offline and read the best match
-        #[arg(long, value_name="WORDS", value_parser=crate::find::query)]
-        find: Option<String>,
+        #[command(flatten)]
+        lookup: crate::find::Lookup,
         #[command(flatten)]
         rank: GuideOptions,
         #[command(subcommand)]

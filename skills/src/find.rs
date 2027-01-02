@@ -4,6 +4,16 @@ use super::{TOPICS, Topic};
 use serde_json::json;
 use std::fmt::Write;
 
+#[derive(clap::Args)]
+pub struct Lookup {
+    /// List every guide, including topics outside the short index
+    #[arg(long, conflicts_with = "find")]
+    pub list: bool,
+    /// Search all guides offline and read the best match
+    #[arg(long, value_name="WORDS", value_parser=query)]
+    pub find: Option<String>,
+}
+
 pub fn query(text: &str) -> Result<String, String> {
     if text.trim().is_empty() || text.len() > 2048 {
         return Err("Supply a nonblank guide query up to 2048 bytes".into());

@@ -334,8 +334,12 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             root.find_subcommand_mut("commands").unwrap().print_help()?;
             return Ok(());
         }
-        Cmd::Shared(Shared::Skill { topic, find, rank }) if rank.question.is_none() => {
-            return Ok(Audience::Client.show(*topic, find.as_deref(), cli.json)?);
+        Cmd::Shared(Shared::Skill {
+            topic,
+            lookup,
+            rank,
+        }) if rank.question.is_none() => {
+            return Ok(Audience::Client.show(*topic, lookup, cli.json)?);
         }
         Cmd::Mcp { queries } => return channel::serve(&cli, *queries),
         Cmd::SelfUpdate { check } => return self_update::run(*check),

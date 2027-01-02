@@ -11,7 +11,7 @@ Use Clap for syntax and concise flag descriptions. Use a skill for a task that s
 
 Both binaries compile the files in with `include_str!`. Rebuild after edits. A standalone binary carries its own release's guides. The HTTP API serves the running daemon's version.
 
-Test discovery with a short phrase via `ting skill --find "message flags"`. Keyword search considers all titles, subheadings, slugs and text. When model access is configured, `ting skill -q QUESTION --in TING` ranks the daemon catalog using one binary Decision score per article. Inside Bashkit use `decide --skills -q QUESTION`. Both return one full guide and a shortlist. JSON returns ranked `items` with Markdown on the first hit. Keyword `score` is relative. Model `relevance` estimates usefulness on a 0–1 scale.
+Use `skill --list` for all titles on any surface. With `--json` this matches `GET /v1/skills`. Test discovery with a short phrase via `ting skill --find "message flags"`. Keyword search considers all titles, subheadings, slugs and text. When model access is configured, `ting skill -q QUESTION --in TING` ranks the daemon catalog using one binary Decision score per article. Inside Bashkit use `decide --skills -q QUESTION`. Both return one full guide and a shortlist. JSON returns ranked `items` with Markdown on the first hit. Keyword `score` is relative. Model `relevance` estimates usefulness on a 0–1 scale.
 
 ## Discovery contract
 

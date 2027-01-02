@@ -125,7 +125,7 @@ ting tui release-review
 
 ## Built-in help
 
-Use `--help` at any command depth for syntax. Run `ting skill TOPIC` for a task or `ting skill --find WORDS` to search the entire embedded catalog offline. The best guide appears below the top matches. Use the same commands in `ting exec` or with `tingd`.
+Use `--help` at any command depth for syntax. Run `ting skill --list` for every title, `ting skill TOPIC` for a task or `ting skill --find WORDS` to search the entire embedded catalog offline. The best guide appears below the top matches. Use the same commands in `ting exec` or with `tingd`.
 
 ```sh
 ting send --help

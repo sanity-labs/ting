@@ -389,6 +389,9 @@ END""")
     def test_embedded_guide_lookup(self):
         from e2e import local, ROOT
         topics = {f.stem: f.read_text() for f in (ROOT / "skills/topics").glob("*.md")}
+        catalog = self.http("GET", "skills")
+        for binary in ("ting", "tingd"):
+            self.assertEqual(json.loads(local(binary, "skill", "--list", "--json")), catalog)
         for query, expected in [
             ("new ting", "tings"), ("workflow automation", "triage"),
             ("batch messages", "automation-events"), ("message flags", "messages"),
@@ -402,6 +405,8 @@ END""")
                 self.assertFalse(any("markdown" in it for it in result["items"][1:]))
         self.assertEqual(json.loads(local("ting", "skill", "--find", "absentword", "--json"))["items"], [])
         requests, _, _ = self.model_fixture()
+        self.assertEqual(json.loads(self.shell("ting skill --list --json")["stdout"]), catalog)
+        self.assertIn("Build workflow automation", self.shell("ting skill --list")["stdout"])
         self.assertIn(topics["triage"], self.shell("ting skill --find 'workflow automation'")["stdout"])
         self.assertEqual(requests, [])
         question = """What's "$(cat /secret)" for? ' ; echo $HOME"""

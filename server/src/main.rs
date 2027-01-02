@@ -76,9 +76,8 @@ enum Local {
         subcommand_help_heading = "Topics"
     )]
     Skill {
-        /// Search all guides offline and read the best match
-        #[arg(long, value_name="WORDS", value_parser=ting_skills::find::query)]
-        find: Option<String>,
+        #[command(flatten)]
+        lookup: ting_skills::find::Lookup,
         /// Print JSON including the topic URI
         #[arg(long, global = true)]
         json: bool,
@@ -238,9 +237,11 @@ fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Ve
 fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     match args.command {
-        Some(Local::Skill { topic, json, find }) => {
-            Ok(Audience::Server.show(topic, find.as_deref(), json)?)
-        }
+        Some(Local::Skill {
+            topic,
+            json,
+            lookup,
+        }) => Ok(Audience::Server.show(topic, &lookup, json)?),
         Some(Local::Mcp) => Ok(ting_skills::serve(Audience::Server)?),
         None => serve(args),
     }

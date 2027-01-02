@@ -183,30 +183,31 @@ impl Audience {
         index
     }
 
-    pub fn show(self, topic: Option<Topic>, find: Option<&str>, json: bool) -> io::Result<()> {
+    pub fn show(self, topic: Option<Topic>, lookup: &find::Lookup, json: bool) -> io::Result<()> {
         io::stdout()
             .lock()
-            .write_all(self.render(topic, find, json).as_bytes())
+            .write_all(self.render(topic, lookup, json).as_bytes())
     }
 
-    pub fn render(self, topic: Option<Topic>, find: Option<&str>, json: bool) -> String {
-        if let Some(query) = find {
+    pub fn render(self, topic: Option<Topic>, lookup: &find::Lookup, json: bool) -> String {
+        if let Some(query) = &lookup.find {
             return find::offline(query, json);
         }
-        if json {
+        if json && lookup.list {
+            format!("{}\n", index())
+        } else if json {
             format!("{}\n", topic.map_or_else(|| self.index(), Topic::document))
         } else if let Some(topic) = topic {
             topic.markdown().to_owned()
         } else {
             use std::fmt::Write;
-            let mut out = format!("{}\n", self.intro());
-            let width = self
-                .topics()
-                .iter()
-                .map(|t| t.name().len())
-                .max()
-                .unwrap_or(0);
-            for topic in self.topics() {
+            let (topics, mut out) = if lookup.list {
+                (TOPICS, String::new())
+            } else {
+                (self.topics(), format!("{}\n", self.intro()))
+            };
+            let width = topics.iter().map(|t| t.name().len()).max().unwrap_or(0);
+            for topic in topics {
                 writeln!(out, "  {:width$}  {}", topic.name(), topic.title()).unwrap();
             }
             out
