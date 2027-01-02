@@ -59,16 +59,23 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         event,
         at,
         handler,
+        group,
         apply,
     } = &op
     {
         // Handler output can include identities, messages and file content.
         policy::require(grant.users == policy::Selector::All)?;
         let v = match (event, at, apply) {
-            (Some(event), None, _) => {
-                worker::test(app, ting, name, event, handler.as_deref(), *apply)?
-            }
-            (None, Some(at), false) => {
+            (Some(event), None, _) => worker::test(
+                app,
+                ting,
+                name,
+                event,
+                handler.as_deref(),
+                group.as_deref(),
+                *apply,
+            )?,
+            (None, Some(at), false) if group.is_none() => {
                 worker::test_at(app, req, ting, actor, name, at, handler.as_deref())?
             }
             _ => {
@@ -80,10 +87,10 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
         access(&*app.db()?, req, ting, actor)?;
         return Ok(v);
     }
-    let plan = if let Reconcile { name, .. } = &op {
+    let plan = if let Reconcile { name, group, .. } = &op {
         let db = app.workers.reader(ting)?;
         db.execute_batch("BEGIN")?;
-        let plan = worker::plan(&db, name.as_deref())?;
+        let plan = worker::plan(&db, name.as_deref(), group.as_deref())?;
         db.execute_batch("ROLLBACK")?;
         app.workers.recycle(ting.into(), db);
         Some(plan)
@@ -130,6 +137,7 @@ pub(crate) fn request(app: &App, req: &Call, ting: &str, actor: &str) -> Result 
             }
             Disable { name, because } => switch(&tx, actor, &name, None, because, None)?,
             Replay { from, to, apply } => worker::replay(&tx, from, to, apply)?,
+            Flush {name,group} => processors::flush(&tx,&name,&group)?,
             Reconcile { apply, .. } => worker::reconcile(&tx, actor, plan.unwrap(), apply)?,
             _ => unreachable!(),
         };
@@ -215,6 +223,16 @@ pub(super) fn switch(
         return Err(conflict("Definition revision changed"));
     }
     if on {
+        if let Some(reason) = db
+            .query_row(
+                "SELECT reason FROM invalid_definitions WHERE path=?",
+                [child(DIR, &format!("{name}.py"))],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Err(invalid(reason));
+        }
         if db
             .prepare_cached("SELECT 1 FROM handlers WHERE definition=? AND flag IS NOT NULL")?
             .exists([prev])?
@@ -225,7 +243,7 @@ pub(super) fn switch(
             })
         {
             return Err(invalid(
-                "File processors require resource.write to set their flag",
+                "Processors require resource.write to set their flag",
             ));
         }
         Tree::live(db, &rid)?;
@@ -262,6 +280,7 @@ pub(super) fn switch(
         params![seq,on,actor,now(),reason,grants.unwrap_or(json!({})).to_string(),prev])?;
     db.execute("INSERT INTO hooks SELECT ?,handler,description,target,filters,because,exclude_self FROM hooks WHERE definition=?",params![seq,prev])?;
     db.execute("INSERT INTO handlers SELECT ?,handler,concurrency,target,flag,ordering,on_failure FROM handlers WHERE definition=?",params![seq,prev])?;
+    db.execute("INSERT INTO policies SELECT ?,handler,group_by,source,batch_count,batch_bytes,max_wait,exclude_self FROM policies WHERE definition=?",params![seq,prev])?;
     if on {
         processors::seed(db, seq)?;
     }

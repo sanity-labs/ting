@@ -104,6 +104,19 @@ pub struct Event {
     pub body_id: Option<String>,
 }
 
+pub(crate) fn flag_position(
+    db: &Connection,
+    seq: i64,
+    resource: &str,
+    name: &str,
+) -> rusqlite::Result<i64> {
+    db.prepare_cached("SELECT coalesce(max(change_seq),0) FROM message_flags WHERE message=? AND resource=? AND name=?")?.query_row(params![seq,resource,name],|r|r.get(0))
+}
+pub(crate) fn flags(db: &Connection, seq: i64, resource: &str) -> rusqlite::Result<Vec<Value>> {
+    db.prepare_cached("SELECT name,actor,at,change_seq FROM current_message_flags WHERE message=? AND resource=? ORDER BY name")?
+        .query_map(params![seq,resource],|r|Ok(json!({"name":r.get::<_,String>(0)?,"actor":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?,"seq":r.get::<_,i64>(3)?})))?.collect()
+}
+
 pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
     let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,events.seq,d.data
@@ -125,9 +138,15 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             let seq:i64=r.get(8)?;
             // A move records its destination before its source. Preserve that
             // order for stable subscriptions while sorting posts by resource.
-            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
+            let mut targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
             .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{ting_id}:{}",t.get::<_,String>(1)?)})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+            if value["type"]=="message" {
+                for t in &mut targets {
+                    let list=flags(db,seq,t["id"].as_str().unwrap())?;
+                    if !list.is_empty(){t["flags"]=json!(list);}
+                }
+            }
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
                 value["workflow"]=db.prepare_cached("SELECT id,state,assignee,description FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"assignee":r.get::<_,Option<String>>(2)?,"description":r.get::<_,Option<String>>(3)?})))?;
@@ -178,6 +197,20 @@ pub(crate) fn filter_recipients(users: &policy::Selector, a: &str, rows: &mut [V
         for row in rows {
             if let Some(to) = row["to"].as_array_mut() {
                 to.retain(|v| v.as_str().is_some_and(|id| id == a || users.allows(id)));
+            }
+            if let Some(targets) = row["resources"].as_array_mut() {
+                for t in targets {
+                    if let Some(flags) = t.get_mut("flags").and_then(Value::as_array_mut) {
+                        for f in flags {
+                            if f["actor"]
+                                .as_str()
+                                .is_some_and(|id| id != a && !users.allows(id))
+                            {
+                                f["actor"] = Value::Null;
+                            }
+                        }
+                    }
+                }
             }
             // A workflow assignee is as visible as a recipient.
             if let Some(w) = row["workflow"].as_object_mut()

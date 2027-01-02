@@ -1,3 +1,5 @@
+> Historical schema 18 design. Use [collection processing](processing.md) for the current API.
+
 # Ordered file processors and concurrent handlers
 
 A subscription consumes each matching event. A processor brings matching files up to date. Both run ordinary Monty handlers with the automation IAM, grants, durable calls, run history and scheduler. The automation file remains the channel for health events. No new notification destination is needed.

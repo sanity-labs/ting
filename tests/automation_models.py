@@ -1387,6 +1387,7 @@ def test(event):
         with sqlite3.connect(
             Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")
         ) as db:
+            self.schema18(db)
             old = db.execute("SELECT agent_id FROM automation_actors").fetchone()[0]
             db.executescript("""
                 UPDATE definitions SET grants=json_remove(grants,'$.iam','$.approval');
@@ -1411,14 +1412,13 @@ def test(event):
                 db.execute(f"DELETE FROM {table} WHERE agent_id=?", (old,))
         self.start_server()
         self.shell("echo test >/start")
-        run = self.terminal()
-        self.assertTrue(run["identity"].startswith("automation-res-"))
-        self.assertEqual(run["status"], "failed")
+        self.assertFalse(self.automation("show",name="check")["enabled"])
+        self.assertEqual(self.automation("runs")["items"], [])
         self.assertNotEqual(self.shell("cat /forbidden")["exit_code"], 0)
         record = self.automation("enable", name="check", allow=["resource.write"])
         self.assertTrue(record["iam"].startswith("iam-"))
         self.shell("echo again >/start")
-        self.assertEqual(self.wait_runs(2)[0]["status"], "succeeded")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
 
     def test_mission_listing_cannot_refresh_stale_write(self):
         self.check_mission_reread("cat /article")
@@ -1452,7 +1452,7 @@ def test(event):
     def test_processor_async_folder_and_edit(self):
         _, ready, resume = self.model_fixture()
         self.install('''from ting import process, custodian
-@process("/mail/**/*.md", flag="processed:slow", concurrency="folder")
+@process("/mail/**/*.md", flag="processed:slow", group_by="folder")
 def read(item):
     if item.path == "/mail/a/1.md" and item.new:
         custodian(prompt="prompts/editor.md", role="review", mission="Update glossary")

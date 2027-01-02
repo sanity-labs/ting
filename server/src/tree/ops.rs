@@ -405,6 +405,45 @@ impl Tree {
                     return Err(invalid("Metadata exceeds 8 KiB"));
                 }
             }
+            Action::Flag {
+                name,
+                clear,
+                message: Some(reference),
+                ..
+            } => {
+                check_text(&name, 64, "Flag name")?;
+                self.writable(&p)?;
+                let mid = if let Some((ting, id)) = reference.split_once('.') {
+                    self.check_ting(ting)?;
+                    id
+                } else {
+                    &reference
+                };
+                let (message, sender) = self
+                    .db
+                    .query_row(
+                        "SELECT e.seq,e.actor_id FROM events e JOIN event_targets t USING(seq)
+                    WHERE e.id=? AND e.type='message' AND t.resource=?",
+                        params![mid, n.id],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        invalid("Expected a message posted to this resource in the selected ting")
+                    })?;
+                policy::require(self.visible(&sender))?;
+                let expected = messages::flag_position(&self.db, message, &n.id, &name)?;
+                self.actions.push(Effect::MessageFlag {
+                    resource: n.id.clone(),
+                    message,
+                    name: name.clone(),
+                    clear,
+                    expected,
+                });
+                return Ok(
+                    json!({"id":n.id,"path":p,"reference":format!("{}:{p}",self.ting),"message":mid,"name":name,"cleared":clear}),
+                );
+            }
             Action::Flag { name, clear, .. } => {
                 check_text(&name, 64, "Flag name")?;
                 let rev = n

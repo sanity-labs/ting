@@ -28,7 +28,7 @@ First enable creates a stable IAM, `automation:<ting-id>:<initial-slug>`. The pr
 
 Choose by what should happen to existing work.
 
-- `@process` covers existing and incoming files. Use it for knowledge maintenance or extraction. See `ting skill automation-events` for ordering, flags and rolling summaries.
+- `@process` covers existing and incoming files or channel messages. Batch by count or bytes, optionally with a maximum wait. Use it for knowledge maintenance or extraction. See `ting skill automation-events` for ordering, flags and rolling summaries.
 - `@subscribe("/issues/*.md", events="resource.created")` handles new issues. Check the target still exists and use `workflow.ensure_task` with a stable key for triage. Installation leaves old issues alone.
 - `@schedule` revisits work on a clock, such as a weekly review of unresolved tasks.
 

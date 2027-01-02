@@ -80,6 +80,8 @@ credentials, arguments and input). Reread
 changed paths before retrying after a confirmed conflict. Use `/tmp` for
 private scratch data. Redirect outside the script to save output locally.
 
+Use `ting flag PATH NAME` on a committed file. An edit supersedes the flag and preserves the reviewed revision in history. Add `--clear` to withdraw it. For a message on that resource add `--message MSG_ID`. See `ting skill messages`.
+
 Use `ting cp` for binary and large files. A single `-` streams stdin or stdout.
 A recursive upload commits together and its keyed commit retries across brief
 restarts (recovering a saved receipt even if server staging vanished after
@@ -101,7 +103,7 @@ cannot claim another actor. `ting meta` shows the uploader's name. Copies betwee
 nothing. `ting meta /file` shows it, and `--json` adds a `provenance` object
 (`host`, `git`, `by` (actor ID, omitted when you cannot see it), `by_name`, `digest`, `changed_since`).
 Upgrade the daemon before the CLI: an older daemon rejects the new upload manifest. A ting migrated by
-this version (schema 18) cannot be reopened by an older daemon.
+this version (schema 19) cannot be reopened by an older daemon.
 
 
 ```

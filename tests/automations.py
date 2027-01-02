@@ -1,5 +1,6 @@
 """Automation scenarios for the disposable tingd fixture in e2e.py."""
 
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -11,6 +12,46 @@ DIR = "/.config/scripts/automations"
 
 
 class AutomationTests:
+    @staticmethod
+    def schema18(db):
+        # Build the old constraints too. Dropping only the new columns would
+        # leave the group-aware uniqueness constraint on the run ledger.
+        db.executescript("""
+            PRAGMA foreign_keys=OFF;
+            DROP TRIGGER hold_interrupted;
+            DROP TRIGGER release_file_hold;
+            DROP TRIGGER release_post_hold;
+            DROP TABLE upgrade_review;
+            DROP TABLE holds;
+            DROP TABLE members;
+            DROP VIEW current_message_flags;
+            DROP TABLE message_flags;
+            DROP TABLE policies;
+            DROP INDEX batch_order;
+            DROP INDEX post_order;
+            DROP INDEX flag_position;
+            DROP INDEX group_failure;
+            ALTER TABLE processor_work DROP COLUMN group_key;
+            ALTER TABLE processor_work DROP COLUMN bytes;
+            ALTER TABLE processor_work DROP COLUMN since;
+            ALTER TABLE processor_work DROP COLUMN change_seq;
+            ALTER TABLE processor_work DROP COLUMN cause;
+            ALTER TABLE processor_work DROP COLUMN flush;
+            ALTER TABLE processor_work DROP COLUMN retry_of;
+            CREATE TABLE old_runs(
+              id TEXT PRIMARY KEY, source INTEGER NOT NULL REFERENCES events(seq), definition INTEGER NOT NULL,
+              resource TEXT NOT NULL, revision INTEGER NOT NULL, handler TEXT NOT NULL, epoch INTEGER NOT NULL,
+              root INTEGER NOT NULL, depth INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+              started INTEGER, ended INTEGER, outcome TEXT, snapshot INTEGER, UNIQUE(source,resource,revision,handler)
+            ) STRICT;
+            INSERT INTO old_runs SELECT id,source,definition,resource,revision,handler,epoch,root,depth,status,
+              attempt,started,ended,outcome,snapshot FROM runs;
+            DROP TABLE runs;
+            ALTER TABLE old_runs RENAME TO runs;
+            CREATE INDEX active_operations ON runs(status,resource) WHERE status IN ('waiting','calling','ready');
+            PRAGMA user_version=18;
+        """)
+
     def automation_setup(self):
         self.call("join", self.ting_id, actor="a")
         self.shell(f"mkdir -p {DIR}")
@@ -790,7 +831,7 @@ def integrate(item):
         self.automation_setup()
         self.shell("mkdir -p /mail/a /mail/b; echo a >/mail/a/1; echo a >/mail/a/2; echo b >/mail/b/1")
         script = '''from ting import process, resource
-@process("/mail/**", flag="indexed", concurrency="folder", on_failure="pause")
+@process("/mail/**", flag="indexed", group_by="folder", on_failure="pause")
 def check(item):
     if item.path == "/mail/a/1" and not resource("/repair"):
         raise ValueError("Needs attention")
@@ -807,6 +848,189 @@ def check(item):
         rows = self.wait_runs(4)
         self.assertEqual([r["input"]["path"] for r in rows[:2]], ["/mail/a/2", "/mail/a/1"])
         self.assertFalse(self.automation("show", name="check")["failed"])
+
+    def test_collection_cross_post_flags(self):
+        self.automation_setup()
+        self.shell("echo a >/a.ch; echo b >/b.ch; echo c >/c")
+        msg = self.call("send", "--to", "/a.ch", "--to", "/b.ch", "--tldr", "hello", actor="a")
+        self.call("flag", "--in", self.ting_id, "/a.ch", "decision", "--message", msg["id"], actor="a")
+        self.call("flag", self.ting_id + ":/b.ch", "fyi", "--message", msg["reference"], actor="a")
+        self.call("flag", "/c", "fyi", "--message", msg["id"], actor="a", error="posted to")
+        self.call("flag", self.ting_id + ":/a.ch", "bad", "--message", "t-00000." + msg["id"],
+                  actor="a", error="Conflicting ting selectors")
+
+        def flags(post):
+            return {r["reference"].split(":")[1]: [f["name"] for f in r.get("flags", [])]
+                    for r in post["resources"]}
+
+        self.assertEqual(flags(self.call("read", msg["reference"], actor="a")),
+                         {"/a.ch": ["decision"], "/b.ch": ["fyi"]})
+        self.assertEqual(flags(self.call("messages", "--to", "/a.ch", actor="a")["items"][0]),
+                         {"/a.ch": ["decision"], "/b.ch": []})
+        self.shell("mv /b.ch /other; echo b >/b.ch")
+        self.call("flag", "/b.ch", "wrong", "--message", msg["id"], actor="a", error="posted to")
+        self.call("flag", "/other", "fyi", "--message", msg["id"], "--clear", actor="a")
+        script = '''from ting import process, message
+@process("/*.ch", source="messages", flag="done", batch=2, max_wait="1h")
+def cover(batch):
+    for post in batch.items:
+        print(post.reference, post.path)
+'''
+        self.install(script, allow=["resource.write"])
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "succeeded", self.automation("show", name=row["id"]))
+        self.assertEqual(row["input"]["reason"], "full")
+        self.assertEqual(row["input"]["size"], 10)
+        self.assertEqual({i["path"] for i in row["input"]["items"]}, {"/a.ch", "/b.ch"})
+        self.assertEqual(flags(self.call("read", msg["reference"], actor="a")),
+                         {"/a.ch": ["decision", "done"], "/b.ch": ["done"]})
+        self.install(script.replace("batch=2", 'group_by="resource", batch=2'), allow=["resource.write"])
+        self.call("flag", "/a.ch", "done", "--message", msg["id"], "--clear", actor="a")
+        key = self.call("meta", "/a.ch", actor="a")["id"]
+        flush = self.call("automation", "flush", "check", "--group", key, actor="a")
+        self.assertEqual(flush["queued"], 1)
+        row = self.wait_runs(2)[0]
+        self.assertEqual(row["input"]["reason"], "flush")
+        self.assertEqual(row["input"]["count"], 1)
+        self.assertEqual(row["group"], key)
+        self.assertEqual(row["status"], "succeeded")
+
+    def test_collection_byte_prefix_alarm_and_flush(self):
+        self.automation_setup()
+        self.shell("mkdir /files; printf abc >/files/a; printf def >/files/b; printf abcdefgh >/files/c; printf x >/files/d")
+        self.install('''from pathlib import Path
+@process("/files/*", flag="roll", group_by="folder", batch="5B", max_wait="1h")
+def roll(batch):
+    p = Path("/status")
+    prior = p.read_text() if p.exists() else ""
+    p.write_text(prior + str(batch.size))
+''', allow=["resource.write"])
+        rows = self.wait_runs(3)
+        self.assertEqual([r["input"]["size"] for r in reversed(rows)], [3, 3, 8])
+        self.assertEqual([r["status"] for r in rows], ["succeeded"]*3)
+        self.restart_automation()
+        group = self.call("automation", "show", "check", "--group", "/files", actor="a")["groups"][0]
+        self.assertEqual((group["bytes"], group["pending"]), (1, 1))
+        self.assertEqual(group["deadline_ms"] - group["oldest_ms"], 3600000)
+        self.automation("flush", name="check", group="/files")
+        self.assertEqual(self.wait_runs(4)[0]["input"]["reason"], "flush")
+        self.assertEqual(self.shell("cat /status")["stdout"], "3381")
+        self.install('''@process("/later*", flag="timed", batch=10, max_wait="2s")
+def roll(batch):
+    print(batch.count)''', allow=["resource.write"])
+        self.shell("echo x >/later1")
+        self.restart_automation()
+        self.shell("echo x >/later2")
+        row = self.wait_runs(5)[0]
+        self.assertEqual(row["input"]["reason"], "timeout")
+        self.assertEqual(row["input"]["count"], 2)
+        self.assertGreaterEqual(row["started"], row["input"]["oldest_ms"] + 2000)
+
+    def test_collection_subscription_groups(self):
+        self.automation_setup()
+        self.shell("echo a >/a.ch; echo b >/b.ch")
+        self.install('''@subscribe("/*.ch", events="message", group_by="resource")
+@subscribe("/a.ch", events="message", group_by="resource")
+def each(event):
+    assert len(event.matches) == 1
+    assert event.matches[0].id == event.group
+
+@subscribe("/*.ch", events="message", group_by="thread")
+def once(event):
+    assert len(event.matches) == 2
+    assert event.group == event.thread_id
+''')
+        msg = self.call("send", "--to", "/a.ch", "--to", "/b.ch", "--tldr", "hello", actor="a")
+        rows = self.wait_runs(3)
+        self.assertEqual([r["status"] for r in rows], ["succeeded"]*3, rows)
+        self.assertEqual(len({r["group"] for r in rows}), 3)
+        for row in rows:
+            preview = self.automation("test", name="check", event=msg["id"], handler=row["handler"], group=row["group"])
+            self.assertFalse(preview.get("error"), preview)
+        self.assertEqual([r["group"] for r in rows if r["handler"] == "once"], [msg["id"]])
+
+    def test_collection_conflicting_clear_rolls_back_batch(self):
+        _, ready, resume = self.model_fixture(scripts=["echo evidence"])
+        self.shell("echo a >/a.ch; echo b >/b.ch")
+        script = '''from pathlib import Path
+from ting import custodian, process
+@process("/*.ch", source="messages", flag="done", batch=2, group_by="resource",
+         on_failure="pause", max_wait="1h", concurrency="one")
+def integrate(batch):
+    if batch.items[0].path == "/a.ch":
+        custodian(role="review", prompt="prompts/editor.md", mission="Check")
+    Path(batch.items[0].path + ".status").write_text("complete")
+'''
+        self.install(script, allow=["resource.write"])
+        def send(target, text):
+            return self.call("send", "--to", target, "--tldr", text, actor="a")
+        a = send("/a.ch", "a")
+        b = send("/a.ch", "b")
+        self.assertTrue(ready.wait(5))
+        send("/b.ch", "independent")
+        send("/b.ch", "also ready")
+        for options in [[], ["--clear"]]:
+            self.call("flag", "/a.ch", "done", "--message", b["id"], *options, actor="a")
+        key = self.call("meta", "/a.ch", actor="a")["id"]
+        self.assertEqual(len(self.automation("runs")["items"]), 1)
+        resume.set()
+        rows = self.wait_runs(2)
+        self.assertEqual([r["status"] for r in rows], ["succeeded", "failed"])
+        self.assertIn("flag conflict", self.automation("show", name=rows[1]["id"])["details"]["error"])
+        self.assertNotEqual(self.shell("cat /a.ch.status")["exit_code"], 0)
+        self.assertEqual(self.shell("cat /b.ch.status")["stdout"], "complete")
+        for post in (a, b):
+            self.assertFalse(self.call("read", post["reference"], actor="a")["resources"][0].get("flags"))
+        self.assertTrue(self.automation("show", name="check", group=key)["groups"][0]["paused"])
+        self.assertEqual(self.automation("reconcile", name="check", group="unused")["eligible"], 0)
+        self.assertEqual(self.automation("reconcile", name="check", group=key, apply=True)["submitted"], 1)
+        retry = self.wait_runs(3)[0]
+        self.assertEqual(retry["status"], "succeeded")
+        self.assertEqual([i["retry_of"] for i in retry["input"]["items"]], [rows[1]["id"]]*2)
+
+    def test_collection_migration_fences_and_preserves(self):
+        self.automation_setup()
+        self.shell("echo x >/a.ch; echo b >/b.ch; echo old >/old")
+        post = self.call("send", "--to", "/a.ch", "--to", "/b.ch", "--tldr", "old msg", actor="a")
+        self.call("flag", "/old", "approved", actor="a")
+        self.shell("echo new >/old; mv /old /moved")
+        self.call("flag", "/moved", "current", actor="a")
+        meta = self.call("meta", "/moved", actor="a")
+        script = '''@process("/in*",flag="done",on_failure="pause")
+def check(item):
+    raise ValueError("hold")'''
+        old = self.install(script, allow=["resource.write"])
+        self.shell("echo one >/in1; echo two >/in2")
+        row = self.wait_runs(1)[0]
+        self.assertEqual(row["status"], "failed")
+        self.server.terminate()
+        self.server.wait(timeout=4)
+        file = Path(self.tmp) / "tings" / (self.ting_id + ".sqlite")
+        with closing(sqlite3.connect(file)) as db:
+            self.schema18(db)
+            db.execute("CREATE TRIGGER inject BEFORE UPDATE OF end_seq ON definitions BEGIN SELECT RAISE(ABORT,'inject'); END")
+            db.commit()
+        p = subprocess.run([self.server.args[0], "--listen", "127.0.0.1:0", "--data-dir", self.tmp],
+                           env=self.env, capture_output=True, timeout=8)
+        self.assertNotEqual(p.returncode, 0)
+        with closing(sqlite3.connect(file)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (18,))
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='members'").fetchone())
+            db.execute("DROP TRIGGER inject")
+            db.commit()
+        self.start_server()
+        self.restart_automation()
+        self.assertFalse(self.automation("show", name="check")["enabled"])
+        self.assertEqual(self.call("meta", "/moved", actor="a")["flags"], meta["flags"])
+        self.assertEqual(len(self.call("read", post["reference"], actor="a")["resources"]), 2)
+        after = self.automation("enable", name="check", allow=["resource.write"])
+        self.assertEqual(after["iam"], old["iam"])
+        self.assertEqual(after["processors"][0]["outstanding"], 2)
+        self.assertEqual(after["processors"][0]["failed"], 1)
+        self.assertEqual(self.automation("runs")["items"][0]["id"], row["id"])
+        with closing(sqlite3.connect(file)) as db:
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT run FROM members").fetchall(), [(row["id"],)])
 
 SLOW = """from pathlib import Path
 @subscribe("/src")

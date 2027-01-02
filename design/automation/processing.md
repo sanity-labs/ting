@@ -1,6 +1,6 @@
 # Processing collections in Ting
 
-**Proposed contract · 2 January 2027.** This proposal revises the [single-file processor design](processors.md). The [embedded guide](../../skills/topics/automation-events.md) describes what ships today.
+**Schema 19 · 2 January 2027.** See the [embedded guide](../../skills/topics/automation-events.md) for the concise API and the [upgrade guide](../../docs/updating-tingd.md) for rollout.
 
 ## Choose a trigger
 
@@ -71,7 +71,7 @@ A decision in Engineering can be an FYI in Management. The message has one immut
 
 Keep actor, time and history of sets and clears for both. Changing an automation, group, order or batch size preserves coverage. A new flag name requests an independent pass. Never derive flag names from a grouping hash. There is no global message flag.
 
-**Proposed CLI.** Keep `ting flag TARGET NAME`. Without `--message` this marks a file revision as today. With it, the target supplies the resource context. These examples assume one post explicitly targeted both channels.
+**CLI.** Use `ting flag TARGET NAME`. Without `--message` this marks a file revision as today. With it, the target supplies the resource context. These examples assume one post explicitly targeted both channels.
 
 ```sh
 ting flag --in t-12345 /engineering.ch decision --message msg-123456789abc
@@ -156,8 +156,8 @@ Support one declaration language after the upgrade. Replace `concurrency="folder
 
 1. **Quiesce and back up.** Stop new claims, drain active runs where possible and close the old daemon. Back up the [complete data directory](../../docs/updating-tingd.md), including blobs, identities and private automation keys. The new daemon must finish migration before dispatch.
 2. **Migrate each ting atomically.** Starting from [schema 18](../../server/src/tree/automation/processors.sql), verify the ting ID and source version. In one SQLite `BEGIN IMMEDIATE` transaction create the new tables, copy durable records, rebuild indexes, validate foreign keys and record the new schema version last. Commit only on success. On failure roll back that ting and report it. A restart skips already committed upgrades. Keep the registry and actor databases intact.
-3. **Preserve evidence and progress inside that transaction.** Keep resource IDs, revisions, flags and their history, message IDs, publication targets and ledger sequences, workflow state, memberships, automation IAM bindings, source, run history and committed effects. Start message flags empty. Convert old single-file run inputs to single-member histories, preserving their IDs. Rebuild derived work from sources and flags. Retain failure holds and original outstanding times. Never fabricate a completion flag or silently discard a pending input.
-4. **Fence old code inside the same transaction.** Close incompatible activation intervals. Preserve pending event references and timer positions for explicit review. Record partially executed missions as interrupted with their receipts and hold their inputs. Never load old checkpoints into replacement handlers. Report each affected script and reason. An incompatible script must leave the ting readable and editable.
+3. **Preserve evidence and progress inside that transaction.** Keep resource IDs, revisions, flags and their history, message IDs, publication targets and ledger sequences, workflow state, memberships, automation IAM bindings, source, run history and committed effects. Start message flags empty. Convert old single-file run inputs to single-member histories, preserving their IDs. Rebuild derived work from sources and flags on reauthorization. Retain failure holds and original outstanding times. Never fabricate a completion flag or silently discard a pending input.
+4. **Fence old code inside the same transaction.** Close all active approval intervals and require review because handler scheduling changed. Preserve pending event references and timer positions for explicit review. Record partially executed missions as interrupted with their receipts and hold their inputs. Never load old checkpoints into replacement handlers. Report each affected script and reason. An incompatible script must leave the ting readable and editable.
 5. **Verify and resume.** Check the migrated data before enabling dispatch. Require fresh review and grants for changed declarations or scheduling semantics. Preview backlog and recovery before replaying anything with prior effects. Restore the complete backup with the old binary if a rollback is needed.
 
 ## Delivery and verification
