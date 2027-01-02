@@ -364,7 +364,16 @@ impl Tree {
             None
         };
         let mut event = match copy {
-            Some(copy) => copy,
+            Some(mut copy) => {
+                if self.policy.actions.allows("resource.read")
+                    && copy.value["sender"]
+                        .as_str()
+                        .is_some_and(|a| self.visible(a))
+                {
+                    messages::attach_flags(&self.db, &mut copy.value)?;
+                }
+                copy
+            }
             None => {
                 let mut event = messages::envelope(&self.db, &self.ting, mid)?;
                 let sender = event.value["sender"].as_str().ok_or_else(unavailable)?;

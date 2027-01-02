@@ -852,6 +852,8 @@ def check(item):
     def test_collection_cross_post_flags(self):
         self.automation_setup()
         self.shell("echo a >/a.ch; echo b >/b.ch; echo c >/c")
+        self.call("join", self.ting_id, actor="b")
+        self.call("feed", "subscribe", "/a.ch", actor="b")
         msg = self.call("send", "--to", "/a.ch", "--to", "/b.ch", "--tldr", "hello", actor="a")
         self.call("flag", "--in", self.ting_id, "/a.ch", "decision", "--message", msg["id"], actor="a")
         self.call("flag", self.ting_id + ":/b.ch", "fyi", "--message", msg["reference"], actor="a")
@@ -864,6 +866,8 @@ def check(item):
                     for r in post["resources"]}
 
         self.assertEqual(flags(self.call("read", msg["reference"], actor="a")),
+                         {"/a.ch": ["decision"], "/b.ch": ["fyi"]})
+        self.assertEqual(flags(self.call("read", msg["reference"], actor="b")),
                          {"/a.ch": ["decision"], "/b.ch": ["fyi"]})
         self.assertEqual(flags(self.call("messages", "--to", "/a.ch", actor="a")["items"][0]),
                          {"/a.ch": ["decision"], "/b.ch": []})
@@ -883,6 +887,8 @@ def cover(batch):
         self.assertEqual(row["input"]["size"], 10)
         self.assertEqual({i["path"] for i in row["input"]["items"]}, {"/a.ch", "/b.ch"})
         self.assertEqual(flags(self.call("read", msg["reference"], actor="a")),
+                         {"/a.ch": ["decision", "done"], "/b.ch": ["done"]})
+        self.assertEqual(flags(self.call("read", msg["reference"], actor="b")),
                          {"/a.ch": ["decision", "done"], "/b.ch": ["done"]})
         self.install(script.replace("batch=2", 'group_by="resource", batch=2'), allow=["resource.write"])
         self.call("flag", "/a.ch", "done", "--message", msg["id"], "--clear", actor="a")

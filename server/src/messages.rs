@@ -118,6 +118,31 @@ pub(crate) fn flags(db: &Connection, seq: i64, resource: &str) -> rusqlite::Resu
 }
 
 pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
+    let mut event = published_envelope(db, ting_id, mid)?;
+    attach_flags(db, &mut event.value)?;
+    Ok(event)
+}
+
+// The personal feed stores the publication. Only authorized reads of the
+// source can add live metadata, even when the body came from a feed copy.
+pub(crate) fn attach_flags(db: &Connection, v: &mut Value) -> Result<()> {
+    if v["type"] == "message" && v["resources"].is_array() {
+        let seq = match v["seq"].as_i64() {
+            Some(seq) => seq,
+            None => db
+                .prepare_cached("SELECT seq FROM events WHERE id=?")?
+                .query_row([v["id"].as_str()], |r| r.get(0))?,
+        };
+        for t in v["resources"].as_array_mut().unwrap() {
+            let list = flags(db, seq, t["id"].as_str().ok_or_else(unavailable)?)?;
+            if !list.is_empty() {
+                t["flags"] = json!(list);
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn published_envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
     let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,events.seq,d.data
       FROM events LEFT JOIN event_bodies ON event_seq=events.seq LEFT JOIN message_data d ON events.seq=d.seq WHERE id=?";
@@ -138,15 +163,9 @@ pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
             let seq:i64=r.get(8)?;
             // A move records its destination before its source. Preserve that
             // order for stable subscriptions while sorting posts by resource.
-            let mut targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
+            let targets=db.prepare_cached("SELECT resource,path FROM event_targets WHERE seq=? ORDER BY resource,rowid")?
             .query_map([seq],|t|Ok(json!({"id":t.get::<_,String>(0)?,"reference":format!("{ting_id}:{}",t.get::<_,String>(1)?)})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-            if value["type"]=="message" {
-                for t in &mut targets {
-                    let list=flags(db,seq,t["id"].as_str().unwrap())?;
-                    if !list.is_empty(){t["flags"]=json!(list);}
-                }
-            }
             value["resources"]=json!(targets);
             if value["type"].as_str().is_some_and(|k| k.starts_with("workflow.")){
                 value["workflow"]=db.prepare_cached("SELECT id,state,assignee,description FROM workflow_versions WHERE seq=?")?.query_row([seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"assignee":r.get::<_,Option<String>>(2)?,"description":r.get::<_,Option<String>>(3)?})))?;
@@ -241,7 +260,18 @@ pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result 
     let mut ledger_access = false;
     let mut msg = app.workers.run(ting_id, |db| {
         let mut event = match copy {
-            Some(copy) => copy,
+            Some(mut copy) => {
+                if copy.value["resources"].is_array() {
+                    let reg = app.db()?;
+                    ledger_access = source(&reg, req, a, ting_id, &copy.value).is_ok()
+                        && sessions::joined(&reg, a)?.iter().any(|s| s == ting_id);
+                    drop(reg);
+                    if ledger_access {
+                        attach_flags(db, &mut copy.value)?;
+                    }
+                }
+                copy
+            }
             None => {
                 let mut event = envelope(db, ting_id, mid)?;
                 if event.value["type"] == "message" {
@@ -271,7 +301,7 @@ pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result 
         if ledger_access {
             policy::require(sessions::joined(&reg, a)?.iter().any(|s| s == ting_id))?;
         }
-        if !from_feed {
+        if !from_feed || ledger_access {
             source(&reg, req, a, ting_id, &msg)?
         }
     }
