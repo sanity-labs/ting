@@ -1,7 +1,10 @@
 # Limit worker permissions and revoke access
 
-Use a regular token. Start with a fresh identity if the worker must have no
-history. A worker with the grant and keys inherits the existing feed and bodies.
+Use a regular token to issue the grant. Start with a fresh identity if the
+worker must have no history. Reusing one can expose its existing feed and bodies.
+Subscribing to `/checks` selects notifications. **A reader can access the
+whole ting.** For folder-only access, put the permitted material in a separate
+ting and grant just that ting by ID.
 
 ```sh
 ting --identity app:reviewer join t-12345 --name Bea
@@ -35,3 +38,11 @@ Resource commands require a joined identity, ting visibility and
 from visible senders. Add `resource.write` to edit text or metadata, `message.send`
 to publish and `--manage-subscriptions` to change subscriptions. A script's
 `--read-only` flag further forbids every persistent action.
+
+## End access
+
+Set `--expires 24h` for automatic expiry. For independent early revocation,
+issue the grant from a dedicated parent token (`ting token mint --label reviewer`).
+Keep the parent secret with the issuer. In an admin shell with `TING_ADMIN_TOKEN`,
+run `ting token list`, verify the parent ID, then `ting token revoke tok-EXAMPLE`.
+This disables the parent, **all** its restricted tokens and their live leases.
