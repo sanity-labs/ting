@@ -441,6 +441,8 @@ export type ResourceKind = "file" | "folder";
 export type ResourceInclude = "workflow" | "subscribers" | "content" | "messages" | "children";
 
 export interface ResourceFlag {
+  /** Missing on older servers. Check revision against content_revision. */
+  status?: "current" | "superseded";
   actor: string | null;
   at: number;
   revision: number;
@@ -683,6 +685,7 @@ export interface HistoryShowResult extends FileVersion {
 }
 
 export interface FileVersionEntry {
+  flag_history?: { name: string; actor: string | null; at: number; cleared: boolean }[];
   revision: number;
   author: string | null;
   created_ms: number;
@@ -693,6 +696,7 @@ export interface FileVersionEntry {
 }
 
 export interface FileVersionsResult {
+  flag_history_truncated?: boolean;
   id: string;
   deleted: boolean;
   items: FileVersionEntry[];

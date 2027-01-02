@@ -58,7 +58,11 @@ pub(in crate::tree) fn binding(
                 .is_some_and(|r| n.meta["flags"]["approved"]["revision"] == r);
             let flags = n.meta["flags"]
                 .as_object()
-                .map(|f| f.keys().collect::<Vec<_>>())
+                .map(|f| {
+                    f.keys()
+                        .filter(|k| n.content_rev.is_some_and(|rev| f[*k]["revision"] == rev))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             Ok(object(&json!({
                 "path": path,
@@ -69,6 +73,7 @@ pub(in crate::tree) fn binding(
                 "created_ms": n.created,
                 "updated_ms": n.updated,
                 "flags": flags,
+                "superseded_flags": n.meta["flags"].as_object().map(|f| f.keys().filter(|k|!flags.contains(k)).collect::<Vec<_>>()).unwrap_or_default(),
                 "approved": approved,
                 "archived": n.meta["archived"]==true,
                 "fields": n.meta["fields"]
@@ -301,8 +306,10 @@ pub(super) fn handler(
     let n = t.node(&path)?;
     let source = t.content(&n)?;
     let mut m = parse::parse(&path, text(&path, &source)?)?;
+    let processor = m.processors.iter().any(|p| p.handler == job.handler);
     if !m.hooks.iter().any(|h| h.handler == job.handler)
         && !m.schedules.iter().any(|h| h.handler == job.handler)
+        && !processor
     {
         return Err(invalid("Missing declared handler"));
     }
@@ -311,7 +318,11 @@ pub(super) fn handler(
             return Err(conflict("Definition revision changed during preview"));
         }
     } else {
-        data["input"] = input(&t, job)?;
+        data["input"] = if processor {
+            processors::input(&t.db, &job.id)?.ok_or_else(unavailable)?
+        } else {
+            input(&t, job)?
+        };
     }
     if dry
         && !data["at_ms"].is_i64()
@@ -358,6 +369,8 @@ pub(super) fn handler(
             data["operation"] = pending.operation;
             data["checkpoint_bytes"] = json!(pending.checkpoint.len());
         }
+    } else if !dry && processor {
+        processors::acknowledge(&mut t, &data["input"])?;
     }
     if dry {
         let mut effects = vec![];

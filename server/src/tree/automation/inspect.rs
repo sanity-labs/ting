@@ -79,6 +79,15 @@ pub(super) fn status(db: &Connection) -> Result {
     v["head"] = json!(head(db)?);
     v["inference_retries"] = db.query_row("SELECT count(*),min(c.retry_at) FROM inference_retries c JOIN runs r ON c.run=r.id WHERE r.status='waiting'",[],|r| Ok(json!({"waiting":r.get::<_,i64>(0)?,"next_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["next_schedule_ms"] = json!(timers::next(db)?);
+    v["files"] = db.query_row(
+        "SELECT count(*),count(failed) FROM processor_work",
+        [],
+        |r| {
+            Ok(json!({
+                "outstanding":r.get::<_,i64>(0)?,"failed":r.get::<_,i64>(1)?
+            }))
+        },
+    )?;
     v["backlog"] = db.query_row("SELECT count(*),min(e.created_ms) FROM runs r JOIN events e ON r.source=e.seq WHERE r.status='pending'",[],|r| Ok(json!({"pending":r.get::<_,i64>(0)?,"oldest_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["invalid"] = json!(strings(
         db,
@@ -106,7 +115,11 @@ pub(in crate::tree) fn interests(db: &Connection, path: &str, id: &str) -> Resul
     strings(
         db,
         "SELECT DISTINCT name FROM definitions d JOIN hooks h ON h.definition=d.seq
-        WHERE end_seq IS NULL AND enabled AND ting_hook(h.target,?,?) ORDER BY name",
+        WHERE end_seq IS NULL AND enabled AND ting_hook(h.target,?1,?2)
+        UNION SELECT d.name FROM definitions d JOIN handlers h ON h.definition=d.seq
+        JOIN resources r ON r.id=?1 WHERE d.end_seq IS NULL AND d.enabled AND h.flag IS NOT NULL
+          AND r.content_rev IS NOT NULL AND ?2 NOT GLOB '/.config/*' AND ting_hook(h.target,?1,?2)
+        ORDER BY name",
         params![id, path],
     )
 }
@@ -128,7 +141,8 @@ fn subscriptions(
         ),
         _ => return Err(invalid("Expected absolute path or resource ID")),
     };
-    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision,h.exclude_self FROM definitions d JOIN hooks h ON d.seq=h.definition
+    Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision,h.exclude_self,
+        (SELECT concurrency FROM handlers WHERE definition=d.seq AND handler=h.handler) FROM definitions d JOIN hooks h ON d.seq=h.definition
         WHERE end_seq IS NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR ting_hook(h.target,coalesce(?3,''),?2)) ORDER BY d.name,h.rowid")?
         .query_map(params![name,path,id],|r|Ok(json!({
             "name": r.get::<_,String>(0)?,
@@ -140,6 +154,7 @@ fn subscriptions(
             "enabled": r.get::<_,bool>(6)?,
             "reason": r.get::<_,String>(7)?,
             "exclude_self":r.get::<_,bool>(9)?,
+            "concurrency":r.get::<_,Option<String>>(10)?.unwrap_or_else(||"file".into()),
             "revision": r.get::<_,i64>(8)?
         })))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -181,6 +196,7 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
     }
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
     v["schedules"] = json!(timers::describe(db, name)?);
+    v["processors"] = json!(processors::describe(db, name)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
     Ok(v)
 }
@@ -231,6 +247,9 @@ fn runs(
         }))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
     for row in &mut out {
+        if row["type"] == "automation.process" {
+            row["input"] = processors::input(db, row["id"].as_str().unwrap())?.unwrap_or_default();
+        }
         if row["type"] == "automation.schedule" {
             timers::enrich(db, row["seq"].as_i64().unwrap(), row)?;
         }
@@ -304,17 +323,31 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
         }
         Explain { target } => {
             let mut subs = subscriptions(db, None, Some(&target))?;
+            let processors=db.prepare("SELECT d.name,h.handler,d.revision,h.target,h.flag,h.concurrency,h.ordering,
+                 d.enabled,w.failed FROM resources r JOIN handlers h JOIN definitions d ON d.seq=h.definition
+                 LEFT JOIN processor_work w ON w.file=r.id AND w.definition=h.definition AND w.handler=h.handler
+                 WHERE (r.path=?1 OR r.id=?1) AND r.content_rev IS NOT NULL AND r.path NOT GLOB '/.config/*'
+                 AND d.end_seq IS NULL AND h.flag IS NOT NULL AND ting_hook(h.target,r.id,r.path)")?
+                .query_map([&target],|r|Ok(json!({
+                   "name":r.get::<_,String>(0)?,"handler":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
+                   "target":r.get::<_,String>(3)?,"flag":r.get::<_,String>(4)?,"concurrency":r.get::<_,String>(5)?,
+                   "order":r.get::<_,String>(6)?,"enabled":r.get::<_,bool>(7)?,"failed_run":r.get::<_,Option<String>>(8)?
+                })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            subs.extend(processors);
             for s in &mut subs {
                 let id: Option<String> = db
                     .prepare_cached(
                         "SELECT r.id FROM runs r JOIN definitions d ON r.definition=d.seq
-                     WHERE d.name=? AND d.revision=? AND r.handler=? ORDER BY r.rowid DESC LIMIT 1",
+                     WHERE d.name=? AND d.revision=? AND r.handler=? AND (?4 IS NULL OR EXISTS(
+                        SELECT 1 FROM processor_inputs i WHERE i.run=r.id AND (i.file=?4 OR json_extract(i.input,'$.path')=?4)))
+                     ORDER BY r.rowid DESC LIMIT 1",
                     )?
                     .query_row(
                         params![
                             s["name"].as_str(),
                             s["revision"].as_i64(),
-                            s["handler"].as_str()
+                            s["handler"].as_str(),
+                            s["flag"].as_str().map(|_|&target)
                         ],
                         |r| r.get(0),
                     )

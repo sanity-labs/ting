@@ -15,7 +15,57 @@ pub(super) struct Hook {
     pub because: String,
     pub exclude_self: bool,
 }
+pub(super) struct Processor {
+    pub handler: String,
+    pub target: String,
+    pub flag: String,
+    pub concurrency: String,
+    pub order: String,
+    pub on_failure: String,
+}
+
+fn processor(handler: &str, call: &ruff_python_ast::ExprCall) -> Result<Processor> {
+    let [target] = call.arguments.args.as_ref() else {
+        return Err(invalid("Expected @process with one literal file selector"));
+    };
+    let raw = string(target).ok_or_else(|| invalid("Expected a literal file selector"))?;
+    let target = subscriptions::target_selector(&raw)?;
+    if !target.starts_with('/') || below(&target, "/.config") {
+        return Err(invalid(
+            "Expected an absolute file selector outside /.config",
+        ));
+    }
+    let mut p = Processor {
+        handler: handler.into(),
+        target,
+        flag: String::new(),
+        concurrency: "one".into(),
+        order: "lexical".into(),
+        on_failure: "continue".into(),
+    };
+    for kw in &call.arguments.keywords {
+        let v = string(&kw.value).ok_or_else(|| invalid("Expected literal @process options"))?;
+        match kw.arg.as_ref().map(|k| k.as_str()) {
+            Some("flag") => p.flag = v,
+            Some("order") if matches!(v.as_str(), "lexical" | "createdDate") => p.order = v,
+            Some("concurrency") if matches!(v.as_str(), "one" | "folder" | "any") => {
+                p.concurrency = v
+            }
+            Some("on_failure") if matches!(v.as_str(), "pause" | "continue") => p.on_failure = v,
+            _ => {
+                return Err(invalid(
+                    "Expected flag, order='lexical' or 'createdDate', concurrency='one', 'folder' or 'any', on_failure='continue' or 'pause'",
+                ));
+            }
+        }
+    }
+    check_text(&p.flag, 64, "Processor flag")?;
+    Ok(p)
+}
+
 pub(super) struct Module {
+    pub concurrency: Map<String, String>,
+    pub processors: Vec<Processor>,
     pub doc: String,
     pub hooks: Vec<Hook>,
     pub schedules: Vec<timers::Schedule>,
@@ -85,12 +135,15 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
     let body = &ast.syntax().body;
     let mut out = Module {
         doc: doc(body),
+        concurrency: Map::new(),
+        processors: vec![],
         hooks: vec![],
         schedules: vec![],
         source: source.into(),
     };
     let mut names = Set::new();
     let mut imports = vec![];
+    let mut process_import = false;
     for (i, s) in body.iter().enumerate() {
         let fail = |m: &str| error(s.range(), m);
         let mut bind = |n: &str| {
@@ -109,6 +162,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                             || !matches!(
                                 a.name.as_str(),
                                 "subscribe"
+                                    | "process"
                                     | "resource"
                                     | "search"
                                     | "history"
@@ -126,6 +180,7 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         return Err(fail("Unknown or aliased Ting binding"));
                     }
                     let n = a.asname.as_ref().unwrap_or(&a.name).as_str();
+                    process_import |= ting && n == "process";
                     if !ting && matches!(n, "subscribe" | "schedule") {
                         return Err(fail("Reserved trigger name"));
                     }
@@ -193,8 +248,16 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     let Expr::Call(c) = &d.expression else {
                         return Err(bad("Expected @subscribe(target, ...)"));
                     };
-                    if out.hooks.len() + out.schedules.len() >= 64 {
+                    if out.hooks.len() + out.schedules.len() + out.processors.len() >= 64 {
                         return Err(bad("At most 64 triggers per automation"));
+                    }
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id=="process") {
+                        if f.decorator_list.len() != 1 {
+                            return Err(bad("A file processor must have its own handler"));
+                        }
+                        out.processors
+                            .push(processor(f.name.as_str(), c).map_err(|e| bad(&e.2))?);
+                        continue;
                     }
                     if matches!(c.func.as_ref(), Expr::Name(n) if n.id=="schedule") {
                         if scheduled || c.arguments.args.len() != 1 {
@@ -243,6 +306,20 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                     let mut because = summary(&description).to_string();
                     for kw in &c.arguments.keywords {
                         match kw.arg.as_ref().map(|n| n.as_str()) {
+                            Some("concurrency") => {
+                                let mode = string(&kw.value)
+                                    .filter(|v| matches!(v.as_str(), "one" | "any"))
+                                    .ok_or_else(|| bad("Expected concurrency='one' or 'any'"))?;
+                                if out
+                                    .concurrency
+                                    .insert(f.name.to_string(), mode.clone())
+                                    .is_some_and(|old| old != mode)
+                                {
+                                    return Err(bad(
+                                        "Stacked subscriptions must agree on concurrency",
+                                    ));
+                                }
+                            }
                             Some("exclude_self") => {
                                 let Expr::BooleanLiteral(v) = &kw.value else {
                                     return Err(bad("Expected a literal boolean"));
@@ -266,7 +343,11 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                                     .ok_or_else(|| bad("Expected literal because"))?;
                                 check_text(&because, 1024, "because").map_err(|e| bad(&e.2))?;
                             }
-                            _ => return Err(bad("Expected events or because")),
+                            _ => {
+                                return Err(bad(
+                                    "Expected events, because, exclude_self or concurrency",
+                                ));
+                            }
                         }
                     }
                     out.hooks.push(Hook {
@@ -286,9 +367,14 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
             }
         }
     }
-    if out.hooks.is_empty() && out.schedules.is_empty() {
+    if !out.processors.is_empty() && names.contains("process") && !process_import {
         return Err(invalid(format!(
-            "{path}: expected at least one @subscribe or @schedule handler"
+            "{path}: cannot rebind the process decorator"
+        )));
+    }
+    if out.hooks.is_empty() && out.schedules.is_empty() && out.processors.is_empty() {
+        return Err(invalid(format!(
+            "{path}: expected at least one @subscribe, @process or @schedule handler"
         )));
     }
     for range in imports.into_iter().rev() {

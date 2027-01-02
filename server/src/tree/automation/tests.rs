@@ -4,6 +4,14 @@ use crate::tree::tests::{A, TING_ID, commit, setup};
 #[test]
 fn reject_dynamic_monitors_and_rebinding() {
     for bad in [
+        "@process('/docs/**')\ndef h(i): pass",
+        "@process('/docs/**', flag=dynamic)\ndef h(i): pass",
+        "@process('/docs/**', flag='ok', order='random')\ndef h(i): pass",
+        "@process('/docs/**', flag='ok', concurrency='many')\ndef h(i): pass",
+        "@process('/.config/**', flag='ok')\ndef h(i): pass",
+        "@process('/docs/**', flag='ok')\n@subscribe('/x')\ndef h(i): pass",
+        "@subscribe('/x', concurrency='folder')\ndef h(e): pass",
+        "@subscribe('/x', concurrency='one')\n@subscribe('/y', concurrency='any')\ndef h(e): pass",
         "@subscribe(path)\ndef h(e): pass",
         "@subscribe('/x', events=variable)\ndef h(e): pass",
         "@subscribe('/x', events=[])\ndef h(e): pass",

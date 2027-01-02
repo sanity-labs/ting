@@ -240,7 +240,7 @@ def config(e):
             "approved", self.call("meta", folder + "/old", actor="a")["flags"]
         )
         self.shell("echo v2 >/projects/acme/old")
-        self.assertNotIn("flags", self.call("meta", folder + "/old", actor="a"))
+        self.assertEqual(self.call("meta", folder + "/old", actor="a")["flags"]["approved"]["status"], "superseded")
 
     def test_automation_pause_restart_and_replay(self):
         self.automation_setup()
@@ -697,6 +697,116 @@ def slow(e):
         self.assertNotEqual(self.shell("cat /effect")["exit_code"], 0)
         self.assertEqual(self.automation("status")["state"], "running")
 
+    def test_processor_flags_history_and_grants(self):
+        self.automation_setup()
+        self.shell("echo old >/file")
+        first = self.call("flag", "/file", actor="a")["content_revision"]
+        self.shell("echo changed >/file")
+        self.assertIn("superseded", self.text("meta", "/file", actor="a").stdout)
+        second = self.call("flag", "/file", actor="a")["content_revision"]
+        self.call("restore", "/file", "--revision", str(first), actor="a")
+        meta = self.call("meta", "/file", actor="a")
+        self.assertEqual(meta["flags"]["approved"]["revision"], second)
+        self.assertEqual(meta["flags"]["approved"]["status"], "superseded")
+        self.call("flag", "/file", "--clear", actor="a")
+        history = self.call("history", "/file", actor="a")["items"]
+        self.assertEqual([f["cleared"] for f in history[1]["flag_history"]], [True,False])
+        self.assertEqual(history[2]["flag_history"][0]["name"], "approved")
+        self.assertIn("flagged approved", self.text("history", "/file", actor="a").stdout)
+        self.shell(f"""cat >{DIR}/read.py <<'END'
+@process("/file", flag="read")
+def run(item):
+    print(item.id)
+END""")
+        self.automation("enable", name="read", allow=["resource.read"], code=422)
+        self.automation("enable", name="read", allow=["resource.write"])
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        row = self.automation("explain", target="/file")["items"][0]
+        self.assertEqual(row["flag"], "read")
+        self.assertIn("last_run", row)
+
+    def test_processor_manual_ack_and_exclusion(self):
+        self.automation_setup()
+        self.shell("mkdir -p /files/archive; echo old > /files/archive/a.md; echo a >/files/b.md")
+        self.call("archive", "/files/archive", actor="a")
+        self.call("flag", "/files/b.md", "done", actor="a")
+        self.install('''@process("/**/*.md", flag="done", concurrency="any")
+def check(item):
+    print(item.path)
+''', allow=["resource.write"])
+        self.shell("echo one >/.config/private.md; echo two >/files/c.md")
+        self.assertEqual(self.wait_runs(1)[0]["input"]["path"], "/files/c.md")
+        self.shell("echo edited >/files/b.md")
+        rows = self.wait_runs(2)
+        self.assertEqual(rows[0]["input"]["kind"], "changed")
+        self.assertEqual([r["status"] for r in rows], ["succeeded"]*2)
+
+    def test_processor_flags_and_order(self):
+        self.automation_setup()
+        self.shell("mkdir -p /mail/a; echo z > /mail/a/z.md; echo ignore > /mail/a/z.txt")
+        self.shell("echo a > /mail/a/a.md")
+        script = '''from ting import process, resource
+@process("/mail/**/*.md", flag="processed:mail", order="lexical")
+def integrate(item):
+    text = resource.read(item.id, revision=item.content_revision)
+    print(item.kind, item.path, text.strip())'''
+        info = self.install(script, allow=["resource.write"])
+        self.assertEqual(info["processors"][0]["order"], "lexical")
+        runs = self.wait_runs(2)
+        self.assertEqual([r["input"]["path"] for r in reversed(runs)],
+                         ["/mail/a/a.md", "/mail/a/z.md"])
+        self.assertEqual([r["status"] for r in runs], ["succeeded"] * 2)
+        def meta(path):
+            return self.call("meta", path, actor="a")
+        path = "/mail/a/z.md"
+        old = meta(path)
+        self.assertEqual(old["flags"]["processed:mail"]["status"], "current")
+        self.automation("stop")
+        self.shell("echo b > /mail/a/z.md")
+        self.shell("echo c > /mail/a/z.md")
+        self.assertEqual(meta(path)["flags"]["processed:mail"]["status"], "superseded")
+        self.automation("start")
+        row = self.wait_runs(3)[0]
+        self.assertEqual(row["input"]["kind"], "changed")
+        self.assertEqual(row["input"]["previous_revision"], old["content_revision"])
+        self.assertEqual(self.automation("show", name=row["id"])["details"]["stdout"],
+                         "changed /mail/a/z.md c\n")
+        self.shell("mv /mail/a/z.md /mail/a/y.md")
+        path = "/mail/a/y.md"
+        self.assertEqual(meta(path)["flags"]["processed:mail"]["status"], "current")
+        self.call("flag", path, "processed:mail", "--clear", actor="a")
+        self.assertTrue(self.wait_runs(4)[0]["input"]["new"])
+        self.restart_automation()
+        self.install(script.replace("lexical", "createdDate"), allow=["resource.write"])
+        self.assertEqual(len(self.automation("runs")["items"]), 4)
+        self.install(script.replace("lexical", "createdDate").replace("processed:mail", "v2"),
+                     allow=["resource.write"])
+        rows = self.wait_runs(6)
+        self.assertEqual([r["input"]["path"] for r in reversed(rows[:2])],
+                         ["/mail/a/y.md", "/mail/a/a.md"])
+        self.assertEqual(len(rows), 6)
+
+    def test_processor_failure_repair(self):
+        self.automation_setup()
+        self.shell("mkdir -p /mail/a /mail/b; echo a >/mail/a/1; echo a >/mail/a/2; echo b >/mail/b/1")
+        script = '''from ting import process, resource
+@process("/mail/**", flag="indexed", concurrency="folder", on_failure="pause")
+def check(item):
+    if item.path == "/mail/a/1" and not resource("/repair"):
+        raise ValueError("Needs attention")
+'''
+        self.install(script, allow=["resource.write"])
+        rows = self.wait_runs(2)
+        self.assertEqual({r["input"]["path"]: r["status"] for r in rows},
+                         {"/mail/a/1": "failed", "/mail/b/1": "succeeded"})
+        self.restart_automation()
+        self.assertTrue(self.automation("show", name="check")["failed"])
+        self.shell("echo fix >/repair")
+        self.assertEqual(self.automation("reconcile", name="check")["eligible"], 1)
+        self.assertEqual(self.automation("reconcile", name="check", apply=True)["submitted"], 1)
+        rows = self.wait_runs(4)
+        self.assertEqual([r["input"]["path"] for r in rows[:2]], ["/mail/a/2", "/mail/a/1"])
+        self.assertFalse(self.automation("show", name="check")["failed"])
 
 SLOW = """from pathlib import Path
 @subscribe("/src")

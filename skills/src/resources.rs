@@ -393,10 +393,15 @@ fn meta(v: &Value) -> String {
     if let Some(flags) = v["flags"].as_object().filter(|f| !f.is_empty()) {
         for (name, flag) in flags {
             out += &format!(
-                "\nFlags        {}  rev {}  by {}",
+                "\nFlags        {}  rev {}  by {}{}",
                 crate::escape(name),
                 flag["revision"],
-                crate::escape(flag["actor"].as_str().unwrap_or_default())
+                crate::escape(flag["actor"].as_str().unwrap_or_default()),
+                if flag["status"] == "superseded" {
+                    "  [superseded]"
+                } else {
+                    ""
+                }
             )
         }
     } else {
@@ -587,7 +592,21 @@ pub fn render(v: &Value) -> String {
                     let author = r["author"].as_str().unwrap_or("-");
                     let message = r["message"].as_str().unwrap_or("");
                     let expired = if available { "" } else { "  [expired]" };
-                    format!("{}  {author}  {message}{expired}\n", r["revision"])
+                    let mut line = format!("{}  {author}  {message}{expired}\n", r["revision"]);
+                    for f in r["flag_history"].as_array().into_iter().flatten() {
+                        line += &format!(
+                            "    {} {} by {} at {}\n",
+                            if f["cleared"] == true {
+                                "cleared"
+                            } else {
+                                "flagged"
+                            },
+                            crate::escape(f["name"].as_str().unwrap_or_default()),
+                            crate::escape(f["actor"].as_str().unwrap_or("-")),
+                            f["at"]
+                        );
+                    }
+                    line
                 } else if let Some(path) = r["reference"].as_str() {
                     format!("{}  {}\n", path, r["excerpt"].as_str().unwrap_or_default())
                 } else {

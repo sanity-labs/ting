@@ -1400,6 +1400,7 @@ def test(event):
                 DROP TABLE continuations;
                 DROP TABLE operation_history;
                 DROP INDEX active_operations;
+                DROP VIEW outstanding;
                 ALTER TABLE resources DROP COLUMN created;
                 ALTER TABLE deleted DROP COLUMN created;
                 PRAGMA user_version=13;
@@ -1447,3 +1448,69 @@ def test(event):
         self.assertEqual(run["status"], "succeeded", str(run)[:1000])
         self.assertIn("Article changed", str(requests[4][1]["messages"][-1]))
         self.assertEqual(self.shell("cat /article")["stdout"], "correction\nchecked\n")
+
+    def test_processor_async_folder_and_edit(self):
+        _, ready, resume = self.model_fixture()
+        self.install('''from ting import process, custodian
+@process("/mail/**/*.md", flag="processed:slow", concurrency="folder")
+def read(item):
+    if item.path == "/mail/a/1.md" and item.new:
+        custodian(prompt="prompts/editor.md", role="review", mission="Update glossary")
+''', allow=["resource.write"])
+        self.shell("mkdir -p /mail/a /mail/b; echo first >/mail/a/1.md")
+        self.assertTrue(ready.wait(5))
+        self.shell("echo second >/mail/a/2.md; echo other >/mail/b/1.md; echo edited >/mail/a/1.md")
+        self.wait_runs(2, "succeeded")
+        held = self.automation("runs")["items"]
+        self.assertEqual([(r["input"]["path"], r["status"]) for r in held],
+                         [("/mail/b/1.md", "succeeded"), ("/mail/a/1.md", "calling")])
+        self.assertNotIn("flags", self.call("meta", "/mail/a/1.md", actor="a"))
+        resume.set()
+        rows = self.wait_runs(4)
+        self.assertEqual([r["status"] for r in rows], ["succeeded"] * 4)
+        updates = [r["input"] for r in reversed(rows) if r["input"]["path"] == "/mail/a/1.md"]
+        self.assertEqual([u["kind"] for u in updates], ["new", "changed"])
+        self.assertEqual(updates[0]["content_revision"], updates[1]["previous_revision"])
+        meta = self.call("meta", "/mail/a/1.md", actor="a")
+        self.assertEqual(meta["flags"]["processed:slow"]["revision"], meta["content_revision"])
+
+    def test_subscription_handler_concurrency(self):
+        _, ready, resume = self.model_fixture()
+        self.install('''from ting import custodian, subscribe
+@subscribe("/work/**", concurrency="one")
+def work(e):
+    if e.targets[0].path == "/work/1":
+        custodian(prompt="prompts/editor.md", role="review", mission="Check")
+@subscribe("/other/**", concurrency="one")
+def other(e):
+    print("ok")
+''', allow=["resource.write"])
+        self.shell("mkdir /work /other; echo a >/work/1")
+        self.assertTrue(ready.wait(5))
+        self.shell("echo b >/work/2; echo c >/other/1")
+        for _ in range(100):
+            held = self.automation("runs")["items"]
+            if any(r["handler"]=="other" and r["status"]=="succeeded" for r in held):
+                break
+            time.sleep(.02)
+        self.assertEqual(sorted((r["handler"],r["status"]) for r in held),
+                         [("other","succeeded"), ("work","calling"), ("work","pending")])
+        resume.set()
+        self.assertEqual([r["status"] for r in self.wait_runs(3)], ["succeeded"]*3)
+
+    def test_subscription_any_overlap(self):
+        _, ready, resume = self.model_fixture()
+        self.install('''from ting import custodian, subscribe
+@subscribe("/work/**", concurrency="any")
+@subscribe("/work/*", concurrency="any")
+def work(e):
+    if e.targets[0].path == "/work/1":
+        custodian(prompt="prompts/editor.md", role="review", mission="Check")
+''', allow=["resource.write"])
+        self.shell("mkdir /work; echo first >/work/1")
+        self.assertTrue(ready.wait(5))
+        self.shell("echo second >/work/2")
+        rows = self.wait_runs(2, "succeeded")
+        self.assertEqual([r["status"] for r in rows], ["succeeded", "calling"])
+        resume.set()
+        self.assertEqual([r["status"] for r in self.wait_runs(2)], ["succeeded"] * 2)
