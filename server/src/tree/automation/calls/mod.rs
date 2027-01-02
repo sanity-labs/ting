@@ -145,6 +145,13 @@ pub(super) fn suspend(t: &mut Tree, job: &Job, pending: monty::Pending) -> Resul
             .as_str()
             .ok_or_else(|| invalid("Missing mission"))?;
         check_text(mission, 128 * 1024, "Mission")?;
+        let access = match req.get("read_only") {
+            Some(Value::Bool(true)) => {
+                "This mission is read-only. Use /tmp within one exec for scratch. Return your result in the final report. Only the calling script can publish changes or send messages."
+            }
+            None | Some(Value::Bool(false)) => "Run edits and sends in a separate exec.",
+            _ => return Err(invalid("Expected a boolean for custodian read_only")),
+        };
         let instructions = Tree::file_at(&t.db, &n)?;
         let help = format!(
             "For maintenance, scan each folder for every way a change could affect files. \
@@ -154,7 +161,7 @@ pub(super) fn suspend(t: &mut Tree, job: &Job, pending: monty::Pending) -> Resul
             Limit each decide to {} files. Across one exec, including loops, budget {} scores total. \
             Each -s or -q costs one score per file. Split larger scans across exec calls. \
             Before claiming full coverage, compare unique scored paths with the file list. \
-            Verify matches before acting. Run edits and sends in a separate exec.",
+            Verify matches before acting. {access}",
             decide::MAX_FILES,
             decide::MAX_CALLS
         );

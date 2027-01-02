@@ -524,7 +524,7 @@ Subscriptions and processors default to `group_by="all", concurrency="group"`, o
 | Goal | Pattern |
 | --- | --- |
 | Triage new issues without opening workflows for old ones | Subscribe to `resource.created` under `/issues/*.md`. Check that the issue still exists, then use a stable workflow key per issue. |
-| Maintain a project summary | Process observations in order within each project folder. Give the custodian the previous `.status` and the new evidence. Recheck the status revision after inference. Publish the replacement in the final script step so the status and input flag commit together. |
+| Maintain a project summary | Process observations in order within each project folder. Give a read-only custodian the previous `.status` and the new evidence. Recheck the status revision after inference. Publish the replacement in the final script step so the status and input flag commit together. |
 | Maintain one shared handbook | Serialize the writer with `concurrency="one"`. Use `on_failure="pause"` if a gap would make later entries misleading. |
 | Extract facts independently | Use `concurrency="any"` and a separate output per resource ID. A new flag name lets another extractor cover the same files independently. |
 
@@ -541,7 +541,7 @@ ting automation show library
 ting automation test library --at 2027-01-04T06:00:00Z
 ```
 
-Review the source, prompt and every route. Substitute the returned `review_id` below. Enabling normally grants writes and sends. This example only needs reads and writes. A custodian inherits the automation's grants and can send tool results to its model. Prompt instructions alone cannot enforce a file boundary.
+Review the source, prompt and every route. Substitute the returned `review_id` below. Enabling normally grants writes and sends. This example only needs reads and writes. A custodian inherits the automation's grants and can send tool results to its model. Use `custodian(..., read_only=True)` to prevent tool writes and sends throughout a mission while letting the calling script publish the result. Prompt instructions alone cannot enforce a file boundary.
 
 ```sh
 ting automation enable library --review REVIEW_ID --allow resource.write

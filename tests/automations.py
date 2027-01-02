@@ -955,6 +955,41 @@ def once(event):
             self.assertFalse(preview.get("error"), preview)
         self.assertEqual([r["group"] for r in rows if r["handler"] == "once"], [msg["id"]])
 
+    def test_collection_read_only_synthesis(self):
+        scripts = ["echo early >/status", "ting send --to /input.ch --tldr early",
+                   "cat /status >/tmp/check; cat /tmp/check"]
+        requests, _, resume = self.model_fixture(batches=len(scripts), scripts=scripts)
+        resume.set()
+        self.shell("echo prior >/status; echo changes >/input.ch")
+        self.install('''from pathlib import Path
+from ting import custodian, process
+@process("/input.ch", source="messages", flag="done", batch=2, max_wait="1h")
+def summarize(batch):
+    status = Path("/status")
+    prior = status.read_text()
+    result = custodian(role="review", prompt="prompts/editor.md",
+                       mission="Draft a replacement", read_only=True)
+    if prior != status.read_text() or result.status != "completed":
+        raise ValueError("Cannot publish")
+    status.write_text(result.report)
+''', allow=["resource.write", "message.send"])
+        for text in ("first", "second"):
+            self.call("send", "--to", "/input.ch", "--tldr", text, actor="a")
+        run = self.automation("show", name=self.wait_runs(1)[0]["id"])
+        self.assertEqual(run["status"], "succeeded", run["details"])
+        tools = [op["detail"] for op in run["operations"]["items"] if op["kind"] == "tool"]
+        self.assertTrue(all(not item["committed"] for item in tools))
+        self.assertEqual([item["output"]["is_error"] for item in tools], [True, True, False])
+        feedback = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+        self.assertIn("Read-only", feedback[0])
+        self.assertIn("writable execution", feedback[1])
+        self.assertIn("prior", feedback[2])
+        self.assertEqual(self.shell("cat /status")["stdout"], "Completed article")
+        posts = self.call("messages", "--to", "/input.ch", actor="a")["items"]
+        self.assertEqual(len(posts), 2)
+        for post in posts:
+            self.assertEqual([f["name"] for f in post["resources"][0]["flags"]], ["done"])
+
     def test_collection_conflicting_clear_rolls_back_batch(self):
         _, ready, resume = self.model_fixture(scripts=["echo evidence"])
         self.shell("echo a >/a.ch; echo b >/b.ch")

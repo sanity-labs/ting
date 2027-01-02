@@ -405,8 +405,10 @@ fn tool(
         }
         Ok(script) => script,
     };
-    let tree = runtime::snapshot(app, ting, job)?;
+    let mut tree = runtime::snapshot(app, ting, job)?;
     job.check(&tree.db)?;
+    // The durable call carries the restriction across turns, restarts and compaction.
+    tree.readonly |= state.request["read_only"] == true;
     let fs = Fs(Arc::new(Mutex::new(tree)));
     let response = shell::execute(&fs, script, shell::Caller::Custodian, |t, first| {
         job.check(&t.db)?;
@@ -417,7 +419,7 @@ fn tool(
         Ok(())
     });
     let mut t = fs.0.lock().map_err(|_| unavailable())?;
-    // After decide, only the tool receipt can commit. Check for any persistent
+    // For read-only missions and async exec, only the receipt can commit. Check for any persistent
     // effect even if the shell masked a failed write.
     if t.readonly {
         policy::require(t.actions.is_empty() && t.staged.keys().all(|p| virtual_path(p)))?;

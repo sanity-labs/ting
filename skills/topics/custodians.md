@@ -7,12 +7,12 @@ from ting import custodian, message, subscribe
 
 @subscribe("/changes/*.md", events="message", exclude_self=True)
 def update(event):
-    work = custodian(prompt="prompts/editor.md", role="review",
+    work = custodian(prompt="prompts/editor.md", role="review", read_only=True,
                      mission=f"Review /glossary against {event.reference}")
     message.reply(event.reference, f"Review {work.status}", work.report)
 ```
 
-Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** A prompt cannot restrict access. Tool output can reach the provider.
+Prompt paths resolve from the automations folder or root. Use literals or conditional literals for prompts and roles, e.g. `role="flash" if simple else "review"`. Enable after inspecting all destinations. **Tools inherit the automation IAM and grants.** Set `read_only=True` to block shared edits, sends and other shared changes for the whole mission. Reads, Decisions and per-exec `/tmp` scratch still work. The script can publish the report with its own grants. A prompt alone cannot restrict access. Tool output can reach the provider.
 
 For question answering, use `decide -q` to rank evidence. For maintenance, use one `-s` per way a change could affect files. Scan a subtree in one `exec` without loading its contents into the custodian’s context.
 
