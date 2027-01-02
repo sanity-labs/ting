@@ -1,6 +1,6 @@
-# Coordinate work on a file or folder
+# Create, claim, hand off and complete a task
 
-One active workflow per resource. A board can be a directory. Use `create`
+To automate new issue assignments use `ting skill triage`. For an individual task, check `ting workflow list --assigned-to me` first. One active workflow per resource. A board can be a directory. Use `create`
 with piped text or a heredoc for a new file. Use `start` on an existing file,
 folder or resource ID. Both default to `--type task` and `pending`.
 
@@ -33,9 +33,9 @@ ting workflow update wf-abc123xy --assign me:me --state in-progress:completed
 ting workflow list --state completed
 ```
 
-Choose the relevant update. A bare value replaces a field. `expected:new`
-checks it first. All guards must match or nothing changes. On 409 inspect
-the current values. In-progress work requires an assignee. `completed` and
+## Avoid overwriting someone else's claim
+
+If another actor claims the ticket while you read it, leave their assignment intact. Check `ting workflow show ID`. To take unassigned work use `claim`. To finish only your own work use `--assign me:me --state in-progress:completed` together. Each `expected:new` guard must match. On 409 reread and reassess. A bare value replaces the field unconditionally. In-progress work requires an assignee. `completed` and
 `cancelled` freeze the workflow and free the resource. `list --all` includes
 past work. Finish active work before deleting or archiving the resource.
 

@@ -1,4 +1,4 @@
-# Author named folder and file templates
+# Create files and folders from reusable templates
 
 Run `ting structure type project` and `ting structure templates project`
 first. Use your ting’s types and a fresh template name. The example below

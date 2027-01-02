@@ -1,4 +1,4 @@
-# Find files by date or text and rank them with decide
+# Find files by text, dates or flags and rank evidence
 
 Use `rg` for matching lines, `ting search` for ranked resources and `decide` to evaluate the contents of a small set of files. Run these examples inside the virtual shell. From a host, wrap each pipeline in `ting exec`. Custodians use the same commands in `exec`.
 
@@ -9,7 +9,7 @@ rg -n 'Acorn|Oak' /docs
 rg -l Acorn /docs
 ```
 
-`-n` includes line numbers. `-l` prints each matching file path once. Use the latter for pipelines that need to open whole files.
+`-n` shows line numbers. `-l` gives unique paths for pipelines.
 
 ## Find new or recently changed files
 
@@ -58,23 +58,16 @@ Ting indexes names, titles, descriptions and current inline text. A title can ma
 
 ## Filter by file flags
 
-After reviewing `/docs/login.md`, mark its current content as reviewed. Then
-find Markdown files matching `login` that have been reviewed but not approved.
-Both commands work directly on the host and inside `ting exec`.
+Mark a reviewed file, then find reviewed files awaiting approval.
 
 ```sh
 ting flag /docs/login.md reviewed
 ting search -l login '/docs/**/*.md' --with-flag reviewed --without-flag approved
 ```
 
-Both options select files only and work without a text query. Repeat `--with-flag`
-to require **all** the named flags. Repeat `--without-flag` to exclude files with
-**any** of those flags. Names are literal and case-sensitive. Don't put the same
-name on both sides.
+Both filters select files only, with or without a query. Require **all** `--with-flag` names and exclude **any** `--without-flag` names. Use disjoint, literal, case-sensitive names.
 
-Only flags on the current content count. Editing the content makes an old flag
-show as `superseded` in `ting meta` and match `--without-flag`. Clearing a flag
-also makes it absent. Moving a file or changing its metadata preserves its flags.
+Only current flags count. An edit supersedes a flag. Superseded and cleared flags match `--without-flag`. Moves and metadata edits preserve flags.
 
 ## Rank and test the evidence
 

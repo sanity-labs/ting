@@ -3,6 +3,7 @@ pub mod actors;
 pub mod automation;
 pub mod command;
 pub mod display;
+pub mod find;
 mod mcp;
 pub mod models;
 pub use mcp::{Extension, serve, serve_extended, serve_queries, write_message};
@@ -45,12 +46,14 @@ topics! {
     Start => "start",
     Services => "services",
     Resources => "resources",
+    CopyFiles => "copy",
     Shell => "shell",
     Search => "search",
     Monty => "monty",
     MontyRead => "monty-read",
     MontyWorkflow => "monty-workflow",
     Automation => "automation",
+    Triage => "triage",
     AutomationEvents => "automation-events",
     RollingMemory => "rolling-memory",
     Schedules => "schedules",
@@ -112,13 +115,16 @@ impl Audience {
         match self {
             Self::Client => &[
                 Start,
+                Tings,
                 Shell,
                 Resources,
+                CopyFiles,
                 Search,
                 Monty,
                 MontyRead,
                 MontyWorkflow,
                 Automation,
+                Triage,
                 AutomationEvents,
                 RollingMemory,
                 Schedules,
@@ -135,7 +141,6 @@ impl Audience {
                 Messages,
                 Feed,
                 Connect,
-                Tings,
                 Identity,
                 Restricted,
                 Services,
@@ -178,27 +183,31 @@ impl Audience {
         index
     }
 
-    pub fn show(self, topic: Option<Topic>, json: bool) -> io::Result<()> {
+    pub fn show(self, topic: Option<Topic>, lookup: &find::Lookup, json: bool) -> io::Result<()> {
         io::stdout()
             .lock()
-            .write_all(self.render(topic, json).as_bytes())
+            .write_all(self.render(topic, lookup, json).as_bytes())
     }
 
-    pub fn render(self, topic: Option<Topic>, json: bool) -> String {
-        if json {
+    pub fn render(self, topic: Option<Topic>, lookup: &find::Lookup, json: bool) -> String {
+        if let Some(query) = &lookup.find {
+            return find::offline(query, json);
+        }
+        if json && lookup.list {
+            format!("{}\n", index())
+        } else if json {
             format!("{}\n", topic.map_or_else(|| self.index(), Topic::document))
         } else if let Some(topic) = topic {
             topic.markdown().to_owned()
         } else {
             use std::fmt::Write;
-            let mut out = format!("{}\n", self.intro());
-            let width = self
-                .topics()
-                .iter()
-                .map(|t| t.name().len())
-                .max()
-                .unwrap_or(0);
-            for topic in self.topics() {
+            let (topics, mut out) = if lookup.list {
+                (TOPICS, String::new())
+            } else {
+                (self.topics(), format!("{}\n", self.intro()))
+            };
+            let width = topics.iter().map(|t| t.name().len()).max().unwrap_or(0);
+            for topic in topics {
                 writeln!(out, "  {:width$}  {}", topic.name(), topic.title()).unwrap();
             }
             out

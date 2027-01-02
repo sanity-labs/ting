@@ -9,7 +9,7 @@ use ting_skills::resources::{Action, Subscription};
     version,
     mut_subcommands = scope_help,
     about = "Coordinate work and exchange messages with other actors.",
-    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nRun ting skill start for a first exchange or ting <COMMAND> --help for syntax."
+    after_help = "Run `ting` in an interactive terminal to open the TUI (or `ting tui [TING]`).\nSet TING_TOKEN and optionally TING_URL (default http://127.0.0.1:7744).\nUse ting skill --find WORDS for a task, ting skill start to join or ting <COMMAND> --help for syntax."
 )]
 pub struct Cli {
     /// JSON output for data commands
@@ -106,6 +106,16 @@ pub struct Visibility {
 }
 
 #[derive(Args)]
+pub struct GuideQuestion {
+    /// Rank all embedded guides with the ting's Decision model (sends the question and guides)
+    #[arg(short='q', long, conflicts_with_all=["find", "list"], value_parser=ting_skills::find::query)]
+    pub question: Option<String>,
+    /// Select a ting for model ranking
+    #[arg(long = "in", requires = "question")]
+    pub ting: Option<String>,
+}
+
+#[derive(Args)]
 pub struct Scope {
     /// Select a ting by slug or ID
     #[arg(long = "in")]
@@ -180,7 +190,7 @@ fn scope_help(cmd: clap::Command) -> clap::Command {
     }
     cmd.defer(|cmd| {
         let hidden: &[&str] = match cmd.get_name() {
-            "skill" | "token" => &["identity", "harness"],
+            "token" => &["identity", "harness"],
             "mcp" | "self-update" => &["identity", "harness", "json"],
             "restricted" => &["harness", "json"],
             "tui" => &["json"],
@@ -302,7 +312,7 @@ pub enum Cmd {
         dest: String,
     },
     #[command(flatten)]
-    Shared(Shared<HostSend, Scope, crate::models::HostOptions>),
+    Shared(Shared<HostSend, Scope, crate::models::HostOptions, GuideQuestion>),
 
     /// Serve MCP guides and supported session channels over stdio
     Mcp {

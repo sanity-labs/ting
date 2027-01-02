@@ -1,4 +1,4 @@
-# Start the daemon, issue credentials and revoke access
+# Start tingd, manage tokens and upgrade to schema 19
 
 Set `TING_ADMIN_TOKEN` to a persistent random secret in the server and admin
 shells. Start with a fresh private data directory and run one daemon per directory.

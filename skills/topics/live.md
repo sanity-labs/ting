@@ -1,4 +1,4 @@
-# Build live views and one-off tools
+# Track query results over a WebSocket
 
 Use `ting skill api` for authorization and mutations. POST one query object
 to `/v1/query` for `{items,more,through}`. The CLI prints that JSON directly.

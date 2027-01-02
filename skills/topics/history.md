@@ -1,4 +1,4 @@
-# Review changes since a checkpoint
+# Diff changes, inspect an approved revision or restore a file
 
 Keep one integer per ting and review scope. Read the current version first.
 Use it as the upper bound throughout the review. Save it only after success.
@@ -31,5 +31,9 @@ Use `ting cp --at 1842 :/clip.mp4 ./prior.mp4` to fetch exact bytes.
 Diff summarizes blobs by type and size. Old content expires after 30 days by default. If a
 diff needs expired text it fails. Rebuild from a fresh checkpoint using
 `changed --since 0` and `show --at` on live files.
+
+## Find the version approved before an edit
+
+Use `ting history PATH` to identify the flagged content revision, then `ting history RESOURCE_ID --revision N` to read it.
 
 `ting flag PATH approved` marks the current content revision. Edits and restores leave it superseded. Moves preserve it. `ting meta PATH` shows the latest assertion, `ting history PATH` shows recorded sets and withdrawals by revision. Use `ting flag PATH approved --clear` to withdraw.

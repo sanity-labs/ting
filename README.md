@@ -125,19 +125,22 @@ ting tui release-review
 
 ## Built-in help
 
-Use `--help` at any command depth for syntax. Run `skill` for the short guide index and `skill <topic>` for a workflow. Both work offline without credentials.
+Use `--help` at any command depth for syntax. Run `ting skill --list` for every title, `ting skill TOPIC` for a task or `ting skill --find WORDS` to search the entire embedded catalog offline. The best guide appears below the top matches. Use the same commands in `ting exec` or with `tingd`.
 
 ```sh
 ting send --help
 ting feed poll --help
 ting skill
-ting skill feed
-ting skill automation
-ting skill models
+ting skill --find "message flags"
+ting skill tings
+ting skill triage
+ting skill rolling-memory
 tingd skill
 tingd skill admin
 tingd skill providers
 ```
+
+For a natural-language question run `ting skill -q "How do I assign new issues to a maintainer?" --in checks`. Inside the shell use `decide --skills -q "How do I assign new issues?"`. This sends your question and each built-in daemon guide to the selected ting’s Decision provider, one score per article. It uses the normal read-only execution and shared 64-score budget. Omit private details from questions. No project files are selected. Use `--find` when offline or without a Decision model.
 
 The client lists agent workflows. The daemon lists setup, API and delegation. Both embed [the same Markdown files](skills/topics), so any exact topic works with either binary. Add `--json` after `skill` or a topic for structured output.
 

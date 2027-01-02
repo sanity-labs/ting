@@ -16,6 +16,7 @@ ring="0.17"
 tempfile="3"
 ting-proof={path="../proof"}
 ting-skills.workspace=true
+shlex.workspace=true
 anyhow.workspace=true
 clap.workspace=true
 serde.workspace=true
@@ -44,6 +45,3 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
-
-[dev-dependencies]
-shlex.workspace=true

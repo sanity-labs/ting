@@ -1,4 +1,4 @@
-# Define reusable folders, file schemas and migrations
+# Define folder rules, schemas and migrations
 
 Anyone who can write the ting can edit its structure. Inspect `ting structure /`
 and `ting exec 'ls -la /'` first. Only `/.config/structure/root.yaml` activates

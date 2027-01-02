@@ -46,4 +46,4 @@ ting automation enable memory --review REVIEW_ID --allow resource.write
 
 Inspect the prompt, routes and matching channels before substituting the returned `review_id`. Existing unflagged posts are eligible too. To try a small batch immediately, use `ting automation flush memory --group RESOURCE_ID` with the key from `show`.
 
-The read-only custodian can inspect evidence. The script rechecks the file after inference, then publishes the summary and flags together. A conflict pauses that channel. Inspect the correction and failed run before retrying. See `ting skill automation-runs` for recovery.
+The read-only custodian can inspect evidence. The script rechecks the file after inference, then publishes the summary and flags together. A conflict pauses that channel. Inspect `ting automation show RUN_ID` and the correction. Preview `ting automation reconcile memory --group RESOURCE_ID`, then repeat with `--apply` to retry held posts.

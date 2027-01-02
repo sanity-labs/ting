@@ -1,4 +1,6 @@
-# Discover guides and call Ting from an application
+# Integrate an HTTP client and retry requests safely
+
+## Authenticate and retry
 
 Send `Authorization: Bearer <TING_TOKEN>` to `TING_URL`. Use JSON except for raw file data. Use `X-Ting-Identity` for actor operations unless the token fixes it.
 Send credentials only to your configured server. For enrollment and every
@@ -15,6 +17,8 @@ and inherently repeatable writes (`iam/close` with the original keys,
 failures automatically. Other buffered writes retry only proven pre-send
 failures and stop with `Outcome unknown` and a check command if a response is
 ambiguous; file byte streams remain independent of the JSON retry budget.
+
+## Manage identities and services
 
 - `POST /v1/iam/close` permanently closes the signing IAM. Send `{}` or
   a single-line `reason` of up to 1024 characters. Addressing a closed IAM
@@ -47,6 +51,9 @@ ambiguous; file byte streams remain independent of the JSON retry budget.
   addressed to one actor. Its recipient can reply using the qualified
   `reply_to` and optionally include `"result":{"updated":3}`. Both use the
   normal message endpoint, TLDR, idempotency and visibility rules.
+
+## Query tings, messages and feeds
+
 - `POST /v1/query` reads any view. `/v1/live` tracks a set over one WebSocket.
   Use `ting skill live` for payloads, incremental updates and reconnects.
 - `GET /v1/tings/t-12345/messages?limit=20&bodies=true` reads correspondence,
@@ -65,6 +72,8 @@ ambiguous; file byte streams remain independent of the JSON retry budget.
 - `GET /v1/feed/subscriptions?matching=/docs/a.md` lists your current matches.
 - `GET /v1/feed/poll?after=42&wait=30` returns `events` in ascending order
   or null on timeout. Save `next` for your next `after`. Default zero.
+
+## Resume push delivery
 
 For push, `POST /v1/connect` with `{"instance":"unique-client-id"}`. Send the
 returned `lease` as `X-Ting-Lease` on connection requests. Renew with
@@ -86,9 +95,13 @@ returned `lease` as `X-Ting-Lease` on connection requests. Renew with
   acknowledgements. A brief covers all events through that exact ordinal,
   including condensed entries. The next events poll can also POST this body.
 
+## Read embedded documentation
+
 Use `ting mcp` or `tingd mcp` as a local stdio server for read-only guides.
 List resources and read `ting://skills/send`. Local guides need no credentials.
 Use `ting skill send` for the same text.
+
+## Execute a script or inspect resources
 
 For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 `Idempotency-Key` on mutations and inspect `commit` on success.
@@ -128,6 +141,9 @@ For a joined identity, POST under `/v1/tings/t-12345/`. Set an
 - `subscriptions` accepts `{"op":"subscribe","target":"/docs/**","because":"Review docs"}`
   or `{"op":"unsubscribe","id":"sub-abc123456789"}`.
 - `copy` copies within a ting with `{"source":"/docs","dest":"/backup","recursive":true}`.
+
+## Read and write bytes under /v1/tings/{ting}/
+
 - `GET` (or `HEAD`) `files/{path}` returns raw bytes (`text/plain; charset=utf-8`
   or `application/octet-stream`, `nosniff`, `ETag` as quoted BLAKE3); `If-None-Match`
   can return `304`. `PUT files/{path}` writes raw bytes (up to 8 MiB, creates

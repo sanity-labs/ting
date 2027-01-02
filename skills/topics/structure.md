@@ -1,4 +1,4 @@
-# Discover and use a ting’s structure
+# Check allowed paths, message targets and task types
 
 Start with `ting overview` for the folder tree and schema summaries.
 Run `ting structure` to group named types by purpose,

@@ -1,4 +1,4 @@
-# Discover models and set role preferences
+# Choose model roles, check routes and inspect compaction
 
 Join the ting first. Use `--in TING` if needed. Host setup is in `tingd skill providers`.
 
@@ -14,9 +14,13 @@ ting models --provider gateway --refresh
 ting models show gateway deepseek-4.1-flash
 ```
 
-`show` includes the effective compaction threshold for declared tool models. It applies to current context, including cached tokens.
+## Check compaction and availability
+
+`show` includes the effective compaction threshold for declared tool models. Windows of at least 1M tokens default to 400,000. Smaller models reserve reply space. Set `compact_after_tokens` on the host model and restart tingd. It applies to current context, including cached tokens.
 
 Only `--refresh` contacts the provider for listings. It needs a regular token. Failed refreshes mark cached data stale. Page with `--limit` and `--cursor`. A discovered ID needs host declaration. Configured means credentials are present or anonymous access is enabled. Neither proves inference works.
+
+## Route a role to a provider
 
 Save this as `/.config/models.toml` in the ting. Use exact visible provider and model IDs. Keep secrets on the host.
 
@@ -43,6 +47,8 @@ ting models explain decision --supports binary,choice
 ```
 
 Order routes by preference. The first with credentials and all required capabilities wins. A call stays on that route. Every candidate may receive data. Explain previews selection without inference. Review and re-enable affected automations after editing a referenced role in the ting. Host settings preserve approvals.
+
+## Ask a read-only agent to research the ting
 
 Use `ting answer -p "What changed this week?"` for read-only research. The default `answer` role needs `tools`. Choose another with `--role NAME`. Your prompt and shell results go to the selected model. If the agent uses `decide`, selected evidence also goes to the Decision provider.
 

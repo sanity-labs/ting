@@ -334,7 +334,13 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
             root.find_subcommand_mut("commands").unwrap().print_help()?;
             return Ok(());
         }
-        Cmd::Shared(Shared::Skill { topic }) => return Ok(Audience::Client.show(*topic, cli.json)?),
+        Cmd::Shared(Shared::Skill {
+            topic,
+            lookup,
+            rank,
+        }) if rank.question.is_none() => {
+            return Ok(Audience::Client.show(*topic, lookup, cli.json)?);
+        }
         Cmd::Mcp { queries } => return channel::serve(&cli, *queries),
         Cmd::SelfUpdate { check } => return self_update::run(*check),
         _ => {}
@@ -502,7 +508,30 @@ fn run(cli: Cli, host_ting: Option<String>, detection: &http::Detection) -> Resu
         Cmd::Shared(Shared::Resource(action)) => {
             return resources::action(&client, host_ting.as_deref(), action, cli.json);
         }
-        Cmd::Shared(Shared::Skill { .. }) => unreachable!(),
+        Cmd::Shared(Shared::Skill { rank, .. }) => {
+            let question = rank.question.context("Supply a question")?;
+            let ting = resources::select(&client, rank.ting.as_deref())?;
+            let script = format!(
+                "decide --skills --question={} {}",
+                shlex::try_quote(&question)?,
+                if cli.json { "--json" } else { "" }
+            );
+            let result = client
+                .call_read_validated(
+                    "POST",
+                    &format!("tings/{ting}/exec"),
+                    json!({"read_only": true, "script":script}),
+                    &retry::require_exec_result,
+                )
+                .context("Guide ranking failed. Use ting skill --find WORDS for offline lookup")?;
+            ensure!(
+                result["exit_code"] == 0,
+                "{}Try ting skill --find WORDS for offline lookup.",
+                text(&result["stderr"])
+            );
+            print!("{}", text(&result["stdout"]));
+            return Ok(());
+        }
         Cmd::Mcp { .. } | Cmd::SelfUpdate { .. } => unreachable!(),
         Cmd::Shared(Shared::Query { query }) => {
             let body = if query == "-" {

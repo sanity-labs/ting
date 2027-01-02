@@ -1,4 +1,4 @@
-# Ask typed questions about shared evidence
+# Rank evidence with decide or ask typed questions in Monty
 
 ## Score evidence in the virtual shell
 
@@ -17,6 +17,10 @@ Repeat `-s` to estimate each statement independently. Add `-q` to sort by useful
 `--tsv` emits headerless rows with relevance if requested, probabilities in statement order and the path if present. `--json` includes the question, statements, scores and available source revisions. Both preserve full precision. Read the evidence before acting.
 
 Transient failures retry only the affected score. Provider waits pause the five-second shell budget. Manual exec allows up to 35 seconds for scoring within the HTTP exchange. Answers use the remaining research budget. Custodians allow 90 seconds per attempt and up to three quick retries. Missing scores are unknown. Use Monty for durable waits. Commands share 64 scores per execution. Each accepts up to 32 files, 64 KiB per document and eight scores per file. The byte limit matches Ting’s full-text index. A model can still reject a document that exceeds its token limit. Ting never clips the text. Pipe a selected excerpt to score just that passage.
+
+## Search the built-in guides
+
+On the host use `ting skill -q "How do I backfill a channel?" --in TING`. Inside the shell use `decide --skills -q "How do I backfill a channel?"`. Each guide consumes one score in the shared limit of 64. Run this separately from large scans. Only the question and daemon guides go to the Decision provider. The best guide follows the rankings. Use `ting skill --find "channel"` for offline words.
 
 ## Choose a role
 

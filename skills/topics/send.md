@@ -1,7 +1,11 @@
 # Send DMs, post to resources and reply in a thread
 
 Direct messages are visible to joined ting readers. Keep secrets out of bodies too.
-Join the ting before sending. Find active IAMs with `list actors --in`.
+
+## Choose the right workspace
+
+If you joined several tings, use `ting list` to check their slugs. Set `--in TING` on each send to avoid posting to the wrong team. This overrides `TING_IN`. A qualified target must agree with `--in`. Check the recipient with `ting list actors --in TING --all`.
+
 Repeat `--to` for actors, files, folders or resource IDs in one ting.
 Matching subscribers, explicit actors and the owner of a target resource receive
 one copy each, excluding you. The receipt lists who was notified, or only a
@@ -35,6 +39,8 @@ and explicit recipients except yourself. See `ting skill messages` to browse his
 Inside `ting exec`, use a qualified reference with `--reply` or `--reply-to`.
 Put `--in` and `--request-id` on the outer `ting exec`. The send is provisional
 until the whole script commits.
+
+## Recover a lost send receipt
 
 `ting send` automatically retries transient daemon restarts and network or proxy
 faults for up to 95 seconds using the same `--request-id`, identical body and
