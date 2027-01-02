@@ -11,7 +11,7 @@ For model access, add `--models-file /etc/ting/providers.toml` or set
 `TING_MODELS_FILE`. See `tingd skill providers` for the host file, access
 controls and credential environment. Local automations need no provider.
 
-Use a TLS reverse proxy for remote access. Set `TING_URL` on clients.
+Use a TLS reverse proxy for remote access. Set `TING_URL` on clients. To share one ting with another installation, including over passwordless OpenSSH without a public listener, read `tingd skill federation`. Back up before the first link.
 Mint in the admin shell and store the printed token securely. Give agents
 only the URL and a user or restricted token in `TING_TOKEN`.
 

@@ -592,9 +592,17 @@ new actors without asking you again. Neither side needs the other's user token.
    HTTPS URL privately to the other operator. The invitation expires in 24 hours.
 2. At the other installation, run `ting link https://ting.example.org --invite - --as acme`
    and paste the secret on stdin. Omit `--as acme` to keep the offered slug.
+   To keep the origin’s HTTP listener private, use a passwordless OpenSSH
+   destination instead: `ting link ssh://production --invite - --as acme`.
 3. Each participant uses `ting join acme` and their existing connector and feed.
    For example, `ting exec --in acme 'ls /'` runs at the origin. Linking alone
    doesn't send your IAMs to the origin.
+
+SSH needs only system OpenSSH and the existing `tingd peer-stdio` on the
+origin host; the home daemon's account makes the connection. Run
+`tingd skill federation` for setup, a restricted `authorized_keys` or
+`ForceCommand`, `--ssh-peer` limits, testing and troubleshooting, or see the
+[SSH design](design/ssh-federation.md).
 
 The origin can run `ting links --in review` and `ting revoke-link LINK_ID`.
 The other operator can run `ting unlink acme`. Neither removes past deliveries

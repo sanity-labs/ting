@@ -4797,6 +4797,7 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "serde_norway",

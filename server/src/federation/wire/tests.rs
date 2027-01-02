@@ -41,6 +41,26 @@ fn only_origins_and_literal_loopback_can_be_endpoints() {
 }
 
 #[test]
+fn ssh_policy_is_exact_and_can_disable_saved_destinations() {
+    let check = |entries: &[&str], dest: &str| {
+        let peers =
+            SshPeers::parse(&entries.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        peers
+            .check(crate::ssh_target::Target::parse(dest).unwrap())
+            .is_ok()
+    };
+    assert_eq!(url("ssh://HOME/").unwrap(), "ssh://HOME");
+    assert!(check(&[], "ssh://host"));
+    assert!(!check(&["none"], "ssh://host"));
+    assert!(check(&["ssh://other", "ssh://host/"], "ssh://host"));
+    for dest in ["ssh://u@host", "ssh://host:22", "ssh://HOST"] {
+        assert!(!check(&["ssh://host"], dest));
+    }
+    assert!(SshPeers::parse(&["none".into(), "ssh://host".into()]).is_err());
+    assert!(SshPeers::parse(&["https://host".into()]).is_err());
+}
+
+#[test]
 fn verifies_exact_signed_bytes_domain_expiry_and_size() {
     let k = test_key(1);
     let until = now() + 10_000;
@@ -104,7 +124,7 @@ fn replies_require_this_request_recipient_and_pin() {
     for expected in [Some(&pin), None] {
         let (peer, value) = answer(&raw, &home, expected, until, &binding).unwrap();
         assert_eq!(peer, STANDARD.encode(pin));
-        assert_eq!(value, json!({"ok":true}));
+        assert_eq!(value.outcome().unwrap(), json!({"ok":true}));
     }
     assert!(answer(&raw, &[8; 32], Some(&pin), until, &binding).is_err());
     assert!(answer(&raw, &home, Some(&[9; 32]), until, &binding).is_err());
@@ -167,7 +187,7 @@ fn receive_is_keyless_until_opt_in_and_replay_survives_restart() {
             until,
             &Sha256::digest(raw).into(),
         )
-        .map(|(_, v)| v)
+        .and_then(|(_, reply)| reply.outcome())
     };
     // Invalid invite is authenticated but consumes no nonce and grants nothing.
     assert_eq!(finish(&raw, &app).unwrap_err().0, 401);

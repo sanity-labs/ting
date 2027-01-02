@@ -5,7 +5,8 @@ A link adds an entry to the IAM home's catalog, not a second copy of the
 resource tree. The [service boundary](service-boundary.md) is the same for a
 local ting and a linked ting. Only the latter needs a network and a peer proof.
 There is still one server executable, one client configuration and one connector
-per active IAM.
+per active IAM. [OpenSSH transport](ssh-federation.md) is an alternative to
+HTTPS for reaching the same peer endpoint.
 
 ## Share a ting
 
@@ -28,7 +29,7 @@ ting feed poll
 ```
 
 Omit `--as` to keep the offered slug. A ting without a slug is addressable by
-ID. No `--remote`, remote login or per-agent invitation. The URL is for the
+ID. No `--remote`, per-agent login or per-agent invitation. The URL is for the
 home daemon to reach, not the CLI. Prefer `--invite -` and stdin where command
 arguments are visible to other users. Invitations are bearer secrets. Never
 include one in a URL, log, error, catalog response or link listing.
@@ -76,8 +77,8 @@ This is delegation, not an end-to-end signature from the IAM to the origin.
   the same result for the same proven home, never mint another link or change
   the binding. Revocation must not be undone by a retry.
 * Pin the origin identity, canonical ID, endpoint and link ID at home. Verify
-  TLS certificates; allow cleartext only for loopback development. Do not
-  follow redirects, accept URL credentials or forward local HTTP headers.
+  TLS certificates or SSH host keys; allow cleartext only on loopback. Do
+  not follow redirects, accept URL passwords or forward local HTTP headers.
   A link ID identifies a grant; knowing the ID is not proof of possession.
 * Establishing trust is different from exercising it. Only unrestricted user
   credentials can delegate the installation's authority by issuing or accepting
@@ -125,8 +126,9 @@ For example, `ting exec --in acme 'cat /notes'` follows this path:
 ## What crosses the link
 
 The two daemons use `POST /v1/peer` on the existing server port. Configure a
-bare HTTPS origin (no path prefix or redirects). For local tests the URL can
-use HTTP with a literal loopback address. Keep the clocks synchronized. The
+bare HTTPS origin (no path prefix or redirects) or an `ssh://` destination.
+With SSH, the remote delegate makes the POST over loopback. For local tests
+the URL can use HTTP with a literal loopback address. Keep clocks synchronized. The
 first invitation or link creates the installation key in `registry.sqlite` and
 raises the registry version to 17. Back up **before** enabling federation:
 older daemons cannot safely interpret linked catalog rows. An installation

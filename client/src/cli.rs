@@ -415,10 +415,10 @@ pub enum Cmd {
     },
     /// Add a ting from another installation to this catalog
     #[command(
-        after_help = "Example\n  printf %s \"$invite\" | ting link https://ting.example.org --invite - --as acme\n  ting join acme\nNeeds no identity. Use --invite - so the secret stays out of argv."
+        after_help = "Example\n  printf %s \"$invite\" | ting link https://ting.example.org --invite - --as acme\n  ting join acme\nFor SSH: ting link ssh://production --invite -\nThe home daemon needs passwordless SSH access. See tingd skill federation.\nNeeds no identity. Use --invite - so the secret stays out of argv."
     )]
     Link {
-        /// Origin installation URL, such as https://ting.example.org
+        /// Origin URL, e.g. https://ting.example.org or ssh://[user@]host[:port]
         url: String,
         /// Invitation from ting invite, or - to read it from stdin
         #[arg(long, value_name = "SECRET")]

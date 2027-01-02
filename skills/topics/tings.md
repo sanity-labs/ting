@@ -45,15 +45,28 @@ and enforce their permissions. At the origin run `ting invite engineering`.
 Give the other operator the printed single-use secret and your URL privately.
 
 On the other installation, read the secret from stdin so it stays out of
-shell history and process lists:
+shell history and process lists. The URL can be HTTPS or an `ssh://` destination
+that the **home daemon's** OpenSSH can reach without a password:
 
 ```sh
+# Choose one route, not both:
 ting link https://ting.example.org --invite - --as acme
+# or:
+ting link ssh://production --invite - --as acme
 ting join acme
 ```
 
 Omit `--as` to keep the offered slug. Pick another if it collides. Link management
-needs an unrestricted user token, not an IAM. At the origin, use `ting links --in
-engineering` and `ting revoke-link LINK_ID` to inspect and withdraw access. At the
-other installation, `ting unlink acme` removes the local link. Neither operation
-archives the origin or deletes past deliveries.
+needs an unrestricted user token, not an IAM. Your CLI and agents never open
+SSH. An operator prepares the host key, login and optional `--ssh-peer` policy
+with `tingd skill federation` (also `ting skill federation`). Only home starts
+requests, so origin activity reaches you on `ting feed poll` or your connector.
+
+Use a linked ting like any other: `ting exec --in acme 'ls /'`. If it fails,
+the origin or route may be offline or revoked. Saved feed items stay readable.
+Do not retry a write whose reply was lost; read the origin state first.
+
+At the origin, use `ting links --in engineering` and `ting revoke-link LINK_ID`
+to inspect and withdraw access. At the other installation, `ting unlink acme`
+removes the local link. Neither operation archives the origin or deletes past
+deliveries.

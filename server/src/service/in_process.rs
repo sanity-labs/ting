@@ -32,7 +32,7 @@ pub(crate) fn node(dir: &Path, token: &str) -> App {
         std::fs::create_dir_all(dir.join(name)).unwrap();
     }
     App {
-        links: federation::Links::load(&reg).unwrap(),
+        links: federation::Links::load(&reg, Default::default()).unwrap(),
         feed_commits: router::Commits::install(&reg).unwrap(),
         registry: Arc::new(Mutex::new(reg)),
         retention: 86_400_000,

@@ -14,6 +14,8 @@ mod service;
 mod sessions;
 mod shutdown;
 mod slugs;
+#[path = "../../shared/ssh_target.rs"]
+mod ssh_target;
 mod tree;
 mod workers;
 
@@ -43,12 +45,15 @@ use tokio::sync::Semaphore;
     version,
     about = "Serve Ting on loopback. Set TING_ADMIN_TOKEN before startup.",
     args_conflicts_with_subcommands = true,
-    after_help = "Run tingd skill admin for setup and token rotation. See tingd skill providers for model configuration."
+    after_help = "Run tingd skill admin for setup and token rotation. See tingd skill providers for model configuration.\nRun tingd skill federation for SSH and HTTPS links."
 )]
 struct Cli {
     /// Loopback address and port
     #[arg(long, default_value = "127.0.0.1:7744")]
     listen: SocketAddr,
+    /// Limit outbound SSH to this exact ssh:// URL (repeatable), or none to disable
+    #[arg(long, value_name = "URL|none")]
+    ssh_peer: Vec<String>,
     /// Private SQLite directory, owned by one running daemon
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
@@ -70,6 +75,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Local {
+    /// Relay signed SSH federation frames to a running loopback daemon
+    #[command(
+        after_help = "For use over SSH, not an interactive shell. See tingd skill federation."
+    )]
+    PeerStdio {
+        /// Numeric loopback address and port of the origin daemon
+        #[arg(long, default_value = "127.0.0.1:7744")]
+        connect: SocketAddr,
+    },
     /// List or read built-in guides offline
     #[command(
         args_conflicts_with_subcommands = true,
@@ -246,6 +260,7 @@ fn main() -> anyhow::Result<()> {
             json,
             lookup,
         }) => Ok(Audience::Server.show(topic, &lookup, json)?),
+        Some(Local::PeerStdio { connect }) => federation::wire::delegate::run(connect),
         Some(Local::Mcp) => Ok(ting_skills::serve(Audience::Server)?),
         None => serve(args),
     }
@@ -327,6 +342,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         args.listen.ip().is_loopback(),
         "Bind to loopback and use a TLS reverse proxy for remote access"
     );
+    let ssh_peers = federation::wire::SshPeers::parse(&args.ssh_peer)?;
     let models = tree::models::Catalogue::load(
         args.models_file
             .or_else(|| std::env::var_os("TING_MODELS_FILE").map(PathBuf::from)),
@@ -355,7 +371,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("Cannot recover {ting_id}"))?;
         db.execute("UPDATE tings SET state='live' WHERE id=?", [ting_id])?;
     }
-    let links = federation::Links::load(&db)?;
+    let links = federation::Links::load(&db, federation::wire::State::with_peers(ssh_peers))?;
     let mut live_tings = strings(&db, "SELECT id FROM tings WHERE state='live'", [])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     live_tings.retain(|id| !links.is_linked(id));
@@ -430,6 +446,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Automation recovery: {e:?}"))?;
     app.transfers.start(&app.workers, app.shutdown.clone())?;
     let (shutdown, waits) = (app.shutdown.clone(), app.waits.clone());
+    let wire = app.links.wire.clone();
     let router = http_router(app, args.max_request_bytes);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!("tingd listening on http://{}", listener.local_addr()?);
@@ -438,6 +455,7 @@ async fn serve(args: Cli) -> anyhow::Result<()> {
         shutdown::signal().await;
         eprintln!("tingd shutting down, draining for up to {DRAIN:?}");
         stop.begin();
+        wire.shutdown();
         waits.all();
     });
     let drain = async {

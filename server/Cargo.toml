@@ -25,7 +25,7 @@ rand.workspace=true
 base64.workspace=true
 chrono.workspace=true
 axum={version="0.8",features=["ws"]}
-tokio={version="1",features=["rt-multi-thread","macros","net","sync","time","signal","fs","io-util"]}
+tokio={version="1",features=["rt-multi-thread","macros","net","sync","time","signal","fs","io-util","process"]}
 rusqlite={version="0.37",features=["bundled","functions"]}
 sha2="0.10"
 subtle="2"
@@ -58,6 +58,9 @@ ruff_python_ast = "0.0.14"
 ruff_python_parser = "0.0.14"
 ruff_text_size = "0.0.14"
 chrono-tz = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 shlex.workspace=true

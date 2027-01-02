@@ -20,13 +20,17 @@ use std::{
 };
 use tokio::sync::{OnceCell, Semaphore};
 mod admission;
+pub(crate) mod delegate;
 mod frame;
 mod large;
 #[cfg(test)]
 mod large_tests;
+mod ssh;
 #[cfg(test)]
 mod tests;
 
+const GREETING: &[u8; 8] = b"TINGSSH1";
+const RECEIPT_LIMIT: usize = large::MANIFEST.div_ceil(3) * 4;
 const REQUEST_LIMIT: usize = 2 << 20;
 const REPLY_LIMIT: usize = 8 << 20;
 
@@ -39,6 +43,8 @@ struct Limits {
     stages: Arc<Semaphore>,
     refreshing: Mutex<HashSet<String>>,
     client: OnceCell<reqwest::Client>,
+    ssh: ssh::Pool,
+    peers: SshPeers,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -49,13 +55,64 @@ impl Default for Limits {
             stages: Arc::new(Semaphore::new(2)),
             refreshing: Default::default(),
             client: OnceCell::new(),
+            ssh: Default::default(),
+            peers: Default::default(),
         }
     }
 }
 /// At most one background traversal per actor and two per installation, the
 /// same width as feed RPCs. Never queue a job or mark an unattempted source.
 pub(crate) struct Refresh(Arc<Limits>, String);
+/// An absent list trusts unrestricted link managers to select a destination.
+/// An explicit empty set (the `none` switch) disables even saved SSH links.
+#[derive(Default)]
+pub(crate) struct SshPeers(Option<HashSet<String>>);
+impl SshPeers {
+    pub(crate) fn parse(entries: &[String]) -> anyhow::Result<Self> {
+        if entries.is_empty() {
+            return Ok(Self(None));
+        }
+        let mut peers = HashSet::new();
+        if entries != ["none"] {
+            for entry in entries {
+                let target = crate::ssh_target::Target::parse(entry).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected --ssh-peer ssh://[user@]host[:port] or --ssh-peer none alone"
+                    )
+                })?;
+                peers.insert(target.url.to_owned());
+            }
+        }
+        Ok(Self(Some(peers)))
+    }
+    fn check(&self, target: crate::ssh_target::Target<'_>) -> Result<()> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|peers| !peers.contains(target.url))
+        {
+            return Err(Error(
+                403,
+                "forbidden",
+                "SSH destination not permitted by this installation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl State {
+    pub(crate) fn with_peers(peers: SshPeers) -> Self {
+        Self(Arc::new(Limits {
+            peers,
+            ..Default::default()
+        }))
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.0.ssh.shutdown();
+    }
+
     pub(crate) fn refresh(&self, who: &str) -> Option<Refresh> {
         let mut jobs = self.0.refreshing.lock().ok()?;
         if jobs.len() >= 2 || !jobs.insert(who.to_owned()) {
@@ -96,7 +153,13 @@ pub(super) fn public(db: &Connection) -> Result<String> {
 /// In particular URL parsing must not silently canonicalize userinfo, a path,
 /// whitespace or legacy integer/octal IPv4 shorthand into a valid loopback URL.
 pub(super) fn url(input: &str) -> Result<String> {
-    let bad = || invalid("Expected an HTTPS origin, or HTTP with a literal loopback address");
+    if input.starts_with("ssh://") {
+        return crate::ssh_target::Target::parse(input)
+            .map(|target| target.url.to_owned())
+            .ok_or_else(|| invalid("Expected ssh://[user@]host[:port]"));
+    }
+    let bad =
+        || invalid("Expected an SSH or HTTPS origin, or HTTP with a literal loopback address");
     if input.len() > 2048
         || input
             .bytes()
@@ -351,7 +414,7 @@ fn answer(
     pin: Option<&frame::Id>,
     until: i64,
     binding: &frame::Id,
-) -> Result<(String, Value)> {
+) -> Result<(String, Reply)> {
     let f = frame::verify(raw, REPLY_LIMIT).map_err(|_| lost())?;
     if f.tag != frame::REPLY
         || f.recipient != *home
@@ -366,7 +429,7 @@ fn answer(
     }
     let reply: Reply = serde_json::from_slice(f.payload).map_err(|_| lost())?;
     frame::fresh(until, now()).map_err(|_| lost())?;
-    Ok((STANDARD.encode(f.sender), reply.outcome()?))
+    Ok((STANDARD.encode(f.sender), reply))
 }
 
 /// Called on a Tokio blocking thread, outside of registry/actor/ting guards.
@@ -384,7 +447,13 @@ pub(super) fn rpc(
     {
         return Err(auth::denied());
     }
-    let endpoint = format!("{}/v1/peer", url(origin)?);
+    // Enforce destination policy before generating an installation key or
+    // opening or reusing a session, including on restart and deferred cleanup.
+    let endpoint = url(origin)?;
+    let ssh = crate::ssh_target::Target::parse(&endpoint);
+    if let Some(target) = ssh {
+        limits.peers.check(target)?;
+    }
     let op = request["op"]["kind"].as_str();
     let feed = matches!(op, Some("scan" | "brief"));
     let _feed = if feed {
@@ -436,14 +505,29 @@ pub(super) fn rpc(
     } else {
         None
     };
-    match handle.block_on(exchange(limits, endpoint, raw, timeout, expected))? {
+    // Reuse the SSH channel only after verifying this reply against this
+    // request. A signed application error is valid; a stale frame is not.
+    let verify = |incoming| match incoming {
         Incoming::Frame(raw) => answer(&raw, &home, pin.as_ref(), until, &binding),
         Incoming::Copy(file) => {
             // No parsing or import of partial or unverified payloads.
             let page =
                 serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| lost())?;
             frame::fresh(until, now()).map_err(|_| lost())?;
-            Ok((STANDARD.encode(pin.ok_or_else(lost)?), page))
+            Ok((STANDARD.encode(pin.ok_or_else(lost)?), Reply::Ok(page)))
         }
-    }
+    };
+    let (peer, reply) = match ssh {
+        Some(target) => {
+            handle.block_on(limits.ssh.exchange(target, raw, timeout, expected, verify))
+        }
+        None => verify(handle.block_on(exchange(
+            limits,
+            format!("{endpoint}/v1/peer"),
+            raw,
+            timeout,
+            expected,
+        ))?),
+    }?;
+    Ok((peer, reply.outcome()?))
 }
