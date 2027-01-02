@@ -1,5 +1,7 @@
 # Read deliveries, explain routing and manage subscriptions
 
+To monitor script failures and recovery, see `ting skill automation-runs`.
+
 One feed per actor spans all tings. Each delivery has a permanent ordinal.
 Leaving a ting preserves delivered copies. Use `connect` or `feed poll`
 to catch up. Listing offline searches saved deliveries.
