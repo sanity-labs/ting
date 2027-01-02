@@ -13,6 +13,8 @@ mod resources;
 mod restricted;
 mod retry;
 mod self_update;
+#[path = "../../shared/ssh_target.rs"]
+mod ssh_target;
 mod tui;
 mod update_notice;
 

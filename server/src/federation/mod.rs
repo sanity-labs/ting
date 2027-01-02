@@ -25,8 +25,11 @@ pub(crate) struct Links {
 }
 
 impl Links {
-    pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
-        let links = Self::default();
+    pub(crate) fn load(db: &Connection, wire: wire::State) -> rusqlite::Result<Self> {
+        let links = Self {
+            ids: Default::default(),
+            wire,
+        };
         let mut q = db.prepare("SELECT ting_id FROM linked_tings")?;
         for row in q.query_map([], |r| r.get::<_, String>(0))? {
             links.reserve(row?);

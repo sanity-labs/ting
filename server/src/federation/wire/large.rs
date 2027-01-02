@@ -15,11 +15,11 @@ use tokio::{
 
 pub(super) const HEADER: &str = "x-ting-scan-receipt";
 const TAG: u8 = 4; // Domain-separated from bootstrap, pinned requests and ordinary replies.
-const MANIFEST: usize = 1024;
+pub(super) const MANIFEST: usize = 1024;
 const BLOCK: usize = 128 << 10;
 // Headroom for an 8 MiB body even at six JSON bytes/byte, 8192 reasons
 // (including 32 filters, path and explanation each), and the target envelope.
-const MAX: usize = 256 << 20;
+pub(super) const MAX: usize = 256 << 20;
 // Prevent a signed peer using a small JSON byte to allocate a Value node
 // millions of times. Strings (body, paths, reasons) do not consume this budget.
 const STRUCTURE: usize = 1 << 20;
@@ -186,7 +186,7 @@ pub(super) struct Expected {
 }
 impl Expected {
     fn manifest(&self, header: &str) -> Result<Manifest> {
-        if header.len() > MANIFEST.div_ceil(3) * 4 {
+        if header.len() > RECEIPT_LIMIT {
             return Err(lost());
         }
         let raw = STANDARD.decode(header).map_err(|_| lost())?;
@@ -220,6 +220,41 @@ pub(super) async fn download(mut response: reqwest::Response, expected: Expected
     {
         return Err(lost());
     }
+    stage_download(manifest, expected.until, async || {
+        response.chunk().await.map_err(|_| lost())
+    })
+    .await
+}
+
+/// Only consume the signed number of bytes, leaving the next exchange on the
+/// same SSH stream untouched. Never allocate a buffer sized by the delegate.
+pub(super) async fn download_ssh(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    header: &str,
+    len: usize,
+    expected: Expected,
+) -> Result<File> {
+    let manifest = expected.manifest(header)?;
+    if len != manifest.bytes {
+        return Err(lost());
+    }
+    let mut body = reader.take(len as u64);
+    stage_download(manifest, expected.until, async || {
+        if body.limit() == 0 {
+            return Ok(None);
+        }
+        let mut block = vec![0; BLOCK.min(body.limit() as usize)];
+        body.read_exact(&mut block).await.map_err(|_| lost())?;
+        Ok(Some(Bytes::from(block)))
+    })
+    .await
+}
+
+async fn stage_download(
+    manifest: Manifest,
+    until: i64,
+    mut next: impl AsyncFnMut() -> Result<Option<Bytes>>,
+) -> Result<File> {
     let file = tokio::task::spawn_blocking(tempfile::tempfile)
         .await
         .map_err(|_| unavailable())?
@@ -228,7 +263,7 @@ pub(super) async fn download(mut response: reqwest::Response, expected: Expected
     let mut meter = Meter::default();
     // Coalesce small chunks before disk I/O; never reserve the peer's size.
     let mut buf = tokio::io::BufWriter::with_capacity(BLOCK, &mut file);
-    while let Some(chunk) = response.chunk().await.map_err(|_| lost())? {
+    while let Some(chunk) = next().await? {
         if chunk.len() > manifest.bytes - meter.bytes {
             return Err(lost());
         }
@@ -239,7 +274,7 @@ pub(super) async fn download(mut response: reqwest::Response, expected: Expected
     if (actual.bytes, actual.digest) != (manifest.bytes, manifest.digest) {
         return Err(lost());
     }
-    frame::fresh(expected.until, now()).map_err(|_| lost())?;
+    frame::fresh(until, now()).map_err(|_| lost())?;
     buf.flush().await.map_err(|_| unavailable())?;
     drop(buf);
     file.rewind().await.map_err(|_| unavailable())?;
@@ -302,6 +337,21 @@ mod tests {
                 }))
                 .is_err()
         );
+        let mut stream = &b"oknext"[..];
+        let mut saved = download_ssh(&mut stream, &receipt, 2, expected())
+            .await
+            .unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut saved, &mut content).unwrap();
+        assert_eq!(content, "ok");
+        assert_eq!(stream, b"next");
+        for (bytes, len) in [("no", 2), ("o", 2), ("ok", 3)] {
+            assert!(
+                download_ssh(&mut bytes.as_bytes(), &receipt, len, expected())
+                    .await
+                    .is_err()
+            );
+        }
         let response = axum::http::Response::builder()
             .header(HEADER, receipt)
             .body(b"no".to_vec())

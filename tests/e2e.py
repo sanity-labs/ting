@@ -23,6 +23,7 @@ from pathlib import Path
 
 from automations import AutomationTests
 from federation_tests import FederationTests
+from ssh_federation import SshFederationTests
 from automation_models import AutomationModels
 from model_catalogue import ModelCatalogueTests
 from restart_tests import CommandRetries, ConnectRestarts  # noqa: F401
@@ -232,7 +233,7 @@ class Unreachable(unittest.TestCase):
             self.assertEqual(err, "")
 
 
-class Ting(FederationTests, AutomationTests, AutomationModels, ModelCatalogueTests, unittest.TestCase):
+class Ting(FederationTests, SshFederationTests, AutomationTests, AutomationModels, ModelCatalogueTests, unittest.TestCase):
     line = staticmethod(line)
     stop = staticmethod(stop)
 
@@ -248,6 +249,7 @@ class Ting(FederationTests, AutomationTests, AutomationModels, ModelCatalogueTes
                 addr,
                 "--idle-seconds",
                 "1",
+                *getattr(self, "server_args", ()),
             ],
             env=self.env,
             stderr=subprocess.PIPE,

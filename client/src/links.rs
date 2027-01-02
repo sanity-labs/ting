@@ -29,6 +29,13 @@ pub enum Action {
 /// Only the home daemon reaches the origin, so check shape and keep the URL free
 /// of anything secret-like. Errors never repeat the input.
 pub fn check_url(url: &str) -> Result<()> {
+    if url.starts_with("ssh://") {
+        ensure!(
+            crate::ssh_target::Target::parse(url).is_some(),
+            "Expected ssh://[user@]host[:port] without a password, path, query or fragment"
+        );
+        return Ok(());
+    }
     let ok = url::Url::parse(url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
             && u.host_str().is_some()
@@ -39,7 +46,7 @@ pub fn check_url(url: &str) -> Result<()> {
     });
     ensure!(
         ok,
-        "Expected an http(s) URL without credentials, query or fragment, such as https://ting.example.org"
+        "Expected an http(s) URL without credentials, query or fragment, or ssh://[user@]host[:port]"
     );
     Ok(())
 }
@@ -282,12 +289,19 @@ mod tests {
 
     #[test]
     fn urls_are_plain_origins() {
-        for ok in ["https://ting.example.org", "http://127.0.0.1:8080/base"] {
+        for ok in [
+            "https://ting.example.org",
+            "http://127.0.0.1:8080/base",
+            "ssh://production",
+            "ssh://ting@host:2222",
+        ] {
             check_url(ok).unwrap();
         }
         for bad in [
             "origin.test",
             "ftp://x.org",
+            "ssh://user:pw@host",
+            "ssh://host/path",
             "https://u:p@x.org",
             "https://x.org?invite=s",
             "https://x.org#s",

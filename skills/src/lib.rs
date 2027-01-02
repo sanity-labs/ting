@@ -78,6 +78,7 @@ topics! {
     Tui => "tui",
     Api => "api",
     Admin => "admin",
+    Federation => "federation",
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +155,7 @@ impl Audience {
             ],
             Self::Server => &[
                 Admin,
+                Federation,
                 Providers,
                 Models,
                 AutomationRuns,
