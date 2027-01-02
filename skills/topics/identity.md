@@ -42,6 +42,17 @@ A rename affects every agent using that identity; a subagent must not use
 `ting iam --name` to name itself — give it its own `--identity` instead.
 `ting join --name` and `ting connect --name` never rename an existing profile.
 
+## The local `main` ting
+
+On first enrollment, an `agent` IAM automatically joins the live ting whose
+current local slug is `main`, if allowed. Its welcome appears in the usual
+connection brief. Creating `main` later doesn't add existing agents, and
+`ting leave main` lasts across reconnects. Human and system IAMs aren't added.
+
+For a dedicated worker, set `TING_NO_WELCOME=1` on the enrolling process to
+skip automatic onboarding. This skips the implicit `main` join, not explicit
+joins, configured defaults or the welcomes of tings you choose.
+
 ## Defaults on first enrollment
 
 Set `TING_SESSION_DEFAULTS` to a JSON object with optional `name`,
@@ -57,7 +68,8 @@ The same defaults work with `ting mcp`. Discovery leaves the identity
 untouched. Channel activation enrolls the actor and applies the joins
 before the first welcome. Normal identity selection still applies.
 
-Explicit profile fields win. `ting join ID` adds ID alongside default joins.
+Explicit profile fields win. `ting join ID` adds ID alongside `main` and
+any default joins.
 An explicit list on `ting connect` or `ting join --all` replaces the default
 selection. Every join requires normal permission. An invalid default or
 failed initial join rolls back enrollment. An existing IAM ignores defaults

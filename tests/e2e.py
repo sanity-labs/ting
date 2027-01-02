@@ -4436,6 +4436,75 @@ else:
         request("notifications/initialized", {}, None)
         return p, request
 
+    def test_main_enrollment(self):
+        self.call("iam", "--name", "Earlier", actor="old")
+        main = self.call("create", "--slug", "main", "--title", "HQ")["id"]
+        self.assertEqual(self.call("iam", "--name", "Later", actor="old")["joined"], [])
+        joined = self.call("join", self.ting_id, actor="a")["joined"]
+        self.assertCountEqual([t["id"] for t in joined], [main, self.ting_id])
+        self.call("leave", "main", actor="a")
+        self.connect("a")
+        self.assertEqual([t["id"] for t in self.call("status", actor="a")["joined"]], [self.ting_id])
+        for kind in ["system", "human"]:
+            self.assertEqual(self.call("iam", "--kind", kind, actor=kind)["joined"], [])
+        self.call("update", "main", "--slug", "former-hq")
+        self.assertEqual(self.call("iam", "--name", "New", actor="new")["joined"], [])
+
+    def test_main_archived(self):
+        self.call("update", self.ting_id, "--slug", "main")
+        self.call("archive", "main")
+        self.assertEqual(self.call("iam", "--name", "New", actor="a")["joined"], [])
+
+    def test_main_initial_joins(self):
+        main = self.call("create", "--slug", "main", "--title", "HQ")["id"]
+        env = {"TING_SESSION_DEFAULTS": json.dumps({"join": [self.ting_id]})}
+        a = self.call("iam", "--name", "A", actor="a", env=env)
+        self.assertCountEqual([t["id"] for t in a["joined"]], [main, self.ting_id])
+        self.connect("b", self.ting_id)
+        self.assertEqual([t["id"] for t in self.call("status", actor="b")["joined"]], [self.ting_id])
+        env["TING_NO_WELCOME"] = "1"
+        c = self.call("commands", "declare", actor="c", env=env, data='{"commands":[]}')
+        self.assertEqual([t["id"] for t in c["joined"]], [self.ting_id])
+        self.connect("c")
+        self.assertEqual([t["id"] for t in self.call("status", actor="c")["joined"]], [self.ting_id])
+        d = self.call("join", "main", actor="d", env={"TING_NO_WELCOME": "1"})
+        self.assertEqual([t["id"] for t in d["joined"]], [main])
+
+    def test_main_permissions(self):
+        main = self.call("create", "--slug", "main", "--title", "HQ")["id"]
+        for actor, tings, manage, expected in [
+            ("a", [main], False, []),
+            ("b", [self.ting_id], True, []),
+            ("c", "subscribed", True, []),
+            ("d", [main], True, [main]),
+        ]:
+            token = self.restrict(identity="codex:" + actor, tings=tings, manage={"subscriptions": manage})
+            self.call("iam", "--kind", "agent", actor=actor, env={"TING_TOKEN": token})
+            # Inspect through the unrestricted token so a hidden join cannot escape detection.
+            joined = self.call("iam", actor=actor)["joined"]
+            self.assertEqual([t["id"] for t in joined], expected)
+
+    def test_mcp_main_welcome(self):
+        self.call("create", "--slug", "main", "--title", "HQ", "--welcome", "Read main:/README.md")
+        for session, skip in [("s-new", "0"), ("s-worker", "1")]:
+            self.env["TING_NO_WELCOME"] = skip
+            proc, req = self.mcp("spinor-mcp-client", session)
+            start = dict(session_id=session, age_ms=0, reason="new")
+            self.assertEqual(req("spinor/channel/start", start)["result"], {})
+            intro = json.loads(line(proc.stdout))["params"]
+            text = intro["content"]
+            self.assertFalse(intro["wake"])
+            self.assertIn("Available  " + self.ting_id, text)
+            if skip == "1":
+                self.assertIn("Available  main", text)
+                self.assertNotIn("Read main:/README.md", text)
+            else:
+                self.assertNotIn("Available  main", text)
+                self.assertIn('Welcome  "Read main:/README.md"', text)
+            self.assertIn("result", req("spinor/channel/ack", {"event_id": intro["event_id"]}))
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=4), 0)
+
     def test_session_defaults(self):
         self.call("update", self.ting_id, "--slug", "engineering")
         other = self.call("create", "--title", "Board")["id"]

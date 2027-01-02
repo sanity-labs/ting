@@ -89,13 +89,7 @@ fn env_flag_truthy(key: &str) -> bool {
 }
 
 fn is_suppressed_by_env() -> bool {
-    if env::var_os("TING_NO_UPDATE_CHECK")
-        .and_then(|v| v.into_string().ok())
-        .is_some_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-        })
-    {
+    if crate::http::env_enabled("TING_NO_UPDATE_CHECK") {
         return true;
     }
     const CI_VARS: &[&str] = &[

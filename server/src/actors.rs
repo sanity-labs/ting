@@ -156,6 +156,7 @@ pub fn change(db: &Connection, actor: &str, req: &Call, path: &[&str]) -> Result
             let mut body = req.body.clone();
             if let Some(fields) = body.as_object_mut() {
                 fields.remove("session_defaults");
+                fields.remove("no_welcome");
             }
             let decl: Declaration =
                 serde_json::from_value(body).map_err(|e| invalid(e.to_string()))?;

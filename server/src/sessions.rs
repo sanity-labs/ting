@@ -73,17 +73,36 @@ impl SessionDefaults {
             .map_err(|e| invalid(format!("Invalid TING_SESSION_DEFAULTS ({e})")))
     }
 
-    fn join(&self, db: &Connection, req: &Call, actor: &str) -> Result<()> {
+    fn join(&self, db: &Connection, req: &Call, actor: &str, kind: &str) -> Result<()> {
         // An explicit connect list replaces the complete membership set.
-        if self.join.is_empty()
-            || req.path == "join-all"
-            || (req.path == "connect" && req.body.get("tings").is_some())
-        {
+        if req.path == "join-all" || (req.path == "connect" && req.body.get("tings").is_some()) {
             return Ok(());
         }
-        let grant = &req.auth.policy;
-        require(grant.manage.subscriptions)?;
+        let no_welcome = match req.body.get("no_welcome") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| invalid("Expected boolean no_welcome"))?,
+        };
+        if !req.auth.policy.manage.subscriptions {
+            // Explicit defaults must succeed; automatic onboarding is optional.
+            return require(self.join.is_empty());
+        }
         let policy = req.access(db, Some(actor))?;
+        if kind == "agent" && !no_welcome {
+            // Only the current local slug counts, never a reserved former name.
+            let sql = "SELECT t.id FROM ting_slugs s JOIN tings t ON t.id=s.ting_id
+                       WHERE s.slug='main' AND t.slug=s.slug AND t.state='live'";
+            let main: Option<String> = db
+                .prepare_cached(sql)?
+                .query_row([], |r| r.get(0))
+                .optional()?;
+            if let Some(id) = main
+                && policy.tings.allows(&id)
+            {
+                add(db, actor, &id)?;
+            }
+        }
         for target in &self.join {
             let id = if ting_skills::resources::is_slug(target) {
                 let (id, _) = slugs::lookup(db, target)?;
@@ -256,26 +275,14 @@ fn enroll(
     } else {
         ("identity", &req.identity)
     };
+    let kind = kind(req)?.unwrap_or("agent");
     let keys = identity::enrollment_keys(req)?;
     loop {
         let a = id("iam-", 5);
         let insert = "INSERT INTO agents(session_id,agent_id,harness,external_id,display_name,description,kind,keys)
                       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING";
-        if db.execute(
-            insert,
-            params![
-                handle,
-                a,
-                h,
-                ext,
-                name,
-                desc,
-                kind(req)?.unwrap_or("agent"),
-                keys
-            ],
-        )? == 1
-        {
-            defaults.join(db, req, &a)?;
+        if db.execute(insert, params![handle, a, h, ext, name, desc, kind, keys])? == 1 {
+            defaults.join(db, req, &a, kind)?;
             return Ok((a, manual.then_some(handle)));
         }
     }
