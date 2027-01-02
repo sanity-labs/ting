@@ -386,6 +386,8 @@ impl Tree {
             args.push(n.into());
         }
         let mut subtree_path: Option<String> = None;
+        let mut flag_resource = None;
+        let mut flag_paths = None;
         if let Some(to) = s.to.as_deref() {
             let mut target = if let Some(ting) = ting_skills::actors::qualifier(to) {
                 self.check_ting(ting)?;
@@ -438,12 +440,13 @@ impl Tree {
                     }
                 }
             } else if valid(to, "res-", 8) {
+                flag_resource = Some(to.to_owned());
                 sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE resource=? AND seq>?1 AND seq<?2)");
                 args.push(to.to_string().into());
             } else {
                 let p = clean(to)?;
+                flag_paths = Some(ops::pattern(&p)?);
                 if p.contains(ops::META) {
-                    ops::pattern(&p)?;
                     sql.push_str(" AND EXISTS (SELECT 1 FROM event_targets t WHERE t.seq=events.seq AND ting_match(?,t.path))");
                 } else {
                     sql.push_str(" AND seq IN (SELECT seq FROM event_targets WHERE path=? AND seq>?1 AND seq<?2)");
@@ -489,6 +492,28 @@ impl Tree {
                             .optional()?
                     {
                         r["current_path"] = json!(p);
+                    }
+                }
+            }
+            if let Some(resources) = v["resources"].as_array_mut() {
+                for t in resources {
+                    if flag_resource.as_ref().is_some_and(|id| t["id"] != *id)
+                        || flag_paths.as_ref().is_some_and(|glob| {
+                            !glob.is_match(
+                                t["reference"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .split_once(':')
+                                    .map_or("", |p| p.1),
+                            )
+                        })
+                        || subtree_path.as_ref().is_some_and(|p| {
+                            !t["current_path"]
+                                .as_str()
+                                .is_some_and(|path| below(path, p))
+                        })
+                    {
+                        t.as_object_mut().unwrap().remove("flags");
                     }
                 }
             }

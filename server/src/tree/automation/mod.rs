@@ -34,7 +34,7 @@ fn engine(db: &Connection) -> Result<(i64, bool)> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
-fn event(
+pub(super) fn event(
     db: &Connection,
     kind: &str,
     actor: &str,
@@ -163,13 +163,30 @@ fn install(db: &Connection, n: &Node, path: &str, m: &Module, seq: i64, actor: &
     hooks(db, seq, m)
 }
 fn hooks(db: &Connection, seq: i64, m: &Module) -> Result<()> {
-    for (handler, mode) in &m.concurrency {
+    for (handler, (mode, group)) in &m.concurrency {
+        db.execute(
+            "INSERT OR REPLACE INTO policies(definition,handler,group_by) VALUES(?,?,?)",
+            params![seq, handler, group],
+        )?;
         db.execute(
             "INSERT OR IGNORE INTO handlers(definition,handler,concurrency) VALUES(?,?,?)",
             params![seq, handler, mode],
         )?;
     }
     for p in &m.processors {
+        db.execute(
+            "INSERT OR REPLACE INTO policies VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                seq,
+                p.handler,
+                p.group,
+                p.source,
+                p.count,
+                p.bytes,
+                p.wait,
+                p.exclude_self
+            ],
+        )?;
         db.execute(
             "INSERT OR IGNORE INTO handlers VALUES(?,?,?,?,?,?,?)",
             params![

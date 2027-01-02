@@ -154,6 +154,7 @@ fn automation_op_name(action: &Automation) -> &'static str {
         Automation::Disable { .. } => "automation disable",
         Automation::Test { .. } => "automation test --apply",
         Automation::Replay { .. } => "automation replay --apply",
+        Automation::Flush { .. } => "automation flush",
         Automation::Reconcile { .. } => "automation reconcile --apply",
         _ => "automation action",
     }

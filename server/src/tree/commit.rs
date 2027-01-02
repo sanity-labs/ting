@@ -6,6 +6,13 @@ pub(super) enum Origin<'a> {
 }
 
 pub(super) enum Effect {
+    MessageFlag {
+        resource: String,
+        message: i64,
+        name: String,
+        clear: bool,
+        expected: i64,
+    },
     Subscription(subscriptions::Record, bool),
     Send {
         mid: String,
@@ -333,6 +340,33 @@ impl Tree {
     fn effects(&self, tx: &Connection, reg: &Connection, at: i64) -> Result<()> {
         for op in &self.actions {
             match op {
+                Effect::MessageFlag {
+                    resource,
+                    message,
+                    name,
+                    clear,
+                    expected,
+                } => {
+                    let path = Self::live(tx, resource)?;
+                    let latest = messages::flag_position(tx, *message, resource, name)?;
+                    if latest != *expected {
+                        return Err(invalid(
+                            "Message flag conflict. Flag changed during processing. Inspect the post before retrying",
+                        ));
+                    }
+                    let seq = automation::event(
+                        tx,
+                        if *clear { "flag.cleared" } else { "flag.set" },
+                        &self.actor,
+                        resource,
+                        &path,
+                        &format!("{name} on message at sequence {message}"),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO message_flags VALUES(?,?,?,?,?)",
+                        params![seq, resource, message, name, clear],
+                    )?;
+                }
                 Effect::Restore(_) => {}
                 Effect::Stage {
                     project,
@@ -563,7 +597,7 @@ impl Tree {
             || self
                 .actions
                 .iter()
-                .any(|e| matches!(e, Effect::Workflow(_)));
+                .any(|e| matches!(e, Effect::Workflow(_) | Effect::MessageFlag { .. }));
         self.app.workers.run(&self.ting, |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(req) = req

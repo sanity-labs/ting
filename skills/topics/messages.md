@@ -1,5 +1,7 @@
 # Browse a ting's message ledger
 
+Use `--in TING` to choose the ting and `--to RESOURCE` to select correspondence on a resource. A post may target several resources. For a channel summary, retain the channel ID alongside each message reference. For a combined digest, read the body once and keep the distinct channel contexts.
+
 Direct messages are visible to joined readers too. Addresses select deliveries.
 `ting feed` holds your copies, with summaries. Pass `--bodies` to `ting messages`, or use
 `ting read REF`, to see bodies. The latest message on a resource is
@@ -37,3 +39,13 @@ epoch ms or ages. A page can end early near 8 MiB.
 first item's `seq` as `before` while `more`. To scan forward use `after=0`,
 then `after` the returned `through`. Both bounds are exclusive. Sequences
 are per ting and can skip. Use `ting skill live` for continuous delivery.
+
+## Flag a message on one resource
+
+```sh
+ting flag --in t-12345 /engineering.ch decision --message msg-123456789abc
+ting flag t-12345:/management.ch fyi --message t-12345.msg-123456789abc
+ting flag t-12345:/engineering.ch decision --message msg-123456789abc --clear
+```
+
+`--in` selects the ting. Supply a current path or stable ID of an original target. A cross-post has independent flags on each resource. A move preserves them. A direct-only post has none. Read access to the message and resource write permission are required. Inspect `resources[].flags` in JSON. A scoped read shows flags only for matching targets. Clearing reopens that pair for processing. See `ting skill automation-events`.

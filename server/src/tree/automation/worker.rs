@@ -191,6 +191,7 @@ pub(in crate::tree) struct Job {
     pub(super) definition: i64,
     pub(super) name: String,
     pub(super) handler: String,
+    pub(super) group: String,
     pub(super) resource: String,
     pub(super) grants: Value,
     actor: String,
@@ -276,7 +277,7 @@ pub(super) fn claim(app: &App, ting: &str) -> Result<Step> {
             )? < calls::OPERATION_SLOTS
         {
             resume_files = file_wakeup(&tx, at)?;
-            if resume_files.is_none() && processors::offer(&tx, epoch, at)? {
+            if resume_files.is_none() && processors::offer(&tx, epoch, at, &mut resume_files)? {
                 // Claim the selected revision while the same writer is held.
                 step = dispatch(&tx, at)?;
                 if matches!(step, Step::Idle) {
@@ -372,19 +373,19 @@ fn dispatch(db: &Connection, at: i64) -> Result<Step> {
     let job = db
         .query_row(
             "SELECT r.id,r.source,r.definition,d.name,r.handler,r.resource,d.grants,d.actor,
-                r.attempt,r.epoch,r.root,r.depth,r.status
+                r.attempt,r.epoch,r.root,r.depth,r.status,r.group_key
          FROM runs r JOIN definitions d ON d.seq=r.definition
          LEFT JOIN handlers h ON h.definition=r.definition AND h.handler=r.handler
          WHERE r.status IN ('pending','waiting','ready')
            AND (r.status='ready' OR d.end_seq IS NOT NULL OR
-              (r.status='pending' AND coalesce(h.concurrency,'one')='one') OR
+              (r.status='pending' AND h.concurrency='one') OR
               (SELECT count(*) FROM runs WHERE status='calling')<?2)
            AND (r.status<>'waiting' OR d.end_seq IS NOT NULL OR NOT EXISTS(
              SELECT 1 FROM inference_retries c WHERE c.run=r.id AND c.retry_at>?1))
-           AND (h.concurrency IN ('folder','any') OR NOT EXISTS(
-             SELECT 1 FROM runs a LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
+           AND (h.concurrency='any' OR NOT EXISTS(
+             SELECT 1 FROM runs a
              WHERE a.status IN ('running','waiting','ready','calling') AND a.resource=r.resource AND a.id<>r.id
-               AND (a.handler=r.handler OR (h.concurrency IS NULL AND b.concurrency IS NULL))))
+               AND a.handler=r.handler AND (h.concurrency='one' OR a.group_key=r.group_key)))
          ORDER BY r.source,r.rowid LIMIT 1",
             params![at,calls::OPERATION_SLOTS],
             |r| {
@@ -401,6 +402,7 @@ fn dispatch(db: &Connection, at: i64) -> Result<Step> {
                     epoch: r.get(9)?,
                     root: r.get(10)?,
                     depth: r.get(11)?,
+                    group: r.get(13)?,
                     test: false,
                 }, r.get::<_,String>(12)?))
             },
@@ -699,20 +701,21 @@ pub(super) fn replay(db: &Connection, from: i64, to: i64, apply: bool) -> Result
 
 pub(super) struct Plan {
     failed: Vec<String>,
+    group: Option<String>,
     head: i64,
     targets: Vec<(String, String, i64, String, i64, String)>,
 }
 // Matching broad selectors may visit a large tree. Only publish the plan
 // under the writer if its snapshot is still current.
-pub(super) fn plan(db: &Connection, name: Option<&str>) -> Result<Plan> {
+pub(super) fn plan(db: &Connection, name: Option<&str>, group: Option<&str>) -> Result<Plan> {
     let targets = db
         .prepare(
             "SELECT DISTINCT r.path,r.id,d.seq,d.resource,d.revision,h.handler
-         FROM definitions d JOIN hooks h ON d.seq=h.definition CROSS JOIN resources r
+         FROM definitions d JOIN hooks h ON d.seq=h.definition JOIN policies p USING(definition,handler) CROSS JOIN resources r
          WHERE d.end_seq IS NULL AND enabled AND (?1 IS NULL OR d.name=?1)
-            AND ting_hook(h.target,r.id,r.path) LIMIT 513",
+            AND ?2 IS NULL AND p.group_by!='thread' AND ting_hook(h.target,r.id,r.path) LIMIT 513",
         )?
-        .query_map([name], |r| {
+        .query_map(params![name,group], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -730,11 +733,12 @@ pub(super) fn plan(db: &Connection, name: Option<&str>) -> Result<Plan> {
     }
     let failed = strings(
         db,
-        "SELECT w.failed FROM processor_work w JOIN definitions d ON d.seq=w.definition
-      WHERE w.failed IS NOT NULL AND (?1 IS NULL OR d.name=?1)",
-        [name],
+        "SELECT DISTINCT w.failed FROM processor_work w JOIN definitions d ON d.seq=w.definition
+      WHERE w.failed IS NOT NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR w.group_key=?2)",
+        params![name, group],
     )?;
     Ok(Plan {
+        group: group.map(str::to_owned),
         failed,
         head: head(db)?,
         targets,
@@ -754,10 +758,14 @@ pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -
     let ranges = inspect::status(db)?["pauses"].clone();
     if apply {
         for run in plan.failed {
+            // A previously failed batch may now span several groups.
             db.execute(
-                "UPDATE processor_work SET failed=NULL WHERE failed=?",
-                [run],
+                "DELETE FROM holds WHERE run=?1 AND (?2 IS NULL OR item IN (
+                SELECT file FROM processor_work WHERE failed=?1 AND group_key=?2))",
+                params![run, plan.group],
             )?;
+            db.execute("UPDATE processor_work SET retry_of=failed,failed=NULL,flush=1
+                WHERE failed=?1 AND NOT EXISTS(SELECT 1 FROM holds WHERE run=?1 AND item=processor_work.file)",[run])?;
         }
         for (path, rid, d, resource, revision, handler) in targets {
             db.execute("INSERT INTO events(id,type,actor_id,created_ms) VALUES(?,'automation.reconcile',?,?)",params![id("evt-",12),actor,now()])?;
@@ -766,8 +774,9 @@ pub(super) fn reconcile(db: &Connection, actor: &str, plan: Plan, apply: bool) -
                 "INSERT INTO reconcile_targets VALUES(?,?,?)",
                 params![seq, rid, path],
             )?;
-            db.execute("INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status)
-                VALUES(?,?,?,?,?,?,?,?2,1,'pending')",params![id("run-",16),seq,d,resource,revision,handler,epoch])?;
+            db.execute("INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status,group_key)
+                SELECT ?1,?2,?3,?4,?5,?6,?7,?2,1,'pending',CASE group_by WHEN 'resource' THEN ?8 WHEN 'folder' THEN ?9
+                WHEN 'sender' THEN ?10 ELSE 'all' END FROM policies WHERE definition=?3 AND handler=?6",params![id("run-",16),seq,d,resource,revision,handler,epoch,rid,parent(&path),actor])?;
         }
     }
     Ok(json!({"eligible":count,"submitted":if apply{count}else{0},"pauses":ranges}))
@@ -781,6 +790,7 @@ pub(super) fn test(
     name: &str,
     event: &str,
     handler: Option<&str>,
+    group: Option<&str>,
     apply: bool,
 ) -> Result {
     let job = app.workers.run(ting, |db| {
@@ -834,7 +844,24 @@ pub(super) fn test(
                 )));
             }
         };
+        let keys=strings(db,"SELECT DISTINCT CASE p.group_by
+             WHEN 'resource' THEN t.resource WHEN 'folder' THEN ting_parent(t.path)
+             WHEN 'sender' THEN e.actor_id WHEN 'thread' THEN e.thread_id ELSE 'all' END
+             FROM policies p JOIN events e ON e.seq=?3
+             LEFT JOIN event_targets t ON t.seq=e.seq
+             WHERE p.definition=?1 AND p.handler=?2
+             AND (p.group_by!='thread' OR e.type='message')
+             AND (p.group_by NOT IN ('resource','folder') OR (t.resource IS NOT NULL AND EXISTS(
+              SELECT 1 FROM hooks h WHERE h.definition=?1 AND h.handler=?2 AND ting_hook(h.target,t.resource,t.path)
+              AND ting_accepts(h.filters,e.type))))",params![definition,handler,seq])?;
+        let key=match (group,keys.as_slice()) {
+            (Some(key),_) if keys.iter().any(|k|k==key)=>key.into(),
+            (None,[one])=>one.clone(),
+            (_,[])=>return Err(invalid("This event cannot supply the handler's group key")),
+            _=>return Err(invalid(format!("Choose --group from {}",keys.join(", ")))),
+        };
         let job = Job {
+            group:key,
             id: if apply { id("run-", 16) } else { id("test-", 16) },
             source: seq,
             definition,
@@ -857,8 +884,8 @@ pub(super) fn test(
         if apply {
             if let Some(old) = db
                 .query_row(
-                    "SELECT id FROM runs WHERE source=? AND resource=? AND revision=? AND handler=?",
-                    params![seq, job.resource, revision, job.handler],
+                    "SELECT id FROM runs WHERE source=? AND resource=? AND revision=? AND handler=? AND group_key=?",
+                    params![seq, job.resource, revision, job.handler,job.group],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
@@ -870,18 +897,18 @@ pub(super) fn test(
             if db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs a
                   LEFT JOIN handlers h ON h.definition=?2 AND h.handler=?3
-                  LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
-                  WHERE a.resource=?1 AND a.status IN ('running','waiting','ready','calling')
-                  AND (h.concurrency IS NULL AND b.concurrency IS NULL OR h.concurrency='one' AND a.handler=?3))",
-                params![job.resource,job.definition,job.handler],
+
+                  WHERE a.resource=?1 AND a.status IN ('pending','running','waiting','ready','calling')
+                  AND h.concurrency!='any' AND a.handler=?3 AND (h.concurrency='one' OR a.group_key=?4))",
+                params![job.resource,job.definition,job.handler,job.group],
                 |r| r.get::<_, bool>(0),
             )? {
                 return Err(conflict("Another run of this automation is in progress. Retry"));
             }
             db.execute(
-                "INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status,attempt,started)
-                 VALUES(?,?,?,?,?,?,?,?,1,'running',1,?)",
-                params![job.id, seq, definition, job.resource, revision, job.handler, epoch, seq, now()],
+                "INSERT INTO runs(id,source,definition,resource,revision,handler,epoch,root,depth,status,attempt,started,group_key)
+                 VALUES(?,?,?,?,?,?,?,?,1,'running',1,?,?)",
+                params![job.id, seq, definition, job.resource, revision, job.handler, epoch, seq, now(),job.group],
             )?;
             inspect::log(db, &job.id, "start", &format!("test {event}"))?;
         }
@@ -971,7 +998,7 @@ pub(super) fn test_at(
             source: 0,
             definition,
             name: name.into(),
-            handler: s.handler.clone(),
+            group:"all".into(),handler: s.handler.clone(),
             resource,
             grants,
             actor,
@@ -988,7 +1015,7 @@ pub(super) fn test_at(
     let utc = cron::utc(at)?;
     let local = spec.local(at)?;
     let mut data = json!({"at_ms":at,"revision":revision,"input":{
-        "type":"automation.schedule","id":"preview","seq":0,"ting":ting,"reference":format!("{ting}.preview"),
+        "type":"automation.schedule","group":"all","id":"preview","seq":0,"ting":ting,"reference":format!("{ting}.preview"),
         "actor":"system","sender":"system","created_ms":at,"body":null,"tldr":null,"has_body":false,
         "thread_id":null,"reply_to":null,"to":[],"targets":[],"matches":[],
         "scheduled_at":utc,"scheduled_local":local,"scheduled_ms":at,"previous_at":null,"started_at":utc,

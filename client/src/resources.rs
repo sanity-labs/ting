@@ -80,6 +80,9 @@ pub fn action(c: &Client, scope: Option<&str>, mut op: Action, json: bool) -> Re
     let target = op.target().and_then(qualifier);
     let dest = match &op {
         Action::Restore { dest, .. } => dest.as_deref().and_then(qualifier),
+        Action::Flag {
+            message: Some(m), ..
+        } => m.split_once('.').map(|p| p.0),
         _ => None,
     };
     let ting_id = select(c, scope.into_iter().chain(target).chain(dest))?;

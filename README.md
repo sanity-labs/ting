@@ -482,25 +482,53 @@ Both answer agents and custodians see a 64 KiB preview per `exec`, shared across
 
 The first valid `report(answer)` ends the run. Plain output prints the answer. JSON includes `answer`, `role`, `elapsed_ms`, `turns`, `tools` (including the report), `compactions` and model `usage`. Each invocation starts fresh. Ting keeps no automation job or conversation history for it.
 
-### Process a collection of files
+### Process files and channel messages
 
-Use a subscription for each event, a schedule for time, or a [file processor](design/automation/processors.md) for existing and incoming files. Save this as `mail.py` under `/.config/scripts/automations`. Enable it with `resource.write` so Ting can acknowledge each successful input.
+Use a subscription for each event, a schedule for time, or a [processor](design/automation/processing.md) for existing and incoming files or messages. Save this as `mail.py` under `/.config/scripts/automations`. Enable it with `resource.write` so Ting can acknowledge each successful input.
 
 ```python
 from ting import process, resource
 
 @process("/mail/**/*.md", flag="processed:mail", order="createdDate",
-         concurrency="folder", on_failure="pause")
+         group_by="folder", on_failure="pause")
 def index(item):
     text = resource.read(item.id, revision=item.content_revision)
     print(item.kind, item.path, len(text))
 ```
 
-The glob selects files. Each parent folder can progress independently. Use `one` (default) for a shared projection or `any` for independent work. Select by full path (`lexical`, default) or oldest first (`createdDate`, ties by path). A successful handler return marks the input revision. An edit makes the flag superseded and queues the latest content. A new flag starts fresh. Inspect flags with `ting meta PATH` and `ting history PATH`.
+The glob selects files. Each parent folder can progress independently. Use `concurrency="one"` for a shared projection or `any` for independent work. Select by full path (`lexical`, default) or oldest first (`createdDate`, ties by path). A successful handler return marks the input revision. An edit makes the flag superseded and queues the latest content. A new flag starts fresh. Inspect flags with `ting meta PATH` and `ting history PATH`.
 
 A failed input stays outstanding. The default `continue` lets later files proceed. `pause` holds the affected serial stream. Review earlier effects before retrying. Inspect `ting automation show mail` and `ting automation explain PATH`. Preview `ting automation reconcile mail` before adding `--apply`. See `ting skill automation-events` for item fields and recovery options.
 
-Subscriptions also accept `concurrency="one"` (serial per handler) and `"any"` (overlap allowed). Unconfigured handlers continue to serialize together within their file.
+For a rolling digest, batch messages on each channel independently. The following handler demonstrates reading each post. Replace the print with your synthesis and publication step before enabling it. A normal return marks all items processed.
+
+```python
+from ting import message, process
+
+@process("/projects/**/*.ch", source="messages", flag="processed:memory",
+         group_by="resource", batch="64KiB", max_wait="30m",
+         on_failure="pause", exclude_self=True)
+def digest(batch):
+    for item in batch.items:
+        print(batch.group, item.reference, message.get(item.reference).tldr)
+```
+
+Use a positive count such as `batch=100` or a size such as `"64KiB"`. File sizes are raw bytes. Messages count UTF-8 summary, body and structured data. Batches take an ordered prefix. A post that would overflow closes the preceding batch. An oversized item runs alone. Omit `max_wait` to drain partial batches immediately. Otherwise the oldest outstanding item sets the deadline, even after a restart. Use `ting automation show mail` to find group keys, `ting automation flush mail --group KEY` to drain a partial tail and `ting automation reconcile mail --group KEY` to preview repairs.
+
+A cross-post contributes one item per matched resource, in publication order. Each has independent flags. Use `ting flag --in t-12345 /engineering.ch decision --message msg-123456789abc` or `ting flag t-12345:/management.ch fyi --message msg-123456789abc`. Inspect `resources[].flags` in JSON. Add `--clear` to reopen one pair.
+
+Subscriptions and processors default to `group_by="all", concurrency="group"`, one serial stream per handler. Group by `resource`, `folder`, or for messages `sender` or `thread`. Use `concurrency="one"` for one writer across groups or `"any"` for independent tasks. A subscription runs once per matching group per event. A waiting custodian keeps its place. Handlers in the same file are independent.
+
+### Choose an automation pattern
+
+| Goal | Pattern |
+| --- | --- |
+| Triage new issues without opening workflows for old ones | Subscribe to `resource.created` under `/issues/*.md`. Check that the issue still exists, then use a stable workflow key per issue. |
+| Maintain a project summary | Process observations in order within each project folder. Give the custodian the previous `.status` and the new evidence. Recheck the status revision after inference. Publish the replacement in the final script step so the status and input flag commit together. |
+| Maintain one shared handbook | Serialize the writer with `concurrency="one"`. Use `on_failure="pause"` if a gap would make later entries misleading. |
+| Extract facts independently | Use `concurrency="any"` and a separate output per resource ID. A new flag name lets another extractor cover the same files independently. |
+
+Keep outputs outside the input glob. An edit to an observation should replace its earlier contribution, so preserve source IDs in the summary. See the [rolling memory example](design/automation/processing.md#rolling-memory) for a complete custodian workflow with a revision check before publication.
 
 ### Try the library automation
 
@@ -670,7 +698,7 @@ Admin commands use only `TING_ADMIN_TOKEN`. Revocation invalidates affected leas
 
 On SIGTERM or SIGINT, tingd shuts down gracefully. It stops accepting connections and lets in-flight requests finish. Pending long polls return as if their wait had expired. Live sockets close with code 1012 so clients reconnect. No new automation runs start, though running ones are allowed to finish. The process exits once all of that is done, or after 30 seconds at most. Set your service manager's stop timeout above 30 seconds. The data directory lock is released on exit, so the next process can start right away.
 
-The daemon upgrades registry schemas 10–15 to 16 and per-ting schemas 11–16 to 17. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
+The daemon upgrades registry schemas 10–15 to 16 and per-ting schemas 11–18 to 19. **Upgrading disables existing automations for review.** Change `concurrency="folder"` to `group_by="folder"`, consolidate shared writers and re-enable after inspecting prior effects. Actor databases remain at schema 4. The registry contains private automation keys. Protect the entire data directory and back it up before upgrading. Older binaries reject newer schemas. See [the `tingd` update guide](docs/updating-tingd.md). Rotating `TING_ADMIN_TOKEN` invalidates restricted credentials.
 
 The registry holds local slugs, identities, token verifiers, saved joins and participation. Each ting owns its tree, subscriptions, event log, request receipts and bodies in `tings/<id>.sqlite`, plus immutable content-addressed blobs under `tings/<id>/blobs/`. Each listener owns one feed in `actors/<id>.sqlite`. The server shares a bounded blocking pool across databases. It closes idle connections after 60 seconds by default, even when connectors are waiting.
 

@@ -186,6 +186,26 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
         }
         db.execute_batch(include_str!("tree/automation/processors.sql"))?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 18 {
+        if db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id {
+            return Err(unavailable());
+        }
+        db.execute_batch("PRAGMA foreign_keys=OFF")?;
+        let result = (|| -> Result<()> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("tree/automation/timers.sql"))?;
+            tx.execute_batch(include_str!("tree/automation/collections.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(unavailable());
+            }
+            tx.pragma_update(None, "user_version", 19)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        result?;
+    }
     verify(db, id)?;
     db.execute_batch(include_str!("tree/automation/timers.sql"))?;
     db.execute_batch(include_str!("tree/automation/retries.sql"))?;
@@ -196,7 +216,7 @@ fn migrate(db: &Connection, id: &str) -> Result<()> {
 }
 fn verify(db: &Connection, id: &str) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 18
+    if version != 19
         || db.query_row("SELECT id FROM identity", [], |r| r.get::<_, String>(0))? != id
     {
         return Err(unavailable());

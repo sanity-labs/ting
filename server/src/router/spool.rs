@@ -1,7 +1,7 @@
 use super::*;
 
 fn message(db: &Connection, ting: &str, seq: i64, id: &str) -> Result<messages::Event> {
-    let mut event = messages::envelope(db, ting, id)?;
+    let mut event = messages::published_envelope(db, ting, id)?;
     let v = &mut event.value;
     v["seq"] = json!(seq);
     v["summary"] = v["tldr"].clone();

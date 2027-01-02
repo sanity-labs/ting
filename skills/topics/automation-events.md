@@ -1,6 +1,6 @@
 # Select events and read handler inputs
 
-Use literal selectors and event types as in `ting feed subscribe`. Broad paths skip root configuration. A function may stack subscriptions and one schedule. Overlap fires once per event. Ignore your own effects with `exclude_self=True`.
+Use literal selectors and event types as in `ting feed subscribe`. Broad paths skip root configuration. A function may stack subscriptions and one schedule. Overlap fires once per event per group. Ignore your own effects with `exclude_self=True`.
 
 ```python
 from ting import message, subscribe
@@ -19,23 +19,34 @@ Inspect `repr(event)` in a dry run. The record includes
 
 Check current state before acting. See `ting skill monty-read` and `ting skill automation-runs`.
 
-## Concurrency and file processors
+## Groups and concurrency
 
-`@subscribe(..., concurrency="one")` runs one event at a time per handler in publication order. Use `"any"` for independent work. Stacked subscriptions share the same policy. Omit the option on all subscriptions to keep the shared lock with other unconfigured handlers in that file.
+Each handler defaults to one serial group (`group_by="all", concurrency="group"`). Group by `folder` (immediate parent path) or `resource` (stable ID). Message streams also support `thread` (root ID) and `sender` (IAM). Use `@subscribe("/support/**", events="message", group_by="thread")` to serialize each conversation. A cross-post invokes once per distinct group. `event.group` identifies it and `event.matches` contains only its matches. Stacked subscriptions must agree. Stack schedules only on a single serial group.
 
-Use `@process` for existing and future files when only the latest outstanding content matters. Give it a separate function and grant `resource.write`.
+`group` allows independent groups to overlap. `one` keeps separate batches but serializes the whole handler for a shared writer. `any` also permits overlap within groups. Async waits retain the slot. Use one handler for outputs that require a single writer.
+
+## Cover a collection
+
+Give `@process` a separate function and grant `resource.write`. It scans existing and incoming work. A new flag starts a fresh pass. Moves and regrouping preserve flags.
 
 ```python
-from ting import process, resource
+from ting import message, process, resource
 
-@process("/mail/**/*.md", flag="processed:mail", concurrency="folder",
+@process("/mail/**/*.md", flag="processed:mail", group_by="folder",
          order="createdDate", on_failure="pause")
 def index(item):
     text = resource.read(item.id, revision=item.content_revision)
     print(item.kind, item.path, len(text))
+
+@process("/projects/**/*.ch", source="messages", flag="processed:memory",
+         group_by="resource", batch="64KiB", max_wait="30m", exclude_self=True)
+def digest(batch):
+    for post in batch.items:
+        print(post.reference, message.get(post.reference).tldr)
 ```
 
-- The glob selects files. `one` (default) serializes the handler, `folder` each immediate parent path, `any` independent files. Async waits keep the slot. New files are selected by path (`lexical`, default) or oldest first (`createdDate`, path breaks ties). Parallel completion can differ.
-- `item.kind` is `new` (flag absent) or `changed` (superseded). Also available are `new` (boolean), `folder`, `flag` and `previous_revision`. Current flags skip work. Use a new flag for a fresh pass. Moves preserve flags.
-- Returning normally sets the flag on the input revision. Raise an error for incomplete work. An edit during a run leaves newer content outstanding. Keep outputs outside the glob. Earlier commits survive failure.
-- Failure holds that input. Default `continue` admits later files. `pause` holds its serial stream. Inspect with `ting automation explain PATH` and `show NAME`. Repair the file, acknowledge with `ting flag PATH NAME`, or preview retries via `ting automation reconcile NAME` before adding `--apply`. Reconciliation also submits matching subscriptions.
+- Files default to `lexical` by path. `createdDate` selects oldest first, then path. Edits coalesce. `kind` is `new` (absent) or `changed` (superseded). Items include `group`, `path`, `folder`, `size`, `flag`, `new` and for files `previous_revision`.
+- Messages use publication order and paths or stable IDs at posting. A cross-post contributes one item per matched resource, even in one batch. Each has `reference`, `seq`, `sender`, `thread_id`, `resource_id` and that target’s `flags`. See `ting skill messages`.
+- Omit `batch` for single items. A positive count or byte bound always supplies a batch with `id`, `group`, `items`, `count`, `size`, `oldest_ms` and `reason`. Take the largest ordered prefix that fits. Oversized items run alone. Partial batches drain immediately unless `max_wait` is set. A full batch runs early. Later arrivals never reset the oldest deadline.
+- For rolling memory, read the previous summary alongside the evidence. Keep a `.status` per folder outside the glob, or one document per channel ID. After inference verify completion and reread the summary’s ID and revision. Raise on conflict. Publish the replacement in the last step so it commits with every flag. Earlier steps and tool writes survive failure.
+- Raise on incomplete work. A newer edit stays outstanding. An intervening flag change rejects the entire final step. Default `on_failure="continue"` holds failed inputs and admits later work. `"pause"` holds the group. See `ting skill automation-runs` for inspection and repair.

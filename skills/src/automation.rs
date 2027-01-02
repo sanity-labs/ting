@@ -12,6 +12,10 @@ pub enum Automation {
     Show {
         /// Automation name or run ID
         name: String,
+        /// Restrict processing to one group key
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         /// Page through older operation records using next_before
         #[arg(long)]
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,13 +140,30 @@ pub enum Automation {
         /// Handler function name, when the automation has several
         #[arg(long)]
         handler: Option<String>,
+        /// Group key for an event matching several groups
+        #[arg(long, conflicts_with = "at")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         /// Commit the effects as a run with trigger "test"
         #[arg(long)]
         #[serde(default)]
         apply: bool,
     },
+    /// Drain the outstanding batch backlog for one group, including a partial tail
+    Flush {
+        /// Automation name without .py
+        name: String,
+        /// Group key shown by automation show
+        #[arg(long)]
+        group: String,
+    },
     /// Preview current matching resources. Add --apply to evaluate them
     Reconcile {
+        /// Restrict processing to one group key
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+
         /// Automation name without .py
         name: Option<String>,
         /// Submit eligible work

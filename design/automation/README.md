@@ -13,7 +13,8 @@ Start with the [implementation plan](implementation.md) for sequencing, acceptan
 | Draft | What it owns | Contract with the other layers |
 | --- | --- | --- |
 | [Automations](automations.md) | Identity, name, enablement, events and schedules | Starts a run with an actor, approved code and a cause |
-| [Processors](processors.md) | Selection, order, concurrency and flags | A successful return acknowledges exactly one content revision |
+| [Processing collections](processing.md) | Grouping, per-resource message flags, batching and deadlines | A successful return acknowledges the entire pinned batch |
+| [File processors](processors.md) | Historical schema 18 design | Superseded by collection processing |
 | [Python API](python.md) | Operations shared by manual scripts and handlers | Makes it clear which calls end a transaction |
 | [Durable execution](execution.md) | Checkpoints, transactions, retries and operations | Returns a recorded result or error to the waiting script |
 | [Models and roles](models.md) | Host connections and per-ting preferences | Resolves an ordered list of provider and model pairs for a role |
