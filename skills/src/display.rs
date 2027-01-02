@@ -167,6 +167,8 @@ pub fn row(v: &Value, now: i64) -> Option<String> {
     } else if v["actor_id"].is_string() {
         let state = if v["closed_ms"].is_number() {
             "closed"
+        } else if v["dismissed"] == true {
+            "dismissed"
         } else if v["connected"] == true {
             "connected"
         } else if v["active"] == true {

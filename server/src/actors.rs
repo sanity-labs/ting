@@ -50,6 +50,33 @@ pub fn decode(data: Option<String>) -> Result<Declaration> {
     }
 }
 
+pub fn set_dismissed(
+    db: &mut Connection,
+    req: &Call,
+    name: &str,
+    dismissed: bool,
+) -> Result<String> {
+    // This changes another actor across the installation, beyond a restricted grant.
+    policy::require(req.auth.parent.is_none())?;
+    let tx = db.transaction()?;
+    sessions::optional(&tx, req)?;
+    let id = resolve(&tx, name)?;
+    if !tx
+        .prepare_cached("SELECT 1 FROM agents WHERE agent_id=? AND closed_ms IS NULL")?
+        .exists([&id])?
+    {
+        return Err(missing());
+    }
+    if dismissed {
+        tx.execute("INSERT OR IGNORE INTO dismissed_actors VALUES(?)", [&id])?;
+        tx.execute("DELETE FROM leases WHERE agent_id=?", [&id])?;
+    } else {
+        tx.execute("DELETE FROM dismissed_actors WHERE agent_id=?", [&id])?;
+    }
+    tx.commit()?;
+    Ok(id)
+}
+
 pub fn profile(
     db: &Connection,
     id: &str,
@@ -69,14 +96,20 @@ pub fn profile(
         }
     }
     let sql = "SELECT display_name,description,kind,slug,
-        EXISTS(SELECT 1 FROM leases WHERE agent_id=a.agent_id AND expires>?)
+        EXISTS(SELECT 1 FROM leases WHERE agent_id=a.agent_id AND expires>?),
+        EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=a.agent_id),a.identity
         FROM agents a LEFT JOIN actor_slugs USING(agent_id) WHERE agent_id=? AND closed_ms IS NULL";
     let mut row = db.prepare_cached(sql)?.query_row(params![now(), id], |r| {
-        Ok(json!({
+        let mut profile = json!({
             "id":id, "name":r.get::<_,String>(0)?,
             "description":r.get::<_,String>(1)?, "kind":r.get::<_,String>(2)?,
-            "slug":r.get::<_,Option<String>>(3)?, "connected":r.get::<_,bool>(4)?
-        }))
+            "slug":r.get::<_,Option<String>>(3)?, "connected":r.get::<_,bool>(4)?,
+            "dismissed":r.get::<_,bool>(5)?
+        });
+        if me == Some(&id) || policy.identity.as_deref() == Some("*") {
+            profile["identity"] = json!(r.get::<_, String>(6)?);
+        }
+        Ok(profile)
     })?;
     row["commands"] = json!(declaration(db, &id)?.commands);
     Ok(row)
@@ -92,7 +125,8 @@ pub fn directory(db: &Connection, req: &Call) -> Result {
     }
     let mut rows = vec![];
     let sql = "SELECT slug,agent_id,display_name,description,
-        EXISTS(SELECT 1 FROM leases WHERE agent_id=a.agent_id AND expires>?1)
+        EXISTS(SELECT 1 FROM leases WHERE agent_id=a.agent_id AND expires>?1),
+        EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=a.agent_id)
         FROM actor_slugs JOIN agents a USING(agent_id) WHERE ?2 IS NULL OR EXISTS(
         SELECT 1 FROM joined_tings WHERE agent_id=a.agent_id AND ting_id=?2) ORDER BY slug";
     let mut stmt = db.prepare_cached(sql)?;
@@ -102,7 +136,7 @@ pub fn directory(db: &Connection, req: &Call) -> Result {
         if me.as_ref() == Some(&id) || policy.users.allows(&id) {
             rows.push(
                 json!({"id":id,"slug":r.get::<_,String>(0)?,"name":r.get::<_,String>(2)?,
-                "description":r.get::<_,String>(3)?,"connected":r.get::<_,bool>(4)?}),
+                "description":r.get::<_,String>(3)?,"connected":r.get::<_,bool>(4)?,"dismissed":r.get::<_,bool>(5)?}),
             );
         }
     }

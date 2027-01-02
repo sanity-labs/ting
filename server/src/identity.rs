@@ -300,6 +300,26 @@ pub fn live(db: &Connection, a: &str) -> Result<()> {
     Ok(())
 }
 
+/// A dismissed IAM stays live for inspection and membership, but cannot
+/// receive direct messages or connect until recalled.
+pub fn available(db: &Connection, a: &str) -> Result<()> {
+    let mut q = db.prepare_cached(
+        "SELECT closed_ms,reason FROM agents WHERE agent_id=?1 AND
+         (closed_ms IS NOT NULL OR EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=?1))",
+    )?;
+    if let Some(row) = q.query([a])?.next()? {
+        if let Some(at) = row.get(0)? {
+            return Err(closed_error(a, at, row.get(1)?));
+        }
+        return Err(Error(
+            409,
+            "actor_dismissed",
+            format!("{a} is dismissed. Recall it first."),
+        ));
+    }
+    Ok(())
+}
+
 pub fn close(app: &App, req: &api::Call) -> Result {
     policy::require(req.auth.policy.actions.allows("identity.close"))?;
     let reason = req
@@ -323,6 +343,7 @@ pub fn close(app: &App, req: &api::Call) -> Result {
             params![now(), reason, a],
         )? == 1
         {
+            tx.execute("DELETE FROM dismissed_actors WHERE agent_id=?", [&a])?;
             tx.execute("DELETE FROM leases WHERE agent_id=?", [&a])?;
             tx.execute("DELETE FROM joined_tings WHERE agent_id=?", [&a])?;
             tx.execute("DELETE FROM actor_slugs WHERE agent_id=?", [&a])?;

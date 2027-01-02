@@ -54,6 +54,7 @@ export interface MeStatus {
   protected: boolean;
   route: string | null;
   connected: boolean;
+  dismissed?: boolean;
   slug?: string | null;
   commands?: ActorCommand[];
   join_all?: boolean;
@@ -117,15 +118,17 @@ export interface Actor {
   last_connected_ms: number | null;
   last_activity_ms: number | null;
   connected: boolean;
+  dismissed?: boolean;
   active: boolean;
 }
 
-export type ActorProfile = Pick<Actor, "id" | "name" | "description" | "kind" | "connected"> & {
+export type ActorProfile = Pick<Actor, "id" | "name" | "description" | "kind" | "connected" | "dismissed"> & {
   slug: string | null;
+  identity?: string;
   commands: ActorCommand[];
 };
 
-export type PublishedActor = Pick<Actor, "id" | "name" | "description" | "connected"> & {
+export type PublishedActor = Pick<Actor, "id" | "name" | "description" | "connected" | "dismissed"> & {
   slug: string;
 };
 

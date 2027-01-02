@@ -405,7 +405,8 @@ pub fn add(db: &Connection, a: &str, ting_id: &str) -> Result<()> {
 pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
     let profile = "SELECT display_name,description,NULLIF(harness,'identity'),
         (SELECT route FROM leases WHERE agent_id=?1 AND expires>?2),kind,keys IS NOT NULL,
-        slug,EXISTS(SELECT 1 FROM join_all WHERE agent_id=?1),commands
+        slug,EXISTS(SELECT 1 FROM join_all WHERE agent_id=?1),commands,
+        EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=?1)
         FROM agents LEFT JOIN actor_slugs USING(agent_id)
         LEFT JOIN actor_commands USING(agent_id) WHERE agent_id=?1";
     let (mut result, commands) = db
@@ -413,7 +414,7 @@ pub(crate) fn snapshot(db: &Connection, a: &str, policy: &Policy) -> Result {
         .query_row(params![a, now()], |r| {
             Ok((
                 json!({
-                    "slug":r.get::<_,Option<String>>(6)?,"join_all":r.get::<_,bool>(7)?,
+                    "dismissed":r.get::<_,bool>(9)?, "slug":r.get::<_,Option<String>>(6)?,"join_all":r.get::<_,bool>(7)?,
                     "actor_id": a, "agent_id": a, "kind":r.get::<_,String>(4)?,
                     "name": r.get::<_,String>(0)?,
                     "description": r.get::<_,String>(1)?,
@@ -558,6 +559,7 @@ pub fn change(app: &App, req: &Call, path: &[&str]) -> Result {
             )?;
         }
         ("POST", ["connect"]) => {
+            identity::available(&db, &a)?;
             let instance = req.body["instance"].as_str().unwrap_or_default();
             check_text(instance, 128, "instance")?;
             let route = req.body["route"].as_str().unwrap_or("stdout");
@@ -677,7 +679,7 @@ pub(crate) fn actor_page(
     let sql="SELECT a.agent_id,a.display_name,a.description,a.kind,max(p.last_connected_ms),max(p.last_activity_ms),
         EXISTS(SELECT 1 FROM leases l WHERE l.agent_id=a.agent_id AND expires>?1 AND
           (?2 IS NULL OR EXISTS(SELECT 1 FROM joined_tings j WHERE j.agent_id=a.agent_id AND j.ting_id=?2)))
-        ,a.closed_ms,a.reason,a.keys,s.slug,c.commands FROM agents a LEFT JOIN actor_slugs s USING(agent_id) LEFT JOIN actor_commands c USING(agent_id)
+        ,a.closed_ms,a.reason,a.keys,s.slug,c.commands,EXISTS(SELECT 1 FROM dismissed_actors WHERE agent_id=a.agent_id) FROM agents a LEFT JOIN actor_slugs s USING(agent_id) LEFT JOIN actor_commands c USING(agent_id)
         LEFT JOIN participation p ON p.agent_id=a.agent_id AND (?2 IS NULL OR p.ting_id=?2)
         WHERE (?2 IS NULL OR p.agent_id IS NOT NULL) AND (?3 IS NULL OR a.agent_id=?3)
         GROUP BY a.agent_id ORDER BY a.agent_id";
@@ -689,7 +691,8 @@ pub(crate) fn actor_page(
         let activity: Option<i64> = row.get(5)?;
         let online: bool = row.get(6)?;
         let closed: Option<i64> = row.get(7)?;
-        let active = closed.is_none() && activity.is_some_and(|ts| ts > t - WEEK);
+        let dismissed: bool = row.get(12)?;
+        let active = !dismissed && closed.is_none() && activity.is_some_and(|ts| ts > t - WEEK);
         if match filter {
             "all" => true,
             "inactive" => !active,
@@ -706,7 +709,7 @@ pub(crate) fn actor_page(
                 "id":id,"actor_id":id,"agent_id":id,"name":row.get::<_,String>(1)?,
                 "description":row.get::<_,String>(2)?,"kind":row.get::<_,String>(3)?,
                 "closed_ms":closed,"close_reason":row.get::<_,Option<String>>(8)?,"public_keys":row.get::<_,Option<String>>(9)?,
-                "last_connected_ms":last,"last_activity_ms":activity,"connected":online,"active":active
+                "last_connected_ms":last,"last_activity_ms":activity,"connected":online,"active":active,"dismissed":dismissed
             }));
         }
     }

@@ -326,13 +326,13 @@ impl Tree {
                 return Ok(None);
             }
             let profile = db.query_row(
-                    "SELECT display_name,description,kind,closed_ms,reason,slug FROM agents LEFT JOIN actor_slugs USING(agent_id) WHERE agent_id=?",
+                    "SELECT display_name,description,kind,closed_ms,reason,slug,EXISTS(SELECT 1 FROM dismissed_actors d WHERE d.agent_id=agents.agent_id) FROM agents LEFT JOIN actor_slugs USING(agent_id) WHERE agent_id=?",
                     [a],
                     |r| {
                         Ok(json!({
                             "id": a, "name": r.get::<_,String>(0)?,
                             "description": r.get::<_,String>(1)?, "kind": r.get::<_,String>(2)?,
-                            "closed_ms": r.get::<_,Option<i64>>(3)?,
+                            "dismissed": r.get::<_,bool>(6)?, "closed_ms": r.get::<_,Option<i64>>(3)?,
                             "close_reason": r.get::<_,Option<String>>(4)?, "slug":r.get::<_,Option<String>>(5)?
                         }))
                     },

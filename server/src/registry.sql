@@ -27,6 +27,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS by_identity ON agents(scope_id,identity) WHERE
 CREATE UNIQUE INDEX IF NOT EXISTS by_session ON agents(scope_id,session_id) WHERE closed_ms IS NULL;
 CREATE INDEX IF NOT EXISTS closed_bindings ON agents(scope_id,identity) WHERE closed_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS closed_sessions ON agents(scope_id,session_id) WHERE closed_ms IS NOT NULL;
+CREATE TABLE IF NOT EXISTS dismissed_actors(
+ agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS joined_tings(
  agent_id TEXT REFERENCES agents(agent_id), ting_id TEXT REFERENCES tings(id),
  epoch TEXT NOT NULL, PRIMARY KEY(agent_id,ting_id)
@@ -77,4 +80,4 @@ WHEN OLD.state='creating' AND NEW.state='live'
 BEGIN
  INSERT INTO joined_tings SELECT agent_id,NEW.id,lower(hex(randomblob(16))) FROM join_all;
 END;
-PRAGMA user_version=15;
+PRAGMA user_version=16;

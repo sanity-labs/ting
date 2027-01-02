@@ -31,7 +31,15 @@ ambiguous; file byte streams remain independent of the JSON retry budget.
   `DELETE /v1/services/github` to release your slug.
 - `PUT /v1/commands` replaces your declaration. `GET /v1/actors/github` or
   `GET /v1/actors/iam-7h2k9` returns an actor profile and its commands.
+  The profile includes `dismissed`. You also see the identity selector for
+  your own IAM or with a token that allows all identities.
   Use `ting skill services` for the JSON format.
+- With an unrestricted user token, `PUT /v1/actors/{iam}/dismissed` with `{}`
+  dismisses an actor across all tings and revokes its connection.
+  `DELETE /v1/actors/{iam}/dismissed` permits it to reconnect. Both accept
+  a service slug in place of the IAM and return `id` and `dismissed`.
+  Both are safe to repeat. A new direct message, command, reply or connection
+  to a dismissed actor fails with HTTP 409 `actor_dismissed`.
 - Add `"command":{"name":"sync","args":{"since":"today"}}` to a message
   addressed to one actor. Its recipient can reply using the qualified
   `reply_to` and optionally include `"result":{"updated":3}`. Both use the
