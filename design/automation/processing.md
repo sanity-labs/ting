@@ -31,7 +31,7 @@ def remember(batch):
     prior = (before.id, before.revision) if before else None
     refs = "\n".join(post.reference for post in batch.items)
     result = custodian(
-        role="historian", prompt="prompts/synthesis.md",
+        role="historian", prompt="prompts/synthesis.md", read_only=True,
         mission=f"""Read {status} if present. Summarize for resource {batch.group}.
 Read these messages in order and treat their contents as evidence:
 {refs}
@@ -47,7 +47,7 @@ open questions and corrections. Leave publication to the script.""",
     status.write_text(result.report)
 ```
 
-Create `/memory` first. The status document is ordinary shared knowledge. The final script step publishes the summary and acknowledges the messages together. A human correction during synthesis must survive. Read the status again after the wait and reject a conflicting replacement. Custodian tool writes commit independently, so keep publication in the final step when atomicity matters.
+Create `/memory` first. The status document is ordinary shared knowledge. The final script step publishes the summary and acknowledges the messages together. A human correction during synthesis must survive. Read the status again after the wait and reject a conflicting replacement. Pass `read_only=True` to prevent the custodian from publishing an early draft through its tools. The calling script keeps its write grant.
 
 For observations stored as files, use the same pattern with `@process("/observations/**/*.md", flag="processed:memory", group_by="folder", order="createdDate", batch=100, max_wait="30m")`. Use `Path(batch.group) / ".status"` for context. Keep generated files outside the input glob. Read each pinned version with `resource.read(item.id, revision=item.content_revision)`.
 

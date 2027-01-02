@@ -134,6 +134,6 @@ def decision(*, questions, state, role="decision"):
     import json
     return _ting_async(json.dumps({"kind": "decision", "role": role, "questions": questions, "state": state}))
 
-def custodian(*, prompt, role, mission):
+def custodian(*, prompt, role, mission, read_only=False):
     import json
-    return _ting_async(json.dumps({"kind": "custodian", "prompt": prompt, "role": role, "mission": mission}))
+    return _ting_async(json.dumps({"kind": "custodian", "prompt": prompt, "role": role, "mission": mission, "read_only": read_only}))
