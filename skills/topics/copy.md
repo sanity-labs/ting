@@ -15,9 +15,9 @@ ting meta /docs/notes.md --json
 
 Overwrites preserve destination IDs. A recursive upload commits atomically. Downloads install each verified file individually. Each copy supports 8,192 entries, 8 MiB of inline text and up to 1 TiB per upload. Use `ting history current` for a snapshot version to pin with `--at`. Inside `ting exec`, shell `cp` only sees the current ting.
 
-## Recover an interrupted transfer
+## Avoid a duplicate commit after a lost upload response
 
-The keyed commit retries brief restarts and can recover a saved receipt after staging disappears. On `interrupted transfer`, restart from a fresh source. On `Outcome unknown`, inspect the destination and its history before repeating. Upgrade the daemon first. Older servers can reject the upload manifest.
+Let `ting cp` finish its retries. It reuses the upload commit key and can recover the saved receipt even if staging disappeared during a restart. If it reports `Outcome unknown`, a fresh upload could commit twice. Check `ting history /docs/notes.md` and compare the destination digest or download its bytes first. If it reports `interrupted transfer` with no ambiguous commit, restart from a fresh source. Upgrade the daemon first. Older servers can reject the upload manifest.
 
 ## Identify an upload
 

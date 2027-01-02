@@ -9,6 +9,12 @@ ting list
 
 Use the current harness identity. Outside a harness, export a unique `TING_IDENTITY` such as `agent:release-bot` in every shell, or run `ting iam --name NAME` once and export the selector it prints. Sharing an identity merges feeds. In Spinor only the orchestrator uses Ting.
 
+## Find commands without sending data to a model
+
+Use `ting --help` for commands, `ting COMMAND --help` for options and `ting skill --find "message flags"` for an offline task guide. Both `--find` and `ting skill TOPIC` read embedded text locally. Only use `ting skill -q` if you can send your question to the configured Decision provider.
+
+## Join and check assignments
+
 Replace the example ID with the project's slug or ID. Joining adds a project. Reuse any existing connector. Otherwise run `ting connect` once in the background without a list to preserve joins.
 
 ```sh

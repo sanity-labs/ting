@@ -1,6 +1,6 @@
 # Monitor automations, trace a run and retry a failed batch
 
-For a failed run start with `ting automation show RUN_ID`. Check committed effects before retrying. To find the ID use `ting automation runs NAME`.
+For a failed batch, find the run with `ting automation runs NAME`. Inspect `ting automation show RUN_ID` for input items, errors and committed effects. Fix the cause, preview `ting automation reconcile NAME --group KEY` and repeat with `--apply` to retry. Flushing only releases waiting work.
 
 ```sh
 ting automation list
@@ -45,4 +45,4 @@ ting automation flush mail --group /mail/acme
 ting automation reconcile mail --group /mail/acme
 ```
 
-Use `show NAME` for keys, pending bytes, age, deadlines and active or failed runs. Flush admits the present backlog including the partial tail. Pauses still apply. Check the status document, flags and committed effects before retrying. Fix the cause or manually acknowledge the evidence. Preview `reconcile` then add `--apply` to retry uncovered members. `--group` limits repair to processors. Unscoped reconciliation also evaluates resource subscriptions. Use `show RUN_ID` for pinned input, causes and `retry_of`.
+Use `show NAME` for keys, pending bytes, age, deadlines and active or failed runs. Flush admits the present backlog including the partial tail. Pauses still apply. Check the status document, flags and committed effects before retrying. Manually acknowledge evidence only after checking its effects. `--group` limits repair to processors. Unscoped reconciliation also evaluates resource subscriptions. Use `show RUN_ID` for pinned input, causes and `retry_of`.
