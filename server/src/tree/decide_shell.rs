@@ -74,19 +74,67 @@ impl Files for Inputs<'_> {
     }
 }
 
-fn plan(t: &mut Tree, command: decide::Command, call: &HostCallRequest) -> Result<decide::Plan> {
+// Guides are built into the daemon. They never resolve through the ting's
+// filesystem, so a question cannot select user data or shadow a guide.
+enum Plan {
+    Files(decide::Plan),
+    Guides { instruction: String, json: bool },
+}
+
+impl Plan {
+    fn tasks(&self) -> Vec<(&str, &str)> {
+        match self {
+            Self::Files(plan) => plan.requests().collect(),
+            Self::Guides { instruction, .. } => ting_skills::TOPICS
+                .iter()
+                .map(|topic| (topic.markdown(), instruction.as_str()))
+                .collect(),
+        }
+    }
+
+    fn render(&self, values: &[f64]) -> Result<String> {
+        match self {
+            Self::Files(plan) => plan.render(values).map_err(|e| invalid(e.to_string())),
+            Self::Guides { json, .. } => Ok(ting_skills::find::render(
+                ting_skills::TOPICS
+                    .iter()
+                    .copied()
+                    .zip(values.iter().copied())
+                    .collect(),
+                true,
+                *json,
+            )),
+        }
+    }
+}
+
+fn prepare(t: &mut Tree, command: decide::Command, call: &HostCallRequest) -> Result<Plan> {
     let stdin = call
         .stdin()
         .map(|s| s.text())
         .transpose()
         .map_err(|_| invalid("Expected UTF-8 stdin"))?
         .unwrap_or_default();
+    if command.skills {
+        if !stdin.is_empty() {
+            return Err(invalid("Use --skills with a question only, without stdin"));
+        }
+        let q = command
+            .question
+            .as_deref()
+            .ok_or_else(|| invalid("Supply -q QUESTION"))?;
+        return Ok(Plan::Guides {
+            instruction: decide::usefulness(q),
+            json: command.json,
+        });
+    }
     let mut inputs = Inputs {
         tree: t,
         cwd: call.cwd(),
     };
     command
         .prepare(&mut inputs, stdin)
+        .map(Plan::Files)
         .map_err(|e| invalid(e.to_string()))
 }
 
@@ -140,14 +188,16 @@ pub(super) async fn dispatch(
     scores: &Scores,
 ) -> Result<ExecResult> {
     let role = command.role.clone();
-    let (plan, approved, routes, app) = {
+    let plan;
+    let (tasks, approved, routes, app) = {
         let mut t = fs.0.lock().map_err(|_| unavailable())?;
         let routes = match models::resolve(&t.app, &t.db, &t.ting, &role, &["binary"]) {
             Ok(routes) => routes,
             Err(e) => return Ok(ExecResult::err(format!("decide: {}\n", e.2), 1)),
         };
-        let plan = plan(&mut t, command, call)?;
-        let planned = scores.planned.get() + plan.requests().count();
+        plan = prepare(&mut t, command, call)?;
+        let tasks = plan.tasks();
+        let planned = scores.planned.get() + tasks.len();
         if planned > decide::MAX_CALLS {
             return Err(invalid(format!(
                 "More than {} scores in this exec ({planned} requested). Each -s or -q costs one score per file. Split the scan across exec calls, including loops.",
@@ -157,11 +207,10 @@ pub(super) async fn dispatch(
         scores.planned.set(planned);
         let approved = models::destinations(&t.db, std::iter::once(&role))?;
         t.begin_async_shell()?;
-        (plan, approved, routes, t.app.clone())
+        (tasks, approved, routes, t.app.clone())
     };
     let route = &routes[0];
     let client = automation::calls::decision::client()?;
-    let tasks: Vec<_> = plan.requests().collect();
     let check = |first| {
         let t = fs.0.lock().map_err(|_| unavailable())?;
         verify(&t, first)?;
@@ -196,7 +245,5 @@ pub(super) async fn dispatch(
         t.resume_async_shell()?;
         verify(&t, false)?;
     }
-    Ok(ExecResult::ok(
-        plan.render(&values).map_err(|e| invalid(e.to_string()))?,
-    ))
+    Ok(ExecResult::ok(plan.render(&values)?))
 }

@@ -386,8 +386,65 @@ END""")
         self.assertEqual(len(requests), 2)
         self.assertIn("Call report", str(requests[1][1]["messages"][-1]))
 
+    def test_embedded_guide_lookup(self):
+        from e2e import local, ROOT
+        topics = {f.stem: f.read_text() for f in (ROOT / "skills/topics").glob("*.md")}
+        for query, expected in [
+            ("new ting", "tings"), ("workflow automation", "triage"),
+            ("batch messages", "automation-events"), ("message flags", "messages"),
+            ("upload provenance", "copy"), ("no_identity", "identity"),
+            ("automation.failed", "automation-runs"), ("admin", "admin"),
+        ]:
+            for binary in ("ting", "tingd"):
+                result = json.loads(local(binary, "skill", "--find", query, "--json"))
+                self.assertEqual(result["items"][0]["topic"], expected, query)
+                self.assertEqual(result["items"][0]["markdown"], topics[expected])
+                self.assertFalse(any("markdown" in it for it in result["items"][1:]))
+        self.assertEqual(json.loads(local("ting", "skill", "--find", "absentword", "--json"))["items"], [])
+        requests, _, _ = self.model_fixture()
+        self.assertIn(topics["triage"], self.shell("ting skill --find 'workflow automation'")["stdout"])
+        self.assertEqual(requests, [])
+        question = """What's "$(cat /secret)" for? ' ; echo $HOME"""
+        self.shell("echo private >/secret")
+        result = self.call("skill", "--in", self.ting_id, "-q", question, actor="a")
+        self.assertEqual({req["state"] for _, req in requests}, set(topics.values()))
+        self.assertEqual(len(requests), len(topics))
+        for _, req in requests:
+            self.assertTrue(req["questions"]["q1"]["instructions"].endswith(question))
+        ranked = result["items"]
+        self.assertEqual(len(ranked), len(topics))
+        self.assertEqual(ranked[0]["markdown"], topics[ranked[0]["topic"]])
+        self.assertGreater(ranked[0]["relevance"], ranked[-1]["relevance"])
+        self.assertFalse(any("markdown" in it for it in ranked[1:]))
+        for extra in [" /secret", " -s x", " --paths", " -g '*'"]:
+            self.assertNotEqual(self.shell("decide --skills -q why" + extra)["exit_code"], 0)
+        self.assertEqual(len(requests), len(topics))
+        mixed = self.shell("decide --skills -q why; echo bad >/secret", code=422)
+        self.assertIn("decide", str(mixed))
+        self.assertEqual(len(requests), len(topics))
+        self.assertEqual(self.shell("cat /secret")["stdout"], "private\n")
+
+    def test_setup_and_triage_guides(self):
+        from e2e import local
+        import shlex
+        setup = local("ting", "skill", "tings").split("```sh\n")[1].split("```")[0]
+        for line in setup.strip().splitlines():
+            self.call(*shlex.split(line)[1:], actor="a")
+        self.assertIn("File issues", self.call("exec", "--in", "checks", "cat /README.md", actor="a")["stdout"])
+        self.automation_setup()
+        maintainer = self.call("join", self.ting_id, actor="b")["actor_id"]
+        script = local("ting", "skill", "triage").split("```python\n")[1].split("```")[0]
+        self.shell("mkdir /issues; echo prior >/issues/old.md")
+        self.install(script.replace("iam-7h2k9", maintainer), name="triage", allow=["resource.write"])
+        self.shell("echo new >/issues/a.md")
+        self.assertEqual(self.wait_runs(1)[0]["status"], "succeeded")
+        self.shell("echo edit >>/issues/a.md")
+        tasks = self.call("workflow", "list", "/issues/**", "--all", "--in", self.ting_id, actor="a")
+        self.assertEqual([(x["path"], x["assignee"]) for x in tasks["items"]], [("/issues/a.md", maintainer)])
+
     def test_decide_unconfigured(self):
         self.automation_setup()
+        self.call("skill", "-q", "Which guide?", actor="a", error="ting skill --find")
         help_result = self.shell("decide --help")
         self.assertEqual(help_result["exit_code"], 0)
         for hint in ["--paths", "--glob", "--tsv", "--json", "default: decision", "rg -l", "ting search -l"]:

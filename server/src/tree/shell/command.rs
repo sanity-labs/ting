@@ -28,9 +28,9 @@ impl Tree {
         let mut model = None;
         let mut raw = json;
         let mut value = match args.command {
-            Command::Shared(Shared::Skill { topic }) => {
+            Command::Shared(Shared::Skill { topic, find, .. }) => {
                 return Ok((
-                    ting_skills::Audience::Shell.render(topic, json),
+                    ting_skills::Audience::Shell.render(topic, find.as_deref(), json),
                     String::new(),
                 ));
             }

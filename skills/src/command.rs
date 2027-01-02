@@ -4,7 +4,12 @@ use crate::resources::{Action, Subscription};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Subcommand)]
-pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = ()> {
+pub enum Shared<
+    SendOptions: Args = (),
+    Scope: Args = (),
+    ModelOptions: Args = (),
+    GuideOptions: Args = (),
+> {
     #[command(flatten)]
     Resource(Action),
     /// Inspect an actor, call a command or declare your own
@@ -13,13 +18,19 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
     )]
     Commands(crate::actors::Options),
 
-    /// List or read built-in guides offline
+    /// Find a guide for a task, read a topic or list guides
     #[command(
+        args_conflicts_with_subcommands = true,
         mut_subcommands = |cmd| crate::Audience::Client.help(cmd),
         subcommand_value_name = "TOPIC",
         subcommand_help_heading = "Topics"
     )]
     Skill {
+        /// Search all guides offline and read the best match
+        #[arg(long, value_name="WORDS", value_parser=crate::find::query)]
+        find: Option<String>,
+        #[command(flatten)]
+        rank: GuideOptions,
         #[command(subcommand)]
         topic: Option<crate::Topic>,
     },
@@ -106,7 +117,7 @@ pub enum Shared<SendOptions: Args = (), Scope: Args = (), ModelOptions: Args = (
 
 #[derive(Parser)]
 #[command(name = "ting", about = "Work with resources in this ting",
-    mut_subcommand("skill", |skill| skill.mut_subcommands(|cmd| crate::Audience::Shell.help(cmd))))]
+    mut_subcommand("skill", |skill| skill.after_help("For model ranking use decide --skills -q QUESTION. This sends the question and guides to the Decision provider.").mut_subcommands(|cmd| crate::Audience::Shell.help(cmd))))]
 pub struct Inside {
     /// JSON output for data commands
     #[arg(long, global = true, help_heading = "Global options")]

@@ -3,6 +3,7 @@ pub mod actors;
 pub mod automation;
 pub mod command;
 pub mod display;
+pub mod find;
 mod mcp;
 pub mod models;
 pub use mcp::{Extension, serve, serve_extended, serve_queries, write_message};
@@ -45,12 +46,14 @@ topics! {
     Start => "start",
     Services => "services",
     Resources => "resources",
+    CopyFiles => "copy",
     Shell => "shell",
     Search => "search",
     Monty => "monty",
     MontyRead => "monty-read",
     MontyWorkflow => "monty-workflow",
     Automation => "automation",
+    Triage => "triage",
     AutomationEvents => "automation-events",
     RollingMemory => "rolling-memory",
     Schedules => "schedules",
@@ -112,13 +115,16 @@ impl Audience {
         match self {
             Self::Client => &[
                 Start,
+                Tings,
                 Shell,
                 Resources,
+                CopyFiles,
                 Search,
                 Monty,
                 MontyRead,
                 MontyWorkflow,
                 Automation,
+                Triage,
                 AutomationEvents,
                 RollingMemory,
                 Schedules,
@@ -135,7 +141,6 @@ impl Audience {
                 Messages,
                 Feed,
                 Connect,
-                Tings,
                 Identity,
                 Restricted,
                 Services,
@@ -178,13 +183,16 @@ impl Audience {
         index
     }
 
-    pub fn show(self, topic: Option<Topic>, json: bool) -> io::Result<()> {
+    pub fn show(self, topic: Option<Topic>, find: Option<&str>, json: bool) -> io::Result<()> {
         io::stdout()
             .lock()
-            .write_all(self.render(topic, json).as_bytes())
+            .write_all(self.render(topic, find, json).as_bytes())
     }
 
-    pub fn render(self, topic: Option<Topic>, json: bool) -> String {
+    pub fn render(self, topic: Option<Topic>, find: Option<&str>, json: bool) -> String {
+        if let Some(query) = find {
+            return find::offline(query, json);
+        }
         if json {
             format!("{}\n", topic.map_or_else(|| self.index(), Topic::document))
         } else if let Some(topic) = topic {

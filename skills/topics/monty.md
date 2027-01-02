@@ -1,4 +1,4 @@
-# Run Python scripts with Monty
+# Run Python or install a shared command with Monty
 
 Use `monty` inside `ting exec`. Each invocation gets a fresh Python subset with the shell's current directory and staged files.
 

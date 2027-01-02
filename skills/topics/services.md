@@ -1,4 +1,4 @@
-# Discover actor commands and publish a service
+# Call an actor command or publish a service
 
 Any actor can offer commands. A service is an actor with a published slug.
 Use the slug wherever you would address its IAM. The actor and the ting can

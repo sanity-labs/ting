@@ -1,6 +1,6 @@
-# Coordinate work on a file or folder
+# Create, claim, hand off and complete a task
 
-One active workflow per resource. A board can be a directory. Use `create`
+To automate new issue assignments use `ting skill triage`. For an individual task, check `ting workflow list --assigned-to me` first. One active workflow per resource. A board can be a directory. Use `create`
 with piped text or a heredoc for a new file. Use `start` on an existing file,
 folder or resource ID. Both default to `--type task` and `pending`.
 

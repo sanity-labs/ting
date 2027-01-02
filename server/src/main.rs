@@ -70,11 +70,15 @@ struct Cli {
 enum Local {
     /// List or read built-in guides offline
     #[command(
+        args_conflicts_with_subcommands = true,
         mut_subcommands = |cmd| Audience::Server.help(cmd),
         subcommand_value_name = "TOPIC",
         subcommand_help_heading = "Topics"
     )]
     Skill {
+        /// Search all guides offline and read the best match
+        #[arg(long, value_name="WORDS", value_parser=ting_skills::find::query)]
+        find: Option<String>,
         /// Print JSON including the topic URI
         #[arg(long, global = true)]
         json: bool,
@@ -234,7 +238,9 @@ fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Ve
 fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     match args.command {
-        Some(Local::Skill { topic, json }) => Ok(Audience::Server.show(topic, json)?),
+        Some(Local::Skill { topic, json, find }) => {
+            Ok(Audience::Server.show(topic, find.as_deref(), json)?)
+        }
         Some(Local::Mcp) => Ok(ting_skills::serve(Audience::Server)?),
         None => serve(args),
     }

@@ -1,4 +1,4 @@
-# Read resources, messages and history in Monty
+# Page through files, messages and history in Monty
 
 Manual scripts and handlers share these reads with `resource.read`.
 

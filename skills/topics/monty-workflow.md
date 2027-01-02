@@ -1,4 +1,6 @@
-# Manage tasks and send reminders in Monty
+# Automate reminders for stalled tasks in Monty
+
+Save as `/.config/scripts/automations/nudge.py`. Each weekday morning this handler reminds assignees after a day of inactivity. One key per task and activity sequence prevents repeat nudges.
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -17,6 +19,8 @@ def nudge(event):
             break
         page = page.next()
 ```
+
+Preview with `ting automation test nudge --at 2027-01-04T08:00:00Z`. Inspect `ting automation show nudge`, then use `ting automation enable nudge --review REVIEW_ID --allow message.send` with the returned ID.
 
 `actor.get()` selects self. Pass an IAM or a published actor slug to look up a visible member. Actor records include `slug` and `commands`. Page through `actor.list()` or `workflow.list(pattern="/**", assignee="me")`. Work defaults to active. Activity tracks workflow changes and non-automation resource activity. A staged change has no sequence yet.
 
