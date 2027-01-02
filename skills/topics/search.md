@@ -58,12 +58,13 @@ Ting indexes names, titles, descriptions and current inline text. A title can ma
 
 ## Filter by file flags
 
-Find Markdown files matching `login` that have been reviewed but not approved.
-Run the same search directly on the host or inside `ting exec`:
+After reviewing `/docs/login.md`, mark its current content as reviewed. Then
+find Markdown files matching `login` that have been reviewed but not approved.
+Both commands work directly on the host and inside `ting exec`.
 
 ```sh
+ting flag /docs/login.md reviewed
 ting search -l login '/docs/**/*.md' --with-flag reviewed --without-flag approved
-ting exec 'ting search -l login "/docs/**/*.md" --with-flag reviewed --without-flag approved'
 ```
 
 Both options select files only and work without a text query. Repeat `--with-flag`
