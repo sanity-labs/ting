@@ -4,6 +4,13 @@ use crate::tree::tests::{A, TING_ID, commit, setup};
 #[test]
 fn reject_dynamic_monitors_and_rebinding() {
     for bad in [
+        "@process('/docs/**',flag='done',concurrency='folder')\ndef h(i): pass",
+        "@process('/docs/**',flag='done',batch=0)\ndef h(i): pass",
+        "@process('/docs/**',flag='done',max_wait='2s')\ndef h(i): pass",
+        "@process('/docs/**',flag='done',batch='64k')\ndef h(i): pass",
+        "@process('/docs/**',flag='done',group_by='sender')\ndef h(i): pass",
+        "@subscribe('/docs/**',events='resource',group_by='thread')\ndef h(i): pass",
+        "@subscribe('/docs/**',group_by='resource')\n@subscribe('/docs/*')\ndef h(i): pass",
         "@process('/docs/**')\ndef h(i): pass",
         "@process('/docs/**', flag=dynamic)\ndef h(i): pass",
         "@process('/docs/**', flag='ok', order='random')\ndef h(i): pass",
@@ -651,6 +658,9 @@ fn event_work_defers_the_clock_until_the_missed_policy_can_be_applied() {
                  FROM definitions WHERE enabled AND end_seq IS NULL",
                 params![source, due - 1000],
             )?;
+            // A different handler in the same file no longer blocks this clock.
+            assert_eq!(timers::next(db)?, Some(due));
+            db.execute("UPDATE runs SET handler='check' WHERE id='run-event'", [])?;
             for status in ["running", "waiting", "calling", "ready", "pending"] {
                 db.execute("UPDATE runs SET status=? WHERE id='run-event'", [status])?;
                 assert_eq!(timers::next(db)?, None, "{status}");

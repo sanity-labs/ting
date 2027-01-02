@@ -213,6 +213,11 @@ fn input(t: &Tree, job: &Job) -> Result {
     }
     let targets=db.prepare("SELECT resource,path FROM event_targets WHERE seq=?1 UNION ALL SELECT resource,path FROM reconcile_targets WHERE seq=?1")?
         .query_map([job.source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let group: String = db
+        .prepare_cached("SELECT group_by FROM policies WHERE definition=? AND handler=?")?
+        .query_row(params![job.definition, job.handler], |r| r.get(0))?;
+    let key = job.group.as_str();
+    event["group"] = json!(key);
     let mut matches = vec![];
     let mut all = vec![];
     for (rid, path) in targets {
@@ -241,6 +246,9 @@ fn input(t: &Tree, job: &Job) -> Result {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         all.push(json!({"id":rid,"path":path}));
+        if (group == "resource" && rid != key) || (group == "folder" && parent(&path) != key) {
+            continue;
+        }
         if !reasons.is_empty() {
             matches.push(json!({"id":rid,"path":path,"subscriptions":reasons}));
         }
@@ -370,7 +378,7 @@ pub(super) fn handler(
             data["checkpoint_bytes"] = json!(pending.checkpoint.len());
         }
     } else if !dry && processor {
-        processors::acknowledge(&mut t, &data["input"])?;
+        processors::acknowledge(&mut t, &job.id)?;
     }
     if dry {
         let mut effects = vec![];
@@ -399,6 +407,15 @@ fn describe(db: &Connection, action: &Effect) -> Value {
             ..
         } => {
             json!({"kind":"send","to":direct.iter().cloned().chain(resources.iter().map(path)).collect::<Vec<_>>(),"tldr":tldr,"body":body})
+        }
+        Effect::MessageFlag {
+            resource,
+            message,
+            name,
+            clear,
+            ..
+        } => {
+            json!({"kind":"message_flag","resource":resource,"seq":message,"name":name,"clear":clear})
         }
         Effect::Workflow(_) => json!({"kind":"workflow"}),
         Effect::Subscription(r, on) => {

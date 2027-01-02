@@ -104,7 +104,45 @@ pub struct Event {
     pub body_id: Option<String>,
 }
 
+pub(crate) fn flag_position(
+    db: &Connection,
+    seq: i64,
+    resource: &str,
+    name: &str,
+) -> rusqlite::Result<i64> {
+    db.prepare_cached("SELECT coalesce(max(change_seq),0) FROM message_flags WHERE message=? AND resource=? AND name=?")?.query_row(params![seq,resource,name],|r|r.get(0))
+}
+pub(crate) fn flags(db: &Connection, seq: i64, resource: &str) -> rusqlite::Result<Vec<Value>> {
+    db.prepare_cached("SELECT name,actor,at,change_seq FROM current_message_flags WHERE message=? AND resource=? ORDER BY name")?
+        .query_map(params![seq,resource],|r|Ok(json!({"name":r.get::<_,String>(0)?,"actor":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?,"seq":r.get::<_,i64>(3)?})))?.collect()
+}
+
 pub fn envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
+    let mut event = published_envelope(db, ting_id, mid)?;
+    attach_flags(db, &mut event.value)?;
+    Ok(event)
+}
+
+// The personal feed stores the publication. Only authorized reads of the
+// source can add live metadata, even when the body came from a feed copy.
+pub(crate) fn attach_flags(db: &Connection, v: &mut Value) -> Result<()> {
+    if v["type"] == "message" && v["resources"].is_array() {
+        let seq = match v["seq"].as_i64() {
+            Some(seq) => seq,
+            None => db
+                .prepare_cached("SELECT seq FROM events WHERE id=?")?
+                .query_row([v["id"].as_str()], |r| r.get(0))?,
+        };
+        for t in v["resources"].as_array_mut().unwrap() {
+            let list = flags(db, seq, t["id"].as_str().ok_or_else(unavailable)?)?;
+            if !list.is_empty() {
+                t["flags"] = json!(list);
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn published_envelope(db: &Connection, ting_id: &str, mid: &str) -> Result<Event> {
     let to = direct_targets(db, mid)?;
     let sql = "SELECT actor_id,created_ms,thread_id,reply_to,tldr,body_id,type,resource_id,events.seq,d.data
       FROM events LEFT JOIN event_bodies ON event_seq=events.seq LEFT JOIN message_data d ON events.seq=d.seq WHERE id=?";
@@ -179,6 +217,20 @@ pub(crate) fn filter_recipients(users: &policy::Selector, a: &str, rows: &mut [V
             if let Some(to) = row["to"].as_array_mut() {
                 to.retain(|v| v.as_str().is_some_and(|id| id == a || users.allows(id)));
             }
+            if let Some(targets) = row["resources"].as_array_mut() {
+                for t in targets {
+                    if let Some(flags) = t.get_mut("flags").and_then(Value::as_array_mut) {
+                        for f in flags {
+                            if f["actor"]
+                                .as_str()
+                                .is_some_and(|id| id != a && !users.allows(id))
+                            {
+                                f["actor"] = Value::Null;
+                            }
+                        }
+                    }
+                }
+            }
             // A workflow assignee is as visible as a recipient.
             if let Some(w) = row["workflow"].as_object_mut()
                 && w.get("assignee")
@@ -208,7 +260,18 @@ pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result 
     let mut ledger_access = false;
     let mut msg = app.workers.run(ting_id, |db| {
         let mut event = match copy {
-            Some(copy) => copy,
+            Some(mut copy) => {
+                if copy.value["resources"].is_array() {
+                    let reg = app.db()?;
+                    ledger_access = source(&reg, req, a, ting_id, &copy.value).is_ok()
+                        && sessions::joined(&reg, a)?.iter().any(|s| s == ting_id);
+                    drop(reg);
+                    if ledger_access {
+                        attach_flags(db, &mut copy.value)?;
+                    }
+                }
+                copy
+            }
             None => {
                 let mut event = envelope(db, ting_id, mid)?;
                 if event.value["type"] == "message" {
@@ -238,7 +301,7 @@ pub fn read(app: &App, req: &Call, ting_id: &str, a: &str, mid: &str) -> Result 
         if ledger_access {
             policy::require(sessions::joined(&reg, a)?.iter().any(|s| s == ting_id))?;
         }
-        if !from_feed {
+        if !from_feed || ledger_access {
             source(&reg, req, a, ting_id, &msg)?
         }
     }

@@ -91,19 +91,18 @@ pub(super) fn describe(db: &Connection, name: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-// One execution lane per automation, shared by every event and schedule.
+// A clock shares its handler with any subscriptions stacked on it.
 // Keep due times on the clock until the lane drains. Otherwise a stale
 // occurrence would already be pending when we evaluate its missed policy.
 // Use the same predicate for the alarm so a blocked clock never spins.
 // A stacked schedule shares the concurrency policy of its handler.
 const AVAILABLE: &str = "
     FROM schedules s JOIN definitions d ON d.seq=s.definition
-    LEFT JOIN handlers h ON h.definition=s.definition AND h.handler=s.handler
     WHERE s.next_ms IS NOT NULL AND d.end_seq IS NULL AND d.enabled
       AND NOT EXISTS (
-          SELECT 1 FROM runs a LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
+          SELECT 1 FROM runs a
           WHERE a.resource=d.resource AND a.status IN ('pending','running','waiting','ready','calling')
-            AND (h.concurrency IS NULL AND b.concurrency IS NULL OR h.concurrency='one' AND a.handler=s.handler)
+            AND a.handler=s.handler
       )";
 
 pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
@@ -124,9 +123,9 @@ pub(super) fn advance(db: &Connection, epoch: i64, at: i64, startup: i64) -> Res
         "SELECT s.definition,s.handler,s.cron,s.tz,s.missed,s.next_ms,s.previous_ms,
           s.pending_count,s.pending_first,d.resource,d.revision,
           (SELECT at FROM engine WHERE seq=?1),
-          (SELECT a.ended FROM runs a LEFT JOIN handlers b ON b.definition=a.definition AND b.handler=a.handler
+          (SELECT a.ended FROM runs a
            WHERE a.resource=d.resource AND a.started<s.next_ms
-           AND (h.concurrency IS NULL AND b.concurrency IS NULL OR h.concurrency='one' AND a.handler=s.handler)
+           AND a.handler=s.handler
            ORDER BY a.started DESC LIMIT 1),d.name
         {AVAILABLE}
           AND s.next_ms<=?2 AND (SELECT running FROM engine WHERE seq=?1)

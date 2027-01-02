@@ -33,7 +33,11 @@ A complete backup must include the entire `--data-dir` tree, not just
 - `registry.sqlite` (and any `registry.sqlite-wal` / `registry.sqlite-shm` side
   files) — current schema **16** (upgrades schemas 10–15 on startup). The registry stores actor dismissals, actor slugs, command declarations and join-all preferences. Protect the private automation keys in this file.
 - `tings/<id>.sqlite` (and any `-wal` / `-shm` side files) — current schema
-  **17** (upgrades schemas 11–16 on startup/open). Schema 17 adds command and result metadata to messages. The schema 16 upgrade recovers creation
+  **19** (upgrades schemas 11–18 on startup/open). Schema 19 adds grouped processing,
+  durable batches and per-resource message flags. Schema 18 adds file processors
+  and records flag history, including assertions still present at upgrade.
+  Flags discarded before the upgrade cannot be recovered.
+  Schema 17 adds command and result metadata to messages. The schema 16 upgrade recovers creation
   times from the first commit for each live or deleted resource. For the root
   folder it uses the earliest recorded change or the stored update time if
   there is no change history.
@@ -368,3 +372,11 @@ restore_config tingd.env
 when restoring the backup. If automations ran during the failed upgrade window
 (including before the listener opened) and caused side effects in external
 systems, reconcile those effects manually.
+
+## Moving to grouped processing in schema 19
+
+Drain active runs before stopping the old daemon. Back up the complete data directory. Each ting upgrades in a transaction. A failure rolls back that ting. Resolve the reported issue and start again. For rollback use the complete backup with the old binary.
+
+All existing automation approvals close at upgrade. Source, IAMs, evidence, flags, workflow state and run IDs remain. Pending or in-flight runs become interrupted and cannot resume old checkpoints. Check `ting automation list`, `status`, `show NAME` (including `upgrade_review` for previous timer positions) and the affected run receipts. Fix invalid declarations. Replace `concurrency="folder"` with `group_by="folder"`. Separate handlers no longer lock each other. Consolidate writers that need serialization.
+
+Reauthorize each reviewed script with `ting automation enable NAME --allow ...`. Schedules restart from enable time and subscriptions handle new events. Processors rebuild coverage from flags. Previously failed and interrupted inputs remain held. Inspect earlier effects before `ting automation reconcile NAME --group KEY --apply`. See the [processing guide](../design/automation/processing.md).

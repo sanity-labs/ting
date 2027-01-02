@@ -26,7 +26,20 @@ pub fn summary(v: &Value) -> String {
     let label = if let Some(destinations) = v["resources"].as_array() {
         destinations
             .iter()
-            .map(|r| safe(&r["reference"]))
+            .map(|r| {
+                let mut target = safe(&r["reference"]);
+                if let Some(flags) = r["flags"].as_array().filter(|f| !f.is_empty()) {
+                    target += &format!(
+                        " [{}]",
+                        flags
+                            .iter()
+                            .map(|f| safe(&f["name"]))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                target
+            })
             .collect::<Vec<_>>()
             .join(", ")
     } else {

@@ -1005,7 +1005,8 @@ pub fn automation_replay(action: &ting_skills::automation::Automation) -> Replay
         | Automation::Replay { apply: false, .. }
         | Automation::Reconcile { apply: false, .. } => ReplayClass::SafeRead,
         Automation::Logs { follow: true, .. } => ReplayClass::None,
-        Automation::Stop { .. }
+        Automation::Flush { .. }
+        | Automation::Stop { .. }
         | Automation::Start { .. }
         | Automation::Enable { .. }
         | Automation::Disable { .. }
@@ -2291,6 +2292,7 @@ mod tests {
                 Action::Flag {
                     target: "/a".into(),
                     name: "approved".into(),
+                    message: None,
                     clear: false,
                 },
                 ReplayClass::KeyedWrite,
@@ -2320,6 +2322,7 @@ mod tests {
             (Automation::List, ReplayClass::SafeRead),
             (
                 Automation::Show {
+                    group: None,
                     name: "a".into(),
                     before: None,
                 },
@@ -2372,6 +2375,7 @@ mod tests {
             ),
             (
                 Automation::Test {
+                    group: None,
                     name: "a".into(),
                     event: Some("1".into()),
                     at: None,
@@ -2390,6 +2394,7 @@ mod tests {
             ),
             (
                 Automation::Reconcile {
+                    group: None,
                     name: None,
                     apply: false,
                 },
@@ -2422,6 +2427,7 @@ mod tests {
             ),
             (
                 Automation::Test {
+                    group: None,
                     name: "a".into(),
                     event: Some("1".into()),
                     at: None,
@@ -2440,6 +2446,7 @@ mod tests {
             ),
             (
                 Automation::Reconcile {
+                    group: None,
                     name: None,
                     apply: true,
                 },

@@ -909,6 +909,9 @@ pub fn request(app: &App, req: &Call, ting: &str, a: &str, kind: &str) -> Result
 pub fn register(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    db.create_scalar_function("ting_parent", 1, flags, |ctx| {
+        Ok(parent(ctx.get_raw(0).as_str()?).to_owned())
+    })?;
     db.create_scalar_function("ting_accepts", 2, flags, |ctx| {
         Ok(subscriptions::accepts(
             ctx.get_raw(0).as_str()?,

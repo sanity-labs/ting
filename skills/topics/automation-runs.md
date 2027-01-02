@@ -11,8 +11,18 @@ ting automation trace run-0123456789abcdef
 ting automation status
 ```
 
-Test an enabled event handler by ledger sequence or message/event ID. A dry run shows staged effects on current data, warns on mismatches and stops before inference. Structure checks happen on apply. `--apply` commits and can start real model work. It requires a running engine and refuses a duplicate for this revision.
+Test an enabled event handler by ledger sequence or message/event ID. Choose `--group KEY` when a post matches several groups. A dry run shows staged effects on current data, warns on mismatches and stops before inference. Structure checks happen on apply. `--apply` commits and can start real model work. It requires a running engine and refuses a duplicate for this revision.
 
 Inspect `operations.items` for requests, tool receipts, compactions and reports. Model and result `detail.usage` can include `cached_input_tokens` (reads) and `cache_creation_input_tokens` (writes). Page backwards with `show RUN_ID --before N` using `operations.next_before`. Details normally last a day. Earlier steps survive later failures. Transient inference failures wait and retry automatically across restarts. Check `status` for the next retry and `show RUN_ID` for `retry` and `recovery` records. A lost reply can cost another inference. Disable the automation to cancel its wait.
 
 A loop can stop the ting. Use `ting automation stop` to intervene. Disable the culprit, then `ting automation start` for new events. Preview skipped work with `ting automation replay --from 10 --to 20` or evaluate current resources with `ting automation reconcile review`. Add `--apply` to submit. Interrupted missions cannot replay from the beginning.
+
+## Inspect and drain processing groups
+
+```sh
+ting automation show mail --group /mail/acme
+ting automation flush mail --group /mail/acme
+ting automation reconcile mail --group /mail/acme
+```
+
+Use `show NAME` for keys, pending bytes, age, deadlines and active or failed runs. Flush admits the present backlog including the partial tail. Pauses still apply. Check the status document, flags and committed effects before retrying. Fix the cause or manually acknowledge the evidence. Preview `reconcile` then add `--apply` to retry uncovered members. `--group` limits repair to processors. Unscoped reconciliation also evaluates resource subscriptions. Use `show RUN_ID` for pinned input, causes and `retry_of`.

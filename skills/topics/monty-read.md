@@ -15,7 +15,7 @@ while True:
 print(page.through)
 ```
 
-`message.get(ref)` returns a visible message or `None`. Page through `message.thread(ref)`, `message.list(to=..., sender="me")` or `history()`. Use `after` exclusive, `through` inclusive and `limit` 1–500 (default 128). Save the fixed `page.through` only after full coverage. Explicit `through` excludes staged sends. Otherwise finish paging before sending.
+`message.get(ref)` returns a visible message or `None`. Inspect flags per target under `post.resources`. Each flagged target has `flags` with name, actor, time (`at`) and change sequence (`seq`). Page through `message.thread(ref)`, `message.list(to=..., sender="me")` or `history()`. Use `after` exclusive, `through` inclusive and `limit` 1–500 (default 128). Save the fixed `page.through` only after full coverage. Explicit `through` excludes staged sends. Otherwise finish paging before sending.
 
 `resource(path)` returns `None` or a record with `id`, `path`, `owner`, `revision`, `content_revision`, `created_ms`, `updated_ms`, `flags`, `approved`, `archived`, `fields`. `flags` lists current assertions. `superseded_flags` lists names covering older content. Use `resource.read(ref)` for text or pass `revision=` for exact retained content. Use IDs across moves or deletion. Unavailable revisions raise errors.
 

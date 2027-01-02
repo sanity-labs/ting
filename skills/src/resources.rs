@@ -134,13 +134,17 @@ pub enum Action {
         /// Command name for full documentation
         command: Option<String>,
     },
-    /// Mark the current content revision or withdraw a flag
+    /// Mark a file revision or a message posted to this resource
     Flag {
         /// Committed file path or resource ID
         target: String,
         /// Flag to set on this content revision
         #[arg(default_value = "approved")]
         name: String,
+        /// Message ID or qualified reference, scoped to the target
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
         /// Withdraw the flag
         #[arg(long)]
         #[serde(default)]
@@ -480,6 +484,7 @@ impl Action {
                 target,
                 name,
                 clear,
+                ..
             } => Format::Flag {
                 target: target.clone(),
                 name: name.clone(),
@@ -511,6 +516,13 @@ impl Format {
             } => {
                 let name = crate::escape(name);
                 let path = crate::escape(v["path"].as_str().unwrap_or(target));
+                if let Some(mid) = v["message"].as_str() {
+                    let action = if *clear { "Cleared" } else { "Set" };
+                    return (
+                        format!("{action} {name} on {} in {path}.\n", crate::escape(mid)),
+                        stderr,
+                    );
+                }
                 if *clear {
                     format!("Cleared flag {name} on {path}.\n")
                 } else {

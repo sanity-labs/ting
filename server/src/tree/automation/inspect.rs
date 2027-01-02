@@ -79,7 +79,7 @@ pub(super) fn status(db: &Connection) -> Result {
     v["head"] = json!(head(db)?);
     v["inference_retries"] = db.query_row("SELECT count(*),min(c.retry_at) FROM inference_retries c JOIN runs r ON c.run=r.id WHERE r.status='waiting'",[],|r| Ok(json!({"waiting":r.get::<_,i64>(0)?,"next_ms":r.get::<_,Option<i64>>(1)?})))?;
     v["next_schedule_ms"] = json!(timers::next(db)?);
-    v["files"] = db.query_row(
+    v["processing"] = db.query_row(
         "SELECT count(*),count(failed) FROM processor_work",
         [],
         |r| {
@@ -117,8 +117,8 @@ pub(in crate::tree) fn interests(db: &Connection, path: &str, id: &str) -> Resul
         "SELECT DISTINCT name FROM definitions d JOIN hooks h ON h.definition=d.seq
         WHERE end_seq IS NULL AND enabled AND ting_hook(h.target,?1,?2)
         UNION SELECT d.name FROM definitions d JOIN handlers h ON h.definition=d.seq
-        JOIN resources r ON r.id=?1 WHERE d.end_seq IS NULL AND d.enabled AND h.flag IS NOT NULL
-          AND r.content_rev IS NOT NULL AND ?2 NOT GLOB '/.config/*' AND ting_hook(h.target,?1,?2)
+        JOIN policies p USING(definition,handler) JOIN resources r ON r.id=?1 WHERE d.end_seq IS NULL AND d.enabled AND h.flag IS NOT NULL
+          AND (p.source='messages' OR r.content_rev IS NOT NULL) AND ?2 NOT GLOB '/.config/*' AND ting_hook(h.target,?1,?2)
         ORDER BY name",
         params![id, path],
     )
@@ -142,7 +142,7 @@ fn subscriptions(
         _ => return Err(invalid("Expected absolute path or resource ID")),
     };
     Ok(db.prepare("SELECT d.name,h.handler,h.target,h.filters,h.because,h.description,d.enabled,d.reason,d.revision,h.exclude_self,
-        (SELECT concurrency FROM handlers WHERE definition=d.seq AND handler=h.handler) FROM definitions d JOIN hooks h ON d.seq=h.definition
+        (SELECT concurrency FROM handlers WHERE definition=d.seq AND handler=h.handler),(SELECT group_by FROM policies WHERE definition=d.seq AND handler=h.handler) FROM definitions d JOIN hooks h ON d.seq=h.definition
         WHERE end_seq IS NULL AND (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR ting_hook(h.target,coalesce(?3,''),?2)) ORDER BY d.name,h.rowid")?
         .query_map(params![name,path,id],|r|Ok(json!({
             "name": r.get::<_,String>(0)?,
@@ -154,7 +154,7 @@ fn subscriptions(
             "enabled": r.get::<_,bool>(6)?,
             "reason": r.get::<_,String>(7)?,
             "exclude_self":r.get::<_,bool>(9)?,
-            "concurrency":r.get::<_,Option<String>>(10)?.unwrap_or_else(||"file".into()),
+            "concurrency":r.get::<_,Option<String>>(10)?.unwrap_or_else(||"group".into()),"group_by":r.get::<_,Option<String>>(11)?,
             "revision": r.get::<_,i64>(8)?
         })))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -196,6 +196,8 @@ pub(super) fn definition(db: &Connection, name: &str) -> Result {
     }
     v["subscriptions"] = json!(subscriptions(db, Some(name), None)?);
     v["schedules"] = json!(timers::describe(db, name)?);
+    v["upgrade_review"]=json!(db.prepare("SELECT u.seq,u.handler,u.next_ms FROM upgrade_review u JOIN definitions d ON d.seq=u.seq JOIN definitions current ON current.seq=d.end_seq WHERE current.end_seq IS NULL AND current.name=?")?
+        .query_map([name],|r|Ok(json!({"definition":r.get::<_,i64>(0)?,"handler":r.get::<_,Option<String>>(1)?,"next_ms":r.get::<_,Option<i64>>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     v["processors"] = json!(processors::describe(db, name)?);
     v["recent"] = json!(runs(db, Some(name), None, None, 5)?);
     Ok(v)
@@ -217,7 +219,7 @@ fn runs(
     limit: i64,
 ) -> Result<Vec<Value>> {
     let cutoff = cutoff(since)?;
-    let mut out=db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id,json_extract(d.grants,'$.iam')
+    let mut out=db.prepare("SELECT r.id,d.name,r.handler,r.status,r.source,e.id,e.type,r.attempt,r.started,r.ended,r.outcome,r.revision,r.snapshot,root.id,r.depth,r.resource,e.actor_id,json_extract(d.grants,'$.iam'),r.group_key
         FROM runs r JOIN definitions d ON d.seq=r.definition JOIN events e ON e.seq=r.source JOIN events root ON root.seq=r.root
         WHERE (?1 IS NULL OR d.name=?1) AND (?2 IS NULL OR r.id=?2) AND coalesce(r.started,r.ended,e.created_ms)>=?3 ORDER BY r.rowid DESC LIMIT ?4")?
         .query_map(params![name,id,cutoff,limit],|r|{
@@ -242,7 +244,7 @@ fn runs(
             "root": r.get::<_,String>(13)?,
             "depth": r.get::<_,i64>(14)?,
             "resource": resource,
-            "identity": r.get::<_,Option<String>>(17)?.unwrap_or_else(||format!("automation-{resource}")),
+            "group":r.get::<_,String>(18)?, "identity": r.get::<_,Option<String>>(17)?.unwrap_or_else(||format!("automation-{resource}")),
             "actor": r.get::<_,String>(16)?
         }))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -276,7 +278,7 @@ fn trace(db: &Connection, id: &str) -> Result {
     )?;
     let event: String = db.query_row("SELECT id FROM events WHERE seq=?", [root], |r| r.get(0))?;
     let items=db.prepare("SELECT e.id,e.type,r.id,d.name,r.handler,r.depth,v.id,v.type,r.status FROM runs r JOIN definitions d ON d.seq=r.definition
-        JOIN events e ON e.seq=r.source LEFT JOIN causes c ON c.run=r.id LEFT JOIN events v ON v.seq=c.seq WHERE r.root=? ORDER BY r.source,r.rowid,v.seq LIMIT 8192")?
+        JOIN events e ON e.seq=r.source LEFT JOIN causes c ON c.run=r.id LEFT JOIN events v ON v.seq=c.seq WHERE r.root=?1 OR r.id IN (SELECT run FROM members WHERE cause=?1) ORDER BY r.source,r.rowid,v.seq LIMIT 8192")?
         .query_map([root],|r|Ok(json!({
             "cause": r.get::<_,String>(0)?,
             "type": r.get::<_,String>(1)?,
@@ -305,7 +307,11 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"items":items}))
         }
-        Show { name, before } if valid(&name, "run-", 16) => {
+        Show {
+            name,
+            before,
+            group: None,
+        } if valid(&name, "run-", 16) => {
             let mut v = runs(db, None, Some(&name), None, 1)?
                 .pop()
                 .ok_or_else(missing)?;
@@ -314,7 +320,17 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
             v["expired"] = json!(v["details"].is_null() && v["ended"].is_number());
             Ok(v)
         }
-        Show { name, before: None } => definition(db, &name),
+        Show {
+            name,
+            before: None,
+            group,
+        } => {
+            let mut v = definition(db, &name)?;
+            if group.is_some() || v["processors"].as_array().is_some_and(|p| !p.is_empty()) {
+                v["groups"] = processors::groups(db, &name, group.as_deref())?;
+            }
+            Ok(v)
+        }
         Show { .. } => Err(invalid("Use --before with a run ID")),
         Runs { name, since } => Ok(json!({"items":runs(db,name.as_deref(),None,since,500)?})),
         Trace { id } => trace(db, &id),
@@ -324,14 +340,14 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
         Explain { target } => {
             let mut subs = subscriptions(db, None, Some(&target))?;
             let processors=db.prepare("SELECT d.name,h.handler,d.revision,h.target,h.flag,h.concurrency,h.ordering,
-                 d.enabled,w.failed FROM resources r JOIN handlers h JOIN definitions d ON d.seq=h.definition
+                 d.enabled,w.failed,p.source,p.group_by FROM resources r JOIN handlers h JOIN policies p USING(definition,handler) JOIN definitions d ON d.seq=h.definition
                  LEFT JOIN processor_work w ON w.file=r.id AND w.definition=h.definition AND w.handler=h.handler
-                 WHERE (r.path=?1 OR r.id=?1) AND r.content_rev IS NOT NULL AND r.path NOT GLOB '/.config/*'
+                 WHERE (r.path=?1 OR r.id=?1) AND (p.source='messages' OR r.content_rev IS NOT NULL) AND r.path NOT GLOB '/.config/*'
                  AND d.end_seq IS NULL AND h.flag IS NOT NULL AND ting_hook(h.target,r.id,r.path)")?
                 .query_map([&target],|r|Ok(json!({
                    "name":r.get::<_,String>(0)?,"handler":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
                    "target":r.get::<_,String>(3)?,"flag":r.get::<_,String>(4)?,"concurrency":r.get::<_,String>(5)?,
-                   "order":r.get::<_,String>(6)?,"enabled":r.get::<_,bool>(7)?,"failed_run":r.get::<_,Option<String>>(8)?
+                   "order":r.get::<_,String>(6)?,"enabled":r.get::<_,bool>(7)?,"failed_run":r.get::<_,Option<String>>(8)?,"source":r.get::<_,String>(9)?,"group_by":r.get::<_,String>(10)?
                 })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             subs.extend(processors);
             for s in &mut subs {
@@ -339,7 +355,8 @@ pub(super) fn read(db: &Connection, op: Automation) -> Result {
                     .prepare_cached(
                         "SELECT r.id FROM runs r JOIN definitions d ON r.definition=d.seq
                      WHERE d.name=? AND d.revision=? AND r.handler=? AND (?4 IS NULL OR EXISTS(
-                        SELECT 1 FROM processor_inputs i WHERE i.run=r.id AND (i.file=?4 OR json_extract(i.input,'$.path')=?4)))
+                        SELECT 1 FROM members m JOIN resources x ON x.id=m.item OR x.id=substr(m.item,1,instr(m.item,'.')-1)
+                        WHERE m.run=r.id AND (x.id=?4 OR x.path=?4)))
                      ORDER BY r.rowid DESC LIMIT 1",
                     )?
                     .query_row(

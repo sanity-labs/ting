@@ -22,49 +22,146 @@ pub(super) struct Processor {
     pub concurrency: String,
     pub order: String,
     pub on_failure: String,
+    pub source: String,
+    pub group: String,
+    pub count: Option<i64>,
+    pub bytes: Option<i64>,
+    pub wait: Option<i64>,
+    pub exclude_self: bool,
 }
 
+fn quantity(s: &str, units: &[(&str, i64)]) -> Option<i64> {
+    units.iter().find_map(|(unit, scale)| {
+        s.strip_suffix(unit)?
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(*scale)
+            .filter(|n| *n > 0)
+    })
+}
+fn mode(s: &str) -> bool {
+    matches!(s, "one" | "group" | "any")
+}
+fn grouping(s: &str, messages: bool) -> bool {
+    matches!(s, "all" | "folder" | "resource") || messages && matches!(s, "thread" | "sender")
+}
 fn processor(handler: &str, call: &ruff_python_ast::ExprCall) -> Result<Processor> {
     let [target] = call.arguments.args.as_ref() else {
-        return Err(invalid("Expected @process with one literal file selector"));
+        return Err(invalid("Expected @process with one literal selector"));
     };
-    let raw = string(target).ok_or_else(|| invalid("Expected a literal file selector"))?;
-    let target = subscriptions::target_selector(&raw)?;
-    if !target.starts_with('/') || below(&target, "/.config") {
-        return Err(invalid(
-            "Expected an absolute file selector outside /.config",
-        ));
-    }
+    let target = subscriptions::target_selector(
+        &string(target).ok_or_else(|| invalid("Expected literal selector"))?,
+    )?;
     let mut p = Processor {
         handler: handler.into(),
         target,
         flag: String::new(),
-        concurrency: "one".into(),
-        order: "lexical".into(),
+        concurrency: "group".into(),
+        source: "files".into(),
+        group: "all".into(),
+        order: String::new(),
         on_failure: "continue".into(),
+        count: None,
+        bytes: None,
+        wait: None,
+        exclude_self: false,
     };
     for kw in &call.arguments.keywords {
-        let v = string(&kw.value).ok_or_else(|| invalid("Expected literal @process options"))?;
-        match kw.arg.as_ref().map(|k| k.as_str()) {
-            Some("flag") => p.flag = v,
-            Some("order") if matches!(v.as_str(), "lexical" | "createdDate") => p.order = v,
-            Some("concurrency") if matches!(v.as_str(), "one" | "folder" | "any") => {
-                p.concurrency = v
+        let key = kw.arg.as_ref().map(|k| k.as_str());
+        match (key, &kw.value) {
+            (Some("exclude_self"), Expr::BooleanLiteral(b)) => {
+                p.exclude_self = b.value;
+                continue;
             }
+            (Some("batch"), Expr::NumberLiteral(n)) => {
+                let ruff_python_ast::Number::Int(i) = &n.value else {
+                    return Err(invalid("Expected a positive batch count"));
+                };
+                p.count = Some(
+                    i.to_string()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| invalid("Expected a positive batch count"))?,
+                );
+                continue;
+            }
+            _ => {}
+        }
+        let v = string(&kw.value).ok_or_else(|| invalid("Expected literal @process options"))?;
+        match key {
+            Some("source") if matches!(v.as_str(), "messages" | "files") => p.source = v,
+            Some("flag") => p.flag = v,
+            Some("group_by") => p.group = v,
+            Some("batch") => {
+                p.bytes = Some(
+                    quantity(
+                        &v,
+                        &[
+                            ("KiB", 1024),
+                            ("MiB", 1048576),
+                            ("KB", 1000),
+                            ("MB", 1000000),
+                            ("B", 1),
+                        ],
+                    )
+                    .ok_or_else(|| {
+                        invalid("Expected a positive count or byte size such as 64KiB")
+                    })?,
+                )
+            }
+            Some("max_wait") => {
+                p.wait = Some(
+                    quantity(
+                        &v,
+                        &[
+                            ("ms", 1),
+                            ("s", 1000),
+                            ("m", 60000),
+                            ("h", 3600000),
+                            ("d", 86400000),
+                        ],
+                    )
+                    .filter(|n| n.checked_add(now()).is_some())
+                    .ok_or_else(|| invalid("Expected positive max_wait such as 30m"))?,
+                )
+            }
+            Some("order") if matches!(v.as_str(), "lexical" | "createdDate") => p.order = v,
+            Some("concurrency") if mode(&v) => p.concurrency = v,
             Some("on_failure") if matches!(v.as_str(), "pause" | "continue") => p.on_failure = v,
             _ => {
                 return Err(invalid(
-                    "Expected flag, order='lexical' or 'createdDate', concurrency='one', 'folder' or 'any', on_failure='continue' or 'pause'",
+                    "Check @process options. Use concurrency='one', 'group' or 'any'. For per-folder streams use group_by='folder'",
                 ));
             }
         }
+    }
+    let messages = p.source == "messages";
+    if below(&p.target, "/.config") || !messages && !p.target.starts_with('/') {
+        return Err(invalid(
+            "Expected an absolute selector outside /.config or a message resource ID",
+        ));
+    }
+    if !grouping(&p.group, messages) {
+        return Err(invalid(
+            "Expected group_by='all', 'resource', 'folder', or for messages 'sender' or 'thread'",
+        ));
+    }
+    if messages && !p.order.is_empty() {
+        return Err(invalid("Messages always use publication order"));
+    }
+    if p.order.is_empty() {
+        p.order = if messages { "publication" } else { "lexical" }.into();
+    }
+    if p.wait.is_some() && p.count.is_none() && p.bytes.is_none() {
+        return Err(invalid("max_wait requires batch"));
     }
     check_text(&p.flag, 64, "Processor flag")?;
     Ok(p)
 }
 
 pub(super) struct Module {
-    pub concurrency: Map<String, String>,
+    pub concurrency: Map<String, (String, String)>,
     pub processors: Vec<Processor>,
     pub doc: String,
     pub hooks: Vec<Hook>,
@@ -302,24 +399,13 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                         subscriptions::target_selector(&raw).map_err(|e| bad(&e.2))?
                     };
                     let mut exclude_self = false;
+                    let mut policy = ("group".to_owned(), "all".to_owned());
                     let mut filters = String::new();
                     let mut because = summary(&description).to_string();
                     for kw in &c.arguments.keywords {
                         match kw.arg.as_ref().map(|n| n.as_str()) {
-                            Some("concurrency") => {
-                                let mode = string(&kw.value)
-                                    .filter(|v| matches!(v.as_str(), "one" | "any"))
-                                    .ok_or_else(|| bad("Expected concurrency='one' or 'any'"))?;
-                                if out
-                                    .concurrency
-                                    .insert(f.name.to_string(), mode.clone())
-                                    .is_some_and(|old| old != mode)
-                                {
-                                    return Err(bad(
-                                        "Stacked subscriptions must agree on concurrency",
-                                    ));
-                                }
-                            }
+                            Some("concurrency") => policy.0=string(&kw.value).filter(|s|mode(s)).ok_or_else(||bad("Expected concurrency='one', 'group' or 'any'"))?,
+                            Some("group_by") => policy.1=string(&kw.value).filter(|s|grouping(s,true)).ok_or_else(||bad("Expected a literal group_by of all, folder, resource, thread or sender"))?,
                             Some("exclude_self") => {
                                 let Expr::BooleanLiteral(v) = &kw.value else {
                                     return Err(bad("Expected a literal boolean"));
@@ -350,6 +436,22 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
                             }
                         }
                     }
+                    if policy.1 == "thread" && filters != "message"
+                        || target == "me" && matches!(policy.1.as_str(), "folder" | "resource")
+                    {
+                        return Err(bad(
+                            "Group key unavailable. Use events='message' for thread and a resource selector for folder/resource",
+                        ));
+                    }
+                    if out
+                        .concurrency
+                        .insert(f.name.to_string(), policy.clone())
+                        .is_some_and(|old| old != policy)
+                    {
+                        return Err(bad(
+                            "Stacked subscriptions must agree on concurrency and group_by",
+                        ));
+                    }
                     out.hooks.push(Hook {
                         handler: f.name.to_string(),
                         description: description.clone(),
@@ -376,6 +478,17 @@ pub(super) fn parse(path: &str, source: &str) -> Result<Module> {
         return Err(invalid(format!(
             "{path}: expected at least one @subscribe, @process or @schedule handler"
         )));
+    }
+    for s in &out.schedules {
+        let policy = out
+            .concurrency
+            .entry(s.handler.clone())
+            .or_insert_with(|| ("group".into(), "all".into()));
+        if policy.1 != "all" || policy.0 == "any" {
+            return Err(invalid(
+                "Schedules require a serial handler with group_by='all'",
+            ));
+        }
     }
     for range in imports.into_iter().rev() {
         // Preserve line numbers and neighboring statements.
