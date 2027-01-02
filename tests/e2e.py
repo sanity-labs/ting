@@ -1917,6 +1917,57 @@ echo after >>/docs/a.md
         self.assertEqual(run("exec", "cat /saved")["stdout"], "draft text\n")
         self.assertEqual(run("exec", "cat /design/a.md")["stdout"], "other\n")
 
+    def test_search_flag_filters_host_and_exec(self):
+        import shlex
+
+        def run(*args, **kw):
+            return self.call(*args, actor="a", **kw)
+
+        def shell(script):
+            result = run("exec", script)
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            return result["stdout"].splitlines()
+
+        def check(args, expected):
+            hits = run("search", *args)["items"]
+            self.assertCountEqual([h["path"] for h in hits], expected, args)
+            self.assertCountEqual(shell("ting search -l " + shlex.join(args)), expected, args)
+
+        run("join", self.ting_id)
+        shell("mkdir -p /d/sub && echo login >/d/sub/a.md && echo login >/d/b.md && "
+              "echo login >/d/c.md && echo login >/d/d.txt && echo other >/d/e.md")
+        for path in ("/d/sub/a.md", "/d/b.md", "/d/d.txt", "/d/e.md"):
+            run("flag", path, "reviewed")
+        run("flag", "/d/b.md", "approved")
+        run("flag", "/d/c.md", "blocked")
+        scope = ["login", "/d/**/*.md"]
+        reviewed = [*scope, "--with-flag", "reviewed"]
+        check([*reviewed, "--without-flag", "approved"], ["/d/sub/a.md"])
+        check([*reviewed, "--with-flag", "approved"], ["/d/b.md"])
+        check([*reviewed, "--with-flag", "reviewed"], ["/d/sub/a.md", "/d/b.md"])
+        check([*scope, "--with-flag", "Reviewed"], [])
+        check(["/d", "--without-flag", "reviewed"], ["/d/c.md"])  # No directories.
+        check([*scope, "--without-flag", "approved", "--without-flag", "blocked"], ["/d/sub/a.md"])
+        check(["/d", "--ext", "txt", "--with-flag", "reviewed"], ["/d/d.txt"])
+
+        # A move keeps the flag. Staged and committed content edits supersede it.
+        shell("mv /d/sub/a.md /d/a.md")
+        check(reviewed, ["/d/a.md", "/d/b.md"])
+        self.assertEqual(shell("echo login again >/d/a.md && "
+                               "ting search -l /d/a.md --with-flag reviewed && echo next && "
+                               "ting search -l /d/a.md --without-flag reviewed"), ["next", "/d/a.md"])
+        check(reviewed, ["/d/b.md"])
+        check([*scope, "--without-flag", "reviewed"], ["/d/a.md", "/d/c.md"])
+        run("flag", "/d/b.md", "approved", "--clear")
+        check([*reviewed, "--without-flag", "approved"], ["/d/b.md"])
+
+        conflict = ["--with-flag", "x", "--without-flag", "x"]
+        for args in (conflict, ["--with-flag", " "], ["--without-flag", "x" * 65]):
+            self.assertIn("flag", run("search", *args, error="422").lower())
+        result = self.text("exec", "ting search " + shlex.join(conflict), actor="a")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("flag", result.stderr)
+
     def test_resource_dates(self):
         def run(*args, **kw):
             return self.call(*args, actor="a", **kw)

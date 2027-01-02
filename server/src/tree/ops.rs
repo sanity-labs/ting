@@ -445,6 +445,16 @@ impl Tree {
         {
             actors::selector(&self.app, actor)?;
         }
+        for name in q.with_flag.iter().chain(&q.without_flag) {
+            check_text(name, 64, "Flag name")?;
+        }
+        let required: Set<_> = q.with_flag.into_iter().collect();
+        let excluded: Set<_> = q.without_flag.into_iter().collect();
+        if let Some(name) = required.intersection(&excluded).next() {
+            return Err(invalid(format!(
+                "Cannot both require and exclude flag {name:?}"
+            )));
+        }
         if q.terms.len() > 2 {
             return Err(invalid("Expected [TEXT] [SCOPE]"));
         }
@@ -570,6 +580,15 @@ impl Tree {
                 )
             {
                 continue;
+            }
+            if !required.is_empty() || !excluded.is_empty() {
+                let has_flag = |name: &String| {
+                    n.content_rev
+                        .is_some_and(|rev| n.meta["flags"][name]["revision"] == rev)
+                };
+                if n.dir() || !required.iter().all(has_flag) || excluded.iter().any(has_flag) {
+                    continue;
+                }
             }
             let mut allowed = q.owner.is_empty()
                 || n.meta["owner"]
